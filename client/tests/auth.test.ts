@@ -146,13 +146,13 @@ describe('sign-out', () => {
         const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: failing })
         await auth.signIn('alice@example.test', PASSWORD)
         const result = await auth.signOut().catch((error: unknown) => ({ thrown: error }))
-        expect(result).toEqual({ serverEnded: false, error: expect.any(FerrobaseError) })
+        expect('server' in result ? await result.server : result).toEqual({ serverEnded: false, error: expect.any(FerrobaseError) })
         expect(auth.state).toBe('signedOut')
         expect(auth.lastUserId).toBeNull()
         // Positive control: an R4 that answers ends the session on the server.
         const other = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
         await other.signIn('alice@example.test', PASSWORD)
-        expect(await other.signOut()).toEqual({ serverEnded: true, error: null })
+        expect(await (await other.signOut()).server).toEqual({ serverEnded: true, error: null })
     })
 
     it('calls each onSignOut listener before the tokens go, and clears lastUserId', async () => {
@@ -170,7 +170,9 @@ describe('sign-out', () => {
             seen.push(`second ${auth.state} ${storage.values.size}`)
         })
         await auth.signOut()
-        expect(seen).toEqual(['first signedIn 1 token', 'second signedIn 1'])
+        // The stored token is still there when the listeners run; the state is `signingOut`, which gives no token
+        // (review of Task 17).
+        expect(seen).toEqual(['first signingOut 1 none', 'second signingOut 1'])
         expect(auth.state).toBe('signedOut')
         expect(auth.user).toBeNull()
         expect(auth.lastUserId).toBeNull()

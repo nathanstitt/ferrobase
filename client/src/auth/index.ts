@@ -52,11 +52,22 @@ export type { TokenStorage } from './storage.ts'
 export const ACCESS_TOKEN_MARGIN_MS = 60_000
 
 /**
- * The result of `signOut()` and `signOutAll()`. The local sign-out is always done. `serverEnded` is false when the server
- * did not end the session (no network, or an error answer, in `error`): on web the refresh cookie can then stay live on
- * the server until a later sign-out succeeds or the session ends.
+ * What the server did at a sign-out. `serverEnded` is false when the server did not end the session (no network, a
+ * request past `requestTimeoutMs`, or an error answer, in `error`): on web the refresh cookie can then stay live on the
+ * server until a later sign-out succeeds or the session ends.
  */
-export type SignOutResult = { serverEnded: true; error: null } | { serverEnded: false; error: FerrobaseError }
+export type ServerSignOut = { serverEnded: true; error: null } | { serverEnded: false; error: FerrobaseError }
+
+/**
+ * The result of `signOut()` and `signOutAll()`, which resolve when the local sign-out is done: they never wait for the
+ * network (review of Task 17). `server` resolves when the server answered (or the request failed); it never rejects.
+ */
+export interface SignOutResult {
+    server: Promise<ServerSignOut>
+}
+
+/** The default of `requestTimeoutMs`. */
+export const REQUEST_TIMEOUT_MS = 30_000
 
 export interface CreateAuthOptions {
     /** The server's URL: `https://app.example.com`. */
@@ -70,6 +81,11 @@ export interface CreateAuthOptions {
     plainStorage?: TokenStorage
     /** The `fetch` of each request. Left out: the global one. */
     fetch?: typeof fetch
+    /**
+     * The longest wait for the answer of a route, in ms; then the request is aborted and counts as a failure of the
+     * network. Left out: {@link REQUEST_TIMEOUT_MS}.
+     */
+    requestTimeoutMs?: number
 }
 
 export interface Auth {
@@ -113,8 +129,9 @@ export interface Auth {
     /** R2: a session (the state is then `signedIn`), or a pending step (`pending`). */
     signIn(name: string, password: string): Promise<SignedIn>
     /**
-     * The `onSignOut` listeners, then R4, then the tokens and `lastUserId` go. It does not throw after the local sign-out:
-     * the result tells whether R4 ended the session on the server.
+     * The state is `signingOut` at once; R4 starts in the background; the `onSignOut` listeners run, then the tokens and
+     * `lastUserId` go, and the state is `signedOut`. It resolves then, with no wait for the network; `result.server`
+     * tells whether R4 ended the session on the server.
      */
     signOut(): Promise<SignOutResult>
     /** As `signOut()`, with R5: each session of the user ends (with `apiTokens`, also each API token). */
@@ -207,7 +224,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const signedOutKey = signedOutKeyOf(base)
     const baseUrl = new URL(base)
 
-    const route = (request: RouteRequest) => callRoute(fetcher, base, request)
+    const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+    const route = (request: RouteRequest) => callRoute(fetcher, base, request, requestTimeoutMs)
 
     // The read of `lastUserId` has ended (also with a failure).
     let lastUserReadDone = false
@@ -290,7 +308,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     // A new access token, never the one in memory: the `token` frame while a socket is open, else R3. One at a time. The
     // answer of the frame is taken only when its token is of the current session (review of Task 16).
-    const renew = shared(async (): Promise<string | null> => {
+    const renewShared = shared(async (): Promise<string | null> => {
         const connection = attached
         if (store.fields.state === 'signedIn' && connection !== null && connection.status() === 'open' && connection.requestToken !== undefined) {
             const began = generation
@@ -308,9 +326,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return refresh()
     })
 
+    // A call gets a token of the session in which it began, or null: after a sign-in of another user or a sign-out while
+    // it waited (also for a renewal that another call began), the token would be of another session (review of Task 17).
+    async function renew(): Promise<string | null> {
+        const began = generation
+        const token = await renewShared()
+        return began === generation ? token : null
+    }
+
+    // No token is given while no user is signed in, also from the first step of a sign-out (review of Task 17).
+    const givesNoToken = (state: AuthState) => state === 'signedOut' || state === 'pending' || state === 'signingOut'
+
     async function accessToken(): Promise<string | null> {
-        const state = store.fields.state
-        if (state === 'signedOut' || state === 'pending') {
+        if (givesNoToken(store.fields.state)) {
             return null
         }
         return liveToken() ?? renew()
@@ -337,11 +365,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
+    // Each `onSignOut` listener, in order. A listener that is added while the others run runs too: every listener sees
+    // the end (review of Task 17).
     async function runSignOutListeners(): Promise<void> {
         const failures: unknown[] = []
-        for (const listener of [...signOutListeners]) {
+        const ran = new Set<() => void | Promise<void>>()
+        for (;;) {
+            const next = [...signOutListeners].find((listener) => !ran.has(listener))
+            if (next === undefined) break
+            ran.add(next)
             try {
-                await listener()
+                await next()
             } catch (error) {
                 failures.push(error)
             }
@@ -352,31 +386,40 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
-    // The end of a sign-out: the listeners ran and the server was asked; the tokens and `lastUserId` go.
-    // The result tells whether the server ended the session; the local sign-out is done in each case.
-    // `serverCall` gets its token before this runs: from here, the raised generation drops each refresh in flight.
+    // A sign-out (review of Task 17). The first step sets `signingOut`: from then no token is given and a new `connect`
+    // is refused, and the raised generation drops each refresh and each `token` frame answer in flight. The server call
+    // (it has its tokens already) runs in the background; the local part never waits for the network: the listeners (the
+    // queue of the user goes, ruling R-d), then the tokens, `lastUserId`, and the mark that keeps the next start from a
+    // silent sign-in. The result's `server` gives the server's answer when it comes.
     async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
         generation += 1
-        await runSignOutListeners()
-        let failure: FerrobaseError | null = null
+        access = null
+        store.update({ state: 'signingOut' })
+        const server = serverCall().then(
+            (): ServerSignOut => ({ serverEnded: true, error: null }),
+            (error: unknown): ServerSignOut => ({
+                serverEnded: false,
+                error:
+                    error instanceof FerrobaseError
+                        ? error
+                        : new FerrobaseError('offline', `The server could not be asked to end the session: ${error instanceof Error ? error.message : String(error)}`),
+            })
+        )
         try {
-            await serverCall()
-        } catch (error) {
-            failure =
-                error instanceof FerrobaseError
-                    ? error
-                    : new FerrobaseError('offline', `The server could not be asked to end the session: ${error instanceof Error ? error.message : String(error)}`)
-        }
-        // Under the refresh lock, so that no refresh of another tab rotates between; the raised generation drops each
-        // refresh of this process that is still in flight. The mark keeps the next start from a silent sign-in.
-        await underRefreshLock(async () => {
+            await runSignOutListeners()
             generation += 1
             await plainStorage.set(signedOutKey, '1')
             await dropTokens()
             await rememberUser(null)
+        } finally {
             store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
-        })
-        return failure === null ? { serverEnded: true, error: null } : { serverEnded: false, error: failure }
+        }
+        return { server }
+    }
+
+    // An access token for R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the session.
+    async function bearerForSignOut(token: string | null): Promise<string> {
+        return sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } })).accessToken
     }
 
     const made: Auth = {
@@ -483,10 +526,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return signedOut(() => route({ method: 'POST', path: '/sign-out', body: token === null ? {} : { refreshToken: token }, ...(bearer === undefined ? {} : { bearer }) }))
         },
         async signOutAll(options = {}) {
-            // The token comes first: once the sign-out starts, no refresh is taken.
-            const bearer = await accessToken().catch((error: unknown) => (isNetworkFailure(error) ? null : Promise.reject(error)))
+            // The tokens come first, from memory and the store: the local sign-out waits for no request. With no live
+            // access token, the background call gets one with R3 before R5.
+            const live = liveToken()
+            const token = await storage.get(keys.refresh)
             return signedOut(async () => {
-                if (bearer === null) throw new FerrobaseError('signed_out', 'No access token: the server could not be asked to end the sessions')
+                const bearer = live ?? (await bearerForSignOut(token))
                 return route({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true }, bearer })
             })
         },
@@ -519,8 +564,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     setAuthLink(made, {
         tokenFor(reason: TokenReason) {
-            const state = store.fields.state
-            if (state === 'signedOut' || state === 'pending') {
+            if (givesNoToken(store.fields.state)) {
                 return null
             }
             // After a refused `hello` the token in memory is no good: a refresh makes a new one.

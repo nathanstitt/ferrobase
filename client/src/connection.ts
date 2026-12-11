@@ -656,6 +656,11 @@ export function connect(options: ConnectOptions): Connection {
     // its private side (`link`); another `Auth` object gives its `accessToken()`.
     const auth: Auth | null = options.auth !== undefined && typeof options.auth !== 'function' ? options.auth : null
     const link: AuthLink | null = auth === null ? null : (authLinkOf(auth) ?? null)
+    // A connection made while a sign-out runs would keep its queue and send a write of the user who goes (review of
+    // Task 17): it is refused.
+    if (auth?.state === 'signingOut') {
+        throw new FerrobaseError('signed_out', 'A sign-out is running: connect after it ends, with a signed-in user')
+    }
     const tokenSource: TokenSource | null =
         typeof options.auth === 'function' ? options.auth : auth === null ? null : (link?.tokenFor ?? (() => auth.accessToken()))
     // The user of the queue's store, fixed for the life of the connection (plan Correction 4): the dev user id, else the
@@ -1522,6 +1527,13 @@ export function connect(options: ConnectOptions): Connection {
             }
             if (stopped) {
                 fail(new FerrobaseError('offline', 'The connection is closed'))
+                return
+            }
+            // Another user signed in, and this connection has not stopped yet (an app listener of `auth` ran before its
+            // own watch): the write must not go into the queue of the user before (review of Task 17).
+            const signedInNow = auth?.user?.id
+            if (signedInNow !== undefined && scopeUser !== null && signedInNow !== scopeUser) {
+                fail(new FerrobaseError('closed', 'Another user signed in; the connection of the user before takes no write'))
                 return
             }
             const opsText = JSON.stringify(ops)

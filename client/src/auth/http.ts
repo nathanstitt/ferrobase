@@ -112,20 +112,29 @@ function isObject(value: unknown): value is Record<string, unknown> {
 /**
  * Calls a route of `base` (the server's URL) and gives the parsed body (null for 204). An error answer throws a
  * FerrobaseError with its code; an answer that is not JSON throws `invalid_message`. A failure of the network rejects as
- * `fetch` does (a `TypeError`), so that the caller can tell it from an answer.
+ * `fetch` does (a `TypeError`), so that the caller can tell it from an answer. A request that has no whole answer after
+ * `timeoutMs` is aborted, and rejects as a failure of the network too (review of Task 17: a hung request must not hold
+ * a caller for ever).
  */
-export async function callRoute(fetcher: typeof fetch, base: string, request: RouteRequest): Promise<unknown> {
+export async function callRoute(fetcher: typeof fetch, base: string, request: RouteRequest, timeoutMs: number): Promise<unknown> {
     const headers: Record<string, string> = {}
     if (request.body !== undefined) headers['content-type'] = 'application/json'
     if (request.bearer !== undefined) headers.authorization = `Bearer ${request.bearer}`
-    const response = await fetcher(`${base.replace(/\/+$/, '')}/api/auth${request.path}`, {
-        method: request.method,
-        headers,
-        // A browser sends and keeps the refresh cookie (1c spec section 7.2); other clients have none.
-        credentials: 'include',
-        ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
-    })
-    return answerOf(response)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+        const response = await fetcher(`${base.replace(/\/+$/, '')}/api/auth${request.path}`, {
+            method: request.method,
+            headers,
+            // A browser sends and keeps the refresh cookie (1c spec section 7.2); other clients have none.
+            credentials: 'include',
+            signal: controller.signal,
+            ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+        })
+        return await answerOf(response)
+    } finally {
+        clearTimeout(timer)
+    }
 }
 
 /** The body of `response`, or the FerrobaseError of its error answer. */

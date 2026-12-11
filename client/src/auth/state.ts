@@ -3,8 +3,11 @@
 
 import type { PendingAnswer, SessionView, UserView } from './http.ts'
 
-/** `unknown` until the first refresh answers; `pending` while a pending step waits for its code. */
-export type AuthState = 'unknown' | 'signedOut' | 'pending' | 'signedIn'
+/**
+ * `unknown` until the first refresh answers; `pending` while a pending step waits for its code; `signingOut` from the
+ * first step of a sign-out until its local part ends (no token is given then, and a new `connect` is refused).
+ */
+export type AuthState = 'unknown' | 'signedOut' | 'pending' | 'signedIn' | 'signingOut'
 
 /** The fields that a listener sees. */
 export interface AuthFields {

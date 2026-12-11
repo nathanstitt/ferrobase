@@ -259,6 +259,123 @@ describe('a sign-out and the connections', () => {
     })
 })
 
+describe('a sign-out that never waits for the network (review of Task 17)', () => {
+    it('ends locally at once while R4 and a refresh hang; R4 reports in its own promise, and a late refresh is dropped', async () => {
+        const [refresh, r4] = [deferred<Response>(), deferred<Response>()]
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1000)),
+            '/api/auth/refresh': () => refresh.promise,
+            '/api/auth/sign-out': () => r4.promise,
+        })
+        const storage = memoryStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        // The token is near its end: a refresh starts, and hangs.
+        const token = auth.accessToken()
+        const result = await auth.signOut()
+        expect(auth.state).toBe('signedOut')
+        expect(auth.lastUserId).toBeNull()
+        expect([...storage.values.values()]).toEqual([])
+        // The answers come later: R4's goes to `result.server`; the refresh's is dropped.
+        r4.resolve(json({}))
+        expect(await result.server).toEqual({ serverEnded: true, error: null })
+        refresh.resolve(json(answer('A', 's1')))
+        expect(await token).toBeNull()
+        expect(auth.state).toBe('signedOut')
+        expect(auth.user).toBeNull()
+    })
+
+    it('R4 has a network timeout: requestTimeoutMs aborts the request, and the result says offline', async () => {
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1')),
+            // Answers only when the request is aborted.
+            '/api/auth/sign-out': (_path, init) =>
+                new Promise((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher, requestTimeoutMs: 0 })
+        await auth.signIn('a', 'pw')
+        const result = await auth.signOut()
+        const server = await result.server
+        expect(server.serverEnded).toBe(false)
+        expect(server.error?.code).toBe('offline')
+    })
+
+    it('while the sign-out runs, no token is given, a new connect is refused, and a listener added late runs too', async () => {
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 'sA')) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const held = deferred<void>()
+        const started = deferred<void>()
+        auth.onSignOut(() => {
+            started.resolve()
+            return held.promise
+        })
+        const signingOut = auth.signOut()
+        await started.promise
+        expect(await auth.accessToken()).toBeNull()
+        expect(() => connect({ url: WS_URL, auth, queue: memoryQueue(), webSocketFactory: sockets().factory })).toThrow(
+            expect.objectContaining({ code: 'signed_out' })
+        )
+        expect(() => connect({ url: WS_URL, auth, webSocketFactory: sockets().factory })).toThrow(expect.objectContaining({ code: 'signed_out' }))
+        let late = false
+        auth.onSignOut(() => {
+            late = true
+        })
+        held.resolve()
+        await signingOut
+        expect(late).toBe(true)
+        expect(auth.state).toBe('signedOut')
+    })
+})
+
+describe('a change of the user and the calls of the user before (review of Task 17)', () => {
+    it('a write that an app listener makes for B on the connection of A is refused with closed', async () => {
+        let next = answer('A', 'sA')
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(next) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const holder: { connection: Connection | null; write: Promise<void> | null } = { connection: null, write: null }
+        // The app's listener is registered first, so it runs before the connection's own watch of the user.
+        auth.subscribe(() => {
+            if (auth.user?.id === 'B' && holder.write === null && holder.connection !== null) {
+                holder.write = holder.connection.write(insert('forB', 'B'))
+                holder.write.catch(() => {})
+            }
+        })
+        const { connection, fake: made } = opened(auth, { queue: memoryQueue() })
+        holder.connection = connection
+        // The queue has loaded and the socket is ready: a write then goes to the queue at once.
+        await readyAs(await made.until(1), 'A')
+        next = answer('B', 'sB')
+        await auth.signIn('b', 'pw')
+        if (holder.write === null) throw new Error('the listener made no write')
+        await expect(holder.write).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'closed')
+        expect(connection.queue?.status().entries).toBe(0)
+    })
+
+    it('a call that started as A gets no token of B: the token frame answer after signIn(B) gives null', async () => {
+        let next = answer('A', 'sA')
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(next),
+            '/api/auth/refresh': () => json(answer(auth.user?.id ?? '?', `s${auth.user?.id ?? '?'}2`)),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const { fake: made } = opened(auth)
+        const socket = await made.until(1)
+        await readyAs(socket, 'A')
+        // The same session, whose token is now near its end: the call asks with the token frame.
+        next = answer('A', 'sA', Date.now() + 1000)
+        await auth.signIn('a', 'pw')
+        const asked = auth.accessToken()
+        const frame = await socket.sentFrame((sent) => sent.t === 'token')
+        next = answer('B', 'sB')
+        await auth.signIn('b', 'pw')
+        socket.receive({ t: 'token', id: frame.id, token: jwt('A', 'sA'), expiresAt: Date.now() + HOUR })
+        expect(await asked).toBeNull()
+    })
+})
+
 describe('the start with nothing to refresh', () => {
     it('makes no request when there is no stored token and no last user: the state is signedOut', async () => {
         // A first visit of a browser: R3 would answer 401, which the browser reports as a console error.
@@ -298,7 +415,7 @@ describe('the local sign-out mark', () => {
         const first = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
         await first.signIn('a', 'pw')
         const result = await first.signOut()
-        expect(result.serverEnded).toBe(false)
+        expect((await result.server).serverEnded).toBe(false)
         // A reload: a new Auth on the same plain storage.
         const reloaded = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
         await reloaded.start()
