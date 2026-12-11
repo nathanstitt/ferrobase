@@ -45,6 +45,8 @@ pub const DEFAULT_CHANNEL: &str = "production";
 const MANIFEST: &str = "manifest.json";
 /// The name of the index in the store directory.
 const INDEX: &str = "index.json";
+/// The name of the generation file in the store directory.
+const GENERATION: &str = "generation";
 /// The directory of the link-set records of iOS binaries, below the store directory.
 const RECORDS: &str = "binaries/ios";
 
@@ -124,6 +126,9 @@ pub struct Line {
 pub struct Index {
     /// [`INDEX_FORMAT_VERSION`].
     pub format_version: u32,
+    /// The count of the changes of the store: each change that writes the index adds one, under the lock. The file
+    /// `generation` beside the index holds the same number, for a reader that must not read the index to see a change.
+    pub generation: u64,
     /// The lines.
     pub channels: BTreeMap<String, BTreeMap<String, BTreeMap<String, Line>>>,
 }
@@ -131,7 +136,7 @@ pub struct Index {
 impl Index {
     /// The index of a store with no release.
     fn empty() -> Index {
-        Index { format_version: INDEX_FORMAT_VERSION, channels: BTreeMap::new() }
+        Index { format_version: INDEX_FORMAT_VERSION, generation: 0, channels: BTreeMap::new() }
     }
 
     /// The checks of a read: the format, the limits, the form of each key and id, and `current` in its list.
@@ -918,8 +923,10 @@ impl Store {
         let current = lines.get(&fingerprint).map_or_else(String::new, |line| line.current.clone());
         let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current, changed };
         if changed {
-            self.write_index(&index)?;
+            self.commit(&mut index)?;
             self.sweep(&index);
+        } else {
+            self.repair_generation(&index)?;
         }
         Ok(released)
     }
@@ -987,8 +994,10 @@ impl Store {
         line.current.clone_from(&target);
         let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current: target, changed };
         if changed {
-            self.write_index(&index)?;
+            self.commit(&mut index)?;
             self.sweep(&index);
+        } else {
+            self.repair_generation(&index)?;
         }
         Ok(released)
     }
@@ -1013,9 +1022,10 @@ impl Store {
             })?;
         if line.active {
             line.active = false;
-            self.write_index(&index)?;
+            self.commit(&mut index)
+        } else {
+            self.repair_generation(&index)
         }
-        Ok(())
     }
 
     /// The path of the link-set record of an iOS fingerprint; only a fingerprint of the right form is joined.
@@ -1042,9 +1052,11 @@ impl Store {
         // The form that a read gives (each list sorted, each item once), so that the same record compares equal.
         let record = LinkedSet::from_json(&record.to_json()).map_err(OtaError::LinkSet)?;
         let _lock = self.lock()?;
+        // A record changes what a server may serve: the change bumps the generation of the index.
+        let mut index = self.read_index()?;
         if let Some(held) = self.ios_binary(fingerprint)? {
             if held == record {
-                return Ok(());
+                return self.repair_generation(&index);
             }
             return Err(OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid {
                 file: format!("the link-set record of {fingerprint}"),
@@ -1067,7 +1079,8 @@ impl Store {
         sync(&tmp)?;
         std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
         sync(&dir)?;
-        sync(&self.root)
+        sync(&self.root)?;
+        self.commit(&mut index)
     }
 
     /// The link-set record of an iOS binary of `fingerprint`, or none. Takes no lock: a record is written by a rename.
@@ -1096,6 +1109,60 @@ impl Store {
     }
 
     /// Replaces `index.json`: a new file beside it, on the disk, renamed, and the rename on the disk.
+    /// The generation of the store: the number in the file `generation`, which each change writes after it renames the
+    /// index; 0 when the file is absent. Takes no lock and reads only this small file, so a server can call it for each
+    /// request. A change that stopped between the two renames leaves an older number; the next call under the lock
+    /// writes the file again.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::StoreInvalid`] for a file that is not a number and a line end; [`OtaError::Io`].
+    pub fn generation(&self) -> Result<u64, OtaError> {
+        let path = self.root.join(GENERATION);
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(io("read", &path)(error)),
+        };
+        let number = text.strip_suffix(b"\n").filter(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit));
+        number
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .ok_or_else(|| OtaError::StoreInvalid { dir: path.clone(), reason: "is not a number and a line end".into() })
+    }
+
+    /// A change: the index with the next generation, then the file `generation`.
+    fn commit(&self, index: &mut Index) -> Result<(), OtaError> {
+        index.generation += 1;
+        self.write_index(index)?;
+        self.write_generation(index.generation)
+    }
+
+    /// For a call under the lock that changes nothing: writes the file `generation` again when it is not the generation
+    /// of the index (a change that stopped between its two renames).
+    fn repair_generation(&self, index: &Index) -> Result<(), OtaError> {
+        match self.generation() {
+            Ok(number) if number == index.generation => Ok(()),
+            // A file that does not read is written again too: the index holds the number.
+            Ok(_) | Err(OtaError::StoreInvalid { .. }) => self.write_generation(index.generation),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Replaces the file `generation` by a `tmp-` file and a rename. After the rename the number is live: a failed sync
+    /// of the rename is a warning, as for the index.
+    fn write_generation(&self, generation: u64) -> Result<(), OtaError> {
+        let path = self.root.join(GENERATION);
+        let tmp = self.root.join(format!("tmp-{}", random_hex()));
+        std::fs::write(&tmp, format!("{generation}\n")).map_err(io("write", &tmp))?;
+        sync(&tmp)?;
+        std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
+        if let Err(error) = sync(&self.root) {
+            tracing::warn!(file = %path.display(), %error, "the new generation is live, but its rename may not be on the disk yet");
+        }
+        Ok(())
+    }
+
     fn write_index(&self, index: &Index) -> Result<(), OtaError> {
         let path = self.root.join(INDEX);
         let tmp = self.root.join(format!("{INDEX}.tmp-{}", random_hex()));
@@ -1347,7 +1414,7 @@ mod tests {
             let (third_dir, third) = bundle(work.path(), "third");
             store.import(&third_dir, PlainJs::Refuse).unwrap();
             store.release(&production, &third, Source::Publish, 3).unwrap();
-            assert_eq!(names(store.root()), ["index.json", "lock", "updates"], "{step:?}");
+            assert_eq!(names(store.root()), ["generation", "index.json", "lock", "updates"], "{step:?}");
             let index = store.read_index().unwrap();
             let mut expected = vec![first.clone(), third];
             if step == Step::IndexRenamed {
@@ -1415,9 +1482,10 @@ mod tests {
         store.release(&Channel::production(), &second, Source::Serve, 1).unwrap();
         let synced = take_synced();
         assert_eq!(names(&store.root().join("updates")), [second]);
-        let renamed = synced.iter().position(|path| path == store.root()).expect("the rename of the index is synced");
-        let after: Vec<&Path> = synced[renamed + 1..].iter().map(PathBuf::as_path).collect();
-        assert_eq!(after, [store.root().join("updates").as_path(), store.root()], "{synced:?}");
+        // The renames of the index and of the generation are synced, then the sweep syncs what it deleted in.
+        assert!(synced.iter().filter(|path| *path == store.root()).count() >= 3, "{synced:?}");
+        let last: Vec<&Path> = synced[synced.len() - 2..].iter().map(PathBuf::as_path).collect();
+        assert_eq!(last, [store.root().join("updates").as_path(), store.root()], "{synced:?}");
     }
 
     /// Review of Task 12, finding 5: `<data>/ota` is on the disk before the store is used.
@@ -1518,7 +1586,7 @@ mod tests {
             let (third_dir, third) = bundle(work.path(), "third");
             store.import(&third_dir, PlainJs::Refuse).unwrap();
             store.release(&Channel::production(), &third, Source::Publish, 2).unwrap();
-            assert_eq!(names(store.root()), ["index.json", "lock", "updates"], "{step:?}");
+            assert_eq!(names(store.root()), ["generation", "index.json", "lock", "updates"], "{step:?}");
             store.verify_update(&id).unwrap();
         }
         assert_eq!(STOPPED.get(), 2, "each step was reached");

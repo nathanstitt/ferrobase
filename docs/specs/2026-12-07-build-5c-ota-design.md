@@ -195,6 +195,7 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
 <data>/ota/
     lock                        an exclusive lock, held only during a change
     index.json                  the releases; replaced by a rename
+    generation                  the generation of the index, as a number and a line end; replaced by a rename after it
     updates/<update id>/        a copy of a bundle, never changed
         native.json, bundle.hbc, assets/… or drawable-*/… and raw/…
         manifest.json           the One.Updates manifest of section 7
@@ -206,6 +207,7 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
 ```json
 {
     "formatVersion": 1,
+    "generation": 12,
     "channels": {
         "production": {
             "ios": {
@@ -233,7 +235,8 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
 - **Release rollback.** `rollback` makes the release before `current` in the list the current one, or the release that `--to` names. It refuses when there is none (`no_earlier_release`). A release rollback moves only the client bundle: the server code and the schema stay. The operator must know that the earlier bundle works with the present schema.
 - **Channels.** A channel exists when it has a release. At most 16 channels (`MAX_CHANNELS`). `production` is the default.
 - **A change** takes `lock`, reads `index.json`, writes the new file beside it and renames it. Each step leaves a readable store: a new update directory with no release is swept by the next change.
-- **The server reads a change with no restart.** At each OTA request the server compares the inode, the size and the modification time of `index.json` with the values of its loaded index. When they differ, it loads the index again, verifies each update that it did not hold, and then serves the new index. An index or an update that does not verify is one `error` log line, and the server keeps the old index.
+- **The generation (ruling of Task 14).** Each change (`release`, `rollback`, `retire`, `register`) adds one to `generation` of the index under the lock, renames the index, and then writes the same number to the file `generation`. A call that changes nothing writes nothing, but writes the file `generation` again when it is not the number of the index (a change that stopped between the two renames).
+- **The server reads a change with no restart.** At each OTA request the server reads the file `generation` (one small file; never the index, never a `native.json`). When it is not the number of its last load, it loads the index again (with its checks), verifies each update that it did not hold, and then serves the new index. An index or an update that does not verify is one `error` log line, the server keeps the old index, and it does not read the index again until the number changes. A change that does not change the size of `index.json` is seen too.
 - The `ferrobase ota` commands do not take the lock of the data directory (`<data>/lock`), which a running server holds. They take only `<data>/ota/lock`.
 
 ## 9. The server and the commands

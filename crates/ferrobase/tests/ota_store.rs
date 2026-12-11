@@ -265,7 +265,13 @@ fn the_same_files_under_two_fingerprints_are_two_updates() {
 fn a_release_adds_to_the_list_and_is_current() {
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
-    assert_eq!(store.read_index().unwrap(), Index { format_version: 1, channels: Default::default() }, "no file: the empty index");
+    let empty = Store::open(&work.path().join("empty"));
+    assert_eq!(
+        empty.read_index().unwrap(),
+        Index { format_version: 1, generation: 0, channels: Default::default() },
+        "no file: the empty index"
+    );
+    assert_eq!(empty.generation().unwrap(), 0);
     let first = import(&store, work.path(), "ios", FINGERPRINT, "first");
     let released = store.release(&production(), &first, Source::Serve, NOW).unwrap();
     assert_eq!(released.channel, "production");
@@ -302,9 +308,11 @@ fn index_json_has_the_form_of_the_spec() {
     let id = store.import(&dir, PlainJs::Refuse).unwrap().update_id;
     store.release(&production(), &id, Source::Serve, NOW).unwrap();
     let bundle_id = native.bundle_id;
+    // Three records of `open_store` and one release: four changes.
     let expected = format!(
         r#"{{
     "formatVersion": 1,
+    "generation": 4,
     "channels": {{
         "production": {{
             "ios": {{
@@ -390,6 +398,7 @@ fn a_publish_of_a_listed_update_only_moves_current() {
     assert_eq!(released.current, first);
     let after = store.read_index().unwrap();
     let mut expected = before.clone();
+    expected.generation += 1;
     expected.channels.get_mut("production").unwrap().get_mut("ios").unwrap().get_mut(FINGERPRINT).unwrap().current = first.clone();
     assert_eq!(after, expected, "the list, its times and its sources stay; only current moves");
     // A publish of the current update of an active line changes nothing.
@@ -504,7 +513,7 @@ fn an_update_with_no_release_is_swept_by_the_next_change() {
     let mut root: Vec<String> =
         std::fs::read_dir(store.root()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     root.sort();
-    assert_eq!(root, ["binaries", "index.json", "lock", "updates"]);
+    assert_eq!(root, ["binaries", "generation", "index.json", "lock", "updates"]);
     assert_eq!(store.verify_update(&x).unwrap_err().code(), "ota_unknown_update");
 }
 
@@ -584,12 +593,15 @@ fn an_index_of_format_2_is_ota_store_invalid() {
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     std::fs::create_dir_all(store.root()).unwrap();
-    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 2, "channels": {}}"#).unwrap();
+    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 2, "generation": 1, "channels": {}}"#).unwrap();
     let error = store.read_index().unwrap_err();
     assert_eq!(error.code(), "ota_store_invalid", "{error}");
     assert!(error.to_string().contains("formatVersion"), "{error}");
+    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "generation": 7, "channels": {}}"#).unwrap();
+    assert_eq!(store.read_index().unwrap(), Index { format_version: 1, generation: 7, channels: Default::default() });
+    // The generation is part of the format.
     std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "channels": {}}"#).unwrap();
-    assert_eq!(store.read_index().unwrap(), Index { format_version: 1, channels: Default::default() });
+    assert_eq!(store.read_index().unwrap_err().code(), "ota_store_invalid");
 }
 
 #[test]
@@ -848,4 +860,54 @@ fn a_debug_and_a_release_binary_register_two_records() {
     let error = store.import(&ios_bundle(work.path(), &release, "more", &["maps", "media"]), PlainJs::Refuse).unwrap_err();
     assert_eq!(error.code(), "ios_group_not_linked", "{error}");
     store.import(&ios_bundle(work.path(), &debug, "debug", &["maps", "media"]), PlainJs::Refuse).unwrap();
+}
+
+/// The ruling of Task 14: each change of the store bumps its generation under the lock, in `index.json` and in the
+/// file `generation` that a server reads for each request; a call that changes nothing keeps it.
+#[test]
+fn each_change_bumps_the_generation() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let generation = |expected: u64| {
+        assert_eq!(store.generation().unwrap(), expected);
+        assert_eq!(store.read_index().unwrap().generation, expected);
+        assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), format!("{expected}\n"));
+    };
+    store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
+    generation(1);
+    store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
+    generation(1);
+    let [a, b, _] = three_releases(&store, work.path());
+    generation(4);
+    // A serve release of a listed update and a rollback to the current one change nothing.
+    store.release(&production(), &b, Source::Serve, NOW).unwrap();
+    let current = store.read_index().unwrap().channels["production"]["android"][FINGERPRINT].current.clone();
+    store.rollback(&production(), Platform::Android, None, Some(&current)).unwrap();
+    generation(4);
+    store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap();
+    generation(5);
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    generation(6);
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    generation(6);
+    // An import alone changes no release.
+    import(&store, work.path(), "android", FINGERPRINT, "d");
+    generation(6);
+}
+
+/// A change that stopped after the rename of the index, before the generation file was written, leaves the file
+/// behind: the next call under the lock writes it again, also when it changes nothing else.
+#[test]
+fn a_call_under_the_lock_repairs_a_stale_generation_file() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let [a, ..] = three_releases(&store, work.path());
+    assert_eq!(store.generation().unwrap(), 3);
+    std::fs::write(store.root().join("generation"), "2\n").unwrap();
+    assert_eq!(store.generation().unwrap(), 2);
+    store.release(&production(), &a, Source::Serve, NOW).unwrap();
+    assert_eq!(store.generation().unwrap(), 3);
+    // A file that does not read is the store's fault.
+    std::fs::write(store.root().join("generation"), "x").unwrap();
+    assert_eq!(store.generation().unwrap_err().code(), "ota_store_invalid");
 }

@@ -150,7 +150,7 @@ fn a_bundle_whose_copy_does_not_verify_is_ota_bundle_invalid() {
     assert_eq!(result, "err ota_bundle_invalid", "{message}");
     assert!(message.contains(&b.display().to_string()) && message.contains("manifest.json"), "{message}");
     assert!(!message.contains("tmp-"), "{message}");
-    assert_eq!(names(store.root()), ["binaries", "lock", "updates"], "no temporary directory is left");
+    assert_eq!(names(store.root()), ["binaries", "generation", "index.json", "lock", "updates"], "no temporary directory is left");
 }
 
 #[test]
@@ -248,7 +248,7 @@ fn imports_from_16_threads_and_8_processes_copy_once() {
     });
     assert_eq!(results.iter().filter(|r| *r == "ok true").count(), 1, "{results:?}");
     assert_eq!(results.iter().filter(|r| *r == "ok false").count(), 15, "{results:?}");
-    assert_eq!(names(&data.join("ota")), ["binaries", "lock", "updates"]);
+    assert_eq!(names(&data.join("ota")), ["binaries", "generation", "index.json", "lock", "updates"]);
     assert_eq!(names(&data.join("ota/updates")), std::slice::from_ref(&id));
 
     let data = work.path().join("processes");
