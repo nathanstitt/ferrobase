@@ -6,8 +6,6 @@
 #[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
 mod dev;
 
-use std::sync::{Arc, Mutex};
-
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -19,6 +17,7 @@ use ferrobase::dev::frames::ClientPlatform;
 use ferrobase::dev::native_sockets::RELOAD_FRAME;
 use ferrobase::dev::rules::Action;
 use ferrobase::test_hooks::file_reads;
+use ferrobase::test_log::Capture;
 use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::StreamExt;
@@ -440,44 +439,6 @@ async fn the_refused_paths_are_404_not_the_page() {
     }
 }
 
-/// A tracing subscriber that writes into memory, for the warnings of the session.
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Capture;
-
-    fn make_writer(&'a self) -> Capture {
-        self.clone()
-    }
-}
-
-impl Capture {
-    /// The log lines of the tasks of this thread from now on, until the guard is dropped.
-    fn start() -> (Capture, tracing::subscriber::DefaultGuard) {
-        let capture = Capture::default();
-        let subscriber =
-            tracing_subscriber::fmt().with_writer(capture.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        (capture, guard)
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
-    }
-}
-
 /// S7: every event line, every frame of a web socket and of a native socket, each web file of the site, each error
 /// answer and the log lines have no secret; only the head line has it.
 #[tokio::test]
@@ -499,7 +460,7 @@ async fn the_secret_is_only_in_the_head_line() {
             }
         }
     }
-    let (capture, _guard) = Capture::start();
+    let capture = Capture::start();
     let mut h = ios().await;
     let mut lines = vec![h.ready.line()];
     let (mut web, web_ready) = h.socket().await;
@@ -600,7 +561,7 @@ async fn after_a_failed_later_build_a_phone_gets_the_last_good_bundle_and_ready_
 /// warnings (`dev=false`, `minify=true`), and Android one for `bytecode=hermes`.
 #[tokio::test]
 async fn a_production_form_query_gives_one_warning_for_each_platform_and_value() {
-    let (capture, _guard) = Capture::start();
+    let capture = Capture::start();
     let h = native().await;
     let plain = h.bundle("ios").await.1;
     let plain = plain.split_once('\n').unwrap().1.to_string();

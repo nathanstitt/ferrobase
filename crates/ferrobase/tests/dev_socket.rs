@@ -14,8 +14,10 @@ use ferrobase::dev::frames::{
     ClientPlatform, ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame,
 };
 use ferrobase::dev::guard::Lists;
+use ferrobase::dev::native_log::LOG_LINES_PER_WINDOW;
 use ferrobase::dev::rules::Action;
 use ferrobase::dev::secret::SessionSecret;
+use ferrobase::test_log::Capture;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
@@ -256,36 +258,11 @@ async fn a_log_frame_that_does_not_parse_is_dropped_and_the_socket_stays_open() 
     assert_eq!(server.clients.ids(), [PAGE_A]);
 }
 
-/// A tracing subscriber that writes into memory.
-#[derive(Clone, Default)]
-struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Capture;
-
-    fn make_writer(&'a self) -> Capture {
-        self.clone()
-    }
-}
-
 /// Review 14, item 1: the line of a `log` frame that does not parse is a fixed text, with no text of the frame or of the
 /// parser: a frame cannot put a line end, an escape or a bidi control on stderr (the reviewer's frames).
 #[tokio::test]
 async fn the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame() {
-    let capture = Capture::default();
-    let subscriber = tracing_subscriber::fmt().with_writer(capture.clone()).with_ansi(false).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let capture = Capture::start();
     let mut server = Server::start().await;
     let mut socket = server.joined(PAGE_A).await;
     for text in [
@@ -302,12 +279,61 @@ async fn the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame() 
         ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
         other => panic!("not Delivered: {other:?}"),
     }
-    let log = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+    let log = capture.text();
     let lines: Vec<&str> = log.lines().filter(|line| line.contains("does not parse")).collect();
     assert_eq!(lines.len(), 5, "{log}");
     for forbidden in ["FAKE", "\u{1b}", "\u{202e}", "evil", "title", "unknown", "expected"] {
         assert!(!log.contains(forbidden), "{forbidden:?} in {log}");
     }
+}
+
+/// The first bad-log-frame line of the server text: the reviewer's first frame.
+const BAD_LOG_FRAME: &str = "{\"t\":\"log\",\"level\":\"x\",\"message\":\"m\"}";
+
+/// A server and a page that sends `count` `log` frames that do not parse, then `delivered`; ends when the server took
+/// the `delivered` frame, so each line of the bad frames is written.
+async fn send_bad_log_frames(count: usize) {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    for _ in 0..count {
+        socket.send_text(BAD_LOG_FRAME.to_string()).await;
+    }
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+}
+
+/// Review 15, item 2: the cause of the flaky test above. `tracing` caches the interest of a call site at its first hit.
+/// While only one subscriber is registered (a scoped capture of one test thread), that cache asks the default of the
+/// thread that hits the site first: a thread with no subscriber (another test) caches "never", and the capture then
+/// misses its own line. The order here is that of the parallel runs that failed: the capture starts, another thread
+/// hits the warn line, then the test's own thread. With a scoped subscriber (`set_default`) this test failed
+/// (`left: 0 right: 1`); the capture of `ferrobase::test_log` is one global subscriber.
+#[tokio::test]
+async fn a_warning_that_another_thread_hit_first_is_in_the_capture() {
+    let capture = Capture::start();
+    std::thread::spawn(|| tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(send_bad_log_frames(1)))
+        .join()
+        .unwrap();
+    send_bad_log_frames(1).await;
+    let log = capture.text();
+    assert_eq!(log.lines().filter(|line| line.contains("does not parse")).count(), 1, "{log}");
+}
+
+/// Review 15, item 2: the line of a `log` frame that does not parse counts in the rate limit of the `log` lines (at most
+/// 200 in one window of 1 s for a client). Twice the limit and more frames come within much less than 2 windows, so
+/// some lines are dropped; with no limit, each frame has its line.
+#[tokio::test]
+async fn the_lines_of_log_frames_that_do_not_parse_are_rate_limited() {
+    let capture = Capture::start();
+    let frames = 2 * LOG_LINES_PER_WINDOW as usize + 10;
+    send_bad_log_frames(frames).await;
+    let log = capture.text();
+    let lines = log.lines().filter(|line| line.contains("does not parse")).count();
+    assert!(lines > 0, "{log:.500}");
+    assert!(lines < frames, "each of the {frames} frames that do not parse has its line: the rate limit does not count them");
 }
 
 /// A socket that `refused` closes, and the page that it had joined is gone.
