@@ -170,20 +170,25 @@ async fn sign_out(
     JsonBody(body): JsonBody<TokenBody>,
 ) -> AuthResult<Response> {
     cookie_needs_origin(&headers, REFRESH_COOKIE)?;
-    let token = cookie_token(&headers).or_else(|| body.token());
-    if let Some(token) = &token {
+    // Each credential of the request ends its session (review 9, item 6): the bearer, the cookie and the body token.
+    let tokens: Vec<Zeroizing<String>> = cookie_token(&headers).into_iter().chain(body.token()).collect();
+    for token in &tokens {
         limit_text("refreshToken", token, TOKEN_BYTES)?;
     }
-    match bearer {
-        Some(bearer) => {
-            let caller = state.auth.bearer(Some(bearer.expose()))?;
-            let actor = Actor::User { id: caller.user.clone(), session: caller.session.clone(), superuser: false, role: String::new() };
-            state.auth.blocking(move |auth| auth.sign_out_session(&caller.session, &actor)).await?;
-        }
-        None => {
-            if let Some(token) = token {
-                state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &Actor::System)).await?;
+    let mut ended = false;
+    for token in tokens {
+        ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &Actor::System)).await?;
+    }
+    if let Some(bearer) = bearer {
+        match state.auth.bearer(Some(bearer.expose())) {
+            Ok(caller) => {
+                let actor = Actor::User { id: caller.user.clone(), session: caller.session.clone(), superuser: false, role: String::new() };
+                state.auth.blocking(move |auth| auth.sign_out_session(&caller.session, &actor)).await?;
             }
+            // A bearer that does not verify gives its error, unless another credential ended a session: a client must
+            // not think that it signed out while its session goes on.
+            Err(error) if !ended => return Err(error),
+            Err(_) => {}
         }
     }
     let mut response = StatusCode::NO_CONTENT.into_response();

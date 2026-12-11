@@ -131,7 +131,7 @@ fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
 fn install_makes_each_table() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    assert_eq!(PRIVATE_TABLES.len(), 16);
+    assert_eq!(PRIVATE_TABLES.len(), 17);
     let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
     for table in PRIVATE_TABLES {
         assert!(tables.contains(*table), "{table} is missing: {tables:?}");
@@ -141,13 +141,21 @@ fn install_makes_each_table() {
             conn.query_row("SELECT count(*) FROM pragma_table_list WHERE name LIKE '\\_%' ESCAPE '\\' AND strict = 1", [], |r| r.get(0))
         })
         .expect("read");
-    assert!(strict >= 16, "each private table is STRICT: {strict}");
-    let expected: [(&'static str, &[(bool, &str)]); 10] = [
+    assert!(strict >= 17, "each private table is STRICT: {strict}");
+    let expected: [(&'static str, &[(bool, &str)]); 11] = [
         ("_credentials", &[(true, "email"), (true, "username")]),
         (
             "_sessions",
-            &[(true, "refresh_hash"), (false, "prev_hash"), (false, "user,ended_at"), (false, "ended_at"), (false, "actor_session")],
+            &[
+                (true, "refresh_hash"),
+                (false, "prev_hash"),
+                (false, "user,ended_at"),
+                (false, "ended_at"),
+                (false, "actor_session"),
+                (false, "prev_until"),
+            ],
         ),
+        ("_refresh_tokens", &[(false, "session")]),
         ("_auth_tokens", &[(true, "user,kind"), (false, "expires_at")]),
         ("_pending", &[(false, "user"), (false, "expires_at")]),
         ("_otp", &[(true, "user"), (false, "expires_at")]),

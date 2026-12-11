@@ -98,7 +98,8 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 | Table | Columns | Keys and indexes |
 |---|---|---|
 | `_credentials` | `user` (cascade), `email` (text, null), `username` (text, null), `password` (PHC text, null), `password_at` | PK `user`; unique `email`; unique `username` |
-| `_sessions` | `id` (22 characters: 16 random bytes in base64url), `user` (text, no foreign key), `kind` (`user` or `impersonation`), `actor` (null), `actor_session` (null), `method`, `created_at`, `last_used_at`, `proved_at`, `mfa_at` (null), `refresh_hash` (blob, null), `prev_hash` (blob, null), `prev_until` (null), `expires_at`, `ended_at` (null), `ended_reason` (null), `user_agent` (at most 256 characters), `ip` (cut) | PK `id`; unique `refresh_hash`; index `prev_hash`; index `(user, ended_at)`; index `ended_at`; index `actor_session` |
+| `_sessions` | `id` (22 characters: 16 random bytes in base64url), `user` (text, no foreign key), `kind` (`user` or `impersonation`), `actor` (null), `actor_session` (null), `method`, `created_at`, `last_used_at`, `proved_at`, `mfa_at` (null), `refresh_hash` (blob, null), `prev_hash` (blob, null), `prev_until` (null), `expires_at`, `ended_at` (null), `ended_reason` (null), `user_agent` (at most 256 characters), `ip` (cut), `grace_pair` (blob, null: the pair of tokens of the last rotation, encrypted, until `prev_until`; section 8) | PK `id`; unique `refresh_hash`; index `prev_hash`; index `(user, ended_at)`; index `ended_at`; index `actor_session`; index `prev_until` where `grace_pair` is not null |
+| `_refresh_tokens` | `hash` (blob: SHA-256 of a refresh token), `session` | PK `hash`; index `session`. The family of a session: each refresh token that the session gave (section 8). The trim deletes the rows with their session |
 | `_auth_tokens` | `hash` (blob), `kind` (`reset`, `verify`, `email_change`, `invite`), `user` (cascade), `sent_to`, `new_email` (null), `created_by` (null), `created_at`, `expires_at` | PK `hash`; unique `(user, kind)`; index `expires_at` |
 | `_pending` | `hash` (blob), `user` (cascade), `purpose` (`mfa_verify`, `mfa_enrol`), `method`, `tries`, `secret` (blob, null: the TOTP secret of an enrolment that is not complete), `created_at`, `expires_at` | PK `hash`; index `user`; index `expires_at` |
 | `_otp` | `id` (22 characters), `user` (cascade), `code_mac` (blob), `tries`, `expires_at` | PK `id`; unique `user`; index `expires_at` |
@@ -125,6 +126,7 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 - The normal form of a name: Unicode NFKC, then lower case, then no space at the start or the end. The server compares and stores only the normal form.
 - An email has one `@`, text on each side of it, no space and no character that does not print (a control or format character, a bidi control, a line or paragraph separator, a private-use character, a noncharacter), and at most 254 bytes (review of Task 8, item 2).
 - The domain of an email is stored and compared in its ASCII form (IDNA, UTS 46), in lower case, with no dot at the end: `alice@bücher.de` and `alice@xn--bcher-kva.de` are one name, and so are `a@c.d.` and `a@c.d`. A domain with an empty label is refused.
+- The domain follows the STD3 rules of UTS 46: each label has letters, digits and hyphens only, and no hyphen at its start or its end. So `_`, `[` and `]` are refused. An IP literal (`a@1.2.3.4`, `a@[1.2.3.4]`, `a@[::1]`) is refused: the last label of a domain is never all digits (review of Task 9, item 7).
 - The local part keeps its normal form. A `+` tag is part of it: `a+tag@c.d` and `a@c.d` are two names. **Accepted risk (the owner can veto):** a local part with a letter of another script that looks the same (a Cyrillic `а` in place of a Latin `a`) is another real mailbox, so it is another account. The server does not fold such letters, because two people can own the two mailboxes.
 - A username matches `[a-z0-9][a-z0-9._-]{1,31}` after the normal form. It cannot contain `@`, so a username is never equal to an email.
 - Mail flows (reset, OTP, invite, verification) use the email with each setting.
@@ -188,7 +190,7 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 
 - Header: `{"alg": "EdDSA", "typ": "at+jwt", "kid": "<kid>"}`.
 - Claims: `iss` (the public URL), `aud` (the database id, as decimal text), `sub` (the user id), `sid` (the session id), `iat`, `exp`. There is no role and no scope in the token (D6): the server reads the role from the database at `hello`.
-- The server signs with ed25519. The check accepts only `alg` `EdDSA` and `typ` `at+jwt`, a `kid` that it holds, the own `iss` and `aud`, an `exp` in the future (no leeway), and a `sid` that is not in the ended-session set (section 9.4). The algorithm is not read from the token to select code (RFC 8725).
+- The server signs with ed25519. The check accepts only `alg` `EdDSA` and `typ` `at+jwt`, a `kid` that it holds, the own `iss` and `aud`, a `sub` and a `sid` that are not empty, an `exp` that is not before `iat` and at most the longest token life after it (the larger of `auth.accessTokenSeconds` and `auth.impersonation.minutes`; review of Task 9, item 5), an `exp` in the future (no leeway), and a `sid` that is not in the ended-session set (section 9.4). The algorithm is not read from the token to select code (RFC 8725).
 - A database restore with a new database id (`ferrobase data new-id`) changes `aud`, so each old access token fails. The sessions stay.
 
 ### 7.2 Where a token goes
@@ -216,9 +218,10 @@ ended (the row stays 30 days, then the trim deletes it)
 
 - **Limits (D7).** The idle limit is 30 days from `last_used_at`. The absolute limit is 180 days from `created_at`. Both are settings. `expires_at` holds the absolute limit.
 - **`last_used_at`** is written at most one time in 5 minutes for a session (D8). A refresh, a `hello`, a `token` frame and an HTTP request with the access token count as use. The writes of many sessions go to the writer in one batch.
-- **Refresh (R3) rotates.** The server makes a new refresh token, stores its hash in `refresh_hash`, moves the old hash to `prev_hash`, and sets `prev_until` to now plus 30 seconds (`auth.refreshGraceSeconds`).
-- **The grace time.** A request with the previous token before `prev_until` is not reuse (a lost answer, two tabs). A cookie request gets a new access token and no new cookie: the browser has, or gets, the current token from the other answer. A body request gets a new rotation, and `prev_hash` and `prev_until` do not change, so one more try in the same 30 seconds works.
-- **Reuse.** A request with a token that is a session's previous token after `prev_until` ends that session with the reason `reuse`, closes its sockets and writes the event `session.reuse`. The answer is `invalid_refresh`. A token that matches no row is `invalid_refresh` with no other effect.
+- **Refresh (R3) rotates.** The server makes a new refresh token, stores its hash in `refresh_hash`, moves the old hash to `prev_hash`, and sets `prev_until` to now plus 30 seconds (`auth.refreshGraceSeconds`). The new pair (the refresh token and the access token of the answer) is kept in `grace_pair`, encrypted with the sub-key `ferrobase/1/wrap/refresh-grace`, until `prev_until`. Then it is erased (by the next refresh of any session, and by the trim). With a grace time of 0, no pair is kept.
+- **The token family (review of Task 9, item 1).** The hash of each refresh token that a session gives is a row of `_refresh_tokens`. A refresh finds the session through the family.
+- **The grace time: one replay (review of Task 9, item 2).** The previous token before `prev_until` gets back exactly the pair that was made for it, one time, with no event: the refresh token (for a browser, in the cookie again) and the access token of the lost answer. Then `grace_pair` and `prev_until` are erased. A second use of the previous token is reuse. Two tabs that both send the old cookie: the second gets the pair of the first. A third request with it ends the session.
+- **Reuse.** A token of the session's family that is not the current token, and is not the previous token in its one replay, ends that session with the reason `reuse`, closes its sockets and writes the event `session.reuse`: an older token, the previous token after `prev_until`, or the previous token after its replay. So a thief who rotates two times with a stolen token cannot keep the session when the owner uses an old token. The answer is `invalid_refresh`. A token that matches no row is `invalid_refresh` with no other effect.
 - A refresh checks the user: a disabled or deleted user gets `user_disabled` or `invalid_refresh`, and the session ends (N12).
 - A refresh does not change `proved_at` and `mfa_at`.
 - The client makes one refresh at a time (section 25).
@@ -312,6 +315,7 @@ The server sends the `error` frame with the code before the close frame of 4002 
 | `ferrobase/1/wrap/signing-key` | Encrypts the secret part of each signing key |
 | `ferrobase/1/wrap/totp` | Encrypts TOTP secrets |
 | `ferrobase/1/wrap/oauth` | Encrypts provider client secrets and the PKCE verifier of a flow |
+| `ferrobase/1/wrap/refresh-grace` | Encrypts the pair of tokens of a session's last rotation for its grace time (section 8). A master key rotation erases these pairs: each lives at most 120 s, and a replay that finds none is reuse |
 | `ferrobase/1/mac/code` | The keyed hash of OTP codes |
 | `ferrobase/1/mac/throttle` | The keyed hash of names in the throttle maps and in log lines |
 | `ferrobase/1/sign/file-url` | Reserved for part 1e |
@@ -425,7 +429,7 @@ Each path is below `/api/auth`. The columns:
 | R1 | GET `/config` | none | | `{signInWith, otp, passwordMinLength, providers: [{id, kind, name}], setupRequired}` | | G |
 | R2 | POST `/sign-in` | none | `{name, password}` | Session, or Pending | `invalid_credentials`, `user_disabled`, `insecure_transport`, `busy` | A |
 | R3 | POST `/refresh` | the cookie, or `{refreshToken}` | | Session | `invalid_refresh`, `user_disabled` | T |
-| R4 | POST `/sign-out` | bearer, or the cookie, or `{refreshToken}` | | 204. It clears the cookie. An unknown token also gets 204 | | G |
+| R4 | POST `/sign-out` | bearer, or the cookie, or `{refreshToken}` | | 204. It clears the cookie. Each credential in the request ends its session: the bearer's, the cookie's and the body token's (review of Task 9, item 6). An unknown refresh token also gets 204. A bearer that does not verify gets its error, unless another credential of the request ended a session | | G |
 | R5 | POST `/sign-out-all` | bearer | `{apiTokens?: boolean}` | 204 | | G |
 | R6 | GET `/me` | bearer, or an API token | | `{user, session, mfa: {enrolled, required, recoveryCodesLeft}, hasPassword, identities: [{id, provider, createdAt}]}` | | G |
 | R7 | PATCH `/me` | bearer | `{name}` | `{user}` | | G |
@@ -1045,7 +1049,9 @@ Each row is a security property and the test that fails when the property breaks
 |---|---|---|
 | A refresh token works one time | `refresh_rotates`: refresh with A gets B; after the grace time, A gets `invalid_refresh` | An old token still gets a session |
 | Reuse ends the session | `refresh_reuse_ends_session`: after the grace time, a request with A ends the session; then B is refused too, an open socket of the session closes with 4003, and the event `session.reuse` exists | Reuse is refused but the thief's token B still works |
-| The grace time does not sign a user out | `refresh_grace`: A again inside 30 s gets a session (cookie: no new cookie; body: a new token), and no event | Two tabs sign the user out |
+| The grace time does not sign a user out | `refresh_grace`: A again inside 30 s gets the same pair as the first answer (cookie: the same cookie again), and no event | A lost answer signs the user out |
+| The grace time is one replay | `grace_allows_one_replay`: a second use of A inside 30 s ends the session | A thief with the previous token keeps the session |
+| The family catches old tokens | `reuse_after_two_rotations_ends_the_session`: after two rotations, A ends the session, and the newest token is refused | A thief who rotates two times keeps the session |
 | A token of another server is refused | `access_token_claims`: a token with another `aud`, `iss`, `typ`, `alg` (`none`, `HS256` with the public key as the secret), an unknown `kid`, a changed payload, or a past `exp`: each is `invalid_token` or `token_expired`, on HTTP and in `hello` | One claim is not checked |
 | The limits end a session | `session_limits`: with a test clock, a refresh after 30 idle days and after 180 days is refused, and the socket closes | A session lives for ever |
 | The dev mode is gone | `hello_needs_token`: a `hello` with `userId` and no token is `invalid_message`; `serve --insecure-dev-auth` is an unknown argument | The old path is still in the binary |

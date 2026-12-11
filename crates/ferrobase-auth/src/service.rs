@@ -368,6 +368,12 @@ impl Auth {
         i64::from(self.settings.access_token_seconds) * 1000
     }
 
+    /// The longest life of a token that this server gives, in seconds: that of a session's access token, or that of an
+    /// impersonation token (spec 7). A token whose `exp - iat` is longer is refused (review 9, item 5).
+    pub(crate) fn longest_life_s(&self) -> i64 {
+        i64::from(self.settings.access_token_seconds).max(i64::from(self.settings.impersonation_minutes) * 60)
+    }
+
     /// True when the refresh cookie may exist (spec 4, D2): the public URL is `https`, or its host is local.
     #[must_use]
     pub fn cookie_allowed(&self) -> bool {

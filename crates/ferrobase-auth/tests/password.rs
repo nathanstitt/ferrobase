@@ -398,9 +398,21 @@ fn email_forms() {
         "a@c\u{200D}.d",
         "a@.",
         "a@c..d",
+        // Review 9, item 7: the STD3 rules of UTS 46 (no `_`, no hyphen at the start or the end of a label), and no
+        // IP literal.
+        "a@-x.com",
+        "a@x-.com",
+        "a@exa_mple.com",
+        "a@1.2.3.4",
+        "a@[1.2.3.4]",
+        "a@[::1]",
+        "a@example.123",
     ] {
         assert_eq!(code(email(bad)), "invalid_email", "{bad:?}");
     }
+    // The positive controls: a hyphen inside a label, a digit label that is not the last.
+    assert_eq!(email("a@x-y.com").expect("an email"), "a@x-y.com");
+    assert_eq!(email("a@1x.123.com").expect("an email"), "a@1x.123.com");
 }
 
 /// Review Focus 2, the unit part: one person, many spellings of a name.

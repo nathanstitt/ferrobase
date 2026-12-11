@@ -48,13 +48,21 @@ pub fn sign_access(keys: &SigningKeys, claims: &AccessClaims) -> String {
 }
 
 /// The claims of `token` when it is an access token of this server: the header is the one header text with a `kid`
-/// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, and `exp` is after `now_ms`.
+/// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, `sub` and `sid` are not empty,
+/// `exp` is not before `iat` and at most `max_life_s` seconds after it, and `exp` is after `now_ms`.
 ///
 /// # Errors
 ///
 /// [`AuthRefusal::InvalidToken`] for each failure but the time; [`AuthRefusal::TokenExpired`] when a token that is
 /// otherwise right is at or past `exp`.
-pub fn verify_access(keys: &SigningKeys, token: &str, iss: &str, aud: &str, now_ms: i64) -> Result<AccessClaims, AuthRefusal> {
+pub fn verify_access(
+    keys: &SigningKeys,
+    token: &str,
+    iss: &str,
+    aud: &str,
+    max_life_s: i64,
+    now_ms: i64,
+) -> Result<AccessClaims, AuthRefusal> {
     fn invalid<E>(_: E) -> AuthRefusal {
         AuthRefusal::InvalidToken
     }
@@ -74,7 +82,11 @@ pub fn verify_access(keys: &SigningKeys, token: &str, iss: &str, aud: &str, now_
         return Err(AuthRefusal::InvalidToken);
     }
     let claims: AccessClaims = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
-    if claims.iss != iss || claims.aud != aud {
+    if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() {
+        return Err(AuthRefusal::InvalidToken);
+    }
+    // A life longer than the longest that this server gives is not a token of this server (review 9, item 5).
+    if claims.exp < claims.iat || claims.exp.saturating_sub(claims.iat) > max_life_s {
         return Err(AuthRefusal::InvalidToken);
     }
     if now_ms >= claims.exp.saturating_mul(1000) {

@@ -137,16 +137,19 @@ pub enum WrapLabel {
     Totp,
     /// Encrypts provider client secrets and the PKCE verifier of a flow.
     Oauth,
+    /// Encrypts the pair of tokens of the last rotation of a session for the grace time (spec 8, review 9 item 2).
+    RefreshGrace,
 }
 
 impl WrapLabel {
-    const ALL: [WrapLabel; 3] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth];
+    const ALL: [WrapLabel; 4] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace];
 
     fn index(self) -> usize {
         match self {
             WrapLabel::SigningKey => 0,
             WrapLabel::Totp => 1,
             WrapLabel::Oauth => 2,
+            WrapLabel::RefreshGrace => 3,
         }
     }
 
@@ -157,6 +160,7 @@ impl WrapLabel {
             WrapLabel::SigningKey => "ferrobase/1/wrap/signing-key",
             WrapLabel::Totp => "ferrobase/1/wrap/totp",
             WrapLabel::Oauth => "ferrobase/1/wrap/oauth",
+            WrapLabel::RefreshGrace => "ferrobase/1/wrap/refresh-grace",
         }
     }
 }
@@ -307,7 +311,7 @@ impl MacKey {
 /// The master key: its sub-keys and its check value. The key bytes are not kept.
 pub struct MasterKey {
     /// One wrapping key for each wrapping label, at the label's index.
-    wraps: [WrapKey; 3],
+    wraps: [WrapKey; WrapLabel::ALL.len()],
     /// One hash key for each hash label, at the label's index.
     macs: [MacKey; 3],
     check: [u8; 32],
@@ -447,7 +451,7 @@ impl MasterKey {
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> AuthResult<MasterKey> {
         let wraps = WrapLabel::ALL.iter().map(|label| WrapKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
         let macs = MacLabel::ALL.iter().map(|label| MacKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
-        let wraps: [WrapKey; 3] = wraps.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
+        let wraps: [WrapKey; WrapLabel::ALL.len()] = wraps.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
         let macs: [MacKey; 3] = macs.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
         let check = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(bytes)
             .map_err(|_| AuthError::storage("the master key is not a MAC key"))?

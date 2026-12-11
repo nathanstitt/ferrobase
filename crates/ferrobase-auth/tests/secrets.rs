@@ -23,7 +23,7 @@ const SIGNING_KEYS: &str = "CREATE TABLE _signing_keys (kid TEXT PRIMARY KEY NOT
 const START: i64 = 1_000_000_000_000;
 const MINUTE: u64 = 60_000;
 
-const WRAP_LABELS: [WrapLabel; 3] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth];
+const WRAP_LABELS: [WrapLabel; 4] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace];
 const MAC_LABELS: [MacLabel; 3] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl];
 
 fn key_text(byte: u8) -> String {

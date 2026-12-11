@@ -21,7 +21,8 @@ pub fn normal(text: &str) -> String {
 /// does not print (a control or format character, a bidi control, a line or paragraph separator, a private-use
 /// character, a noncharacter), and at most [`MAX_EMAIL_BYTES`] bytes. The local part keeps its normal form; the
 /// domain is in its ASCII form (IDNA, UTS 46: `bücher.de` is `xn--bcher-kva.de`), in lower case, with no dot at the
-/// end and no empty label (review 8, item 2).
+/// end and no empty label (review 8, item 2); it follows the STD3 rules (no `_`, no hyphen at the start or the end of a
+/// label) and is not an IP address (review 9, item 7).
 ///
 /// # Errors
 ///
@@ -37,9 +38,17 @@ pub fn email(text: &str) -> AuthResult<String> {
         _ => return Err(invalid("must have one @ with text on each side")),
     };
     let domain = domain.strip_suffix('.').unwrap_or(domain);
-    let ascii = idna::domain_to_ascii(domain).map_err(|_| invalid("has a domain that is not a valid domain name"))?;
+    // The STD3 rules of UTS 46: letters, digits and inner hyphens only, so no `_`, no `[`, and no hyphen at the start
+    // or the end of a label (review 9, item 7).
+    let ascii = idna::uts46::Uts46::new()
+        .to_ascii(domain.as_bytes(), idna::uts46::AsciiDenyList::STD3, idna::uts46::Hyphens::CheckFirstLast, idna::uts46::DnsLength::Ignore)
+        .map_err(|_| invalid("has a domain that is not a valid domain name"))?;
     if ascii.is_empty() || !ascii.is_ascii() || ascii.split('.').any(str::is_empty) {
         return Err(invalid("has a domain with an empty label"));
+    }
+    // An IP literal is not a mail domain: the last label of a domain name is never all digits.
+    if ascii.rsplit('.').next().is_some_and(|last| last.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(invalid("has an IP address in place of a domain name"));
     }
     let email = format!("{local}@{}", ascii.to_ascii_lowercase());
     if email.len() > MAX_EMAIL_BYTES {

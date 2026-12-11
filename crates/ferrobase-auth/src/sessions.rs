@@ -7,7 +7,8 @@ use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::{UserId, WriteError};
 use ferrobase_sync::auth::{AuthRefusal, SessionKind};
 use rusqlite::{OptionalExtension as _, Transaction, params};
-use zeroize::Zeroizing;
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::{
     AuthError, AuthResult,
@@ -15,7 +16,7 @@ use crate::{
     mfa, names,
     password::{QueueKeys, Verified},
     random,
-    secrets::MacLabel,
+    secrets::{MacLabel, WrapLabel},
     service::{Actor, Auth, Caller, Request, SessionAnswer, SessionView, SignedIn, UserView},
     settings::SignInWith,
     throttle::{LimitClass, ThrottleKey},
@@ -144,10 +145,31 @@ fn new_refresh() -> AuthResult<(Zeroizing<String>, [u8; 32])> {
     Ok((token, hash))
 }
 
+/// The table of the sessions: the associated data of a sealed grace pair, with the session id.
+const SESSIONS: &str = "_sessions";
+
+/// The pair of tokens of the last rotation of a session, kept sealed for the grace time (review 9, item 2).
+#[derive(Serialize, Deserialize)]
+struct GracePair {
+    #[serde(rename = "r")]
+    refresh_token: String,
+    #[serde(rename = "a")]
+    access_token: String,
+    #[serde(rename = "e")]
+    expires_at: i64,
+}
+
+impl Drop for GracePair {
+    fn drop(&mut self) {
+        self.refresh_token.zeroize();
+        self.access_token.zeroize();
+    }
+}
+
 /// What a refresh found and did in its transaction.
 enum Refreshed {
-    /// A new access token for the session; `Some` token when it rotated.
-    Live { user: UserView, session: SessionView, refresh: Option<Zeroizing<String>> },
+    /// The session answer.
+    Live(SessionAnswer),
     /// The token is refused; the sessions that the refusal ended.
     Refused { error: AuthError, ended: Ended },
 }
@@ -160,7 +182,7 @@ impl Auth {
         let mut ended = Vec::with_capacity(live.len());
         for (id, kind, expires_at) in live {
             tx.execute(
-                "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2 WHERE id = ?3 AND ended_at IS NULL",
+                "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2, grace_pair = NULL WHERE id = ?3 AND ended_at IS NULL",
                 params![now, reason, id],
             )?;
             ended.push((id, self.forget_after(now, &kind, expires_at)));
@@ -221,8 +243,8 @@ impl Auth {
     /// `invalid_token` with no token or one that does not verify, `token_expired`, `session_ended`.
     pub fn bearer(&self, token: Option<&str>) -> AuthResult<Caller> {
         let token = token.ok_or_else(|| AuthError::new("invalid_token", 401, "the route needs Authorization: Bearer <access token>"))?;
-        let claims =
-            verify_access(&self.keys, token, &self.issuer, &self.audience, self.timer.now_ms()).map_err(|error| refusal(&error))?;
+        let claims = verify_access(&self.keys, token, &self.issuer, &self.audience, self.longest_life_s(), self.timer.now_ms())
+            .map_err(|error| refusal(&error))?;
         if self.is_ended(&claims.sid) {
             return Err(refusal(&AuthRefusal::SessionEnded));
         }
@@ -278,6 +300,7 @@ impl Auth {
                      expires_at, user_agent, ip) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![row.0, row.1, row.2, row.3, now, row.4, hash.as_slice(), row.5, row.6, row.7],
                 )?;
+                tx.execute("INSERT INTO _refresh_tokens (hash, session) VALUES (?1, ?2)", params![hash.as_slice(), row.0])?;
                 auth.record(tx, "sign_in", Some(&row.1), Some(&row.0), None);
                 Ok(Some(Ok(user)))
             })
@@ -297,22 +320,22 @@ impl Auth {
         })
     }
 
-    /// R3: a new access token for the session of `refresh_token` (spec 8). The current token rotates. The previous
-    /// token before `prev_until` is not reuse: a browser (`request.browser`, the cookie) gets an access token and no new
-    /// refresh token; a body request rotates again and keeps `prev_hash`. The previous token after `prev_until` ends
-    /// the session (`reuse`). A session past its idle or absolute limit, or of a disabled or deleted user, ends.
+    /// R3: a new access token for the session of `refresh_token` (spec 8). The current token rotates, and the new pair
+    /// is kept, sealed, for the grace time. The previous token before `prev_until` is one replay: it gets back exactly
+    /// that pair (a lost answer), and then the grace time ends. Each other token of the session's family (the previous
+    /// token after its grace time or after its replay, an older token) is reuse: the session ends. A session past its
+    /// idle or absolute limit, or of a disabled or deleted user, ends.
     ///
     /// # Errors
     ///
     /// `invalid_refresh`, `user_disabled`, `storage`.
-    pub fn refresh(&self, refresh_token: &str, request: &Request<'_>) -> AuthResult<SessionAnswer> {
+    pub fn refresh(&self, refresh_token: &str, _request: &Request<'_>) -> AuthResult<SessionAnswer> {
         if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
             return Err(invalid_refresh());
         }
         let auth = self.arc()?;
         let hash = random::sha256(refresh_token);
         let now = self.timer.now_ms();
-        let browser = request.browser;
         let day_ms: i64 = 24 * 60 * 60 * 1000;
         let idle_ms = i64::from(self.settings.session_idle_days) * day_ms;
         let grace_ms = i64::from(self.settings.refresh_grace_seconds) * 1000;
@@ -320,11 +343,15 @@ impl Auth {
             .db
             .system_write(Vec::new(), move |tx| -> Result<Refreshed, WriteError> {
                 let refused = |error| Ok(Refreshed::Refused { error, ended: Vec::new() });
-                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool);
+                // A grace pair past its time is no longer kept (review 9, item 2).
+                tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
+                // Each refresh token that a session gave is in its family (review 9, item 1).
+                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>);
                 let found: Option<Row> = tx
                     .query_row(
-                        "SELECT id, user, kind, mfa_at IS NOT NULL, proved_at, last_used_at, expires_at, ended_at, prev_until, \
-                         refresh_hash = ?1 FROM _sessions WHERE refresh_hash = ?1 OR prev_hash = ?1 LIMIT 1",
+                        "SELECT s.id, s.user, s.kind, s.mfa_at IS NOT NULL, s.proved_at, s.last_used_at, s.expires_at, s.ended_at, \
+                         s.prev_until, s.refresh_hash IS ?1, s.prev_hash IS ?1, s.grace_pair \
+                         FROM _refresh_tokens f JOIN _sessions s ON s.id = f.session WHERE f.hash = ?1",
                         [hash.as_slice()],
                         |row| {
                             Ok((
@@ -337,12 +364,28 @@ impl Auth {
                                 row.get(6)?,
                                 row.get(7)?,
                                 row.get(8)?,
-                                row.get::<_, Option<bool>>(9)?.unwrap_or(false),
+                                row.get(9)?,
+                                row.get(10)?,
+                                row.get(11)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((id, user_id, kind, mfa, proved_at, last_used_at, expires_at, ended_at, prev_until, current)) = found else {
+                let Some((
+                    id,
+                    user_id,
+                    kind,
+                    mfa,
+                    proved_at,
+                    last_used_at,
+                    expires_at,
+                    ended_at,
+                    prev_until,
+                    current,
+                    previous,
+                    grace_pair,
+                )) = found
+                else {
                     return refused(invalid_refresh());
                 };
                 if ended_at.is_some() {
@@ -353,7 +396,9 @@ impl Auth {
                     auth.record(tx, reason, Some(&user_id), Some(&id), None);
                     Ok(Refreshed::Refused { error, ended })
                 };
-                if !current && prev_until.is_none_or(|until| now >= until) {
+                // A token of the family that is not the current one, and not the previous one in its grace time, is reuse.
+                let in_grace = previous && prev_until.is_some_and(|until| now < until);
+                if !current && !in_grace {
                     return end("reuse", invalid_refresh());
                 }
                 if now.saturating_sub(last_used_at) >= idle_ms {
@@ -366,29 +411,48 @@ impl Auth {
                 if disabled {
                     return end("disabled", user_disabled());
                 }
-                let refresh = if !current && browser {
-                    // The grace time of a cookie: the browser has, or gets, the current token from the other answer.
-                    tx.execute("UPDATE _sessions SET last_used_at = ?1 WHERE id = ?2", params![now, id])?;
-                    None
-                } else {
-                    let (token, new_hash) = new_refresh().map_err(|error| WriteError::Storage(error.message))?;
-                    if current {
-                        tx.execute(
-                            "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, last_used_at = ?3 \
-                             WHERE id = ?4",
-                            params![now.saturating_add(grace_ms), new_hash.as_slice(), now, id],
-                        )?;
-                    } else {
-                        // The grace time of a body request: a new rotation; `prev_hash` and `prev_until` stay.
-                        tx.execute(
-                            "UPDATE _sessions SET refresh_hash = ?1, last_used_at = ?2 WHERE id = ?3",
-                            params![new_hash.as_slice(), now, id],
-                        )?;
-                    }
-                    Some(token)
-                };
                 let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
-                Ok(Refreshed::Live { user, session: SessionView { id, kind: kind.as_str(), mfa, proved_at }, refresh })
+                let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
+                let wrap = auth.master.wrap_key(WrapLabel::RefreshGrace);
+                let sealing = |error: AuthError| WriteError::Storage(error.message);
+                if !current {
+                    // The one replay of the grace time: the pair that was made for this token, then no more.
+                    let Some(sealed) = grace_pair else { return end("reuse", invalid_refresh()) };
+                    let opened = wrap.open(SESSIONS, id.as_bytes(), &sealed).map_err(sealing)?;
+                    let pair: GracePair =
+                        serde_json::from_slice(&opened).map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
+                    tx.execute(
+                        "UPDATE _sessions SET grace_pair = NULL, prev_until = NULL, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
+                        params![now, id],
+                    )?;
+                    let answer = SessionAnswer {
+                        access_token: pair.access_token.clone(),
+                        expires_at: pair.expires_at,
+                        refresh_token: Some(pair.refresh_token.clone()),
+                        user,
+                        session,
+                    };
+                    return Ok(Refreshed::Live(answer));
+                }
+                let (token, new_hash) = new_refresh().map_err(sealing)?;
+                let (access_token, expires_at) = auth.access_token(&user.id, &id, now);
+                let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
+                let sealed = if grace_ms > 0 {
+                    let text = Zeroizing::new(
+                        serde_json::to_vec(&pair).map_err(|_| WriteError::Storage("a grace pair does not serialize".into()))?,
+                    );
+                    Some(wrap.seal(SESSIONS, id.as_bytes(), &text).map_err(sealing)?)
+                } else {
+                    None
+                };
+                tx.execute(
+                    "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
+                     last_used_at = max(last_used_at, ?4) WHERE id = ?5",
+                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, id],
+                )?;
+                tx.execute("INSERT INTO _refresh_tokens (hash, session) VALUES (?1, ?2)", params![new_hash.as_slice(), id])?;
+                let answer = SessionAnswer { access_token, expires_at, refresh_token: Some(token.to_string()), user, session };
+                Ok(Refreshed::Live(answer))
             })
             .map_err(storage)?;
         match outcome {
@@ -396,22 +460,19 @@ impl Auth {
                 self.after_end(ended);
                 Err(error)
             }
-            Refreshed::Live { user, session, refresh } => {
-                let (access_token, expires_at) = self.access_token(&user.id, &session.id, now);
-                Ok(SessionAnswer { access_token, expires_at, refresh_token: refresh.map(|token| token.to_string()), user, session })
-            }
+            Refreshed::Live(answer) => Ok(answer),
         }
     }
 
-    /// R4 with a refresh token: ends its session and each session that it started. An unknown token, or one of an
-    /// ended session, does nothing.
+    /// R4 with a refresh token: ends its session and each session that it started, and returns true. An unknown token,
+    /// or one of an ended session, does nothing and returns false.
     ///
     /// # Errors
     ///
     /// `storage`.
-    pub fn sign_out_refresh(&self, refresh_token: &str, actor: &Actor) -> AuthResult<()> {
+    pub fn sign_out_refresh(&self, refresh_token: &str, actor: &Actor) -> AuthResult<bool> {
         if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
-            return Ok(());
+            return Ok(false);
         }
         let hash = random::sha256(refresh_token);
         let session: Option<String> = self
@@ -425,10 +486,13 @@ impl Auth {
                 .optional()
             })
             .map_err(storage)?;
-        if let Some(session) = session {
-            self.sign_out_session(&session, actor)?;
+        match session {
+            Some(session) => {
+                self.sign_out_session(&session, actor)?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        Ok(())
     }
 
     /// R4 for a session: it ends, and each impersonation session that it started ends (spec 29a).

@@ -90,23 +90,26 @@ async fn refresh_reuse_ends_session() {
     assert_eq!(whoami(&auth, &other.access_token).await.status, 200);
 }
 
-/// Spec 8 and spec 28 `refresh_grace`: A again inside 30 s gets a session. The body case gets a new token, and the
-/// previous token still works in the same 30 s; the cookie case gets no new cookie.
+/// Spec 8 and spec 28 `refresh_grace` (review 9, item 2): A again inside 30 s is one replay. It gets back exactly the
+/// pair that was made for A (a lost answer), with no event; the cookie case sets the same cookie again. A second use of
+/// A is reuse.
 #[tokio::test]
 async fn refresh_grace() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
-    // The body case.
+    // The body case: the owner's retry after a lost answer works one time.
     let first = auth.sign_in(&user).await;
-    let second = refresh_token_of(&refresh(&auth, &first.refresh_token).await);
+    let lost = refresh(&auth, &first.refresh_token).await;
+    let second = refresh_token_of(&lost);
     auth.clock().advance(Duration::from_secs(10));
-    let again = refresh(&auth, &first.refresh_token).await;
-    let third = refresh_token_of(&again);
+    let retry = refresh(&auth, &first.refresh_token).await;
+    assert_eq!(refresh_token_of(&retry), second, "the same refresh token");
+    assert_eq!(retry.json()["accessToken"], lost.json()["accessToken"], "the same access token");
+    assert_eq!(retry.json()["expiresAt"], lost.json()["expiresAt"]);
+    assert_eq!(whoami(&auth, retry.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
+    // The session goes on with B.
+    let third = refresh_token_of(&refresh(&auth, &second).await);
     assert!(![first.refresh_token.as_str(), second.as_str()].contains(&third.as_str()), "a new rotation");
-    auth.clock().advance(Duration::from_secs(10));
-    let once_more = refresh(&auth, &first.refresh_token).await;
-    refresh_token_of(&once_more);
-    assert_eq!(whoami(&auth, once_more.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
     // The cookie case: a browser.
     let browser = auth.http().with_origin(TEST_PUBLIC_URL);
     let signed = browser.post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
@@ -119,12 +122,91 @@ async fn refresh_grace() {
     auth.clock().advance(Duration::from_secs(5));
     let grace = browser.clone().with_cookie(&format!("__Host-fb_refresh={cookie_a}")).post(REFRESH, &json!({})).await;
     assert_eq!(grace.status, 200, "{grace:?}");
-    assert!(grace.header("set-cookie").is_none(), "no new cookie in the grace time: {grace:?}");
+    assert_eq!(cookie_value(&grace).as_deref(), Some(cookie_b.as_str()), "the same cookie again: {grace:?}");
     assert!(grace.json().get("refreshToken").is_none(), "a browser never gets the token in the body");
-    assert_eq!(whoami(&auth, grace.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
+    assert_eq!(grace.json()["accessToken"], rotated.json()["accessToken"]);
     // The browser's current cookie still works.
     let current = browser.with_cookie(&format!("__Host-fb_refresh={cookie_b}")).post(REFRESH, &json!({})).await;
     assert_eq!(current.status, 200, "{current:?}");
+}
+
+/// Review 9, item 1 (probe `r1`): a thief rotates two times with a stolen token; the owner's use of the old token is
+/// reuse of the family, and the session ends, so the thief's newest token is refused.
+#[tokio::test]
+async fn reuse_after_two_rotations_ends_the_session() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let stolen_b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let thief_reply = refresh(&auth, &stolen_b).await;
+    let thief_c = refresh_token_of(&thief_reply);
+    let thief_access = thief_reply.json()["accessToken"].as_str().expect("accessToken").to_string();
+    auth.clock().advance(Duration::from_secs(31));
+    let owner = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!((owner.status, code(&owner).as_str()), (401, "invalid_refresh"));
+    let thief = refresh(&auth, &thief_c).await;
+    assert_eq!((thief.status, code(&thief).as_str()), (401, "invalid_refresh"), "the session ended: {thief:?}");
+    let used = whoami(&auth, &thief_access).await;
+    assert_eq!((used.status, code(&used).as_str()), (401, "session_ended"));
+    // Also inside the grace time of the newest rotation, a token two rotations old is reuse.
+    let signed = auth.sign_in(&user).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let c = refresh_token_of(&refresh(&auth, &b).await);
+    let old = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!(code(&old), "invalid_refresh");
+    assert_eq!(code(&refresh(&auth, &c).await), "invalid_refresh", "the session ended");
+}
+
+/// Review 9, item 2 (probe `r2`): in the grace time a thief with the previous token gets one replay, the pair that the
+/// owner has already; the thief's second use ends the session.
+#[tokio::test]
+async fn grace_allows_one_replay() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let owner = refresh(&auth, &signed.refresh_token).await;
+    let owner_b = refresh_token_of(&owner);
+    let first = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!(refresh_token_of(&first), owner_b, "the replay gives no new token");
+    let second = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!((second.status, code(&second).as_str()), (401, "invalid_refresh"), "the second post is reuse");
+    let after = refresh(&auth, &owner_b).await;
+    assert_eq!((after.status, code(&after).as_str()), (401, "invalid_refresh"), "the session ended");
+}
+
+/// Review 9, item 6: R4 ends each session whose credential it gets: the bearer's session and the session of a refresh
+/// token in the body; the cookie's session and the body's session.
+#[tokio::test]
+async fn sign_out_ends_each_presented_session() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let by_bearer = auth.sign_in(&user).await;
+    let by_body = auth.sign_in(&user).await;
+    let kept = auth.sign_in(&user).await;
+    let out =
+        auth.http().with_bearer(&by_bearer.access_token).post("/api/auth/sign-out", &json!({"refreshToken": by_body.refresh_token})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!(code(&whoami(&auth, &by_bearer.access_token).await), "session_ended");
+    assert_eq!(code(&whoami(&auth, &by_body.access_token).await), "session_ended");
+    assert_eq!(code(&refresh(&auth, &by_body.refresh_token).await), "invalid_refresh");
+    assert_eq!(whoami(&auth, &kept.access_token).await.status, 200, "a session with no credential in the request stays");
+    // The cookie and the body.
+    let browser = auth.http().with_origin(TEST_PUBLIC_URL);
+    let signed = browser.post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+    let cookie = cookie_value(&signed).expect("a cookie");
+    let browser_access = signed.json()["accessToken"].as_str().expect("accessToken").to_string();
+    let out = browser
+        .with_cookie(&format!("__Host-fb_refresh={cookie}"))
+        .post("/api/auth/sign-out", &json!({"refreshToken": kept.refresh_token}))
+        .await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!(code(&whoami(&auth, &browser_access).await), "session_ended");
+    assert_eq!(code(&whoami(&auth, &kept.access_token).await), "session_ended");
+    // A bearer that does not verify, with a valid body token: the body's session ends.
+    let last = auth.sign_in(&user).await;
+    let out = auth.http().with_bearer("not-a-token").post("/api/auth/sign-out", &json!({"refreshToken": last.refresh_token})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!(code(&whoami(&auth, &last.access_token).await), "session_ended");
 }
 
 /// The value of the refresh cookie that an answer sets.
@@ -206,11 +288,35 @@ async fn access_token_claims() {
             "invalid_token",
         ),
         ("a changed payload", changed, "invalid_token"),
-        ("a past exp", sign_access(keys, &claims(TEST_PUBLIC_URL, &database_id, now - 1)), "token_expired"),
+        (
+            "a past exp",
+            sign_access(keys, &AccessClaims { iat: now - 600, ..claims(TEST_PUBLIC_URL, &database_id, now - 1) }),
+            "token_expired",
+        ),
         ("an exp of now (no leeway)", sign_access(keys, &claims(TEST_PUBLIC_URL, &database_id, now)), "token_expired"),
         ("not a JWT", "abc".to_string(), "invalid_token"),
         ("four parts", format!("{}.x", signed.access_token), "invalid_token"),
+        // Review 9, item 5: a life longer than the longest token life (60 minutes of impersonation), an `exp` before
+        // `iat`, and an empty `sub` or `sid`.
+        ("a life of 3601 s", sign_access(keys, &claims(TEST_PUBLIC_URL, &database_id, now + 3601)), "invalid_token"),
+        (
+            "an exp before iat",
+            sign_access(keys, &AccessClaims { iat: now + 10, ..claims(TEST_PUBLIC_URL, &database_id, now + 5) }),
+            "invalid_token",
+        ),
+        (
+            "an empty sub",
+            sign_access(keys, &AccessClaims { sub: String::new(), ..claims(TEST_PUBLIC_URL, &database_id, now + 600) }),
+            "invalid_token",
+        ),
+        (
+            "an empty sid",
+            sign_access(keys, &AccessClaims { sid: String::new(), ..claims(TEST_PUBLIC_URL, &database_id, now + 600) }),
+            "invalid_token",
+        ),
     ];
+    // The positive control of the life: exactly 3600 s passes.
+    assert_eq!(whoami(&auth, &sign_access(keys, &claims(TEST_PUBLIC_URL, &database_id, now + 3600))).await.status, 200);
     assert!(!cases.is_empty());
     for (what, token, expected) in cases {
         let reply = whoami(&auth, &token).await;
