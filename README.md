@@ -1008,6 +1008,10 @@ SIGTERM and SIGINT stop `serve` in order: the database closes, and its id stays.
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
 
+### The memory limit of server code is not exact
+
+The memory limit of a JS runtime (`--runtime-memory-mb`, `--shared-call-memory-mb`) counts the live bytes that QuickJS asked for. QuickJS takes small blocks from arenas of 4 KiB, and the limit does not count the arena, only the blocks in it. A script that keeps one small object in each arena can hold several times the limit in real memory. One probe held about 112 MB under a limit of 16 MiB. Set the memory limit of the process (the operating system or the container) as the outer bound. A later change can count the arenas (spec `docs/specs/2026-12-06-js-runtime-3-design.md`, section 3).
+
 ## Restore a data directory: `ferrobase data new-id`
 
 ```bash
