@@ -53,6 +53,28 @@ pub enum PatchError {
     /// The package of One (or of another package) cannot be read: the code and the message of `ferrobase_build`.
     #[error("{0}")]
     Package(ferrobase_build::BuildError),
+    /// The workspace's `patchedDependencies` has another patch for this One: pnpm applies one patch for each version.
+    #[error(
+        "{workspace} has the patch {existing} for {key} in patchedDependencies, and this patch is {wanted}: pnpm applies one patch for each version. Put the changes of {existing} and of this patch into one file, or remove the entry"
+    )]
+    Conflict {
+        /// The `pnpm-workspace.yaml` file.
+        workspace: PathBuf,
+        /// The key of the entry (`one@2.24.0` or `one`).
+        key: String,
+        /// The patch file that the entry names.
+        existing: String,
+        /// The patch file of this command, relative to the workspace root.
+        wanted: String,
+    },
+    /// The `patches` directory of the app is a link to a directory out of the app.
+    #[error("{path} is a link to {target}, which is out of the app: the patch is not written there")]
+    OutsideApp {
+        /// The `patches` path.
+        path: PathBuf,
+        /// What the link names.
+        target: PathBuf,
+    },
     /// A file operation failed.
     #[error("{action} {path}: {source}")]
     Io {
@@ -74,6 +96,8 @@ impl PatchError {
             PatchError::NotInstalled { .. } => "package_missing",
             PatchError::Missing { .. } => "ota_patch_missing",
             PatchError::Package(error) => error.code(),
+            PatchError::Conflict { .. } => "patch_conflict",
+            PatchError::OutsideApp { .. } => "patch_outside_app",
             PatchError::Io { .. } => "io_error",
         }
     }
@@ -92,34 +116,112 @@ fn installed_one(app: &Path) -> Result<Option<ferrobase_build::InstalledPackage>
     ferrobase_build::installed_package(app, "one").map_err(PatchError::Package)
 }
 
-/// Writes `<app>/patches/one@2.24.0.patch` (only when its bytes differ) and gives its path.
+/// The patch that [`write_patch`] wrote (or found).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The patch file: `<app>/patches/one@2.24.0.patch`.
+    pub file: PathBuf,
+    /// The path of the patch file relative to the workspace root (the directory of `pnpm-workspace.yaml`, else the
+    /// app), with `/`: the value of `patchedDependencies` in `pnpm-workspace.yaml`.
+    pub entry: String,
+}
+
+/// The nearest directory from `app` up that has a `pnpm-workspace.yaml` (pnpm's workspace root), else `app`.
+fn workspace_root(app: &Path) -> PathBuf {
+    app.ancestors().find(|dir| dir.join("pnpm-workspace.yaml").is_file()).unwrap_or(app).to_path_buf()
+}
+
+/// The entries of the block `patchedDependencies:` of a `pnpm-workspace.yaml` (block form, one `key: value` on each
+/// line; quotes and comments removed).
+fn patched_dependencies(text: &str) -> Vec<(String, String)> {
+    let unquote = |text: &str| -> String {
+        let text = text.trim();
+        let quoted = text.len() >= 2 && (text.starts_with('"') && text.ends_with('"') || text.starts_with('\'') && text.ends_with('\''));
+        if quoted { text[1..text.len() - 1].to_string() } else { text.to_string() }
+    };
+    let mut entries = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.split_once(" #").map_or(line, |(code, _)| code);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            inside = line.trim_end() == "patchedDependencies:";
+            continue;
+        }
+        if let (true, Some((key, value))) = (inside, line.split_once(':')) {
+            entries.push((unquote(key), unquote(value)));
+        }
+    }
+    entries
+}
+
+/// Writes `<app>/patches/one@2.24.0.patch` (only when its bytes differ) and gives it with its `patchedDependencies`
+/// entry.
 ///
 /// # Errors
 ///
 /// [`PatchError::UnsupportedVersion`] when the installed One is another version; [`PatchError::NotInstalled`] when the
-/// app has no One; [`PatchError::Package`] when One's `package.json` cannot be read; [`PatchError::Io`].
-pub fn write_patch(app: &Path) -> Result<PathBuf, PatchError> {
+/// app has no One; [`PatchError::Package`] when One's `package.json` cannot be read; [`PatchError::Conflict`] when the
+/// workspace's `patchedDependencies` names another patch of this One; [`PatchError::OutsideApp`] when `patches` is a
+/// link out of the app; [`PatchError::Io`] (also for a read-only patch file of other bytes). Nothing is written on an
+/// error.
+pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
     let one = installed_one(app)?.ok_or_else(|| PatchError::NotInstalled { app: app.to_path_buf() })?;
     if one.version != ONE_VERSION {
         return Err(PatchError::UnsupportedVersion { found: one.version });
     }
+    let io = |action: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |source| PatchError::Io { action, path, source }
+    };
+    let app = std::fs::canonicalize(app).map_err(io("read", app))?;
+    let root = workspace_root(&app);
+    let relative = app.strip_prefix(&root).unwrap_or(Path::new(""));
+    let entry = relative.join(PATCH_FILE).to_string_lossy().replace('\\', "/");
+    let workspace = root.join("pnpm-workspace.yaml");
+    if workspace.is_file() {
+        let text = std::fs::read_to_string(&workspace).map_err(io("read", &workspace))?;
+        let keys = [format!("one@{ONE_VERSION}"), "one".to_string()];
+        if let Some((key, existing)) = patched_dependencies(&text).into_iter().find(|(key, value)| keys.contains(key) && *value != entry) {
+            return Err(PatchError::Conflict { workspace, key, existing, wanted: entry });
+        }
+    }
+    let dir = app.join("patches");
+    match std::fs::canonicalize(&dir) {
+        Ok(target) if !target.starts_with(&app) => return Err(PatchError::OutsideApp { path: dir, target }),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(&dir).is_err() => {
+            std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+        }
+        Err(source) => return Err(PatchError::Io { action: "read", path: dir, source }),
+    }
     let file = app.join(PATCH_FILE);
     match std::fs::read(&file) {
-        Ok(bytes) if bytes == PATCH.as_bytes() => return Ok(file),
-        Ok(_) => {}
+        Ok(bytes) if bytes == PATCH.as_bytes() => return Ok(Written { file, entry }),
+        Ok(_) => {
+            // A rename would replace a read-only file: the owner of the file made it so, and it is not ours to replace.
+            let read_only = std::fs::metadata(&file).map_err(io("read", &file))?.permissions().readonly();
+            if read_only {
+                let source = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the file is read-only and has other bytes");
+                return Err(PatchError::Io { action: "replace", path: file, source });
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => return Err(PatchError::Io { action: "read", path: file, source }),
     }
-    let dir = app.join("patches");
-    std::fs::create_dir_all(&dir).map_err(|source| PatchError::Io { action: "create", path: dir.clone(), source })?;
     // A temporary file and a rename: a stopped write leaves the old file or the new one, never a part.
     let tmp = dir.join(format!(".one@{ONE_VERSION}.patch.tmp-{}", std::process::id()));
-    std::fs::write(&tmp, PATCH).map_err(|source| PatchError::Io { action: "write", path: tmp.clone(), source })?;
+    std::fs::write(&tmp, PATCH).map_err(|source| {
+        let _ = std::fs::remove_file(&tmp);
+        PatchError::Io { action: "write", path: tmp.clone(), source }
+    })?;
     std::fs::rename(&tmp, &file).map_err(|source| {
         let _ = std::fs::remove_file(&tmp);
         PatchError::Io { action: "rename", path: file.clone(), source }
     })?;
-    Ok(file)
+    Ok(Written { file, entry })
 }
 
 /// Ok when One is not installed in the app (an app with no One has no launcher), or when each file of the lock has

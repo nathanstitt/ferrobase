@@ -462,6 +462,9 @@ Update files are read from disk for each request (a bundle can be large), not he
 | `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the patch (also: it is another version than the pinned one). The message names the file and `ferrobase ota patch --app <dir>` |
 | `unsupported_version` | `ota patch` | The installed One is not the pinned version |
 | `package_missing` | `ota patch` | The app has no installed One |
+| `patch_conflict` | `ota patch` | The workspace's `pnpm-workspace.yaml` has another patch for `one@<version>` (or `one`) in `patchedDependencies`. Nothing is written (review of Task 16) |
+| `patch_outside_app` | `ota patch` | The app's `patches` is a link to a directory out of the app. Nothing is written (review of Task 16) |
+| `ota_fingerprint_mismatch` | `ota embed` | The bundle's fingerprint is not the fingerprint of the binary (`fingerprint --configuration release`, or `debug` with `--debug`). The message names both values (review of Task 16) |
 | `worklets_reload_crash` (a warning) | `ota patch`, `ota embed` | The app's `react-native-worklets` is below 0.14.0: an in-session reload can crash the app on iOS (facts file, N3). Exit code unchanged |
 | `E_UPDATES_REFUSED`, `E_UPDATES_BAD_UPDATE` | launcher to JavaScript | Section 10, changes 4 and 8 |
 | `ios_group_not_linked` | `ota publish`, `serve --native`, `serve --prebuilt-native` (iOS) | The update uses a One feature group or SDK framework that the link-set record of its fingerprint does not hold (section 6) |

@@ -262,6 +262,109 @@ fn ota_patch_writes_the_file_and_prints_the_lines() {
     assert!(std::fs::read(&file).unwrap() == PATCH.as_bytes());
 }
 
+/// Review of Task 16, item 4: in a pnpm workspace the lines name the patch file relative to the workspace root (the
+/// directory of `pnpm-workspace.yaml`), as pnpm reads `patchedDependencies` there; the patch file is still in the app.
+#[test]
+fn in_a_workspace_the_path_is_relative_to_the_workspace_root() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("ws");
+    stand_in_app(&root, &[("one", "2.24.0")]);
+    std::fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n").unwrap();
+    let member = root.join("apps/mobile");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(member.join("package.json"), r#"{"name":"mobile"}"#).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&member)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "patchedDependencies:\n    one@2.24.0: apps/mobile/patches/one@2.24.0.patch\nadd these lines to pnpm-workspace.yaml and run pnpm install\n"
+    );
+    assert!(std::fs::read(member.join(PATCH_FILE)).unwrap() == PATCH.as_bytes());
+    let output = run(&["ota", "patch", "--app", text(&member), "--json"]);
+    let path = "apps/mobile/patches/one@2.24.0.patch";
+    assert_eq!(json(&output), serde_json::json!({"patch": path, "patchedDependencies": {"one@2.24.0": path}}));
+    // The entry of this patch is no conflict.
+    std::fs::write(root.join("pnpm-workspace.yaml"), format!("packages:\n  - apps/*\npatchedDependencies:\n  one@2.24.0: {path}\n"))
+        .unwrap();
+    assert_eq!(run(&["ota", "patch", "--app", text(&member)]).status.code(), Some(0));
+}
+
+/// Review of Task 16, item 4: a workspace whose `patchedDependencies` has another patch for `one@2.24.0` is refused
+/// with `patch_conflict` (pnpm applies one patch for each version): nothing is written.
+#[test]
+fn another_patch_of_the_same_one_is_patch_conflict() {
+    for entry in ["one@2.24.0: patches/mine.patch", "\"one@2.24.0\": 'patches/mine.patch'", "one: patches/mine.patch"] {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("app");
+        stand_in_app(&app, &[("one", "2.24.0")]);
+        std::fs::write(
+            app.join("pnpm-workspace.yaml"),
+            format!("nodeLinker: hoisted\npatchedDependencies:\n  other@1.0.0: x.patch\n  {entry}\n"),
+        )
+        .unwrap();
+        let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+        assert_eq!(error_code(&output), "patch_conflict", "{entry}");
+        let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains("patches/mine.patch") && message.contains("pnpm-workspace.yaml"), "{message}");
+        assert!(!app.join("patches").exists(), "{entry}: a refused patch wrote a file");
+    }
+}
+
+/// Review of Task 16, item 6: a read-only patch file of other bytes is not replaced (`io_error`).
+#[test]
+fn a_read_only_patch_file_of_other_bytes_is_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    let file = app.join(PATCH_FILE);
+    std::fs::write(&file, "mine").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(error_code(&output), "io_error");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 1, "no temporary file is left");
+}
+
+/// Review of Task 16, item 6: `patches` that is a link to a directory out of the app is not followed.
+#[test]
+fn a_patches_link_out_of_the_app_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    let outside = work.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, app.join("patches")).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(error_code(&output), "patch_outside_app");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "a file was written out of the app");
+    // A link to a directory in the app is followed.
+    std::fs::remove_file(app.join("patches")).unwrap();
+    std::fs::create_dir_all(app.join("vendor/patches")).unwrap();
+    std::os::unix::fs::symlink("vendor/patches", app.join("patches")).unwrap();
+    assert_eq!(run(&["ota", "patch", "--app", text(&app)]).status.code(), Some(0));
+    assert!(std::fs::read(app.join("vendor").join(PATCH_FILE)).unwrap() == PATCH.as_bytes());
+}
+
+/// Review of Task 16, item 5: when the write of the temporary file fails (here: a file size limit of 0 bytes), the
+/// temporary file is deleted.
+#[test]
+fn a_failed_write_leaves_no_temporary_file() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    std::fs::create_dir_all(app.join("patches")).unwrap();
+    // `ulimit -f 0`: each write to a file fails with EFBIG (the signal SIGXFSZ is ignored, so the write returns it).
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" ota patch --app \"$1\" --json", env!("CARGO_BIN_EXE_ferrobase"), text(&app)])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(error_code(&output), "io_error");
+    assert_eq!(std::fs::read_dir(app.join("patches")).unwrap().count(), 0, "a temporary file is left");
+}
+
 #[test]
 fn ota_patch_refuses_another_one_version() {
     let work = tempfile::tempdir().unwrap();
