@@ -28,11 +28,22 @@ type State<T, F> = (Option<Pin<Box<T>>>, Option<Pin<Box<F>>>);
 /// The caller draws the boundary ([`boundary`]) and checks that the bundle text does not hold it before the headers go
 /// (a text with the boundary line would end the part early for React Native's reader; Task 15 has that check and its
 /// test). Here it is a `debug_assert!`.
+///
+/// # Errors
+///
+/// [`InvalidBoundary`]: `boundary` is not 1 to 70 of the characters `A-Z`, `a-z`, `0-9`, `-`, `_` and `.` (a subset of
+/// the characters of RFC 2046 that is always a header value). [`boundary`] gives only valid ones, so this is a bug.
 pub fn multipart(
     boundary: &str,
     ticks: impl Stream<Item = ()> + Send + 'static,
     answer: impl Future<Output = BundleAnswer> + Send + 'static,
-) -> Response {
+) -> Result<Response, InvalidBoundary> {
+    let valid = (1..=70).contains(&boundary.len())
+        && boundary.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(InvalidBoundary);
+    }
+    let content_type = HeaderValue::from_str(&format!("multipart/mixed; boundary=\"{boundary}\"")).map_err(|_| InvalidBoundary)?;
     let progress = Bytes::from(format!("\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n{{\"done\":0,\"total\":1}}"));
     let last_boundary = boundary.to_string();
     let state: State<_, _> = (Some(Box::pin(ticks)), Some(Box::pin(answer)));
@@ -60,13 +71,16 @@ pub fn multipart(
     let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = StatusCode::OK;
     let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(&format!("multipart/mixed; boundary=\"{boundary}\"")) {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
+    headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     guard::protect(headers);
-    response
+    Ok(response)
 }
+
+/// A boundary of [`multipart`] that is not valid: a bug of the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the multipart boundary is not valid")]
+pub struct InvalidBoundary;
 
 /// The next tick, or never when the ticks ended.
 async fn next_tick<T: Stream<Item = ()>>(ticks: &mut Option<Pin<Box<T>>>) -> Option<()> {
@@ -147,7 +161,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_bytes_of_a_multipart_answer_with_no_progress_part() {
-        let response = multipart(B, futures_util::stream::empty(), async { code() });
+        let response = multipart(B, futures_util::stream::empty(), async { code() }).unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let headers = response.headers();
         assert_eq!(headers.get("content-type").unwrap(), &format!("multipart/mixed; boundary=\"{B}\""));
@@ -169,7 +183,8 @@ mod tests {
         let response = multipart(B, ReceiverStream(ticks), async move {
             let _ = answer.await;
             code()
-        });
+        })
+        .unwrap();
         let mut body = response.into_body().into_data_stream();
         let mut read = String::new();
         let mut next = async |read: &mut String| {
@@ -195,13 +210,32 @@ mod tests {
         assert!(body.next().await.is_none(), "the body goes on after the closing boundary");
     }
 
+    /// Review 13, item 6: the boundary is ours, so a boundary that is no header value, or that RFC 2046 does not allow,
+    /// is a bug: an error, never an answer with no `Content-Type`.
+    #[test]
+    fn a_boundary_that_is_not_valid_is_an_error() {
+        for bad in ["", "a\r\nb", "a b", "a\"b", "a;b", "é", &"a".repeat(71), "a\0b", "x\u{7f}"] {
+            let result = multipart(bad, futures_util::stream::empty(), async { code() });
+            assert!(matches!(result, Err(InvalidBoundary)), "{bad:?}");
+        }
+        for good in [B, "a", &"a".repeat(70), "A-z_0.9"] {
+            let response = multipart(good, futures_util::stream::empty(), async { code() }).unwrap();
+            assert_eq!(response.headers().get("content-type").unwrap(), &format!("multipart/mixed; boundary=\"{good}\""));
+        }
+        for _ in 0..100 {
+            let drawn = boundary().unwrap();
+            assert!(multipart(&drawn, futures_util::stream::empty(), async { code() }).is_ok(), "{drawn}");
+        }
+    }
+
     #[tokio::test]
     async fn an_error_is_a_last_part_with_x_http_status() {
-        let error = BundleErrorBody::build_failed(&[ferrobase_build::Diagnostic::new("syntax_error", "bad")]);
+        let error = BundleErrorBody::build_failed(&[ferrobase_build::Diagnostic::new("syntax_error", "bad")], std::path::Path::new("/app"));
         let json = serde_json::to_string(&error).unwrap();
         let response = multipart(B, futures_util::stream::empty(), async move {
             BundleAnswer::Error { status: StatusCode::INTERNAL_SERVER_ERROR, body: error }
-        });
+        })
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             all(response).await,
@@ -216,12 +250,15 @@ mod tests {
             // The sender lives in the future until the future is dropped.
             let _keep = dropped_tx;
             std::future::pending::<BundleAnswer>().await
-        });
+        })
+        .unwrap();
         let mut body = response.into_body().into_data_stream();
         let first = body.next().await.expect("the first line").unwrap();
         assert_eq!(&first[..], PREAMBLE.as_bytes());
         drop(body);
-        assert!(dropped.await.is_err(), "the answer future was not dropped with the body");
+        // The hang guard is a failure, not a wait: a future that is kept alive never ends this wait.
+        let ended = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, dropped).await;
+        assert!(matches!(ended, Ok(Err(_))), "the answer future was not dropped with the body");
     }
 
     #[test]

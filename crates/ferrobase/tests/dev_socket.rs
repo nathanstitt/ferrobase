@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
 use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, PAGE_QUEUE, PageState};
-use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, PageError, ServerFrame};
+use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame};
 use ferrobase::dev::rules::Action;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -201,6 +201,29 @@ async fn delivered_and_applied_reach_the_loop() {
         ClientEvent::Applied { client, build, result } => assert_eq!((client.as_str(), build, result), (PAGE_A, 2, Action::Refresh)),
         other => panic!("not Applied: {other:?}"),
     }
+}
+
+/// Review 13, item 2: a `log` frame is text of the app. One that does not parse (a lone surrogate, a level that is not
+/// known, a message over the limit) is dropped with one warn line, and the socket stays open; a good one too stays open.
+#[tokio::test]
+async fn a_log_frame_that_does_not_parse_is_dropped_and_the_socket_stays_open() {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    let long = "a".repeat(MAX_LOG_MESSAGE + 1);
+    for text in [
+        r#"{"t":"log","level":"log","message":"\ud83d"}"#.to_string(),
+        r#"{"t":"log","level":"trace","message":"m"}"#.to_string(),
+        json!({"t": "log", "level": "log", "message": long}).to_string(),
+        json!({"t": "log", "level": "warn", "message": "good"}).to_string(),
+    ] {
+        socket.send_text(text).await;
+    }
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Delivered { file } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+    assert_eq!(server.clients.ids(), [PAGE_A]);
 }
 
 /// A socket that `refused` closes, and the page that it had joined is gone.

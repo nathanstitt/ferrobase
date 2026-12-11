@@ -58,6 +58,28 @@ function text(value) {
 }
 
 /**
+ * The first `MESSAGE_LIMIT` code points of `message`. A cut by UTF-16 unit can split a surrogate pair, and the server
+ * refuses a frame with a lone surrogate (Review 13). The walk stops at the limit, so a long text costs little.
+ * @param {string} message
+ * @returns {string}
+ */
+function cut(message) {
+    if (message.length <= MESSAGE_LIMIT) {
+        return message;
+    }
+    let end = 0;
+    let count = 0;
+    for (const point of message) {
+        if (count === MESSAGE_LIMIT) {
+            break;
+        }
+        end += point.length;
+        count += 1;
+    }
+    return message.slice(0, end);
+}
+
+/**
  * The origin of the URL `url`, or `null` when it does not parse.
  * @param {FerrobaseNativeParts} parts
  * @param {string} url
@@ -345,7 +367,7 @@ function start(parts) {
             if (sending) {
                 return;
             }
-            send({ t: 'log', level, message: args.map(text).join(' ').slice(0, MESSAGE_LIMIT) });
+            send({ t: 'log', level, message: cut(args.map(text).join(' ')) });
         };
     }
     connect();

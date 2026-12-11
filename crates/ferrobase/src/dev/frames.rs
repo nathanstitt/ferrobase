@@ -6,6 +6,7 @@ use ferrobase_build::{Diagnostic, Platform};
 
 use super::events::MAX_ERRORS;
 use super::rules::Action;
+use super::secret::ClientSecret;
 
 /// The longest frame that a page can send, in bytes.
 pub const MAX_CLIENT_FRAME: usize = 64 * 1024;
@@ -100,7 +101,7 @@ pub enum ClientFrame {
         platform: ClientPlatform,
         /// The session secret from the head line of a native bundle. A web page sends none.
         #[serde(default)]
-        secret: Option<String>,
+        secret: Option<ClientSecret>,
         /// The runtime version of the native binary, when it gives one (at most [`MAX_FINGERPRINT`] bytes).
         #[serde(default)]
         fingerprint: Option<String>,
@@ -265,6 +266,18 @@ pub fn parse_client_frame(text: &str) -> Result<ClientFrame, FrameError> {
         }
         _ => Ok(frame),
     }
+}
+
+/// Whether `text` is a `log` frame, also one that [`parse_client_frame`] refuses: a JSON object whose `t` is `log`.
+/// Only `t` is read: serde skips the other values with no check of their strings, so a lone surrogate in the message
+/// does not hide the kind of the frame (Review 13, item 2).
+#[must_use]
+pub fn is_log_frame(text: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Kind {
+        t: String,
+    }
+    text.len() <= MAX_CLIENT_FRAME && serde_json::from_str::<Kind>(text).is_ok_and(|kind| kind.t == "log")
 }
 
 /// The errors for a page (at most `MAX_ERRORS`). The source lines are read only for a file that is inside `app`
@@ -526,7 +539,7 @@ mod tests {
                     session: "s".into(),
                     build: 3,
                     platform: expected,
-                    secret: Some("k".into()),
+                    secret: Some(ClientSecret::from("k")),
                     fingerprint: Some("f1".into()),
                 }
             );
@@ -597,6 +610,49 @@ mod tests {
             let text = format!(r#"{{"t":"log","level":{level},"message":"m"}}"#);
             assert!(matches!(parse_client_frame(&text), Err(FrameError::Invalid(_))), "{text}");
         }
+    }
+
+    /// Review 13, item 2: a `log` frame that does not parse is still known as a `log` frame, so the socket drops it and
+    /// stays open. Each other frame that does not parse keeps the rule of 5d (the socket closes).
+    #[test]
+    fn a_log_frame_that_does_not_parse_is_still_a_log_frame() {
+        let long = format!(r#"{{"t":"log","level":"log","message":"{}"}}"#, "a".repeat(MAX_LOG_MESSAGE + 1));
+        for text in [
+            r#"{"t":"log","level":"log","message":"\ud83d"}"#,
+            r#"{"t":"log","level":"log","message":"\udc00 and \ud83d\ud83d"}"#,
+            r#"{"t":"log","level":"trace","message":"m"}"#,
+            r#"{"t":"log","level":"log","message":"m","x":1}"#,
+            r#"{"t":"log"}"#,
+            &long,
+        ] {
+            assert!(parse_client_frame(text).is_err(), "{text}");
+            assert!(is_log_frame(text), "{text}");
+        }
+        for text in [
+            r#"{"t":"hello","message":"\ud83d"}"#,
+            r#"{"t":"delivered","file":"\ud83d"}"#,
+            r#"{"t":"run"}"#,
+            r#"{"t":"LOG","level":"log","message":"m"}"#,
+            r#"{"level":"log","message":"m"}"#,
+            "not json",
+            r#"{"t":"log","level":"log","message":"m""#,
+            r#"[{"t":"log"}]"#,
+        ] {
+            assert!(!is_log_frame(text), "{text}");
+        }
+    }
+
+    /// Review 13, item 3: the `Debug` text of a `hello` does not hold the secret that the client sent.
+    #[test]
+    fn the_debug_text_of_a_hello_has_no_secret() {
+        let frame = parse_client_frame(&format!(
+            r#"{{"t":"hello","client":"{CLIENT}","session":"s","build":1,"platform":"ios","secret":"VERY-SECRET-VALUE"}}"#
+        ))
+        .unwrap();
+        let debug = format!("{frame:?} {frame:#?}");
+        assert!(!debug.contains("VERY-SECRET-VALUE"), "{debug}");
+        let ClientFrame::Hello { secret: Some(secret), .. } = frame else { panic!("no secret: {frame:?}") };
+        assert_eq!(secret.expose(), "VERY-SECRET-VALUE");
     }
 
     #[test]

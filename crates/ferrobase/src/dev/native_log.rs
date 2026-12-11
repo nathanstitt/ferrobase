@@ -3,7 +3,8 @@
 use super::frames::{ClientPlatform, LogLevel};
 
 /// The stderr line of a `log` frame: `<platform> <first 8 characters of the client> <level> <message>`, with each
-/// control character (also ESC, DEL, U+0080 to U+009F, U+2028, U+2029) as `\x..` or `\u{..}`, and a line end as `\n` text.
+/// control character (also ESC, DEL, U+0080 to U+009F, U+2028, U+2029) and each bidi control (U+202A to U+202E, U+2066
+/// to U+2069) as `\x..` or `\u{..}`, and a line end as `\n` text.
 #[must_use]
 pub fn terminal_line(platform: ClientPlatform, client: &str, level: LogLevel, message: &str) -> String {
     let mut line = format!("{} ", platform.as_str());
@@ -12,6 +13,55 @@ pub fn terminal_line(platform: ClientPlatform, client: &str, level: LogLevel, me
     line.push_str(level.as_str());
     line.push(' ');
     escape_into(&mut line, message.chars());
+    line
+}
+
+/// The most `log` lines of one client in one [`LOG_WINDOW`] (spec 9).
+pub const LOG_LINES_PER_WINDOW: u32 = 200;
+
+/// The window of [`LOG_LINES_PER_WINDOW`].
+pub const LOG_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The count of the `log` lines of one client in the window of the clock that holds its last frame.
+#[derive(Debug, Default)]
+pub struct LogLimit {
+    start: Option<std::time::Instant>,
+    lines: u32,
+    dropped: u64,
+}
+
+impl LogLimit {
+    /// For a frame that came at `now`: the count of the lines that the window before dropped, when it dropped some (one
+    /// line says so first), and whether the frame gets its own line.
+    pub fn admit(&mut self, now: std::time::Instant) -> (Option<u64>, bool) {
+        let mut before = None;
+        if self.start.is_none_or(|start| now.saturating_duration_since(start) >= LOG_WINDOW) {
+            before = self.finish();
+            self.start = Some(now);
+            self.lines = 0;
+        }
+        if self.lines < LOG_LINES_PER_WINDOW {
+            self.lines += 1;
+            (before, true)
+        } else {
+            self.dropped += 1;
+            (before, false)
+        }
+    }
+
+    /// At the end of the socket: the count of the lines that the last window dropped, when it dropped some.
+    pub fn finish(&mut self) -> Option<u64> {
+        let dropped = std::mem::take(&mut self.dropped);
+        (dropped > 0).then_some(dropped)
+    }
+}
+
+/// The line that says that `count` lines of a client were dropped.
+#[must_use]
+pub fn dropped_line(platform: ClientPlatform, client: &str, count: u64) -> String {
+    let mut line = format!("{} ", platform.as_str());
+    escape_into(&mut line, client.chars().take(8));
+    line.push_str(&format!(" warn {count} log lines dropped"));
     line
 }
 
@@ -28,8 +78,9 @@ fn escape_into(out: &mut String, text: impl Iterator<Item = char>) {
             '\0'..='\x1f' | '\x7f' => {
                 let _ = write!(out, "\\x{:02x}", u32::from(c));
             }
-            // C1 (with CSI, U+009B, which some terminals read as `ESC [`), and the line and paragraph separators.
-            '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => {
+            // C1 (with CSI, U+009B, which some terminals read as `ESC [`), the line and paragraph separators, and the
+            // bidi controls that change the order of the text that follows them (Review 13).
+            '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
                 let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
             }
             _ => out.push(c),
@@ -39,6 +90,8 @@ fn escape_into(out: &mut String, text: impl Iterator<Item = char>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::dev::frames::{ClientFrame, parse_client_frame};
 
@@ -110,5 +163,43 @@ mod tests {
         // A pair of surrogates is one character, and it comes in as that character.
         let frame = parse_client_frame(r#"{"t":"log","level":"log","message":"😀"}"#).unwrap();
         assert_eq!(frame, ClientFrame::Log { level: LogLevel::Log, message: "😀".into() });
+    }
+
+    /// Review 13, item 4: a bidi control can show the text of a line in another order; each is escaped.
+    #[test]
+    fn bidi_controls_are_escaped() {
+        let controls = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+        for c in controls {
+            let line = terminal_line(ClientPlatform::Ios, CLIENT, LogLevel::Log, &format!("a{c}b"));
+            assert_eq!(line, format!("ios 0123abcd log a\\u{{{:x}}}b", u32::from(c)));
+        }
+        let line = terminal_line(ClientPlatform::Ios, "ab\u{202e}cd", LogLevel::Log, "m");
+        assert_eq!(line, "ios ab\\u{202e}cd log m");
+    }
+
+    /// Review 13, item 4: the lines of one client are limited by a count in each window of the clock; then one line
+    /// says how many were dropped. No timer: the count is read at the next frame, or at the end of the socket.
+    #[test]
+    fn the_log_lines_of_a_client_are_limited_in_each_window() {
+        let start = Instant::now();
+        let mut limit = LogLimit::default();
+        for n in 0..LOG_LINES_PER_WINDOW {
+            assert_eq!(limit.admit(start + Duration::from_millis(u64::from(n))), (None, true), "frame {n}");
+        }
+        for _ in 0..5 {
+            assert_eq!(limit.admit(start + Duration::from_millis(999)), (None, false));
+        }
+        // The first frame of the next window: the count of the dropped lines, then its own line.
+        assert_eq!(limit.admit(start + LOG_WINDOW), (Some(5), true));
+        assert_eq!(limit.admit(start + LOG_WINDOW), (None, true));
+        assert_eq!(limit.finish(), None);
+        // A socket that ends in a window with dropped lines says so once.
+        let mut limit = LogLimit::default();
+        for _ in 0..=LOG_LINES_PER_WINDOW {
+            limit.admit(start);
+        }
+        assert_eq!(limit.finish(), Some(1));
+        assert_eq!(limit.finish(), None);
+        assert_eq!(dropped_line(ClientPlatform::Android, CLIENT, 7), "android 0123abcd warn 7 log lines dropped");
     }
 }

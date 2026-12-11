@@ -40,6 +40,32 @@ impl std::fmt::Debug for SessionSecret {
     }
 }
 
+/// The secret that a client sent in its `hello` (Review 13, item 3): its `Debug` text does not hold the value, so no log
+/// line of a frame can show it.
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ClientSecret(String);
+
+impl std::fmt::Debug for ClientSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClientSecret(..)")
+    }
+}
+
+impl ClientSecret {
+    /// The text, for [`SessionSecret::matches`] only.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for ClientSecret {
+    fn from(text: &str) -> ClientSecret {
+        ClientSecret(text.to_string())
+    }
+}
+
 /// The base64url text of `bytes` with no padding (RFC 4648, section 5).
 fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

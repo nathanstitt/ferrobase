@@ -189,6 +189,22 @@ fn a_console_call_is_a_log_frame_and_still_reaches_the_console() {
     }
 }
 
+/// Review 13, item 2: the cut of a long message keeps whole code points. A cut in a surrogate pair would give the server
+/// a lone surrogate, which no JSON text of a Rust `String` can hold.
+#[test]
+fn a_long_message_is_cut_by_code_point() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("console.log('a' + '\\u{1F600}'.repeat(5000))");
+    let checks = phone.json(
+        "(() => { const m = sockets[0].sent[1].message; const last = m.charCodeAt(m.length - 1); return { points: Array.from(m).length, lone: last >= 0xd800 && last <= 0xdbff, end: m.slice(-2) === '\\u{1F600}' }; })()",
+    );
+    assert_eq!(checks, serde_json::json!({ "points": 4096, "lone": false, "end": true }));
+    // A text of one-unit characters is cut at 4096 characters, as before.
+    phone.run("console.log('b'.repeat(5000))");
+    assert_eq!(phone.json("sockets[0].sent[2].message.length"), 4096);
+}
+
 #[test]
 fn a_long_message_is_cut_and_the_queue_drops_the_oldest() {
     let phone = Phone::started();

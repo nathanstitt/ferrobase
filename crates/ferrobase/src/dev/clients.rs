@@ -14,9 +14,13 @@ use axum::{
 };
 use tokio::sync::{mpsc, watch};
 
-use super::frames::{ClientFrame, ErrorBody, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, ServerFrame, parse_client_frame};
+use super::frames::{
+    ClientFrame, ClientPlatform, ErrorBody, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, ServerFrame, is_log_frame, parse_client_frame,
+};
 use super::guard;
+use super::native_log::{LogLimit, dropped_line, terminal_line};
 use super::rules::Action;
+use crate::build_command::printable;
 
 /// The shell part of the dev client, served at `/__ferrobase/dev/client.js`.
 pub const DEV_SHELL: &str = include_str!("shell.js");
@@ -297,7 +301,7 @@ impl Clients {
             () = self.closed() => None,
         };
         // The native fields of `hello` (`platform`, `secret`, `fingerprint`) are checked in 5e Task 15.
-        let Some(Ok(ClientFrame::Hello { client, session, build, .. })) = hello.map(|text| parse_client_frame(&text)) else {
+        let Some(Ok(ClientFrame::Hello { client, session, build, platform, .. })) = hello.map(|text| parse_client_frame(&text)) else {
             close(socket).await;
             return;
         };
@@ -343,7 +347,7 @@ impl Clients {
         let mut code = None;
         let error = state.error.or_else(|| state.route_errors.get(&client).cloned());
         if send(&mut socket, &ServerFrame::Ready { build: state.build, error }).await {
-            code = self.run(&mut socket, &client, &mut frames, &behind).await;
+            code = self.run(&mut socket, (&client, platform), &mut frames, &behind).await;
         }
         {
             // `Gone` under the lock (review of Task 22): a page that connects again with its id after the removal
@@ -367,21 +371,40 @@ impl Clients {
     async fn run(
         &self,
         socket: &mut WebSocket,
-        client: &str,
+        page: (&str, ClientPlatform),
         frames: &mut mpsc::Receiver<ServerFrame>,
         behind: &tokio::sync::Notify,
     ) -> Option<u16> {
-        loop {
+        let (client, platform) = page;
+        let mut logs = LogLimit::default();
+        let code = loop {
             tokio::select! {
                 biased;
-                () = behind.notified() => return Some(CLOSE_BEHIND),
-                () = self.closed() => return None,
+                () = behind.notified() => break Some(CLOSE_BEHIND),
+                () = self.closed() => break None,
                 text = next_text(socket) => {
-                    let event = match text.map(|text| parse_client_frame(&text)) {
-                        Some(Ok(ClientFrame::Delivered { file })) => ClientEvent::Delivered { file },
-                        Some(Ok(ClientFrame::Applied { build, result })) => ClientEvent::Applied { client: client.to_string(), build, result },
-                        // A second `hello`, a frame that is refused, or the end of the socket.
-                        _ => return None,
+                    let Some(text) = text else { break None };
+                    let event = match parse_client_frame(&text) {
+                        Ok(ClientFrame::Delivered { file }) => ClientEvent::Delivered { file },
+                        Ok(ClientFrame::Applied { build, result }) => ClientEvent::Applied { client: client.to_string(), build, result },
+                        Ok(ClientFrame::Log { level, message }) => {
+                            let (dropped, line) = logs.admit(std::time::Instant::now());
+                            if let Some(count) = dropped {
+                                write_line(&dropped_line(platform, client, count));
+                            }
+                            if line {
+                                write_line(&terminal_line(platform, client, level, &message));
+                            }
+                            continue;
+                        }
+                        // Review 13, item 2: a `log` frame is text of the app (a lone surrogate, a cut message); one that
+                        // does not parse is dropped, and the socket stays open.
+                        Err(error) if is_log_frame(&text) => {
+                            tracing::warn!(client = %printable(client), %error, "a log frame of a client does not parse: it is dropped");
+                            continue;
+                        }
+                        // A second `hello`, or a frame that is refused.
+                        _ => break None,
                     };
                     // A full queue makes the socket wait; an error is a loop that ended.
                     let _ = self.events.send(event).await;
@@ -391,14 +414,26 @@ impl Clients {
                     frames.recv().await
                 } => {
                     // The sender is in the map until this task ends: the queue does not end first.
-                    let frame = frame?;
+                    let Some(frame) = frame else { break None };
                     if !send(socket, &frame).await {
-                        return None;
+                        break None;
                     }
                 }
             }
+        };
+        if let Some(count) = logs.finish() {
+            write_line(&dropped_line(platform, client, count));
         }
+        code
     }
+}
+
+/// One line on stderr for a `log` frame (spec 9). The line is escaped already ([`terminal_line`]).
+fn write_line(line: &str) {
+    use std::io::Write;
+
+    // A stderr that cannot be written has no one to tell.
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 /// The next text frame of the page; `None` when the socket ended, failed, or sent a frame that is not text.

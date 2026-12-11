@@ -1,7 +1,7 @@
 //! The answers of the stock React Native dev paths (spec 7 of part 5e), as pure functions: the status text, the bundle
 //! path and its `platform`, the JSON error of a bundle request, the plain answer, and the paths that always answer 404.
 //! The session (Task 15) routes the requests to them.
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use axum::{
     body::{Body, Bytes},
@@ -108,8 +108,8 @@ impl BundleErrorBody {
     /// text of the first error and the count of the others, because the iOS red screen shows only `message`. A file
     /// name that is not relative to the app is left out.
     #[must_use]
-    pub fn build_failed(errors: &[Diagnostic]) -> BundleErrorBody {
-        let items: Vec<BundleErrorItem> = errors.iter().take(MAX_BUNDLE_ERRORS).map(item).collect();
+    pub fn build_failed(errors: &[Diagnostic], app: &Path) -> BundleErrorBody {
+        let items: Vec<BundleErrorItem> = errors.iter().take(MAX_BUNDLE_ERRORS).map(|error| item(error, app)).collect();
         let Some(first) = items.first() else {
             return BundleErrorBody { kind: "build_failed".into(), message: "The build failed".into(), errors: Vec::new() };
         };
@@ -128,17 +128,50 @@ impl BundleErrorBody {
     }
 }
 
-/// One error of the JSON error: the diagnostic's text and place. An absolute file name names no file of the app, and
-/// would show a path of the machine: it is left out.
-fn item(diagnostic: &Diagnostic) -> BundleErrorItem {
-    let filename = diagnostic.file.clone().filter(|file| !file.starts_with('/') && !std::path::Path::new(file).is_absolute());
+/// One error of the JSON error: the diagnostic's text and place, with no path of the machine (Review 13, item 5). A file
+/// in `app` is relative to it; another absolute file, or a relative one with `..`, is left out. The text has the same
+/// rule ([`without_paths`]).
+fn item(diagnostic: &Diagnostic, app: &Path) -> BundleErrorItem {
+    let filename = diagnostic.file.as_deref().and_then(|file| {
+        let path = Path::new(file);
+        let relative = if path.is_absolute() { path.strip_prefix(app).ok()? } else { path };
+        let inside = relative.components().all(|part| matches!(part, std::path::Component::Normal(_)));
+        (inside && relative.components().next().is_some()).then(|| relative.to_string_lossy().into_owned())
+    });
     let number = |n: Option<usize>| n.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     BundleErrorItem {
-        description: diagnostic.message.clone(),
+        description: without_paths(&diagnostic.message, app),
         filename,
         line_number: number(diagnostic.line),
         column: number(diagnostic.column),
     }
+}
+
+/// `text` with each path in `app` relative to the app, and each other absolute path as `<path>`. An absolute path is a
+/// word that starts with `/` after the start of the text, a space, or one of ``( [ { " ' ` = :``, and ends before a
+/// space or one of ``) ] } " ' ` , ;``.
+fn without_paths(text: &str, app: &Path) -> String {
+    let inside = format!("{}/", app.display());
+    let text = text.replace(&inside, "");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    let mut before: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let starts_word = before.is_none_or(|b| b.is_whitespace() || "([{\"'`=:".contains(b));
+        if c == '/' && starts_word {
+            let end = rest.find(|c: char| c.is_whitespace() || ")]}\"'`,;".contains(c)).unwrap_or(rest.len());
+            if end > 1 {
+                out.push_str("<path>");
+                before = rest[..end].chars().last();
+                rest = &rest[end..];
+                continue;
+            }
+        }
+        out.push(c);
+        before = Some(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// What a bundle request gets.
@@ -257,7 +290,7 @@ mod tests {
         for (status, body) in [
             (StatusCode::BAD_REQUEST, BundleErrorBody::bad_platform(Some("web"))),
             (StatusCode::NOT_FOUND, BundleErrorBody::no_engine(Platform::Android)),
-            (StatusCode::INTERNAL_SERVER_ERROR, BundleErrorBody::build_failed(&[Diagnostic::new("parse_error", "bad")])),
+            (StatusCode::INTERNAL_SERVER_ERROR, BundleErrorBody::build_failed(&[Diagnostic::new("parse_error", "bad")], Path::new(APP))),
         ] {
             let response = plain(BundleAnswer::Error { status, body: body.clone() });
             assert_eq!(response.status(), status);
@@ -284,9 +317,9 @@ mod tests {
             Diagnostic::new("syntax_error", "Unexpected token").in_file("app/index.tsx").at(3, 7),
             Diagnostic::new("unresolved_import", "Could not resolve 'x'").in_file("lib/a.ts"),
             Diagnostic::new("native_transform", "no file"),
-            Diagnostic::new("syntax_error", "outside").in_file("/Users/someone/app/index.tsx").at(1, 1),
+            Diagnostic::new("syntax_error", "outside").in_file("/Users/someone/other/index.tsx").at(1, 1),
         ];
-        let body = BundleErrorBody::build_failed(&errors);
+        let body = BundleErrorBody::build_failed(&errors, Path::new(APP));
         assert_eq!(body.kind, "syntax_error");
         assert_eq!(body.message, "app/index.tsx:3:7: Unexpected token (and 3 more errors)");
         assert_eq!(
@@ -302,10 +335,39 @@ mod tests {
                 ],
             })
         );
-        let one = BundleErrorBody::build_failed(&errors[1..2]);
+        let one = BundleErrorBody::build_failed(&errors[1..2], Path::new(APP));
         assert_eq!(one.message, "lib/a.ts: Could not resolve 'x'");
-        let none = BundleErrorBody::build_failed(&[]);
+        let none = BundleErrorBody::build_failed(&[], Path::new(APP));
         assert_eq!((none.kind.as_str(), none.errors.len()), ("build_failed", 0));
+    }
+
+    /// The app of the tests of the error body.
+    const APP: &str = "/Users/someone/app";
+
+    /// Review 13, item 5: the text of an error (its `description`, and so the `message`) has the same rule as its file:
+    /// a path in the app becomes relative to the app, and any other absolute path is removed. A file in the app is
+    /// relative to it; a file outside the app is left out.
+    #[test]
+    fn the_text_of_an_error_names_no_path_of_the_machine() {
+        let errors = [
+            Diagnostic::new("unresolved_import", "/Users/someone/app/lib/a.ts: cannot read /Users/someone/.ssh/id (see `/etc/hosts`)")
+                .in_file("/Users/someone/app/lib/a.ts")
+                .at(2, 1),
+            Diagnostic::new("x", "from '/private/tmp/z.js', and (/opt/y) and a/b and 1/2").in_file("../outside.ts"),
+            Diagnostic::new("x", "/Users/someone/application/x.ts and /Users/someone/app").in_file("/Users/someone/application/x.ts"),
+        ];
+        let body = BundleErrorBody::build_failed(&errors, Path::new(APP));
+        let text = serde_json::to_string(&body).unwrap();
+        for path in ["/Users", "/etc", "/private", "/opt", ".ssh"] {
+            assert!(!text.contains(path), "{path} in {text}");
+        }
+        assert_eq!(body.errors[0].filename.as_deref(), Some("lib/a.ts"));
+        assert_eq!(body.errors[0].description, "lib/a.ts: cannot read <path> (see `<path>`)");
+        assert_eq!(body.message, "lib/a.ts:2:1: lib/a.ts: cannot read <path> (see `<path>`) (and 2 more errors)");
+        assert_eq!(body.errors[1].filename, None);
+        assert_eq!(body.errors[1].description, "from '<path>', and (<path>) and a/b and 1/2");
+        assert_eq!(body.errors[2].filename, None);
+        assert_eq!(body.errors[2].description, "<path> and <path>");
     }
 
     #[test]
@@ -320,7 +382,7 @@ mod tests {
     #[test]
     fn more_than_20_errors_are_cut() {
         let errors: Vec<Diagnostic> = (0..23).map(|n| Diagnostic::new("syntax_error", format!("error {n}"))).collect();
-        let body = BundleErrorBody::build_failed(&errors);
+        let body = BundleErrorBody::build_failed(&errors, Path::new(APP));
         assert_eq!(body.errors.len(), 20);
         assert_eq!(body.errors[19].description, "error 19");
         assert_eq!(body.message, "error 0 (and 22 more errors)");

@@ -450,6 +450,22 @@ mod tests {
         );
     }
 
+    /// Review 13, item 4: the next line and the line and paragraph separators are line ends for some readers of the
+    /// events (JavaScript before ES2019, some terminals); the line of a `log` event has them as escapes.
+    #[test]
+    fn a_log_event_escapes_the_unicode_line_ends() {
+        let log = Event::Log {
+            client: "c".into(),
+            platform: ClientPlatform::Ios,
+            level: LogLevel::Log,
+            message: "a\u{85}b\u{2028}c\u{2029}d".into(),
+        };
+        let line = log.line();
+        assert!(line.ends_with("\"message\":\"a\\u0085b\\u2028c\\u2029d\"}\n"), "{line:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["message"], "a\u{85}b\u{2028}c\u{2029}d");
+    }
+
     #[test]
     fn failed_keeps_twenty_errors_and_counts_the_rest() {
         let errors: Vec<Diagnostic> = (0..23).map(|n| Diagnostic::new("parse_error", format!("error {n}"))).collect();
