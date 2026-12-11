@@ -333,6 +333,10 @@ jobs:
             # The TypeScript of `e2e` checks the two files of the dev client (`tools/dev-client`).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # The native e2e fixture's own TypeScript, with the client sources that it links (ruling after Task 20 of
+            # part 5c).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
@@ -345,6 +349,8 @@ jobs:
               working-directory: example
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
+            - run: pnpm exec tsc --noEmit
+              working-directory: e2e-native/fixture
             - run: pnpm exec vitest run
               working-directory: client
             # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
