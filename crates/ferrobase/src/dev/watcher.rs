@@ -352,20 +352,14 @@ impl Handler {
     /// whose event has the flag "created": FSEvents keeps the flags of a path from earlier events, so on macOS a write
     /// of a file that was created while the watcher ran is `Create` again (and so is a rename over a file). A `Create`
     /// of a file that exists before the event is an `Update`: the classes of the session (spec 7) give a full build for
-    /// a new route file, not for a saved one.
+    /// a new route file, not for a saved one. The other way too: when FSEvents dropped or coalesced the event with
+    /// "created", the first event of a new file says only "modified"; an `Update` of a file that the handler does not
+    /// know is a `Create`.
     fn kind(&mut self, event: &FsEvent) -> ChangeKind {
         match event.kind {
-            WatcherChangeKind::Create if self.files.contains_key(&event.path) => {
-                self.files.insert(event.path.clone(), stamp(&event.path));
-                ChangeKind::Update
-            }
-            WatcherChangeKind::Create => {
-                self.files.insert(event.path.clone(), stamp(&event.path));
-                ChangeKind::Create
-            }
-            WatcherChangeKind::Update => {
-                self.files.insert(event.path.clone(), stamp(&event.path));
-                ChangeKind::Update
+            WatcherChangeKind::Create | WatcherChangeKind::Update => {
+                let known = self.files.insert(event.path.clone(), stamp(&event.path)).is_some();
+                if known { ChangeKind::Update } else { ChangeKind::Create }
             }
             WatcherChangeKind::Delete => {
                 // A directory that goes (a delete or a rename) gives one `Delete` of the directory only, on both
@@ -608,6 +602,25 @@ mod tests {
         std::fs::write(&b, "a longer text").unwrap();
         handler.handle_rescan(vec![root]);
         assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: b, kind: ChangeKind::Update }]));
+    }
+
+    /// FSEvents gives the flags of a path as it has them, not as they happened: when the event with "created" was
+    /// dropped (a burst of another watcher of the process) or coalesced away, the first event of a new file can say
+    /// only "modified". A file that the handler does not know is new: `Create` (the Routes class of spec 7 needs it).
+    #[test]
+    fn an_update_of_a_file_that_is_not_known_is_a_create() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let new = root.join("new.ts");
+        std::fs::write(&new, "1").unwrap();
+        let a = root.join("a.ts");
+        handler
+            .handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update), FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(
+            batches.try_recv().ok(),
+            Some(vec![FileChange { path: new.clone(), kind: ChangeKind::Create }, FileChange { path: a, kind: ChangeKind::Update }])
+        );
+        handler.handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: new, kind: ChangeKind::Update }]));
     }
 
     /// Review of Task 14: a file that the walk found and that is gone before its stamp is a `Delete`, not an `Update`.

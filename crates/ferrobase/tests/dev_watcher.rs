@@ -242,6 +242,55 @@ async fn w2_a_directory_renamed_away_and_made_again_is_watched() {
     assert!(first.is_empty() && second.is_empty(), "missed first files {first:?}, second files {second:?}");
 }
 
+/// The session takes `next` in a biased `select!`: a client event or a lazy request that comes first drops the future
+/// of `next` (open question after Task 23). A dropped `next` must lose no batch. A thread writes files one at a time
+/// and sends a tick after each write; the loop polls `next` first and drops it at each tick. Each file must still be
+/// named.
+#[tokio::test]
+async fn a_cancelled_next_loses_no_change() {
+    const FILES: usize = 200;
+    let dir = Dir::new();
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let (tick, mut ticks) = tokio::sync::mpsc::unbounded_channel();
+    let root = dir.root.clone();
+    let writer = std::thread::spawn(move || {
+        (0..FILES)
+            .map(|i| {
+                let path = root.join(format!("c{i}.ts"));
+                std::fs::write(&path, "1").unwrap();
+                tick.send(()).unwrap();
+                path
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut named: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut cancelled = 0usize;
+    let mut ticks_open = true;
+    let waited = tokio::time::timeout(HANG_GUARD, async {
+        while named.len() < FILES {
+            tokio::select! {
+                biased;
+                waiting = source.next() => {
+                    for change in waiting.expect("the watcher ended").into_iter().flatten() {
+                        if matches!(change.kind, ChangeKind::Create | ChangeKind::Update) {
+                            named.insert(change.path);
+                        }
+                    }
+                }
+                tick = ticks.recv(), if ticks_open => match tick {
+                    Some(()) => cancelled += 1,
+                    None => ticks_open = false,
+                },
+            }
+        }
+    })
+    .await;
+    let files: BTreeSet<PathBuf> = writer.join().unwrap().into_iter().collect();
+    let missed: Vec<&PathBuf> = files.difference(&named).collect();
+    assert!(waited.is_ok() && missed.is_empty(), "hang guard: {} files never named, the first: {:?}", missed.len(), missed.first());
+    assert!(cancelled > 0, "no tick dropped a pending next: the test did not cancel");
+}
+
 #[tokio::test]
 async fn a_write_under_node_modules_gives_no_batch() {
     let dir = Dir::new();
