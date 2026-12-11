@@ -84,9 +84,9 @@ impl Page {
             chunks.sort_by_key(|name| !name.ends_with("/chunk-rolldown-runtime.js"));
             let mut declared = Vec::new();
             for name in chunks {
-                declared.push(Module::declare(ctx.clone(), name.as_str(), output.files[name].clone()).catch(&ctx).unwrap());
+                declared.push(Module::declare(ctx.clone(), name.as_str(), output.files[name].to_vec()).catch(&ctx).unwrap());
             }
-            let promise = Module::evaluate(ctx.clone(), output.entry.as_str(), output.files[&output.entry].clone()).catch(&ctx).unwrap();
+            let promise = Module::evaluate(ctx.clone(), output.entry.as_str(), output.files[&output.entry].to_vec()).catch(&ctx).unwrap();
             promise.finish::<()>().catch(&ctx).unwrap();
         });
     }

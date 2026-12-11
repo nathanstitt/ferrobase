@@ -8,6 +8,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
+    sync::Arc,
 };
 
 use axum::{
@@ -80,7 +81,9 @@ impl DevSite {
     /// The files of a good build replace those of the build before; the page gets the entry, the stylesheet, the
     /// session and `build`. The kept payloads stay: a page of the build before can still ask for its patch.
     pub fn set_build(&mut self, output: &DevOutput, stylesheet: Option<&DevStylesheet>, build: u64) {
-        self.files = output.files.iter().map(|(path, bytes)| (path.clone(), file(path, bytes))).collect();
+        // The site holds the output's own bytes (a count of their holders goes up), not a copy.
+        self.files =
+            output.files.iter().map(|(path, bytes)| (path.clone(), (Bytes::from_owner(Arc::clone(bytes)), content_type(path)))).collect();
         self.entry = Some(output.entry.clone());
         self.set_stylesheet(stylesheet, build);
     }
@@ -223,9 +226,22 @@ mod tests {
 
     fn output(files: &[(&str, &str)]) -> DevOutput {
         DevOutput {
-            files: files.iter().map(|(path, text)| ((*path).to_string(), text.as_bytes().to_vec())).collect(),
+            files: files.iter().map(|(path, text)| ((*path).to_string(), std::sync::Arc::from(text.as_bytes()))).collect(),
             entry: "assets/entry.js".into(),
             css_files: Vec::new(),
+        }
+    }
+
+    /// Task 21 follow-up: the site holds the bytes of the build's output, not a copy, so a build is in memory once.
+    #[test]
+    fn the_site_shares_the_bytes_of_the_build() {
+        let output = output(&[("assets/entry.js", "entry code"), ("assets/entry.js.map", "{}")]);
+        let mut site = DevSite::new("s1");
+        site.set_build(&output, None, 2);
+        for (path, bytes) in &output.files {
+            let (held, _) = &site.files[path];
+            assert_eq!(held.as_ptr(), bytes.as_ptr(), "{path} is a copy");
+            assert_eq!(held.len(), bytes.len(), "{path}");
         }
     }
 

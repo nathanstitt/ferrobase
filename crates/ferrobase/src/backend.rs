@@ -502,6 +502,38 @@ mod tests {
         holder.join().unwrap().unwrap();
     }
 
+    /// Task 21 follow-up: a stop whose sync connection task does not end (the hub's test hook `hold_task_ends` holds it
+    /// at its end) fails with `StopError::Sockets` when its limit fires, and does not wait for the task.
+    #[tokio::test]
+    async fn a_stop_whose_sync_connection_does_not_end_fails_with_sockets_at_its_limit() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = ferrobase_sync::server::router(backend.hub.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut client = Client::connect_raw(port).await;
+        backend.hub.until("one open sync socket", |hub| hub.open_sockets() == 1).await;
+        let hub = backend.hub.clone();
+        let held = hub.hold_task_ends().await;
+        let (fire, limit) = tokio::sync::oneshot::channel::<()>();
+        let stopping = tokio::spawn(backend.stop_until(async move {
+            let _ = limit.await;
+        }));
+        // The task sent its close frame and waits at its end: `close_all` cannot end.
+        assert_eq!(client.read_close().await, Some((CLOSE_SERVICE_RESTART, "the server restarts".into())));
+        assert_eq!(hub.live_tasks(), 1, "the connection task is held at its end");
+        fire.send(()).unwrap();
+        let result = tokio::time::timeout(HANG_GUARD, stopping).await.expect("the stop did not end at its limit").unwrap();
+        match result {
+            Err(error @ StopError::Sockets) => assert!(error.to_string().contains("did not end"), "{error}"),
+            other => panic!("not StopError::Sockets: {other:?}"),
+        }
+        drop(held);
+        hub.until("the held task ended", |hub| hub.live_tasks() == 0).await;
+    }
+
     /// Review of Task 20 (probes b1 and b2): a start that fails, then a start on the same data in the same process.
     #[tokio::test]
     async fn a_start_that_fails_then_a_start_on_the_same_data_works() {

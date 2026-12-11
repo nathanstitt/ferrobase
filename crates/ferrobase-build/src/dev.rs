@@ -128,8 +128,8 @@ pub struct Task {
 /// The files of one build, by the path that the site serves (`assets/entry.js`, `assets/entry.js.map`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevOutput {
-    /// The bytes of each file, by `assets/<name>`.
-    pub files: BTreeMap<String, Vec<u8>>,
+    /// The bytes of each file, by `assets/<name>`. Shared: the site of a dev session holds the same bytes, not a copy.
+    pub files: BTreeMap<String, Arc<[u8]>>,
     /// The entry chunk, `assets/entry.js`.
     pub entry: String,
     /// The CSS files that code imports, canonical, in import order.
@@ -996,17 +996,18 @@ impl Core {
         let imported =
             |id: &str| self.engine.get_module_info(id).is_some_and(|info| !info.importers.is_empty() || !info.dynamic_importers.is_empty());
         self.state.assets.keep_live(|module| imported(module) || imported(&format!("{module}{LAZY_PROXY_QUERY}")));
-        let mut files = self.state.assets.files();
+        let mut files: BTreeMap<String, Arc<[u8]>> =
+            self.state.assets.files().into_iter().map(|(name, bytes)| (name, bytes.into())).collect();
         for output in assets {
             match output {
                 Output::Chunk(chunk) => {
-                    files.insert(format!("assets/{}", chunk.filename), chunk.code.clone().into_bytes());
+                    files.insert(format!("assets/{}", chunk.filename), chunk.code.as_bytes().into());
                     if let Some(map) = &chunk.map {
-                        files.entry(format!("assets/{}.map", chunk.filename)).or_insert_with(|| map.to_json_string().into_bytes());
+                        files.entry(format!("assets/{}.map", chunk.filename)).or_insert_with(|| map.to_json_string().into_bytes().into());
                     }
                 }
                 Output::Asset(asset) => {
-                    files.insert(format!("assets/{}", asset.filename), asset.source.as_bytes().to_vec());
+                    files.insert(format!("assets/{}", asset.filename), asset.source.as_bytes().into());
                 }
             }
         }

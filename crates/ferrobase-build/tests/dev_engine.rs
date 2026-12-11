@@ -81,7 +81,7 @@ fn errors(task: &Task) -> &[Diagnostic] {
 
 fn text(output: &DevOutput, name: &str) -> String {
     let bytes = output.files.get(name).unwrap_or_else(|| panic!("no file {name}: {:?}", output.files.keys().collect::<Vec<_>>()));
-    String::from_utf8(bytes.clone()).unwrap()
+    String::from_utf8(bytes.to_vec()).unwrap()
 }
 
 async fn start(app: &App) -> DevWeb {
