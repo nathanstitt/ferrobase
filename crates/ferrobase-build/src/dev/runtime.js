@@ -84,13 +84,14 @@ class FerrobaseHotContext {
 /**
  * What one module was before an update removed it. A run that throws puts it back (rule 9), so that the next update
  * finds the same boundaries.
- * @typedef {{ accepts: (((exports: unknown) => void) | undefined)[], component: boolean }} Before
+ * @typedef {{ accepts: (((exports: unknown) => void) | undefined)[], component: boolean, boundary: boolean }} Before
  */
 
 /**
  * What one run gives (rules 7 to 9): the component boundaries whose exports are no longer all components or have
- * other names (the walk goes on from them, rule 8), or the error of a module that threw.
- * @typedef {{ walkOn: string[] } | { error: unknown }} Ran
+ * other names (the walk goes on from them, rule 8) and the first error of an `accept` function, or the error of a module
+ * that threw.
+ * @typedef {{ walkOn: string[], acceptError: { error: unknown } | null } | { error: unknown }} Ran
  */
 
 /**
@@ -100,15 +101,6 @@ class FerrobaseHotContext {
  */
 function thrownMessage(error) {
     return error instanceof Error ? error.message : String(error);
-}
-
-/**
- * The reason of the reload for an update that reaches a stale module.
- * @param {string} id
- * @returns {string}
- */
-function staleReason(id) {
-    return id + ' did not run again after an update that threw';
 }
 
 class FerrobaseDevRuntime extends DevRuntime {
@@ -145,12 +137,13 @@ class FerrobaseDevRuntime extends DevRuntime {
     ended = new Set();
 
     /**
-     * The modules that an update removed from the module cache and did not run again, because a boundary before them
-     * threw (rule 9). The page has no current code for them: an update that reaches one reloads the page, so that no
-     * change of it is skipped in silence (ruling after Task 28). A new run of the module takes it out.
-     * @type {Set<string>}
+     * The modules of an update that threw whose run did not come to its end (rule 9, ruling of review 29): the module
+     * that threw, half run, and each module that the throw kept from running. Each value says whether the module was a
+     * boundary before that update. The next update starts its walk from these modules too and runs them again; a module
+     * leaves the set only when a run of it came to its end.
+     * @type {Map<string, boolean>}
      */
-    stale = new Set();
+    pending = new Map();
 
     /** The `seq` of the last update of this page (rule 1). */
     lastSeq = 0;
@@ -197,7 +190,6 @@ class FerrobaseDevRuntime extends DevRuntime {
     registerModule(id, exportsHolder, isCommonJs) {
         this.currentModule = null;
         this.componentModules.delete(id);
-        this.stale.delete(id);
         const context = this.contexts.get(id);
         if (context !== undefined) {
             context.accepts = [];
@@ -263,11 +255,10 @@ class FerrobaseDevRuntime extends DevRuntime {
         } catch (error) {
             return this.reloadFor('the patch ' + url + ' did not load: ' + thrownMessage(error));
         }
-        const stale = changedIds.find((id) => this.stale.has(id));
-        if (stale !== undefined) {
-            return this.reloadFor(staleReason(stale));
-        }
-        let starts = changedIds.filter((id) => this.isExecuted(id));
+        // The modules that an update that threw left pending run again (rule 9): the walk starts from them too. The
+        // changed ids go last, so the walk takes them first.
+        const changed = changedIds.filter((id) => this.isExecuted(id) && !this.pending.has(id));
+        let starts = [...this.pending.keys(), ...changed];
         if (starts.length === 0) {
             return 'none';
         }
@@ -275,6 +266,11 @@ class FerrobaseDevRuntime extends DevRuntime {
         const done = new Set();
         /** The component boundaries that ran and that the walk goes on from (rule 8). */
         let passed = new Set();
+        /**
+         * The first error of an `accept` function: it shows after the refresh.
+         * @type {{ error: unknown } | null}
+         */
+        let acceptError = null;
         this.connectionsOpened = 0;
         for (;;) {
             const plan = this.walk(starts, done, passed);
@@ -290,6 +286,7 @@ class FerrobaseDevRuntime extends DevRuntime {
                 this.shell.showError('update', [{ code: 'update_threw', message: thrownMessage(ran.error) }]);
                 return 'none';
             }
+            acceptError ??= ran.acceptError;
             for (const id of plan.updates) {
                 done.add(id);
             }
@@ -303,6 +300,10 @@ class FerrobaseDevRuntime extends DevRuntime {
             return this.reloadFor('the update opened a sync connection');
         }
         this.refresh?.performReactRefresh();
+        if (acceptError !== null) {
+            // The modules ran to their end; only an `accept` function threw (review 29).
+            this.shell.showError('update', [{ code: 'accept_threw', message: thrownMessage(acceptError.error) }]);
+        }
         return 'refresh';
     }
 
@@ -338,7 +339,9 @@ class FerrobaseDevRuntime extends DevRuntime {
                     continue;
                 }
                 updates.add(id);
-                if (this.isBoundary(id)) {
+                // A pending module is the boundary that it was before the update that threw: a half run gives no
+                // exports to judge by.
+                if (this.pending.get(id) ?? this.isBoundary(id)) {
                     boundaries.push(id);
                     continue;
                 }
@@ -346,12 +349,8 @@ class FerrobaseDevRuntime extends DevRuntime {
             if (this.isEntry(id)) {
                 return { reload: 'the update of ' + id + ' reaches the entry, and no module took it' };
             }
-            const all = this.getImporters(id);
-            const stale = all.find((importer) => this.stale.has(importer));
-            if (stale !== undefined) {
-                return { reload: staleReason(stale) };
-            }
-            const importers = all.filter((importer) => this.isExecuted(importer));
+            // A pending importer is out of the module cache, and it runs again in this update.
+            const importers = this.getImporters(id).filter((importer) => this.isExecuted(importer) || this.pending.has(importer));
             if (importers.length === 0) {
                 return { reload: 'no module that the page ran took the update of ' + id };
             }
@@ -429,12 +428,22 @@ class FerrobaseDevRuntime extends DevRuntime {
         /** @type {Map<string, string[]>} */
         const names = new Map();
         for (const id of plan.updates) {
-            before.set(id, { accepts: this.contexts.get(id)?.accepts ?? [], component: this.componentModules.has(id) });
+            before.set(id, {
+                accepts: this.contexts.get(id)?.accepts ?? [],
+                component: this.componentModules.has(id),
+                boundary: this.pending.get(id) ?? this.isBoundary(id),
+            });
         }
         for (const id of plan.boundaries) {
-            names.set(id, Object.keys(this.exportsOf(id)));
+            // A pending module that is out of the module cache has no names to compare (rule 8 judges it by its exports
+            // only).
+            if (this.isExecuted(id)) {
+                names.set(id, Object.keys(this.exportsOf(id)));
+            }
         }
         this.ended.clear();
+        /** @type {{ error: unknown } | null} */
+        let acceptError = null;
         try {
             for (const id of plan.updates) {
                 const context = this.contexts.get(id);
@@ -451,28 +460,47 @@ class FerrobaseDevRuntime extends DevRuntime {
                 this.initModule(id);
                 const exports = this.loadExports(id);
                 for (const accept of before.get(id)?.accepts ?? []) {
-                    accept?.(exports);
+                    // The module ran to its end: an `accept` function that throws holds off no other boundary and no
+                    // refresh (review 29); its error shows after the refresh.
+                    try {
+                        accept?.(exports);
+                    } catch (error) {
+                        acceptError ??= { error };
+                    }
                 }
             }
         } catch (error) {
             this.putBack(before);
-            for (const id of plan.updates) {
-                if (!this.isExecuted(id)) {
-                    this.stale.add(id);
+            // Each module whose run did not come to its end runs again in the next update (rule 9, review 29).
+            for (const [id, was] of before) {
+                if (this.ended.has(id)) {
+                    this.pending.delete(id);
+                } else {
+                    this.pending.set(id, was.boundary);
                 }
             }
             return { error };
+        }
+        for (const id of plan.updates) {
+            this.pending.delete(id);
         }
         const walkOn = plan.boundaries.filter((id) => {
             if (this.acceptsItself(id) || before.get(id)?.component !== true) {
                 return false;
             }
             // The names are a set (ruling after Task 29): a new order of the same exports is no change.
+            if (!this.isComponentBoundary(id)) {
+                return true;
+            }
+            const known = names.get(id);
+            if (known === undefined) {
+                return false;
+            }
             const now = new Set(Object.keys(this.exportsOf(id)));
-            const was = new Set(names.get(id) ?? []);
-            return !this.isComponentBoundary(id) || now.size !== was.size || [...now].some((name) => !was.has(name));
+            const was = new Set(known);
+            return now.size !== was.size || [...now].some((name) => !was.has(name));
         });
-        return { walkOn };
+        return { walkOn, acceptError };
     }
 
     /**

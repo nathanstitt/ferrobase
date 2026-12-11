@@ -741,27 +741,113 @@ async fn a_boundary_left_stale() -> (App, DevWeb, Page) {
     (app, dev, page)
 }
 
+/// The messages of the errors that the page showed.
+fn error_messages(page: &Page) -> Vec<String> {
+    let errors = page.json("__ferrobase_dev__.errors");
+    errors.as_array().unwrap().iter().flat_map(|entry| entry[1].as_array().unwrap().clone()).map(|e| e["message"].to_string()).collect()
+}
+
+/// Review 29, item 2 (probe P9): the fix of the module that threw runs the stale boundary too, with its new code; then a
+/// further edit of that boundary applies.
 #[tokio::test]
-async fn a_change_of_a_stale_boundary_asks_for_a_reload() {
+async fn the_fix_of_the_module_that_threw_runs_the_stale_boundary_again() {
+    let (app, dev, page) = a_boundary_left_stale().await;
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", A_TWO).await), "refresh");
+    let runs = page.runs_after(FIRST_RUNS.len() + 1);
+    assert!(runs.as_array().unwrap().contains(&serde_json::json!("Comp.jsx")), "Comp.jsx did not run again: {runs}");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1 2");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('a.js').a"), "a 2leaf 1 connects 1");
+    page.assert_stayed();
+    let text = COMP_TWO.replace("' 2'", "' 3'");
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", &text).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1 3");
+    page.assert_stayed();
+}
+
+/// Review 29, item 2: a change of the stale boundary while the module that threw is not fixed runs that module again:
+/// it throws again, the page shows the error, and no change is lost in silence.
+#[tokio::test]
+async fn a_change_of_a_stale_boundary_runs_the_module_that_threw_again() {
     let (app, dev, page) = a_boundary_left_stale().await;
     let text = COMP_TWO.replace("' 2'", "' 3'");
-    let result = page.apply(&patch(&app, &dev, "Comp.jsx", &text).await);
-    page.assert_reload(&result, "Comp.jsx did not run again after an update that threw");
-    assert_eq!(page.runs_after(FIRST_RUNS.len() + 1), serde_json::json!([]));
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", &text).await), "none");
+    assert!(error_messages(&page).iter().any(|m| m.contains("A_THROWS")), "{:?}", error_messages(&page));
+    assert_eq!(page.json("__ferrobase_dev__.reloads"), serde_json::json!([]));
+    page.run_script("__ferrobase_dev__.errors = [];");
+    // The fix applies both.
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", A_TWO).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1 3");
+    page.assert_stayed();
 }
 
+/// `hook.js` whose run throws before its export is set (probe P1).
+const HOOK_THROWS: &str = "(globalThis.__runs ??= []).push('hook.js');
+
+throw new Error('HOOK_THROWS');
+
+export const useLabel = () => 'label 2';
+";
+
+/// Review 29, item 1 (probe P1): a module that threw stays half run in the module cache. The next update does not use
+/// it as it is: it runs it again (and it throws again). The fix applies, and a further edit applies.
 #[tokio::test]
-async fn a_walk_that_reaches_a_stale_module_asks_for_a_reload() {
-    let (app, dev, page) = a_boundary_left_stale().await;
+async fn a_module_that_threw_runs_again_in_the_next_update() {
+    let (app, dev, page) = fast().await;
+    assert_eq!(page.apply(&patch(&app, &dev, "hook.js", HOOK_THROWS).await), "none");
+    page.run_script("__ferrobase_dev__.errors = [];");
+    let from = page_len(&page, "globalThis.__runs");
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", COMP_TWO).await), "none", "the half run hook.js was used");
+    assert_eq!(page.runs_after(from)[0], "hook.js", "hook.js did not run again");
+    assert!(error_messages(&page).iter().any(|m| m.contains("HOOK_THROWS")), "{:?}", error_messages(&page));
+    assert_eq!(page.json("__ferrobase_dev__.reloads"), serde_json::json!([]));
+    page.run_script("__ferrobase_dev__.errors = [];");
     let hook = "(globalThis.__runs ??= []).push('hook.js');
 
-export function useLabel() {
-    return 'label 2';
-}
+export const useLabel = () => 'label 3';
 ";
-    let result = page.apply(&patch(&app, &dev, "hook.js", hook).await);
-    page.assert_reload(&result, "Comp.jsx did not run again after an update that threw");
-    assert_eq!(page.runs_after(FIRST_RUNS.len() + 1), serde_json::json!([]));
+    assert_eq!(page.apply(&patch(&app, &dev, "hook.js", hook).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 3 2");
+    page.assert_stayed();
+    let text = COMP_TWO.replace("' 2'", "' 4'");
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", &text).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 3 4");
+    page.assert_stayed();
+}
+
+/// Review 29, item 3 (probe P3): an `accept` function that throws does not hold off the other boundaries of the update
+/// nor `performReactRefresh`; the page shows the error after the refresh.
+#[tokio::test]
+async fn an_accept_function_that_throws_still_refreshes_then_shows_the_error() {
+    let (app, dev, page) = fast().await;
+    let a = |v: &str| {
+        format!(
+            "import {{ leaf }} from './leaf.js';
+import {{ connects }} from './connects.js';
+(globalThis.__runs ??= []).push('a.js');
+export const a = '{v}';
+import.meta.hot.accept(() => {{ throw new Error('ACCEPT') }});
+"
+        )
+    };
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", &a("a2")).await), "refresh");
+    page.run_script(
+        "globalThis.__order = [];
+         const refresh = __refresh.performReactRefresh;
+         __refresh.performReactRefresh = function () { __order.push('refresh'); return refresh.call(this); };
+         const show = __ferrobase_dev__.showError;
+         __ferrobase_dev__.showError = function (kind, errors) { __order.push('error'); return show.call(this, kind, errors); };",
+    );
+    std::fs::write(app.root.join("a.js"), a("a3")).unwrap();
+    std::fs::write(app.root.join("Comp.jsx"), COMP_TWO).unwrap();
+    let changes: Vec<FileChange> =
+        ["a.js", "Comp.jsx"].iter().map(|name| FileChange { path: app.root.join(name), kind: ChangeKind::Update }).collect();
+    let task = dev.change(&changes).await;
+    let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("{:#?}", task.updates) };
+    assert_eq!(page.apply(patch), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1 2", "Comp.jsx did not run");
+    assert_eq!(page.json("__order"), serde_json::json!(["refresh", "error"]));
+    assert!(error_messages(&page).iter().any(|m| m.contains("ACCEPT")), "{:?}", error_messages(&page));
+    assert_eq!(page.json("__ferrobase_dev__.reloads"), serde_json::json!([]));
 }
 
 #[tokio::test]
