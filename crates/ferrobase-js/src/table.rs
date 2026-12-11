@@ -166,11 +166,12 @@ impl Registrations {
     ///
     /// As for `check`.
     pub fn check_mapped(raw: Vec<RawRegistration>, schema: &Schema, map: Option<&StackMap>) -> Result<Registrations, LoadError> {
-        let raw = raw.into_iter().map(|registration| match map {
-            Some(map) => {
-                RawRegistration { position: escape_control(&map.map_position(&registration.position), MAX_POSITION_BYTES), ..registration }
+        // A position is escaped already; a mapped one (a path of the map) is escaped here, one time.
+        let raw = raw.into_iter().map(|registration| match map.map(|map| map.map_position(&registration.position)) {
+            Some(mapped) if mapped != registration.position => {
+                RawRegistration { position: escape_control(&mapped, MAX_POSITION_BYTES), ..registration }
             }
-            None => registration,
+            _ => registration,
         });
         let mut table = Registrations { all: Vec::with_capacity(raw.len()), hooks: HookTable::default(), jobs: BTreeMap::new() };
         for (index, registration) in raw.into_iter().enumerate() {
@@ -210,8 +211,10 @@ impl Registrations {
     }
 }
 
+/// The error of a refused registration. `position` is escaped already (`RawRegistration::position`), and each text of
+/// server code in `message` is escaped (`shown`).
 fn refuse(message: String, position: &str) -> LoadError {
-    LoadError::Registration { message, position: escape_control(position, MAX_POSITION_BYTES) }
+    LoadError::Registration { message, position: position.to_string() }
 }
 
 /// A text of server code for a message: its control characters escaped.

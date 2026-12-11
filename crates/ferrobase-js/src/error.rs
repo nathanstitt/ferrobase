@@ -53,9 +53,11 @@ pub enum LoadError {
     Poisoned,
     /// A registration of the server bundle is refused (spec 6.1): the message names the collection or the job. It
     /// is also the error of a load with more than `MAX_REGISTRATIONS` registrations.
-    #[error("{} (at {})", escaped(message), escaped(position))]
+    // The message and the position are escaped where they are made (`table.rs`, the runtime): an escape here again
+    // would double each backslash.
+    #[error("{message} (at {position})")]
     Registration {
-        /// What is wrong, with the collection or the job.
+        /// What is wrong, with the collection or the job; each text of server code in it is escaped.
         message: String,
         /// The position of the registration call: `server/index.js:12:7` as QuickJS gives it, which a pool maps
         /// through the source map of the bundle (`server/index.ts:5:1`).
@@ -237,7 +239,8 @@ pub(crate) fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
 }
 
 /// `text` with each control character escaped, so that a text of server code cannot start a new line or send a
-/// terminal command in the log or in an error message: a line feed becomes the two characters `\n`; each other
+/// terminal command in the log or in an error message: a backslash becomes `\\`; a line feed becomes the two
+/// characters `\n`; each other
 /// character of the C0 and C1 sets, DEL, U+2028 and U+2029 becomes `\u{..}`. The result has at most `limit` bytes; it
 /// never ends in a part of an escape.
 pub(crate) fn escape_control(text: &str, limit: usize) -> String {
@@ -249,6 +252,8 @@ pub(crate) fn escape_cut(text: &str, limit: usize) -> (String, bool) {
     let mut escaped = String::with_capacity(text.len().min(limit));
     for character in text.chars() {
         let piece = match character {
+            // A backslash of the text is escaped too: else the text `\n` reads as an escaped line feed.
+            '\\' => "\\\\".to_string(),
             '\n' => "\\n".to_string(),
             c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => format!("\\u{{{:x}}}", u32::from(c)),
             c => c.to_string(),
@@ -276,4 +281,20 @@ pub(crate) fn cut(mut text: String, limit: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review 4 of 3a, item 4: a backslash of server code is escaped, so that the text `\n` (two characters) and a line
+    /// feed give two different results. Mutation: no escape of a backslash → the two results are equal.
+    #[test]
+    fn a_backslash_is_escaped_so_that_an_escape_cannot_be_forged() {
+        assert_eq!(escape_control("a\\nb", usize::MAX), "a\\\\nb");
+        assert_eq!(escape_control("a\nb", usize::MAX), "a\\nb");
+        assert_ne!(escape_control("x\\u{1b}", usize::MAX), escape_control("x\u{1b}", usize::MAX));
+        // A cut never ends in a part of the escape of a backslash.
+        assert_eq!(escape_cut("ab\\", 3), ("ab".to_string(), true));
+    }
 }
