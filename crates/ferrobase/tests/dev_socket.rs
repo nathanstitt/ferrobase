@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
-use ferrobase::dev::clients::{ClientEvent, Clients, PageState};
+use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, PAGE_QUEUE, PageState};
 use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, PageError, ServerFrame};
 use ferrobase::dev::rules::Action;
 use ferrobase_build::Diagnostic;
@@ -304,6 +304,69 @@ async fn a_send_to_one_page_reaches_only_that_page() {
     assert_eq!(b.next().await["reason"], "for b");
     assert_eq!(a.next().await["reason"], "for a");
     assert!(!server.clients.send("1b7f3c4e-2d1a-4c55-9a7e-1f2b3c4d5e6f", ServerFrame::Reload { build: 2, reason: "x".into() }));
+}
+
+/// Review of Task 22 (item 2): a socket that sends no `hello` closes at the limit, and gives its place back. The test
+/// fires the limit (`fire_hello_limit`); it does not wait for a time.
+#[tokio::test]
+async fn a_socket_with_no_hello_closes_at_the_hello_limit() {
+    let mut server = Server::start().await;
+    let mut silent = server.socket().await;
+    server.clients.fire_hello_limit();
+    assert!(silent.closed().await);
+    tokio::time::timeout(HANG_GUARD, server.clients.until_sockets(0)).await.expect("the silent socket kept its place");
+    // No event came from that socket.
+    let _good = server.joined(PAGE_B).await;
+}
+
+/// Review of Task 22 (item 3): the queue of a page is bounded. A page that falls behind by more than `PAGE_QUEUE`
+/// frames gets no more frames; its socket closes with `CLOSE_BEHIND`, which makes the shell reload.
+#[tokio::test]
+async fn a_page_that_falls_behind_closes_with_the_reload_code() {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    // The test runs on one thread: the socket's task does not run between these sends, so the queue fills.
+    let sent = (0..=PAGE_QUEUE).filter(|n| server.clients.send(PAGE_A, ServerFrame::Reload { build: 1, reason: n.to_string() })).count();
+    assert_eq!(sent, PAGE_QUEUE);
+    let code = loop {
+        let frame = tokio::time::timeout(HANG_GUARD, socket.socket.next()).await.expect("no close within the hang guard");
+        match frame {
+            Some(Ok(Message::Close(Some(close)))) => break u16::from(close.code),
+            Some(Ok(Message::Text(_) | Message::Ping(_) | Message::Pong(_))) => {}
+            other => panic!("not a close with a code: {other:?}"),
+        }
+    };
+    assert_eq!(code, CLOSE_BEHIND);
+    match server.event().await {
+        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        other => panic!("not Gone: {other:?}"),
+    }
+}
+
+/// Review of Task 22 (items 4 and 5): a page whose socket closed can connect again with its own id; the events come
+/// in the order `Joined`, `Gone`, `Joined`, and the page is registered at the end.
+#[tokio::test]
+async fn a_page_connects_again_with_its_own_id() {
+    let mut server = Server::start().await;
+    let first = server.joined(PAGE_A).await;
+    drop(first);
+    match server.event().await {
+        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        other => panic!("not Gone: {other:?}"),
+    }
+    let _again = server.joined(PAGE_A).await;
+    assert_eq!(server.clients.ids(), [PAGE_A]);
+}
+
+/// Review of Task 22 (items 5 and 6): the shell keeps its client id when its socket connects again (spec D34: the
+/// server answers `reload` when a build happened in the gap), reloads for the close code `CLOSE_BEHIND`, and reloads at
+/// most once for each build number.
+#[test]
+fn the_shell_keeps_its_id_and_reloads_once_for_each_build() {
+    let shell = ferrobase::dev::clients::DEV_SHELL;
+    assert_eq!(shell.matches("crypto.randomUUID()").count(), 1, "the shell makes one client id");
+    assert!(shell.contains(&CLOSE_BEHIND.to_string()), "the shell knows the close code {CLOSE_BEHIND}");
+    assert!(shell.contains("sessionStorage"), "the shell records the builds for which it reloaded");
 }
 
 #[test]

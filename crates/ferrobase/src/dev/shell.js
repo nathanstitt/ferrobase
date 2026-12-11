@@ -26,10 +26,13 @@
     /** The kinds of error that cover the page: the code on the page is older than the source. */
     const covering = ['build', 'backend'];
 
+    /** The close code of a socket whose page fell behind (`CLOSE_BEHIND` of the server): the page loads again. */
+    const CLOSE_BEHIND = 4001;
+    /** The key in `sessionStorage` of the build numbers for which this tab reloaded. */
+    const RELOADED = 'ferrobase-dev-reloaded';
+
     /** @type {WebSocket | null} */
     let socket = null;
-    /** True after the first `ready`: a later `ready` is of a socket that connected again. */
-    let joined = false;
     /** The frames run one after the other: a stylesheet loads before the next frame runs. */
     let queue = Promise.resolve();
 
@@ -58,6 +61,36 @@
         },
     };
     window.__ferrobase_dev__ = shell;
+
+    /**
+     * Reloads the page for the `reload` frame of `build`, at most once for each build number: a server whose page and
+     * sockets do not agree on the build would else make the page reload with no end (review of Task 22).
+     * @param {number} build
+     * @param {string} reason
+     */
+    function reloadFor(build, reason) {
+        /** @type {unknown} */
+        let seen = [];
+        try {
+            seen = JSON.parse(sessionStorage.getItem(RELOADED) ?? '[]');
+        } catch {
+            seen = [];
+        }
+        const builds = Array.isArray(seen) ? seen.filter((each) => typeof each === 'number') : [];
+        if (builds.includes(build)) {
+            showOverlay('update', [
+                {
+                    code: 'reload_loop',
+                    message: 'The server asked again for a reload for build ' + build + ' (' + reason + '). Reload the page by hand.',
+                },
+            ]);
+            return;
+        }
+        builds.push(build);
+        sessionStorage.setItem(RELOADED, JSON.stringify(builds.slice(-50)));
+        console.info('[ferrobase dev] reload: ' + reason);
+        location.reload();
+    }
 
     /** @returns {string | null} The kind of the overlay that shows, if one shows. */
     function overlayKind() {
@@ -168,13 +201,8 @@
     async function run(frame) {
         switch (frame.t) {
             case 'ready':
-                if (joined) {
-                    // A socket that connected again is a new client of the server, which knows of no module that this
-                    // page holds: only a new load keeps the page and the server in step.
-                    location.reload();
-                    return;
-                }
-                joined = true;
+                // A socket that connected again keeps the client id: the server kept the page's state when no build
+                // happened in the gap, and answered `reload` when one did (spec D34).
                 if (frame.error) {
                     showOverlay(frame.error.kind, frame.error.errors);
                 }
@@ -182,7 +210,7 @@
             case 'reload':
                 shell.send({ t: 'applied', build: frame.build, result: 'reload' });
                 shell.build = frame.build;
-                location.reload();
+                reloadFor(frame.build, frame.reason);
                 return;
             case 'update': {
                 removeOverlay();
@@ -226,16 +254,18 @@
                 console.error('[ferrobase dev]', error);
             });
         });
-        opened.addEventListener('close', () => {
+        opened.addEventListener('close', (event) => {
             if (socket !== opened) {
                 return;
             }
             socket = null;
-            // A new socket is a new page for the server: a new client id.
-            setTimeout(() => {
-                shell.client = crypto.randomUUID();
-                connect();
-            }, 1000);
+            if (event.code === CLOSE_BEHIND) {
+                // The page fell behind the frames of the server: it cannot know what it missed.
+                location.reload();
+                return;
+            }
+            // The page connects again with the same client id (spec D34).
+            setTimeout(connect, 1000);
         });
     }
 

@@ -20,7 +20,12 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::with_prefix(".tmp")
+    }
+
+    /// As `new`, in a directory whose name starts with `prefix`.
+    fn with_prefix(prefix: &str) -> Self {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-routes");
         for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_map(Result::ok) {
             let relative = entry.path().strip_prefix(&fixture).unwrap();
@@ -737,6 +742,50 @@ async fn no_page_file_chunk_patch_or_lazy_id_holds_the_app_path() {
     dev.close().await.unwrap();
 }
 
+/// The review of Task 22 (item 1): a source map counts the columns of a line in UTF-16 units, so the padding of a lazy
+/// id is by those units, not by bytes. Under an app path with letters that are not ASCII, each mapping after the lazy
+/// id on its line still points at the same text in the source.
+#[tokio::test]
+async fn a_padded_lazy_id_keeps_the_columns_of_the_map_under_a_path_that_is_not_ascii() {
+    let app = App::with_prefix("dév-ü-");
+    assert!(!app.root.to_string_lossy().is_ascii());
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    app.write("lib/later.ts", "export const laterValue = 1\n");
+    let source = format!(
+        "{}export const load = () => import('../lib/later').then((m) => m.laterValue + String(m.laterValue))\n",
+        app.read("app/index.tsx")
+    );
+    app.write("app/index.tsx", &source);
+    let chunk = visit(&dev, &app, "app/index.tsx", "c1").await;
+    let (line, text) = chunk.code.lines().enumerate().find(|(_, text)| text.contains("requestLazy(")).expect("a line with the lazy id");
+    let end = text.find("?rolldown-lazy=1").expect("the lazy id") + "?rolldown-lazy=1".len();
+    let after = u32::try_from(text[..end].encode_utf16().count()).unwrap();
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let (source_line, source_text) = source.lines().enumerate().find(|(_, text)| text.contains("import('../lib/later')")).unwrap();
+    let source_units: Vec<u16> = source_text.encode_utf16().collect();
+    let map = oxc_sourcemap::SourceMap::from_json_string(chunk.map.as_deref().expect("a map")).unwrap();
+    let line = u32::try_from(line).unwrap();
+    let mut checked = 0;
+    for token in map.get_tokens().filter(|token| token.get_dst_line() == line && token.get_dst_col() > after) {
+        if token.get_src_line() != u32::try_from(source_line).unwrap() {
+            continue;
+        }
+        let generated = units.get(token.get_dst_col() as usize).copied();
+        let written = source_units.get(token.get_src_col() as usize).copied();
+        assert_eq!(
+            generated.map(|unit| char::from_u32(u32::from(unit))),
+            written.map(|unit| char::from_u32(u32::from(unit))),
+            "the mapping at column {} of `{text}` points at column {} of `{source_text}`",
+            token.get_dst_col(),
+            token.get_src_col()
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no mapping after the lazy id on `{text}`");
+    dev.close().await.unwrap();
+}
+
 /// Makes `node_modules` of `app` a directory of links to each entry of the example's, and a link `name` to `target`:
 /// a workspace package that is linked from a place outside the app (as TinyCld's packages are).
 fn link_package(app: &App, name: &str, target: &Path) {
@@ -815,5 +864,41 @@ async fn a_lazy_id_outside_the_app_is_an_opaque_token() {
     for refused in [engine_id.as_str(), "@ext/999", "@ext/", "@ext/0/../x"] {
         assert!(matches!(dev.lazy(refused, "c1").await, Err(LazyError::Unknown)), "{refused}");
     }
+    dev.close().await.unwrap();
+}
+
+/// The review of Task 22 (HIGH): a package of a workspace, linked into `node_modules` from a place outside the app,
+/// does `import('./later.js')` itself. The page gets a token for it, and the token loads the module.
+#[tokio::test]
+async fn a_dynamic_import_inside_a_linked_package_loads_by_its_token() {
+    let app = App::new();
+    let outside = tempfile::tempdir().unwrap();
+    let package = outside.path().canonicalize().unwrap().join("linkedpkg");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("package.json"), "{ \"name\": \"linkedpkg\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n").unwrap();
+    std::fs::write(package.join("index.js"), "export const load = () => import('./later.js')\n").unwrap();
+    std::fs::write(package.join("later.js"), "export const later = 'ENGINE_LINKED_INSIDE'\n").unwrap();
+    link_package(&app, "linkedpkg", &package);
+    let outside_root = package.parent().unwrap().display().to_string();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let index = app.write(
+        "app/index.tsx",
+        format!("import {{ load }} from 'linkedpkg'\n{}export const loadLater = load\n", app.read("app/index.tsx")),
+    );
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    let patch = patch_of(&task, "c1");
+    assert!(!patch.code.contains(&outside_root), "the patch holds the package's path:\n{}", patch.code);
+    let tokens: Vec<String> = lazy_literals(&patch.code).into_iter().filter(|id| id.starts_with("@ext/")).collect();
+    let [id] = tokens.as_slice() else { panic!("one token in the patch: {tokens:?}\n{}", patch.code) };
+    dev.delivered(&patch.file).await;
+    let chunk = match dev.lazy(id, "c1").await {
+        Ok(chunk) => chunk,
+        Err(error) => panic!("the lazy compile of {id} failed: {error:#?}"),
+    };
+    assert!(chunk.code.contains("ENGINE_LINKED_INSIDE"), "{}", chunk.code);
+    assert!(!chunk.code.contains(&outside_root), "the chunk holds the package's path:\n{}", chunk.code);
     dev.close().await.unwrap();
 }

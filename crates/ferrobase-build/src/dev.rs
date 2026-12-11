@@ -1191,8 +1191,9 @@ fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
 
 /// `code` with each string literal that is an engine's lazy proxy id (an absolute path with `?rolldown-lazy=1`, fact
 /// R13) written as a page sees it (D31): for a file of `app`, `"<file>?rolldown-lazy=1"`; for a file outside the app,
-/// the token of `external` (`"@ext/<n>"`). Spaces after the literal give it the length of the old one, so that no
-/// column after it moves and the source map stays right. [`DevWeb::lazy`] maps it back.
+/// the token of `external` (`"@ext/<n>"`). Spaces after the literal give it the length of the old one in UTF-16 units
+/// (the columns of a source map), so that no column after it moves and the source map stays right. [`DevWeb::lazy`]
+/// maps it back.
 fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
     let prefix = format!("{}/", app.display());
     let mut out = String::with_capacity(code.len());
@@ -1219,9 +1220,10 @@ fn page_lazy_ids(code: &str, app: &Path, external: &ExternalIds) -> String {
         out.push_str(&code[done..=open]);
         out.push_str(&page_id);
         out.push(quote);
-        // An absolute id has at least 18 bytes (`/x?rolldown-lazy=1`), a token fewer while the session has fewer than
-        // 10^13 of them: the length is kept.
-        out.extend(std::iter::repeat_n(' ', id.len().saturating_sub(page_id.len())));
+        // A source map counts the columns of a line in UTF-16 units (review of Task 22): the padding keeps that count. An
+        // absolute id has at least 18 units (`/x?rolldown-lazy=1`), a token fewer while the session has fewer than 10^13
+        // of them: the length is kept.
+        out.extend(std::iter::repeat_n(' ', id.encode_utf16().count().saturating_sub(page_id.encode_utf16().count())));
         done = end + 1;
         from = done;
     }
@@ -1299,7 +1301,10 @@ mod tests {
         let external = ExternalIds::default();
         let code = r#"a("x", "/w/app/app/(a)/b.tsx?rolldown-lazy=1"), b('/w/app/lib/c.ts?rolldown-lazy=1'); "/w/app/lib/d.ts"; "/w/apps/e.ts?rolldown-lazy=1"; '/l/f.js?rolldown-lazy=1' "/w/apps/e.ts?rolldown-lazy=1";"#;
         let out = page_lazy_ids(code, app, &external);
-        assert_eq!(out.len(), code.len());
+        assert_eq!(out.encode_utf16().count(), code.encode_utf16().count());
+        // A path that is not ASCII: the padding counts UTF-16 units, as a source map counts columns.
+        let wide = page_lazy_ids("x(\"/w/dé/a.ts?rolldown-lazy=1\")", Path::new("/w/dé"), &external);
+        assert_eq!(wide, format!("x(\"a.ts?rolldown-lazy=1\"{})", " ".repeat("/w/dé/".encode_utf16().count())));
         let pad = |n: usize| " ".repeat(n);
         assert_eq!(
             out,

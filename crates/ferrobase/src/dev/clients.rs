@@ -21,6 +21,13 @@ use super::rules::Action;
 /// The shell part of the dev client, served at `/__ferrobase/dev/client.js`.
 pub const DEV_SHELL: &str = include_str!("shell.js");
 
+/// The most frames that wait for one page. A page that falls behind by more gets no more frames: its socket closes
+/// with [`CLOSE_BEHIND`], and the page reloads (review of Task 22).
+pub const PAGE_QUEUE: usize = 256;
+
+/// The close code of the socket of a page that fell behind ([`PAGE_QUEUE`]): the shell reloads the page.
+pub const CLOSE_BEHIND: u16 = 4001;
+
 /// What the sockets tell the loop.
 #[derive(Debug)]
 pub enum ClientEvent {
@@ -29,7 +36,8 @@ pub enum ClientEvent {
         /// The client id of the page.
         client: String,
     },
-    /// The socket of a page that joined closed: the loop removes the page from the engine (`remove_client`).
+    /// The socket of a page that joined closed. The page can connect again with its id (spec D34): the loop keeps its
+    /// state in the engine until the next build, and removes it then (`remove_client`).
     Gone {
         /// The client id of the page.
         client: String,
@@ -78,10 +86,23 @@ pub struct Clients {
     port: u16,
     state: watch::Sender<PageState>,
     /// The pages after `hello`, by client id.
-    pages: Mutex<BTreeMap<String, mpsc::UnboundedSender<ServerFrame>>>,
+    pages: Mutex<BTreeMap<String, Page>>,
     events: mpsc::UnboundedSender<ClientEvent>,
     /// The open sockets (before and after `hello`), at most [`MAX_DEV_SOCKETS`].
     sockets: watch::Sender<usize>,
+    /// Raised by a test: the wait for `hello` of each socket that was open before ends as at [`HELLO_LIMIT`].
+    #[cfg(feature = "test-support")]
+    hello_fired: watch::Sender<u64>,
+}
+
+/// The longest time that a socket may wait before its `hello`. Else 32 sockets that say nothing would keep each page
+/// out (review of Task 22).
+pub const HELLO_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A page after `hello`: its queue of frames, and the signal that it fell behind.
+struct Page {
+    sender: mpsc::Sender<ServerFrame>,
+    behind: Arc<tokio::sync::Notify>,
 }
 
 /// One place of the socket limit, given back when the socket ends.
@@ -119,6 +140,8 @@ impl Clients {
             pages: Mutex::default(),
             events,
             sockets: watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            hello_fired: watch::Sender::new(0),
         };
         (Arc::new(clients), receiver)
     }
@@ -140,9 +163,52 @@ impl Clients {
         self.lock_pages().keys().cloned().collect()
     }
 
-    /// Sends one frame to one page; `false` when the page is gone.
+    /// Sends one frame to one page; `false` when the page is gone, or when it fell behind by [`PAGE_QUEUE`] frames: its
+    /// socket then closes with [`CLOSE_BEHIND`].
     pub fn send(&self, client: &str, frame: ServerFrame) -> bool {
-        self.lock_pages().get(client).is_some_and(|page| page.send(frame).is_ok())
+        let pages = self.lock_pages();
+        let Some(page) = pages.get(client) else { return false };
+        match page.sender.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                page.behind.notify_one();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Ends the wait for `hello` of each socket whose upgrade was answered before this call, as the end of
+    /// [`HELLO_LIMIT`] does. A test hook.
+    #[cfg(feature = "test-support")]
+    pub fn fire_hello_limit(&self) {
+        self.hello_fired.send_modify(|fired| *fired += 1);
+    }
+
+    /// The mark of the time of an upgrade, for [`Clients::hello_limit`].
+    fn hello_mark(&self) -> u64 {
+        #[cfg(feature = "test-support")]
+        return *self.hello_fired.borrow();
+        #[cfg(not(feature = "test-support"))]
+        0
+    }
+
+    /// The end of the wait for `hello` of a socket whose upgrade had the mark `mark`.
+    async fn hello_limit(&self, mark: u64) {
+        #[cfg(feature = "test-support")]
+        {
+            let mut fired = self.hello_fired.subscribe();
+            tokio::select! {
+                () = tokio::time::sleep(HELLO_LIMIT) => {}
+                // The sender lives as long as `self`.
+                _ = fired.wait_for(|fired| *fired > mark) => {}
+            }
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = mark;
+            tokio::time::sleep(HELLO_LIMIT).await;
+        }
     }
 
     /// Waits until `count` sockets are open. A test hook: the event of a socket that ended.
@@ -161,21 +227,25 @@ impl Clients {
         let Some(slot) = Slot::take(&self) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
+        let mark = self.hello_mark();
         upgrade.max_message_size(MAX_CLIENT_FRAME).max_frame_size(MAX_CLIENT_FRAME).on_upgrade(move |socket| async move {
-            self.serve(socket).await;
+            self.serve(socket, mark).await;
             drop(slot);
         })
     }
 
-    fn lock_pages(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, mpsc::UnboundedSender<ServerFrame>>> {
+    fn lock_pages(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Page>> {
         // The map has no invariant that a panic can break half way.
         self.pages.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The task of one socket: `hello`, then the frames of the page and the frames to it, until either side ends.
-    async fn serve(&self, mut socket: WebSocket) {
-        let Some(Ok(ClientFrame::Hello { client, session, build })) = next_text(&mut socket).await.map(|text| parse_client_frame(&text))
-        else {
+    async fn serve(&self, mut socket: WebSocket, mark: u64) {
+        let hello = tokio::select! {
+            text = next_text(&mut socket) => text,
+            () = self.hello_limit(mark) => None,
+        };
+        let Some(Ok(ClientFrame::Hello { client, session, build })) = hello.map(|text| parse_client_frame(&text)) else {
             close(socket).await;
             return;
         };
@@ -196,12 +266,15 @@ impl Clients {
             close(socket).await;
             return;
         }
-        let (sender, mut frames) = mpsc::unbounded_channel();
-        // A second socket with the id of a page that is open is no page of its own.
+        let (sender, mut frames) = mpsc::channel(PAGE_QUEUE);
+        let behind = Arc::new(tokio::sync::Notify::new());
+        // A second socket with the id of a page that is open is no page of its own. `Joined` is sent under the lock,
+        // as `Gone` is: so the loop gets the events of one id in the order of the map's changes.
         let added = match self.lock_pages().entry(client.clone()) {
             std::collections::btree_map::Entry::Occupied(_) => false,
             std::collections::btree_map::Entry::Vacant(place) => {
-                place.insert(sender);
+                place.insert(Page { sender, behind: behind.clone() });
+                let _ = self.events.send(ClientEvent::Joined { client: client.clone() });
                 true
             }
         };
@@ -209,32 +282,50 @@ impl Clients {
             close(socket).await;
             return;
         }
-        let _ = self.events.send(ClientEvent::Joined { client: client.clone() });
+        let mut code = None;
         if send(&mut socket, &ServerFrame::Ready { build: state.build, error: state.error }).await {
-            self.run(&mut socket, &client, &mut frames).await;
+            code = self.run(&mut socket, &client, &mut frames, &behind).await;
         }
-        self.lock_pages().remove(&client);
-        let _ = self.events.send(ClientEvent::Gone { client });
-        close(socket).await;
+        {
+            // `Gone` under the lock (review of Task 22): a page that connects again with its id after the removal
+            // sends its `Joined` after this `Gone`, so the loop never removes the new page by mistake.
+            let mut pages = self.lock_pages();
+            pages.remove(&client);
+            let _ = self.events.send(ClientEvent::Gone { client });
+        }
+        match code {
+            Some(code) => close_with(socket, code).await,
+            None => close(socket).await,
+        }
     }
 
-    /// The frames of a page that joined, and the frames to it, until the socket ends or a frame is refused.
-    async fn run(&self, socket: &mut WebSocket, client: &str, frames: &mut mpsc::UnboundedReceiver<ServerFrame>) {
+    /// The frames of a page that joined, and the frames to it, until the socket ends or a frame is refused. A page that
+    /// fell behind gives [`CLOSE_BEHIND`], the code of its close.
+    async fn run(
+        &self,
+        socket: &mut WebSocket,
+        client: &str,
+        frames: &mut mpsc::Receiver<ServerFrame>,
+        behind: &tokio::sync::Notify,
+    ) -> Option<u16> {
         loop {
             tokio::select! {
+                biased;
+                () = behind.notified() => return Some(CLOSE_BEHIND),
                 text = next_text(socket) => {
                     let event = match text.map(|text| parse_client_frame(&text)) {
                         Some(Ok(ClientFrame::Delivered { file })) => ClientEvent::Delivered { file },
                         Some(Ok(ClientFrame::Applied { build, result })) => ClientEvent::Applied { client: client.to_string(), build, result },
                         // A second `hello`, a frame that is refused, or the end of the socket.
-                        _ => return,
+                        _ => return None,
                     };
                     let _ = self.events.send(event);
                 }
                 frame = frames.recv() => {
-                    let Some(frame) = frame else { return };
+                    // The sender is in the map until this task ends: the queue does not end first.
+                    let frame = frame?;
                     if !send(socket, &frame).await {
-                        return;
+                        return None;
                     }
                 }
             }
@@ -264,6 +355,12 @@ async fn send(socket: &mut WebSocket, frame: &ServerFrame) -> bool {
 /// Closes the socket; a socket that failed already needs nothing more.
 async fn close(mut socket: WebSocket) {
     let _ = socket.send(Message::Close(None)).await;
+}
+
+/// Closes the socket with `code`.
+async fn close_with(mut socket: WebSocket, code: u16) {
+    let frame = axum::extract::ws::CloseFrame { code, reason: "the page fell behind".into() };
+    let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
 #[cfg(test)]

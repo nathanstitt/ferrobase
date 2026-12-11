@@ -64,6 +64,8 @@ pub struct DevSite {
     stylesheet: Option<String>,
     /// The page: the index of the last good build, or the shell page before the first.
     html: Bytes,
+    /// The build number that the page holds.
+    build: u64,
 }
 
 impl DevSite {
@@ -81,7 +83,15 @@ impl DevSite {
             entry: None,
             stylesheet: None,
             html: Bytes::from(dev_shell_html(session, FIRST_BUILD)),
+            build: FIRST_BUILD,
         }
+    }
+
+    /// The build number that the page holds: the session gives the same number to the sockets, so a page that loads
+    /// says `hello` with the build of the sockets and does not reload again (review of Task 22).
+    #[must_use]
+    pub fn build(&self) -> u64 {
+        self.build
     }
 
     /// The files of a good build replace those of the build before; the page gets the entry, the stylesheet, the
@@ -115,6 +125,7 @@ impl DevSite {
             None => dev_shell_html(&self.session, build),
         };
         self.html = Bytes::from(html);
+        self.build = build;
     }
 
     /// Reads `<app>/public` again, with the rules of the web build. A read that fails keeps the files of the last good
@@ -138,6 +149,10 @@ impl DevSite {
     /// A new engine (`DevOptions::engine`): the payloads of the old one go, and only the URLs of `engine`
     /// ([`payload_url`]) are served. A page of the old engine that asks for a patch gets 404 and reloads.
     pub fn set_engine(&mut self, engine: u64) {
+        // The engine that runs is no new engine: its payloads stay (review of Task 22).
+        if self.engine == Some(engine) {
+            return;
+        }
         self.engine = Some(engine);
         self.patches.clear();
         self.lazy_chunks.clear();
@@ -530,6 +545,30 @@ mod tests {
         site.add_patch("hmr_patch_1.js", "new engine", None);
         assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "new engine");
         assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+    }
+
+    /// Review of Task 22 (item 6): the build number of the page is the one that the session gives the sockets
+    /// (`DevSite::build`), so a page that loads says `hello` with the build of the sockets.
+    #[test]
+    fn the_site_gives_the_build_number_of_its_page() {
+        let mut site = DevSite::new("s1");
+        assert_eq!(site.build(), 1);
+        site.set_stylesheet(None, 0);
+        assert_eq!(site.build(), 0);
+        site.set_build(&output(&[("assets/entry.js", "e")]), None, 4);
+        assert_eq!(site.build(), 4);
+    }
+
+    /// Review of Task 22 (item 7): the number of the engine that runs is no new engine: its payloads stay.
+    #[tokio::test]
+    async fn the_same_engine_number_keeps_the_payloads() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(2);
+        site.add_patch("hmr_patch_1.js", "kept", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "kept lazy", None);
+        site.set_engine(2);
+        assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "kept");
+        assert_eq!(ok_text(&site, &at(2, "lazy_compile_0.js")).await, "kept lazy");
     }
 
     /// Review of Task 21 (item 5): a dev path that names no kept file is 404, never the page.
