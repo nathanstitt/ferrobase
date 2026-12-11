@@ -80,7 +80,15 @@ fn escape_into(out: &mut String, text: impl Iterator<Item = char>) {
             }
             // C1 (with CSI, U+009B, which some terminals read as `ESC [`), the line and paragraph separators, and the
             // bidi controls that change the order of the text that follows them (Review 13).
-            '\u{80}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+            // The marks U+200E, U+200F and U+061C too (Review 14).
+            '\u{80}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{61c}' => {
                 let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
             }
             _ => out.push(c),
@@ -168,7 +176,11 @@ mod tests {
     /// Review 13, item 4: a bidi control can show the text of a line in another order; each is escaped.
     #[test]
     fn bidi_controls_are_escaped() {
-        let controls = ['\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+        // Review 14, item 5: the marks U+200E, U+200F and U+061C too.
+        let controls = [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200e}',
+            '\u{200f}', '\u{61c}',
+        ];
         for c in controls {
             let line = terminal_line(ClientPlatform::Ios, CLIENT, LogLevel::Log, &format!("a{c}b"));
             assert_eq!(line, format!("ios 0123abcd log a\\u{{{:x}}}b", u32::from(c)));

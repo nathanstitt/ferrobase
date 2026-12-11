@@ -15,7 +15,8 @@ pub struct Lists {
     pub port: u16,
     /// The hosts of `Host` and `Origin`, lowercase, with no port: names, IPv4 literals, IPv6 literals in brackets.
     pub hosts: Vec<String>,
-    /// `Some`: only these peer addresses pass (a LAN listener). `None`: each peer passes (the loopback listener).
+    /// `Some`: only these peer addresses pass (a LAN listener). `None`: only loopback peers pass, 127.0.0.0/8 and `::1`
+    /// (the loopback listener; Review 14, item 4: the guard holds also with a wrong bind).
     pub peers: Option<Vec<IpAddr>>,
 }
 
@@ -37,10 +38,13 @@ impl Lists {
         self.hosts.iter().flat_map(|host| ["http", "https"].map(|scheme| format!("{scheme}://{host}:{}", self.port))).collect()
     }
 
-    /// Whether `peer` may connect: each peer on a listener with no list; else a peer of the list. An IPv4-mapped IPv6
-    /// address (a dual-stack socket) is its IPv4 address, on both sides.
+    /// Whether `peer` may connect: a loopback peer on a listener with no list; else a peer of the list. An IPv4-mapped
+    /// IPv6 address (a dual-stack socket) is its IPv4 address, on both sides.
     fn admits(&self, peer: IpAddr) -> bool {
-        self.peers.as_ref().is_none_or(|peers| peers.iter().any(|listed| listed.to_canonical() == peer.to_canonical()))
+        match &self.peers {
+            None => peer.to_canonical().is_loopback(),
+            Some(peers) => peers.iter().any(|listed| listed.to_canonical() == peer.to_canonical()),
+        }
     }
 
     /// Whether `host` (as an authority: a host and an optional port) names this listener: one of its hosts, in any
@@ -265,6 +269,19 @@ mod tests {
             Lists { port: PORT, hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()], peers: None }
         );
         assert_eq!(Lists::loopback(PORT, true).hosts, ["localhost", "127.0.0.1", "[::1]", "10.0.2.2"]);
+    }
+
+    /// Review 14, item 4: the loopback listener lets in only loopback peers (127.0.0.0/8, `::1`, and their IPv4-mapped
+    /// forms), so the guard holds also when the listener is bound to another address by mistake.
+    #[test]
+    fn the_loopback_listener_lets_in_only_loopback_peers() {
+        let map = headers(&[(header::HOST, "localhost:4320")]);
+        for peer in ["127.0.0.1", "127.8.9.10", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(check(&map, &Lists::loopback(PORT, false), ip(peer)), Ok(()), "{peer}");
+        }
+        for peer in ["192.168.1.7", "10.0.2.2", "fd00::7", "0.0.0.0", "::"] {
+            assert_eq!(check(&map, &Lists::loopback(PORT, true), ip(peer)), Err(StatusCode::FORBIDDEN), "{peer}");
+        }
     }
 
     #[test]
