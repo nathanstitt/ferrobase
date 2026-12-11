@@ -693,10 +693,14 @@ pub fn spawn_call(
     class: Class,
 ) -> Receiver<Option<Result<String, CallError>>> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let (pool, call) = (pool.clone(), job_call(pool, name, limit));
+    let (pool, call, name) = (pool.clone(), job_call(pool, name, limit), name.to_string());
     runtime.spawn(async move {
         let result = match pool.place(class).await {
-            Some(place) => Some(place.run(call).await),
+            Some(place) => {
+                // The index of the job in the table of the place's generation: a swap can come before the place.
+                let index = *place.registrations().jobs.get(&name).unwrap_or_else(|| panic!("no job {name}"));
+                Some(place.run(TopCall { target: CallTarget::Job { index }, ..call }).await)
+            }
             None => None,
         };
         let _ = sender.send(result);

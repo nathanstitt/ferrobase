@@ -15,6 +15,7 @@ mod http;
 pub mod log_format;
 pub mod memory;
 pub mod migrate;
+mod reload;
 mod schema;
 pub mod schema_version;
 mod server_code_settings;
@@ -409,8 +410,11 @@ where
     let Ends { stop, kept, ready } = ends;
     tokio::pin!(stop);
     tokio::pin!(kept);
+    // From the first step on: the default action of SIGHUP ends the process. A SIGHUP during the start is kept, and its
+    // reload runs after the start.
+    let mut hangups = Hangups::new().context("cannot catch SIGHUP")?;
     let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs } = tokio::select! {
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, reloader } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -440,25 +444,32 @@ where
             killed.kill_writer_for_tests();
         });
     }
-    let kept_full = tokio::select! {
-        served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => {
-            served?;
-            return Ok(());
-        }
-        signal = stop => {
-            tracing::info!(event = "stopping", signal, "a signal stops the server");
-            false
-        }
-        () = kept => {
-            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
-            true
-        }
-        end = writer_end => {
-            // The writer cannot remove the mark of an open database: the next start gives the database a new id, and
-            // each client takes new snapshots (spec 8.10, W5). `Closed` here has no orderly stop behind it either.
-            let end = end.map_or_else(|error| format!("the wait for the writer failed: {error}"), |end| format!("{end:?}"));
-            tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
-            bail!("writer_died: the writer of the database ended ({end}); the server stopped");
+    let served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future();
+    tokio::pin!(served);
+    tokio::pin!(writer_end);
+    let kept_full = loop {
+        tokio::select! {
+            served = &mut served => {
+                served?;
+                return Ok(());
+            }
+            signal = &mut stop => {
+                tracing::info!(event = "stopping", signal, "a signal stops the server");
+                break false;
+            }
+            () = &mut kept => {
+                tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
+                break true;
+            }
+            end = &mut writer_end => {
+                // The writer cannot remove the mark of an open database: the next start gives the database a new id,
+                // and each client takes new snapshots (spec 8.10, W5). `Closed` here has no orderly stop behind it
+                // either.
+                let end = end.map_or_else(|error| format!("the wait for the writer failed: {error}"), |end| format!("{end:?}"));
+                tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
+                bail!("writer_died: the writer of the database ended ({end}); the server stopped");
+            }
+            () = hangups.next() => reloader.request(),
         }
     };
     // The listener stops with the dropped server. No connection and no call of server code is waited for (spec
@@ -484,10 +495,41 @@ struct Started {
     /// The job runner: its drop stops it, before the database closes.
     jobs: Arc<Jobs>,
     hub: Arc<Hub>,
-    site: Arc<StaticSite>,
+    /// The web files; a reload replaces them.
+    site: Arc<static_files::Site>,
     listener: tokio::net::TcpListener,
     seq: u64,
     build_id: String,
+    /// The reload on `SIGHUP` (spec 7.6).
+    reloader: Arc<reload::Reloader>,
+}
+
+/// The `SIGHUP` signals from its creation on. On a system with no Unix signals there are none.
+struct Hangups {
+    #[cfg(unix)]
+    signals: tokio::signal::unix::Signal,
+}
+
+impl Hangups {
+    fn new() -> std::io::Result<Hangups> {
+        #[cfg(unix)]
+        {
+            Ok(Hangups { signals: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())? })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Hangups {})
+        }
+    }
+
+    /// The next `SIGHUP`; it never resolves when no more can come.
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if self.signals.recv().await.is_some() {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
 }
 
 /// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
@@ -629,16 +671,28 @@ async fn start(
     tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
     let database = Arc::new(database);
-    hub.attach(database.clone(), version);
+    hub.attach(database.clone(), version.clone());
     pool.attach(database.clone());
     hub.attach_server_code(pool.clone());
     // After the migrations: the recovery of the runs that a stop cut (spec 11.5), then the runner.
     let jobs = Jobs::start(pool.clone(), database.clone(), job_settings)
         .map_err(|error| anyhow::anyhow!("the job runner did not start: {error}"))?;
 
+    let site = Arc::new(static_files::Site::new(site));
+    let source = Arc::new(reload::ServeSource {
+        app_dir: app_dir.to_path_buf(),
+        data: data.to_path_buf(),
+        prebuilt: prebuilt.map(Path::to_path_buf),
+        source_maps,
+        ledger,
+        builds: std::sync::atomic::AtomicU64::new(0),
+    });
+    let target = Arc::new(reload::ServeTarget { pool: pool.clone(), site: site.clone() });
+    let reloader = Arc::new(reload::Reloader::new(Box::new(source), target, version));
+
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id })
+    Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id, reloader })
 }
 
 /// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.

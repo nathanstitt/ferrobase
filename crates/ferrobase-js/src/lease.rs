@@ -18,13 +18,13 @@ use ferrobase_data::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::pool::Shared;
+use crate::pool::{Generation, Shared};
 #[cfg(not(feature = "test-support"))]
 use crate::primitives::error_text;
 use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
 use crate::queue::Kind;
 use crate::trace::{Outcome, PACKAGE, record_end};
-use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, Registrations, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
+use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
 
 /// One write runtime, held for one transaction: the session of a client batch, or a server session (the write or the
 /// transaction of a call on a shared thread). Dropping it frees the runtime, and for a server session one server
@@ -37,7 +37,8 @@ pub struct Lease {
     /// The kind of the session, which its drop gives back to the queue.
     kind: Kind,
     thread: Weak<Mutex<RuntimeThread>>,
-    registrations: Arc<Registrations>,
+    /// The generation of the runtime of the slot: its table, its source map and its build id.
+    generation: Arc<Generation>,
     /// The calls of this lease that wait for their end, the outermost first: a call that a hook makes through a write
     /// is nested in the last one.
     active: Vec<u64>,
@@ -51,9 +52,9 @@ impl Lease {
         slot: usize,
         kind: Kind,
         thread: Weak<Mutex<RuntimeThread>>,
-        registrations: Arc<Registrations>,
+        generation: Arc<Generation>,
     ) -> Lease {
-        Lease { shared, slot, kind, thread, registrations, active: Vec::new(), gone: false }
+        Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false }
     }
 
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
@@ -153,7 +154,7 @@ enum Waited {
 
 impl HookSession for Lease {
     fn table(&self) -> &HookTable {
-        &self.registrations.hooks
+        &self.generation.registrations.hooks
     }
 
     /// Runs one hook on the runtime of the lease. The deadline is on the real clock (the writer gives `Deadline::real`);
@@ -179,7 +180,7 @@ impl Lease {
         };
         let user = user.map(|user| user.id.as_str());
         let (collection, operation) = (&call.collection, call.operation.map(Operation::as_str));
-        let (request_id, depth, build_id) = (call.origin.request_id.as_str(), call.origin.depth, self.shared.bundle.build_id.as_str());
+        let (request_id, depth, build_id) = (call.origin.request_id.as_str(), call.origin.depth, self.generation.build_id());
         macro_rules! hook_span {
             ($name:literal, $kind:literal) => {
                 tracing::debug_span!(
@@ -282,7 +283,7 @@ impl Lease {
                     CallEnd::Timeout(of) => Some(Outcome { outcome: "timeout", reason: Some(timeout_reason(*of)) }),
                     _ => None,
                 };
-                (result_of(call.kind, call.operation, end, &self.shared), outcome)
+                (result_of(call.kind, call.operation, end, &self.generation), outcome)
             }
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
@@ -326,12 +327,13 @@ const NO_RUNTIME: &str = "a session with no runtime got a hook call";
 
 /// The session of a transaction that no hook can need (spec section 8.5): the table of the pool, and no runtime.
 pub(crate) struct NoRuntime {
-    pub(crate) registrations: Arc<Registrations>,
+    /// The table with no guard, no `before` hook and no `beforeCommit` hook.
+    pub(crate) table: HookTable,
 }
 
 impl HookSession for NoRuntime {
     fn table(&self) -> &HookTable {
-        &self.registrations.hooks
+        &self.table
     }
 
     /// Never reached: the session is made only for a table with no guard, no `before` hook and no `beforeCommit` hook
@@ -343,7 +345,7 @@ impl HookSession for NoRuntime {
 
 /// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
 /// the source map of `shared`'s bundle (spec 12.3).
-fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, shared: &Shared) -> Result<HookReply, HookError> {
+fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generation: &Generation) -> Result<HookReply, HookError> {
     match end {
         CallEnd::Done { result, record } => match kind {
             HookKind::Guard if result != "null" => Err(HookError::Failed("a guard returned a value; it can only reject".to_string())),
@@ -361,12 +363,12 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, shared:
             (Some("rule_denied"), _) => Err(HookError::Denied),
             (Some("invalid_row"), _) => Err(HookError::InvalidRow { field, message }),
             _ if stack.is_empty() => Err(HookError::Failed(message)),
-            _ => Err(HookError::Threw { message, stack: shared.map_stack(&stack) }),
+            _ => Err(HookError::Threw { message, stack: generation.map_stack(&stack) }),
         },
         CallEnd::OutOfMemory => Err(HookError::OutOfMemory),
         CallEnd::Timeout(_) => Err(HookError::Timeout),
         CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
-        CallEnd::Floating(inner) => result_of(kind, operation, *inner, shared),
+        CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation),
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }

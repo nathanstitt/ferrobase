@@ -16,20 +16,28 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, Commit, HookTable, OldRow, Operation, Origin, Row, User, Value as RowValue};
+use ferrobase_data::{CollectionName, Commit, OldRow, Operation, Origin, Row, User, Value as RowValue};
 use serde_json::{Map, Value, json};
 
 use tracing::Instrument;
 
 use crate::CallTarget;
-use crate::pool::Shared;
+use crate::pool::{Generation, Shared};
 use crate::shared::{self, CallError, Class, Place, TopCall};
 use crate::trace::{Outcome, PACKAGE, record_end};
 
 /// One `after` hook call that waits or runs.
+#[derive(Clone)]
 pub(crate) struct AfterRun {
-    /// The index of the hook in the registration table.
+    /// The index of the hook in the registration table of the generation `generation`.
     pub index: usize,
+    /// The generation whose table gave `index`. A run that starts on another generation takes the hooks of that one
+    /// (`Backlog::take`; spec 7.6: a queued call starts on the generation that is current when it starts).
+    pub generation: u64,
+    /// The change of the run: the runs of one change and one collection and operation have the same number.
+    pub change: u64,
+    /// The place of the hook among the `after` hooks of its collection and operation.
+    pub position: usize,
     /// The collection of the change.
     pub collection: CollectionName,
     /// The operation of the change.
@@ -55,6 +63,8 @@ struct State {
     running: usize,
     /// True after the drop of the pool.
     closed: bool,
+    /// The number of the next change.
+    next_change: u64,
 }
 
 /// The `after` runs of a pool: the bounded backlog and the runs that hold a place.
@@ -73,7 +83,7 @@ pub(crate) struct Backlog {
 impl Backlog {
     pub(crate) fn new(limit: usize, call_limit: Duration) -> Backlog {
         Backlog {
-            state: Mutex::new(State { queue: VecDeque::new(), running: 0, closed: false }),
+            state: Mutex::new(State { queue: VecDeque::new(), running: 0, closed: false, next_change: 0 }),
             ready: tokio::sync::Notify::new(),
             open: tokio::sync::watch::Sender::new(0),
             limit,
@@ -118,10 +128,30 @@ impl Backlog {
         lost
     }
 
-    /// The first run of the backlog, now counted as running.
-    fn take(&self) -> Option<AfterRun> {
+    /// The first run of the backlog for a place of `generation`, now counted as running. When the first run was named by
+    /// the table of another generation, the runs of its change are named again by the `after` hooks of `generation`
+    /// for the same collection and operation, from the place of the first run on: a change whose hooks are gone has no
+    /// run left. `None` when no run is left.
+    fn take(&self, generation: &Generation) -> Option<AfterRun> {
         let mut state = self.state();
-        let run = state.queue.pop_front()?;
+        let run = loop {
+            let Some(run) = state.queue.pop_front() else {
+                // The runs that the hooks of `generation` do not name are gone: `settled` learns it.
+                self.publish(&state);
+                return None;
+            };
+            if run.generation == generation.number {
+                break run;
+            }
+            while state.queue.front().is_some_and(|next| next.change == run.change) {
+                state.queue.pop_front();
+            }
+            let key = (run.collection.clone(), run.operation);
+            let indexes = generation.registrations.hooks.after.get(&key).cloned().unwrap_or_default();
+            for (position, index) in indexes.into_iter().enumerate().skip(run.position).rev() {
+                state.queue.push_front(AfterRun { index, position, generation: generation.number, ..run.clone() });
+            }
+        };
         state.running += 1;
         self.publish(&state);
         Some(run)
@@ -157,13 +187,16 @@ fn chain_text(chain: &[CollectionName]) -> String {
 
 /// The listener's work for one commit: one run for each change that a record write made and each `after` hook of its
 /// collection and operation. It never waits: a full backlog drops the run.
-pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit: &Commit) {
+pub(crate) fn listen(shared: &Shared, generation: &Generation, depth_limit: u8, commit: &Commit) {
+    let hooks = &generation.registrations.hooks;
     if hooks.after.is_empty() {
         return;
     }
     let backlog = &shared.after;
     let origin = &commit.origin;
     let mut runs = Vec::new();
+    // The changes of this commit, from 0: the backlog adds its own count when it takes the runs.
+    let mut changes = 0_u64;
     for change in commit.changes.iter().filter(|change| change.by_record) {
         let Some((operation, record, old)) = parts(&change.old, change.new.as_ref()) else {
             if hooks.after.contains_key(&(change.collection.clone(), Operation::Create)) {
@@ -177,9 +210,12 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
         let mut chain = origin.chain.clone();
         chain.push(change.collection.clone());
         let run_origin = Origin { request_id: origin.request_id.clone(), caller: None, depth: origin.depth.saturating_add(1), chain };
-        for &index in indexes {
+        for (position, &index) in indexes.iter().enumerate() {
             runs.push(AfterRun {
                 index,
+                generation: generation.number,
+                change: changes,
+                position,
                 collection: change.collection.clone(),
                 operation,
                 record: record.clone(),
@@ -189,6 +225,7 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
                 origin: run_origin.clone(),
             });
         }
+        changes += 1;
     }
     let Some(first) = runs.first() else { return };
     if origin.depth >= depth_limit {
@@ -210,7 +247,10 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
         if state.closed {
             return;
         }
-        for run in runs {
+        let base = state.next_change;
+        state.next_change = base.wrapping_add(changes);
+        for mut run in runs {
+            run.change = base.wrapping_add(run.change);
             if state.queue.len() >= backlog.limit {
                 dropped.push(run);
             } else {
@@ -274,7 +314,7 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
             notified.await;
         }
         let Some(place) = shared::place(&shared, Class::After).await else { return };
-        let Some(run) = backlog.take() else {
+        let Some(run) = backlog.take(place.generation()) else {
             drop(place);
             continue;
         };
@@ -292,15 +332,26 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
 #[cfg(feature = "test-support")]
 pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: CollectionName) -> bool {
     let origin = Origin { request_id: "unpolled".to_string(), caller: None, depth: 1, chain: Vec::new() };
-    let run =
-        AfterRun { index: 0, collection: label, operation: Operation::Create, record: Row::new(), old: None, seq: 0, user: None, origin };
+    let Some(place) = shared::place(shared, Class::After).await else { return false };
+    let run = AfterRun {
+        index: 0,
+        generation: place.generation().number,
+        change: u64::MAX,
+        position: 0,
+        collection: label,
+        operation: Operation::Create,
+        record: Row::new(),
+        old: None,
+        seq: 0,
+        user: None,
+        origin,
+    };
     {
         let mut state = shared.after.state();
         state.queue.push_back(run);
         shared.after.publish(&state);
     }
-    let Some(place) = shared::place(shared, Class::After).await else { return false };
-    let Some(run) = shared.after.take() else { return false };
+    let Some(run) = shared.after.take(place.generation()) else { return false };
     let running = Running::of(shared, &run);
     let task = run_one(place, run, running);
     drop(task);
@@ -337,7 +388,7 @@ impl Drop for Running {
 /// Runs one `after` hook on its place and logs its end. `running` is the guard of the run, made before the task.
 async fn run_one(place: Place, run: AfterRun, mut running: Running) {
     let shared = running.shared.clone();
-    let span = span_of(&run, &shared.bundle.build_id);
+    let span = span_of(&run, place.build_id());
     let started = std::time::Instant::now();
     let result = match input_text(&run) {
         Ok(input) => {

@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{Origin, WriteClaim};
 
-use crate::pool::{Shared, same_table};
+use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 use crate::{
-    CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread,
-    TimeoutOf, TraceContext,
+    CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
+    RuntimeThread, TimeoutOf, TraceContext,
 };
 
 /// The class of a call on the shared threads.
@@ -113,15 +113,15 @@ impl CallError {
 
 /// The result of a call from its end. A stack (of a throw, or in the text of a failed load) is mapped through the
 /// source map of the bundle (spec 12.3).
-fn result_of(end: CallEnd, shared: &Shared) -> Result<String, CallError> {
+fn result_of(end: CallEnd, generation: &Generation) -> Result<String, CallError> {
     match end {
         CallEnd::Done { result, .. } => Ok(result),
-        CallEnd::Floating(inner) => result_of(*inner, shared),
-        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack: shared.map_stack(&stack) }),
+        CallEnd::Floating(inner) => result_of(*inner, generation),
+        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack: generation.map_stack(&stack) }),
         CallEnd::OutOfMemory => Err(CallError::OutOfMemory),
         CallEnd::Timeout(of) => Err(CallError::Timeout(of)),
         CallEnd::NeverEnds => Err(CallError::NeverEnds),
-        CallEnd::LoadFailed(reason) => Err(CallError::LoadFailed(shared.map_stack(&reason))),
+        CallEnd::LoadFailed(reason) => Err(CallError::LoadFailed(generation.map_stack(&reason))),
         CallEnd::Recreated(reason) => Err(CallError::Recreated(reason)),
     }
 }
@@ -168,6 +168,17 @@ struct Slot {
     calls: usize,
     /// True while a new thread starts in the slot.
     restarting: bool,
+    /// The generation of the slot: a new thread of the slot loads its bundle.
+    generation: Arc<Generation>,
+    /// True for a slot of an old generation (spec 7.6): it takes no new call, its thread ends with its last call, and
+    /// it is never started again.
+    old: bool,
+}
+
+impl Slot {
+    fn new(thread: RuntimeThread, generation: &Arc<Generation>) -> Slot {
+        Slot { thread: Some(Arc::new(SharedThread::new(thread))), calls: 0, restarting: false, generation: generation.clone(), old: false }
+    }
 }
 
 /// The state of the shared threads, behind its lock.
@@ -279,14 +290,19 @@ pub(crate) struct ThreadCounts {
     pub(crate) waiting: usize,
     pub(crate) recreations: u64,
     pub(crate) abandoned: usize,
+    /// The slots of old generations that still have a thread.
+    pub(crate) old: usize,
 }
 
 impl Threads {
-    pub(crate) fn new(threads: Vec<RuntimeThread>, places: usize, after_calls: usize, start: ThreadStart) -> Threads {
-        let slots = threads
-            .into_iter()
-            .map(|thread| Slot { thread: Some(Arc::new(SharedThread::new(thread))), calls: 0, restarting: false })
-            .collect();
+    pub(crate) fn new(
+        threads: Vec<RuntimeThread>,
+        generation: &Arc<Generation>,
+        places: usize,
+        after_calls: usize,
+        start: ThreadStart,
+    ) -> Threads {
+        let slots = threads.into_iter().map(|thread| Slot::new(thread, generation)).collect();
         Threads {
             state: Mutex::new(State {
                 slots,
@@ -323,7 +339,39 @@ impl Threads {
             waiting: state.waiting + state.head.iter().sum::<usize>(),
             recreations: state.recreations,
             abandoned: state.abandoned,
+            old: state.slots.iter().filter(|slot| slot.old && slot.thread.is_some()).count(),
         }
+    }
+
+    /// The swap of a generation (spec 7.6): each slot of now is old, and the threads `threads` of `generation` are new
+    /// slots after them. The thread of an old slot with no call is given back for its drop; each other one ends at the
+    /// end of its last call (`Place::drop`). The callers that wait take a place of the new slots.
+    pub(crate) fn retire_and_add(&self, threads: Vec<RuntimeThread>, generation: &Arc<Generation>) -> Vec<RuntimeThread> {
+        let ended: Vec<Arc<SharedThread>> = {
+            let mut state = self.state();
+            let mut ended = Vec::new();
+            for slot in &mut state.slots {
+                if slot.old {
+                    continue;
+                }
+                slot.old = true;
+                if slot.calls == 0
+                    && let Some(thread) = slot.thread.take()
+                {
+                    ended.push(thread);
+                }
+            }
+            state.slots.extend(threads.into_iter().map(|thread| Slot::new(thread, generation)));
+            ended
+        };
+        // A restart helper of an old slot that waits before its next load stops.
+        self.retry.notify_all();
+        ended.iter().filter_map(|thread| thread.take()).collect()
+    }
+
+    /// Wakes the callers of `place` that wait: they choose a slot again.
+    pub(crate) fn wake(&self) {
+        self.changed.notify_waiters();
     }
 
     /// The slot and the thread of each slot that has one, for the watchdog.
@@ -356,6 +404,9 @@ impl Threads {
         }
         let mut best: Option<(usize, usize)> = None;
         for (index, slot) in state.slots.iter().enumerate() {
+            if slot.old {
+                continue;
+            }
             let Some(thread) = &slot.thread else { continue };
             let kept = thread.runtime().as_ref().map_or(usize::MAX, RuntimeThread::kept);
             if slot.calls.saturating_add(kept) >= self.places {
@@ -377,15 +428,41 @@ pub struct Place {
     slot: usize,
     class: Class,
     thread: Arc<SharedThread>,
+    /// The generation of the thread: its table, its source map and its build id.
+    generation: Arc<Generation>,
+}
+
+impl Place {
+    /// The table of the generation of the place: a call on the place names its function by an index of this table.
+    #[must_use]
+    pub fn registrations(&self) -> Arc<Registrations> {
+        self.generation.registrations.clone()
+    }
+
+    /// The build id of the generation of the place, for the span of its call.
+    #[must_use]
+    pub fn build_id(&self) -> &str {
+        self.generation.build_id()
+    }
+
+    /// The number of the generation of the place.
+    pub(crate) fn generation(&self) -> &Arc<Generation> {
+        &self.generation
+    }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         let threads = &self.shared.threads;
-        {
+        let ended = {
             let mut state = threads.state();
+            // The last call of an old thread ends the thread (spec 7.6).
+            let mut ended = None;
             if let Some(slot) = state.slots.get_mut(self.slot) {
                 slot.calls = slot.calls.saturating_sub(1);
+                if slot.old && slot.calls == 0 {
+                    ended = slot.thread.take();
+                }
             }
             if self.class == Class::After {
                 state.after = state.after.saturating_sub(1);
@@ -396,6 +473,11 @@ impl Drop for Place {
                 let head = &mut state.head[self.class.index()];
                 *head = head.saturating_sub(1);
             }
+            ended
+        };
+        if let Some(runtime) = ended.and_then(|thread| thread.take()) {
+            // The drop joins the thread: not here, where an async task drops its place.
+            drop_later(&self.shared, runtime);
         }
         threads.changed.notify_waiters();
         self.shared.changes.bump();
@@ -494,16 +576,21 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 let id = state.next_place;
                 state.next_place += 1;
                 state.unstarted.insert(id, (slot, class));
+                let generation = state.slots[slot].generation.clone();
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
-                return Some(Place { shared: shared.clone(), id, slot, class, thread });
+                return Some(Place { shared: shared.clone(), id, slot, class, thread, generation });
             }
             if waiting.is_none() {
                 waiting = Some(Waiting::count(shared, &mut state, class, false));
             }
-            let empty: Vec<usize> =
-                (0..state.slots.len()).filter(|&slot| state.slots[slot].thread.is_none() && !state.slots[slot].restarting).collect();
+            let empty: Vec<usize> = (0..state.slots.len())
+                .filter(|&slot| {
+                    let entry = &state.slots[slot];
+                    entry.thread.is_none() && !entry.restarting && !entry.old
+                })
+                .collect();
             for slot in &empty {
                 state.slots[*slot].restarting = true;
             }
@@ -539,10 +626,24 @@ pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<Share
         }
         let entry = &mut state.slots[slot];
         entry.thread = None;
-        entry.restarting = true;
-        entry.calls
+        // An old thread is not started again (spec 7.6): its calls that did not start go to the current generation.
+        entry.restarting = !entry.old;
+        (entry.calls, entry.old)
     };
+    let (calls, old) = calls;
     drop_later(shared, thread.take());
+    if old {
+        tracing::warn!(
+            kind = "shared",
+            reason,
+            calls,
+            slot,
+            "runtime_recreated: a shared thread of an old generation ended; it is not started again"
+        );
+        shared.threads.changed.notify_waiters();
+        shared.changes.bump();
+        return;
+    }
     restart(shared.clone(), slot, Some((reason, calls)));
 }
 
@@ -642,22 +743,25 @@ fn restart(shared: Arc<Shared>, slot: usize, ended: Option<(&'static str, usize)
 
 /// One load of a new thread for the slot `slot`. The slot stays `restarting` only when the helper loads again.
 fn load_slot(shared: &Shared, slot: usize) -> Loaded {
-    let started = start_shared(shared);
+    let generation = shared.threads.state().slots[slot].generation.clone();
+    let started = start_shared(shared, &generation);
     let mut state = shared.threads.state();
     #[cfg(feature = "test-support")]
     {
         state.tests.attempts += 1;
     }
     let waited = state.waiting + state.head.iter().sum::<usize>() > 0;
+    // A slot that a swap made old while it loaded takes no thread (spec 7.6).
+    let old = state.slots[slot].old;
     let (loaded, again) = match started {
-        Ok(thread) if state.closed => (Loaded::Closed(thread), false),
+        Ok(thread) if state.closed || old => (Loaded::Closed(thread), false),
         Ok(thread) => {
             thread.on_turn(shared.watch.clone());
             state.slots[slot].thread = Some(Arc::new(SharedThread::new(thread)));
             state.recreations += 1;
             (Loaded::Installed, false)
         }
-        Err(error) if waited && !state.closed => (Loaded::FailedWhileWaited(error), true),
+        Err(error) if waited && !state.closed && !old => (Loaded::FailedWhileWaited(error), true),
         Err(error) => (Loaded::Failed(error), false),
     };
     state.slots[slot].restarting = again;
@@ -676,7 +780,7 @@ fn pace(shared: &Shared, slot: usize) -> bool {
         drop(state);
         shared.changes.bump();
         state = threads.state();
-        while state.tests.steps == 0 && !state.closed {
+        while state.tests.steps == 0 && !state.closed && !state.slots[slot].old {
             state = threads.retry.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.tests.steps = state.tests.steps.saturating_sub(1);
@@ -685,7 +789,7 @@ fn pace(shared: &Shared, slot: usize) -> bool {
     }
     // A load limit too large for an `Instant` is a wait that ends only at the close.
     let end = Instant::now().checked_add(threads.start.settings.load_limit);
-    while !state.closed {
+    while !state.closed && !state.slots[slot].old {
         let Some(end) = end else {
             state = threads.retry.wait(state).unwrap_or_else(PoisonError::into_inner);
             continue;
@@ -701,7 +805,7 @@ fn pace(shared: &Shared, slot: usize) -> bool {
 
 /// True when the pool is open; else the slot `slot` is no longer `restarting`.
 fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) -> bool {
-    if state.closed {
+    if state.closed || state.slots[slot].old {
         state.slots[slot].restarting = false;
         drop(state);
         shared.changes.bump();
@@ -710,16 +814,16 @@ fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) ->
     true
 }
 
-/// Starts one shared thread; its table must be the table of the pool.
-pub(crate) fn start_shared(shared: &Shared) -> Result<RuntimeThread, LoadError> {
+/// Starts one shared thread of `generation`; its table must be the table of the generation.
+pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<RuntimeThread, LoadError> {
     let (thread, raw): (RuntimeThread, Vec<RawRegistration>) = RuntimeThread::start_mapped(
-        &shared.bundle,
+        &generation.bundle,
         &shared.threads.start.settings,
         shared.threads.start.kind,
         shared.timer.clone(),
-        shared.stacks.clone(),
+        generation.stacks.clone(),
     )?;
-    if !same_table(&raw, &shared.table) {
+    if !same_table(&raw, &generation.table) {
         return Err(LoadError::RegistrationDiffers);
     }
     Ok(thread)
@@ -904,7 +1008,7 @@ impl Place {
                         if let CallEnd::Recreated(reason) = end {
                             thread_ended(shared, self.slot, &self.thread, reason);
                         }
-                        return Attempt::Ended(result_of(end, shared));
+                        return Attempt::Ended(result_of(end, &self.generation));
                     }
                     None => {
                         guard.armed = false;

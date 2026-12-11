@@ -100,6 +100,31 @@ struct Entry {
     cache_control: &'static str,
 }
 
+/// The web files that `serve` serves now. A reload on `SIGHUP` replaces them in the last step of the swap of the
+/// server code (spec 7.6); a request takes the files of one build for its whole answer.
+pub struct Site {
+    current: std::sync::RwLock<std::sync::Arc<StaticSite>>,
+}
+
+impl Site {
+    /// The site of the files `site`.
+    #[must_use]
+    pub fn new(site: std::sync::Arc<StaticSite>) -> Site {
+        Site { current: std::sync::RwLock::new(site) }
+    }
+
+    /// The files that serve now.
+    #[must_use]
+    pub fn current(&self) -> std::sync::Arc<StaticSite> {
+        self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Serves `site` from now on.
+    pub fn replace(&self, site: std::sync::Arc<StaticSite>) {
+        *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = site;
+    }
+}
+
 /// The files of one build, by their manifest path, ready to serve.
 pub struct StaticSite {
     entries: HashMap<String, Entry>,

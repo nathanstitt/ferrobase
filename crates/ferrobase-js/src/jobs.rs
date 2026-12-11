@@ -88,7 +88,6 @@ struct Inner {
     database: Arc<Database>,
     clock: Arc<dyn Clock>,
     settings: JobSettings,
-    registrations: Arc<Registrations>,
     permits: Arc<Semaphore>,
     /// The runs that hold a claim: counted from before the claim to after the end of the row, so that a `running` row
     /// is always counted.
@@ -124,7 +123,6 @@ impl Jobs {
             pool,
             database,
             settings,
-            registrations,
             permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
             running: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
@@ -324,7 +322,8 @@ impl Inner {
 /// One run of a claimed job on `place`, then the end of its row. The permit and the claim go at the end.
 async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
     let request_id = request_id(inner.clock.now_ms());
-    let span = span_of(&job, &request_id, inner.pool.build_id());
+    // The generation of the place runs the job (spec 11.5): its build id, and its table below.
+    let span = span_of(&job, &request_id, place.build_id());
     let started = Instant::now();
     let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
     record_end(&span, started, outcome);
@@ -369,7 +368,8 @@ fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span 
 
 /// The call of the job on its place, with the request id of the run: how its row ends, and the outcome of its span.
 async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id: String) -> (JobEnd, Outcome) {
-    let Some(index) = inner.registrations.jobs.get(&job.name).copied() else {
+    let registrations = place.registrations();
+    let Some(index) = registrations.jobs.get(&job.name).copied() else {
         drop(place);
         tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
         return (JobEnd::Failed { error: "unknown_job".to_string() }, Outcome::ERROR);
@@ -394,13 +394,13 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
     let outcome = Outcome::of_result(&result);
     match result {
         Ok(_) => (JobEnd::Done, outcome),
-        Err(failure) => (failed_attempt(inner, job, &failure), outcome),
+        Err(failure) => (failed_attempt(inner, &registrations, job, &failure), outcome),
     }
 }
 
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,
 /// `failed` and the `error` event `job_failed`.
-fn failed_attempt(inner: &Inner, job: &ClaimedJob, failure: &CallError) -> JobEnd {
+fn failed_attempt(inner: &Inner, registrations: &Registrations, job: &ClaimedJob, failure: &CallError) -> JobEnd {
     // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
     let (text, stack) = (error_text(failure), stack_of(failure));
     let error = if stack.is_empty() { text.clone() } else { format!("{text}\n{stack}") };
@@ -414,7 +414,7 @@ fn failed_attempt(inner: &Inner, job: &ClaimedJob, failure: &CallError) -> JobEn
             tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %text, stack, "job_attempt_failed: a run of a job failed");
         }
     }
-    let limit = attempts_limit(&inner.registrations, &inner.settings, &job.name);
+    let limit = attempts_limit(registrations, &inner.settings, &job.name);
     if attempt < limit {
         let delay = i64::try_from(inner.settings.retry_delay(attempt).as_millis()).unwrap_or(i64::MAX);
         return JobEnd::Retry { run_at_ms: inner.clock.now_ms().saturating_add(delay), error };

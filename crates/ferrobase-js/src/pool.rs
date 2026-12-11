@@ -168,6 +168,37 @@ pub struct PoolCounts {
     pub shared_recreations: u64,
     /// The threads that this pool ever abandoned (Task 12C). A thread that ends later by itself stays counted.
     pub abandoned: usize,
+    /// The write runtimes of old generations that live: a lease holds each one (plan 2, Task 7).
+    pub old_write: usize,
+    /// The shared threads of old generations that live: each one has a call that did not end (plan 2, Task 7).
+    pub old_shared: usize,
+}
+
+/// One generation of the server code (spec 7.6): a bundle, its table and its source map. The slots of the write
+/// runtimes and of the shared threads that loaded it name it; a call uses the generation of its runtime.
+pub(crate) struct Generation {
+    /// 0 at the start of the pool; one more at each swap.
+    pub(crate) number: u64,
+    /// The bundle, for the start of a new thread in a dead slot of this generation.
+    pub(crate) bundle: Bundle,
+    /// The raw table of the first load: each new thread of the generation must give the same.
+    pub(crate) table: Vec<RawRegistration>,
+    /// The source map of the bundle, read one time; `None` for a bundle with no map.
+    pub(crate) stacks: Option<Arc<StackMap>>,
+    /// The checked table.
+    pub(crate) registrations: Arc<Registrations>,
+}
+
+impl Generation {
+    /// `stack` mapped through the source map of the bundle (spec 12.3).
+    pub(crate) fn map_stack(&self, stack: &str) -> String {
+        crate::stack::map_stack(self.stacks.as_deref(), stack)
+    }
+
+    /// The build id of the bundle, for the spans of the calls.
+    pub(crate) fn build_id(&self) -> &str {
+        &self.bundle.build_id
+    }
 }
 
 /// What a write of server code needs a session for.
@@ -187,12 +218,11 @@ pub(crate) struct Shared {
     pub(crate) timer: Arc<dyn HookTimer>,
     /// The id of the next call; an id is not used again in the pool.
     next_call: AtomicU64,
-    /// The bundle, for the start of a new thread in a dead slot.
-    pub(crate) bundle: Bundle,
+    /// The current generation: each new lease, place and `after` run takes it. Its lock is held while a swap installs
+    /// a new generation (the last step of `Pool::swap_then`).
+    current: Mutex<Arc<Generation>>,
     /// The limits of a write runtime.
     runtime: RuntimeSettings,
-    /// The raw table of the first load: each new thread must give the same.
-    pub(crate) table: Vec<RawRegistration>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
     pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
@@ -212,8 +242,6 @@ pub(crate) struct Shared {
     pub(crate) pool: OnceLock<Weak<Pool>>,
     /// The `after` runs that wait or run.
     pub(crate) after: Backlog,
-    /// The source map of the bundle, read one time; `None` for a bundle with no map.
-    pub(crate) stacks: Option<Arc<StackMap>>,
 }
 
 /// A failed load with the stack of its throw mapped through `map`.
@@ -225,22 +253,28 @@ fn mapped_load_error(error: LoadError, map: Option<&StackMap>) -> LoadError {
 }
 
 impl Shared {
-    /// `stack` mapped through the source map of the bundle (spec 12.3).
-    pub(crate) fn map_stack(&self, stack: &str) -> String {
-        crate::stack::map_stack(self.stacks.as_deref(), stack)
-    }
-
     /// A new call id.
     pub(crate) fn call_id(&self) -> u64 {
         self.next_call.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Starts a new write thread for a dead slot. Its table must be the table of the pool.
-    fn restart(&self) -> Result<RuntimeThread, LoadError> {
+    /// The current generation.
+    pub(crate) fn current(&self) -> Arc<Generation> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Starts a new write thread of `generation` for a dead slot. Its table must be the table of the generation.
+    fn restart(&self, generation: &Generation) -> Result<RuntimeThread, LoadError> {
         let (thread, raw) = tracing::dispatcher::with_default(&self.dispatch, || {
-            RuntimeThread::start_mapped(&self.bundle, &self.runtime, RuntimeKind::Write, self.timer.clone(), self.stacks.clone())
+            RuntimeThread::start_mapped(
+                &generation.bundle,
+                &self.runtime,
+                RuntimeKind::Write,
+                self.timer.clone(),
+                generation.stacks.clone(),
+            )
         })?;
-        if !same_table(&raw, &self.table) {
+        if !same_table(&raw, &generation.table) {
             return Err(LoadError::RegistrationDiffers);
         }
         thread.on_turn(self.watch.clone());
@@ -248,10 +282,85 @@ impl Shared {
     }
 }
 
+/// The threads of a new generation and the generation, before they serve a call.
+struct Loaded {
+    write: Vec<RuntimeThread>,
+    shared: Vec<RuntimeThread>,
+    generation: Arc<Generation>,
+}
+
+/// The first load of a shared thread runs under the limit of a call.
+fn shared_start(settings: &PoolSettings) -> ThreadStart {
+    ThreadStart {
+        settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
+        kind: RuntimeKind::Shared {
+            calls: settings.places_of_a_thread(),
+            call_memory_bytes: settings.shared_call_memory_bytes,
+            turn_limit: settings.turn_limit,
+            idle_runtimes: settings.idle_runtimes,
+        },
+    }
+}
+
+/// Loads `bundle` into the write runtimes and the shared threads of `settings`, as the generation `number`, and checks
+/// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
+fn load(
+    bundle: Bundle,
+    schema: &Schema,
+    settings: &PoolSettings,
+    timer: &Arc<dyn HookTimer>,
+    dispatch: &tracing::Dispatch,
+    number: u64,
+) -> Result<Loaded, PoolError> {
+    // The map is read one time for the generation; a bundle with no map (a test) or a map that is too large maps
+    // nothing.
+    let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
+    let shared_start = shared_start(settings);
+    let kinds: Vec<(RuntimeSettings, RuntimeKind)> = std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
+        .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
+        .collect();
+    let started: Vec<Result<(RuntimeThread, Vec<RawRegistration>), LoadError>> = std::thread::scope(|scope| {
+        let loads: Vec<_> = kinds
+            .iter()
+            .map(|(runtime, kind)| {
+                let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks))
+                })
+            })
+            .collect();
+        loads
+            .into_iter()
+            .map(|load| load.join().unwrap_or_else(|_| Err(LoadError::Thread("the start of a runtime thread panicked".to_string()))))
+            .collect()
+    });
+    let mut threads = Vec::with_capacity(started.len());
+    let mut tables = Vec::with_capacity(started.len());
+    for result in started {
+        let (thread, raw) = result.map_err(|error| mapped_load_error(error, stacks.as_deref()))?;
+        threads.push(thread);
+        tables.push(raw);
+    }
+    let Some(table) = tables.first().cloned() else {
+        return Err(PoolError::Settings("write_runtimes is 0".to_string()));
+    };
+    if tables.iter().any(|raw| !same_table(raw, &table)) {
+        return Err(LoadError::RegistrationDiffers.into());
+    }
+    let registrations = Arc::new(Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?);
+    let shared = threads.split_off(settings.write_runtimes);
+    Ok(Loaded { write: threads, shared, generation: Arc::new(Generation { number, bundle, table, stacks, registrations }) })
+}
+
 /// The server code of an app: its registration table and its runtimes.
 pub struct Pool {
     shared: Arc<Shared>,
-    registrations: Arc<Registrations>,
+    /// The schema that each generation's table is checked against.
+    schema: Arc<Schema>,
+    /// The settings of each generation's threads.
+    settings: PoolSettings,
+    /// Held by a swap from its load to its end: one swap at a time.
+    swapping: Mutex<()>,
     guard_limits: HookLimits,
     call_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
@@ -289,78 +398,40 @@ impl Pool {
             return Err(PoolError::Settings(refusal));
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        // The map is read one time for the generation; a bundle with no map (a test) or a map that is too large maps
-        // nothing.
-        let stacks = StackMap::of_bundle(&bundle)?.map(Arc::new);
-        // The first load of a shared thread runs under the limit of a call.
-        let shared_start = ThreadStart {
-            settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
-            kind: RuntimeKind::Shared {
-                calls: settings.places_of_a_thread(),
-                call_memory_bytes: settings.shared_call_memory_bytes,
-                turn_limit: settings.turn_limit,
-                idle_runtimes: settings.idle_runtimes,
-            },
-        };
-        let kinds: Vec<(RuntimeSettings, RuntimeKind)> =
-            std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
-                .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
-                .collect();
-        let started: Vec<Result<(RuntimeThread, Vec<RawRegistration>), LoadError>> = std::thread::scope(|scope| {
-            let loads: Vec<_> = kinds
-                .iter()
-                .map(|(runtime, kind)| {
-                    let (bundle, timer, dispatch, kind, stacks) = (&bundle, timer.clone(), &dispatch, *kind, stacks.clone());
-                    scope.spawn(move || {
-                        tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks))
-                    })
-                })
-                .collect();
-            loads
-                .into_iter()
-                .map(|load| load.join().unwrap_or_else(|_| Err(LoadError::Thread("the start of a runtime thread panicked".to_string()))))
-                .collect()
-        });
+        let Loaded { write, shared: shared_threads, generation } = load(bundle, &schema, &settings, &timer, &dispatch, 0)?;
         let watch = Arc::new(tokio::sync::Notify::new());
-        let mut threads = Vec::with_capacity(started.len());
-        let mut tables = Vec::with_capacity(started.len());
-        for result in started {
-            let (thread, raw) = result.map_err(|error| mapped_load_error(error, stacks.as_deref()))?;
+        for thread in write.iter().chain(&shared_threads) {
             thread.on_turn(watch.clone());
-            threads.push(thread);
-            tables.push(raw);
         }
-        let Some(table) = tables.first().cloned() else {
-            return Err(PoolError::Settings("write_runtimes is 0".to_string()));
-        };
-        if tables.iter().any(|raw| !same_table(raw, &table)) {
-            return Err(LoadError::RegistrationDiffers.into());
-        }
-        let registrations = Arc::new(Registrations::check_mapped(table.clone(), &schema, stacks.as_deref())?);
-        let shared_threads = threads.split_off(settings.write_runtimes);
         let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {
-            queue: Queue::new(threads, settings.server_sessions, changes.clone(), watch.clone()),
+            queue: Queue::new(write, &generation, settings.server_sessions, changes.clone(), watch.clone()),
             timer,
             next_call: AtomicU64::new(1),
-            bundle,
+            threads: Threads::new(
+                shared_threads,
+                &generation,
+                settings.places_of_a_thread(),
+                settings.after_calls,
+                shared_start(&settings),
+            ),
+            current: Mutex::new(generation),
             runtime: settings.runtime,
-            table,
             dispatch,
             queue_limit: settings.queue_limit,
             queue_wait: settings.queue_wait,
-            threads: Threads::new(shared_threads, settings.places_of_a_thread(), settings.after_calls, shared_start),
             changes,
             watch,
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
-            stacks,
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
             shared,
-            registrations,
+            schema,
+            settings: settings.clone(),
+            swapping: Mutex::new(()),
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
             database: Mutex::new(None),
@@ -378,12 +449,73 @@ impl Pool {
     /// makes no run and logs `after_hook_depth`; a run beyond `after_backlog` is dropped and logs `after_hook_dropped`.
     /// The listener holds no `Arc` of the pool: after the drop of the pool it does nothing.
     pub fn after_listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
-        let (shared, registrations, depth) = (self.shared.clone(), self.registrations.clone(), self.guard_limits.depth);
+        let (shared, depth) = (self.shared.clone(), self.guard_limits.depth);
         move |commit: Arc<Commit>| {
             tracing::dispatcher::with_default(&shared.dispatch, || {
-                after::listen(&shared, &registrations.hooks, depth, &commit);
+                // The table of the generation that is current at the commit; a run that starts on a later generation
+                // takes that generation's hooks (`Backlog::take`).
+                after::listen(&shared, &shared.current(), depth, &commit);
             });
         }
+    }
+
+    /// Loads `bundle` into a new generation (its write runtimes and its shared threads), checks its table, and makes it
+    /// the current one (spec 7.6). New calls go to it, and so does each call that waits; the calls of the old
+    /// generation end there, and each old runtime ends with its last call. A refused bundle changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As for `start`: a load fails, two loads give different tables, or the table is refused.
+    pub fn swap(&self, bundle: Bundle) -> Result<(), PoolError> {
+        self.swap_then(bundle, || ())
+    }
+
+    /// As `swap`; `last` runs while the swap holds the lock of the current generation, after the new generation is
+    /// current and before any new call can take it: the caller replaces what must change at the same moment (the web
+    /// files and the build id of the hub). Nothing runs when the bundle is refused.
+    ///
+    /// # Errors
+    ///
+    /// As for `swap`.
+    pub fn swap_then(&self, bundle: Bundle, last: impl FnOnce()) -> Result<(), PoolError> {
+        let _one_at_a_time = self.swapping.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = &self.shared;
+        let number = shared.current().number + 1;
+        // The load holds no lock of the queue or of the shared threads: calls go on while it runs.
+        let Loaded { write, shared: shared_threads, generation } =
+            load(bundle, &self.schema, &self.settings, &shared.timer, &shared.dispatch, number)?;
+        for thread in write.iter().chain(&shared_threads) {
+            thread.on_turn(shared.watch.clone());
+        }
+        let (old_write, old_shared) = {
+            let mut current = shared.current.lock().unwrap_or_else(PoisonError::into_inner);
+            let old_write = shared.queue.retire_and_add(write, &generation);
+            let old_shared = shared.threads.retire_and_add(shared_threads, &generation);
+            *current = generation;
+            last();
+            (old_write, old_shared)
+        };
+        tracing::dispatcher::with_default(&shared.dispatch, || {
+            tracing::info!(generation = number, build_id = %shared.current().build_id(), "server_code_swapped: a new generation of the server code serves the new calls");
+        });
+        // The old runtimes that no call holds end now, on helper threads: a drop joins its thread.
+        for thread in old_write {
+            shared::drop_later(shared, thread);
+        }
+        for thread in old_shared {
+            shared::drop_later(shared, thread);
+        }
+        shared.threads.wake();
+        shared.changes.bump();
+        shared.watch.notify_one();
+        Ok(())
+    }
+
+    /// The number of the current generation (0 at the start) and its build id.
+    #[must_use]
+    pub fn generation(&self) -> (u64, String) {
+        let current = self.shared.current();
+        (current.number, current.build_id().to_string())
     }
 
     /// Resolves when no `after` run is queued or running.
@@ -424,7 +556,9 @@ impl Pool {
 
     #[cfg(feature = "test-support")]
     async fn run_test_call(self: &Arc<Self>, id: Option<&str>, job: &str, input: &str) -> Result<String, CallError> {
-        let Some(index) = self.registrations.jobs.get(job).copied() else {
+        let Some(place) = self.place(Class::Job).await else { return Err(CallError::Recreated("thread_ended")) };
+        // The index of the job in the table of the place's generation.
+        let Some(index) = place.registrations().jobs.get(job).copied() else {
             return Err(CallError::Thrown {
                 code: Some("unknown_job".to_string()),
                 message: format!("no job is registered with the name {job}"),
@@ -440,10 +574,7 @@ impl Pool {
             limit: self.call_limit,
             job: id.map(str::to_string),
         };
-        match self.place(Class::Job).await {
-            Some(place) => place.run(call).await,
-            None => Err(CallError::Recreated("thread_ended")),
-        }
+        place.run(call).await
     }
 
     /// The number of calls on each shared thread.
@@ -650,15 +781,11 @@ impl Pool {
         *self.database.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
     }
 
-    /// The registration table of the bundle.
+    /// The registration table of the current generation. A call that starts later can run on a later generation: it
+    /// takes the table of its own runtime (`Place::registrations`).
     #[must_use]
     pub fn registrations(&self) -> Arc<Registrations> {
-        self.registrations.clone()
-    }
-
-    /// The build id of the bundle, for the spans of the calls.
-    pub(crate) fn build_id(&self) -> &str {
-        &self.shared.bundle.build_id
+        self.shared.current().registrations.clone()
     }
 
     /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.
@@ -692,7 +819,9 @@ impl Pool {
     /// `Busy`: `until` is past, the wait ended, the pool is dropped, or the new thread of a slot whose thread ended
     /// did not start.
     pub fn server_session(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
-        let hooks = &self.registrations.hooks;
+        // The hooks of the current generation, whatever the generation of the call (spec 7.6; spec 18.1, Q25).
+        let current = self.shared.current();
+        let hooks = &current.registrations.hooks;
         let needed = match what {
             SessionFor::Write(ops) => needs_session(hooks, ops),
             SessionFor::Transaction => transaction_needs_session(hooks),
@@ -714,20 +843,27 @@ impl Pool {
     /// returns `HookError::Failed`.
     #[must_use]
     pub fn no_hooks_session(&self) -> Box<dyn HookSession> {
+        let current = self.shared.current();
         debug_assert!(
-            !transaction_needs_session(&self.registrations.hooks),
+            !transaction_needs_session(&current.registrations.hooks) || current.number > 0,
             "no_hooks_session is only for a table with no guard, no before hook and no beforeCommit hook"
         );
-        Box::new(NoRuntime { registrations: self.registrations.clone() })
+        // A swap between `server_session` and here can give a table with hooks: the transaction runs none, as it
+        // would have a moment before, so the writer never calls the session.
+        let mut table = current.registrations.hooks.clone();
+        table.guard.clear();
+        table.before.clear();
+        table.before_commit.clear();
+        Box::new(NoRuntime { table })
     }
 
     /// A lease for a session of `kind`, which waits at most `wait`; it needs no `Arc` of the pool, so that a lease does
     /// not keep the pool alive.
     fn take_lease(&self, kind: Kind, wait: Duration) -> Result<Lease, Busy> {
         let shared = &self.shared;
-        let (slot, thread) = match shared.queue.take(kind, shared.queue_limit, wait, shared.timer.as_ref())? {
-            Grant::Live { slot, thread } => (slot, thread),
-            Grant::Dead { slot } => match shared.restart() {
+        let (slot, thread, generation) = match shared.queue.take(kind, shared.queue_limit, wait, shared.timer.as_ref())? {
+            Grant::Live { slot, thread, generation } => (slot, thread, generation),
+            Grant::Dead { slot, generation } => match shared.restart(&generation) {
                 Ok(thread) => match shared.queue.install(slot, thread) {
                     Ok(thread) => {
                         tracing::warn!(
@@ -737,7 +873,7 @@ impl Pool {
                             slot,
                             "runtime_recreated: the thread of a write runtime ended; a new thread loaded the bundle"
                         );
-                        (slot, thread)
+                        (slot, thread, generation)
                     }
                     Err(thread) => {
                         drop(thread);
@@ -756,7 +892,7 @@ impl Pool {
                 }
             },
         };
-        Ok(Lease::new(shared.clone(), slot, kind, thread, self.registrations.clone()))
+        Ok(Lease::new(shared.clone(), slot, kind, thread, generation))
     }
 
     /// The counts of the pool now.
@@ -777,6 +913,8 @@ impl Pool {
             abandoned: threads.abandoned,
             after_running,
             after_queued,
+            old_write: queue.old,
+            old_shared: threads.old,
         }
     }
 
@@ -869,7 +1007,7 @@ fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
 
 impl ServerCode for Pool {
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
-        if !needs_session(&self.registrations.hooks, ops) {
+        if !needs_session(&self.shared.current().registrations.hooks, ops) {
             return Ok(None);
         }
         Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))

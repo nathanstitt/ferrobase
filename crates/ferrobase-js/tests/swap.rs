@@ -1,0 +1,412 @@
+//! The swap of the server code (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.6 and 11.5; plan 2, Task 7):
+//! a new generation of write runtimes and shared threads, beside the old one until the calls of the old one end.
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on a gate
+//! that it opens, on a request that the pool recorded, on `Pool::wait_for_counts` or on `Jobs::idle()`. The pools run on
+//! a held timer, and the jobs on a `TestClock`. `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, HookReply, NewJob, Options, Origin, PackageName, Schema, TestClock, Value,
+};
+use ferrobase_js::{Bundle, JobSettings, Jobs, Lease, Pool, PoolSettings};
+use support::{
+    CALL_MEMORY, MemoryTx, POOL_PRELUDE, TestTimer, before_create, call_on_thread, far, job_result, note, on_thread, pool_schema,
+    pool_settings, seen, shared_settings, spawn_job, tokio_runtime, wait_for, within_guard,
+};
+
+/// A bundle of `POOL_PRELUDE` + `body` with the build id `build_id`.
+fn generation(body: &str, build_id: &str) -> Bundle {
+    Bundle { code: format!("{POOL_PRELUDE}{body}"), map: None, build_id: build_id.to_string() }
+}
+
+/// A pool of `body` with the build id `b1`, on a held timer.
+fn start(body: &str, settings: PoolSettings) -> Arc<Pool> {
+    match Pool::start_with_timer(generation(body, "b1"), Arc::new(pool_schema()), settings, TestTimer::held()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    }
+}
+
+/// The hook of bundle 1 in S1 and S3: it waits at the gate `held` (a request of the transaction server), then sets the
+/// title `one`.
+const HELD_ONE: &str = "hooks.before('notes/notes', 'create', async ({ record }) => { await __test.wait('held'); record.title = 'one' })
+jobs.define('job', async () => { await __test.wait('job'); return 'one' })
+";
+
+/// Bundle 1 with no gate.
+const ONE: &str = "hooks.before('notes/notes', 'create', ({ record }) => { record.title = 'one' })
+jobs.define('job', () => 'one')
+";
+
+/// Bundle 2.
+const TWO: &str = "hooks.before('notes/notes', 'create', ({ record }) => { record.title = 'two' })
+jobs.define('job', () => 'two')
+jobs.define('wait-two', async () => { await __test.wait('two'); return 'two' })
+";
+
+/// The title that a `before` hook of `lease` gives to a new note.
+fn title_of(result: Result<HookReply, ferrobase_data::HookError>) -> Option<Value> {
+    match result {
+        Ok(HookReply::Record(record)) => record.get("title").cloned(),
+        other => panic!("the hook gave {other:?}"),
+    }
+}
+
+fn title(lease: &mut Lease) -> Option<Value> {
+    title_of(ferrobase_data::HookSession::call(lease, before_create(note("n", "x")), &mut MemoryTx::default(), far()))
+}
+
+fn text(value: &str) -> Option<Value> {
+    Some(Value::Text(value.to_string()))
+}
+
+/// S1.
+#[test]
+fn a_held_call_ends_on_the_old_generation_while_a_new_call_runs_the_new_code() {
+    let pool = start(HELD_ONE, pool_settings(1));
+    assert_eq!(pool.generation(), (0, "b1".to_string()));
+    let (seen_sender, seen_requests) = channel();
+    let (tx, gate) = MemoryTx::with_gate("held");
+    let held = call_on_thread(pool.lease().unwrap(), before_create(note("n1", "x")), tx.and_seen(seen_sender), far());
+    assert_eq!(within_guard(&seen_requests, "the request of the held hook"), "wait:held");
+    pool.swap(generation(TWO, "b2")).unwrap();
+    assert_eq!(pool.generation(), (1, "b2".to_string()));
+    let mut lease = pool.lease().unwrap();
+    assert_eq!(title(&mut lease), text("two"), "a new call ran the old code");
+    drop(lease);
+    gate.send(()).unwrap();
+    let (result, old, _) = within_guard(&held, "the end of the held hook");
+    assert_eq!(title_of(result), text("one"), "the held call did not end on its generation");
+    drop(old);
+    wait_for(&pool, |counts| counts.old_write == 0);
+}
+
+/// S2: a throw at load, and a registration for a collection that the schema does not have. Mutation: `swap` makes the
+/// new generation current before it checks the table → `generation()` is `(1, "b3")`.
+#[test]
+fn a_refused_bundle_changes_nothing() {
+    let pool = start(ONE, pool_settings(1));
+    let thrown = pool.swap(generation("throw new Error('the load fails')\n", "b2"));
+    assert!(thrown.is_err(), "a bundle that throws at load was taken");
+    let unknown = pool.swap(generation("hooks.before('notes/nothing', 'create', () => {})\n", "b3"));
+    assert_eq!(unknown.as_ref().map_err(ferrobase_js::PoolError::code).err(), Some("registration"), "{unknown:?}");
+    assert_eq!(pool.generation(), (0, "b1".to_string()));
+    assert_eq!(title(&mut pool.lease().unwrap()), text("one"));
+    let counts = pool.counts();
+    assert_eq!((counts.old_write, counts.old_shared, counts.free_write), (0, 0, 1), "{counts:?}");
+    // The twin: a good bundle is taken.
+    pool.swap(generation(TWO, "b4")).unwrap();
+    assert_eq!(pool.generation(), (1, "b4".to_string()));
+    assert_eq!(title(&mut pool.lease().unwrap()), text("two"));
+}
+
+/// S3: a client session that waits for a write runtime, and a job that waits for a place, start on the generation that
+/// is current when they start. Mutation: the waiting session takes a slot of the old generation → `one`.
+#[test]
+fn a_queued_call_starts_on_the_current_generation() {
+    let runtime = tokio_runtime();
+    let settings = PoolSettings { write_runtimes: 1, ..shared_settings(1, 1) };
+    let pool = start(HELD_ONE, settings);
+    let (seen_sender, seen_requests) = channel();
+    let (tx, gate) = MemoryTx::with_gate("held");
+    let held = call_on_thread(pool.lease().unwrap(), before_create(note("n1", "x")), tx.and_seen(seen_sender), far());
+    assert_eq!(within_guard(&seen_requests, "the request of the held hook"), "wait:held");
+    let waiter = pool.clone();
+    let queued = on_thread(move || {
+        let mut lease = waiter.lease().unwrap();
+        title(&mut lease)
+    });
+    let held_job = spawn_job(&runtime, &pool, "job", Duration::from_secs(3600));
+    seen(&pool, "wait:job");
+    let queued_job = spawn_job(&runtime, &pool, "job", Duration::from_secs(3600));
+    wait_for(&pool, |counts| counts.waiting_sessions == 1 && counts.waiting_calls == 1);
+    pool.swap(generation(TWO, "b2")).unwrap();
+    assert_eq!(within_guard(&queued, "the queued session"), text("two"));
+    assert_eq!(job_result(&queued_job, "the queued job"), Ok("\"two\"".to_string()));
+    gate.send(()).unwrap();
+    assert_eq!(title_of(within_guard(&held, "the held hook").0), text("one"));
+    pool.open_for_tests("job");
+    assert_eq!(job_result(&held_job, "the held job"), Ok("\"one\"".to_string()));
+}
+
+/// S4. Mutations: an old shared thread with a call is dropped at the swap → `old_shared` is 0 after the swap; a new
+/// call can take a place of an old thread (`Threads::choose` does not skip it) → the new job `job` runs the old code,
+/// which waits, and the test fails at the hang guard.
+#[test]
+fn an_old_thread_of_each_kind_ends_when_its_calls_end() {
+    let runtime = tokio_runtime();
+    let settings = PoolSettings { write_runtimes: 1, ..shared_settings(1, 2) };
+    let pool = start(HELD_ONE, settings);
+    let (seen_sender, seen_requests) = channel();
+    let (tx, gate) = MemoryTx::with_gate("held");
+    let held = call_on_thread(pool.lease().unwrap(), before_create(note("n1", "x")), tx.and_seen(seen_sender), far());
+    assert_eq!(within_guard(&seen_requests, "the request of the held hook"), "wait:held");
+    let job = spawn_job(&runtime, &pool, "job", Duration::from_secs(3600));
+    seen(&pool, "wait:job");
+    pool.swap(generation(TWO, "b2")).unwrap();
+    let counts = pool.counts();
+    assert_eq!((counts.old_write, counts.old_shared, counts.free_write), (1, 1, 1), "{counts:?}");
+    // The old thread has a free place and as few calls as the new one: a new call still takes the new thread.
+    let waiting = spawn_job(&runtime, &pool, "wait-two", Duration::from_secs(3600));
+    seen(&pool, "wait:two");
+    let fresh = spawn_job(&runtime, &pool, "job", Duration::from_secs(3600));
+    assert_eq!(job_result(&fresh, "a new job"), Ok("\"two\"".to_string()), "a new call took a place of the old thread");
+    pool.open_for_tests("two");
+    assert_eq!(job_result(&waiting, "the job that waits on the new thread"), Ok("\"two\"".to_string()));
+    gate.send(()).unwrap();
+    let (result, old, _) = within_guard(&held, "the held hook");
+    assert_eq!(title_of(result), text("one"));
+    drop(old);
+    wait_for(&pool, |counts| counts.old_write == 0);
+    assert_eq!(pool.counts().old_shared, 1, "the old shared thread ended before its last call");
+    pool.open_for_tests("job");
+    assert_eq!(job_result(&job, "the held job"), Ok("\"one\"".to_string()));
+    wait_for(&pool, |counts| counts.old_shared == 0);
+    let counts = pool.counts();
+    assert_eq!((counts.free_write, counts.write_recreations, counts.shared_recreations), (1, 0, 0), "{counts:?}");
+}
+
+/// An old shared thread that ends before its last call (a panic in a primitive) ends its started call as a current
+/// thread does, and is not started again. Mutation (not run): `thread_ended` and `load_slot` do not read `old` → the
+/// slot gets a new thread, and `old_shared` stays 1.
+#[test]
+fn an_old_thread_that_ends_early_is_not_started_again() {
+    let runtime = tokio_runtime();
+    let pool = start(
+        "jobs.define('boom', async () => { await __test.wait('boom'); __test.panic() })\n",
+        PoolSettings { write_runtimes: 1, ..shared_settings(1, 2) },
+    );
+    let boom = spawn_job(&runtime, &pool, "boom", Duration::from_secs(3600));
+    seen(&pool, "wait:boom");
+    pool.swap(generation(TWO, "b2")).unwrap();
+    pool.open_for_tests("boom");
+    assert_eq!(job_result(&boom, "the job of the old thread"), Err(ferrobase_js::CallError::Recreated("panic")));
+    wait_for(&pool, |counts| counts.old_shared == 0);
+    let fresh = spawn_job(&runtime, &pool, "job", Duration::from_secs(3600));
+    assert_eq!(job_result(&fresh, "a new job"), Ok("\"two\"".to_string()));
+    assert_eq!(pool.counts().shared_recreations, 0, "the old thread was started again");
+}
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "results": {
+            "fields": {
+                "name": { "type": "text", "required": true },
+                "attempt": { "type": "int", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { hooks, jobs, db } from 'ferrobase:server'\n";
+
+/// The time of the job clock at the start of each test: 2026-01-01, in ms.
+const START_MS: i64 = 1_767_225_600_000;
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+/// A database, a pool of `code` (build id `b1`) attached to it, and the job runner with one job at a time.
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    jobs: Arc<Jobs>,
+    clock: TestClock,
+}
+
+impl Server {
+    fn start(code: &str) -> Server {
+        Server::with_places(code, 8)
+    }
+
+    /// A server whose one shared thread has `places` places.
+    fn with_places(code: &str, places: usize) -> Server {
+        let timer = TestTimer::held();
+        let settings = PoolSettings {
+            write_runtimes: 2,
+            shared_threads: 1,
+            shared_call_memory_bytes: CALL_MEMORY,
+            shared_thread_memory_bytes: places * CALL_MEMORY,
+            ..PoolSettings::default()
+        };
+        let bundle = Bundle { code: format!("{PRELUDE}{code}"), map: None, build_id: "b1".to_string() };
+        let pool = Pool::start_with_timer(bundle, Arc::new(schema()), settings.clone(), timer.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let clock = TestClock::at(START_MS);
+        let job_settings = JobSettings { concurrency: 1, ..JobSettings::for_pool(&settings) };
+        let options = Options {
+            durability: Durability::Off,
+            hook_timer: timer,
+            clock: Arc::new(clock.clone()),
+            on_commit: Box::new(pool.after_listener()),
+            ..Options::default()
+        };
+        let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+        let ddl = data_support::ddl(&schema());
+        db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+        let db = Arc::new(db);
+        pool.attach(db.clone());
+        let jobs = Jobs::start(pool.clone(), db.clone(), job_settings).unwrap();
+        Server { _dir: dir, db, pool, jobs, clock }
+    }
+
+    fn swap(&self, code: &str, build_id: &str) {
+        let bundle = Bundle { code: format!("{PRELUDE}{code}"), map: None, build_id: build_id.to_string() };
+        self.pool.swap(bundle).unwrap();
+    }
+
+    fn enqueue(&self, name: &str) {
+        let origin = Origin { request_id: "swap-test".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let job = NewJob { name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
+        self.db.enqueue_job(&origin, job, None).unwrap();
+    }
+
+    /// A write of a note with no session (the bundles of these tests have no `before` hook when they write).
+    fn insert_note(&self, title: &str) {
+        let row = [
+            ("id".to_string(), Value::Text(ferrobase_data::test_id(title))),
+            ("title".to_string(), Value::Text(title.to_string())),
+            ("owner".to_string(), Value::Text("x".to_string())),
+        ]
+        .into();
+        let op = ferrobase_data::Op::Insert { collection: CollectionName::parse("notes/notes").unwrap(), row };
+        let origin = Origin { request_id: "swap-write".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        self.db.write_keyed_with(&Authority::Full, origin, None, vec![op], None).unwrap();
+    }
+
+    async fn settled(&self) {
+        if tokio::time::timeout(support::HANG_GUARD, self.pool.settled()).await.is_err() {
+            panic!("the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, self.pool.counts());
+        }
+    }
+
+    async fn idle(&self) {
+        if tokio::time::timeout(support::HANG_GUARD, self.jobs.idle()).await.is_err() {
+            panic!("the jobs did not become idle in {:?}", support::HANG_GUARD);
+        }
+    }
+
+    /// The text field `field` of each row of `collection`, sorted.
+    fn texts(&self, collection: &str, field: &str) -> Vec<String> {
+        let collection = CollectionName::parse(collection).unwrap();
+        let mut texts: Vec<String> = self
+            .db
+            .find_records(&Authority::Full, &collection, None, &[], None)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.get(field) {
+                Some(Value::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        texts.sort();
+        texts
+    }
+}
+
+/// S6 (spec 11.5): a running job ends on its old generation; the job that waits in the table and the retry of the job
+/// run on the current one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_job_runs_on_the_new_generation_and_a_retry_too() {
+    let server = Server::start(
+        "jobs.define('a', async ({ job }) => {
+    await __test.wait('held')
+    await db.create('notes/results', { name: 'a-one', attempt: job.attempt }, { key: `a-one-of-attempt-${job.attempt}` })
+    throw new Error('again')
+})
+jobs.define('b', async ({ job }) => { await db.create('notes/results', { name: 'b-one', attempt: job.attempt }) })
+",
+    );
+    server.enqueue("a");
+    seen(&server.pool, "wait:held");
+    server.enqueue("b");
+    server.swap(
+        "jobs.define('a', async ({ job }) => { await db.create('notes/results', { name: 'a-two', attempt: job.attempt }) })
+jobs.define('b', async ({ job }) => { await db.create('notes/results', { name: 'b-two', attempt: job.attempt }) })
+",
+        "b2",
+    );
+    server.pool.open_for_tests("held");
+    server.idle().await;
+    assert_eq!(server.texts("notes/results", "name"), ["a-one", "b-two"]);
+    server.clock.advance(Duration::from_secs(10));
+    server.idle().await;
+    assert_eq!(server.texts("notes/results", "name"), ["a-one", "a-two", "b-two"]);
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+}
+
+/// S7 (spec 7.6; spec 18.1, Q25): a write of a job of the old code runs the hooks of the current code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_of_the_old_generation_runs_the_hooks_of_the_current_generation() {
+    let server = Server::start(
+        "jobs.define('make', async () => {
+    await __test.wait('held')
+    await db.create('notes/notes', { title: 'job', owner: 'x' })
+})
+",
+    );
+    server.enqueue("make");
+    seen(&server.pool, "wait:held");
+    server.swap(
+        "hooks.before('notes/notes', 'create', ({ record }) => { record.title = 'two' })
+jobs.define('make', () => {})
+",
+        "b2",
+    );
+    server.pool.open_for_tests("held");
+    server.idle().await;
+    assert_eq!(server.texts("notes/notes", "title"), ["two"]);
+}
+
+/// S8 (spec 7.6: a queued call starts on the generation that is current when it starts): an `after` run that waits in
+/// the backlog at the swap runs the `after` hooks of the new generation, also when the new generation has more of
+/// them. Mutation: `Backlog::take` gives the run with the index of the old table → the old hook's index 1 names the
+/// job `hold` of the new table, and no row is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_after_run_that_waits_at_the_swap_runs_the_after_hooks_of_the_new_generation() {
+    let server = Server::with_places(
+        "jobs.define('hold', async () => { await __test.wait('held') })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one' }) })
+",
+        1,
+    );
+    server.enqueue("hold");
+    seen(&server.pool, "wait:held");
+    server.insert_note("n1");
+    server.pool.wait_for_counts(|counts| counts.after_queued == 1);
+    server.swap(
+        "hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-a' }) })
+jobs.define('hold', () => {})
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-b' }) })
+",
+        "b2",
+    );
+    server.settled().await;
+    assert_eq!(server.texts("notes/results", "name"), ["after-two-a", "after-two-b"]);
+    server.pool.open_for_tests("held");
+    server.idle().await;
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+}
