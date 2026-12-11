@@ -4,13 +4,18 @@
 //! a quoted field, `message="…"`, with its escapes, as `context` is, and never as the bare message of the line. So a
 //! message of server code cannot forge the fields of a line. The JSON format reads the fields itself; this changes
 //! nothing there.
+//!
+//! Review 5 of 3a, item 1: each other field whose value is not a number or a bool is quoted and escaped too, also when
+//! its call site records it with `%` (Display) or `?` (Debug), so that no call site can forget it. A value recorded
+//! with `?` that is text is quoted two times (`"\"w1\""`): call sites record text with `%`. Only the fixed message of
+//! an event stays bare.
 use std::fmt;
 
 use tracing::field::{Field, Visit};
 use tracing_subscriber::field::{MakeVisitor, VisitFmt, VisitOutput};
 use tracing_subscriber::fmt::format::{DefaultVisitor, Writer};
 
-/// The field formatter of the text log format: the default one, with the text `message` field quoted.
+/// The field formatter of the text log format: the default one, with each field but the fixed message quoted.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LogFields;
 
@@ -62,11 +67,26 @@ impl Visit for LogVisitor<'_> {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.0.record_error(field, value);
+        // The error and its sources, as one quoted text.
+        let mut text = value.to_string();
+        let mut source = value.source();
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        self.0.record_debug(field, &format_args!("{text:?}"));
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.0.record_debug(field, value);
+        if field.name() == "message" {
+            // The fixed message of an event of the runtime: bare, as the line's text.
+            self.0.record_debug(field, value);
+        } else {
+            // A value recorded with `%` or `?`: whatever its text, it is one quoted field (review 5 of 3a, item 1).
+            let text = format!("{value:?}");
+            self.0.record_debug(field, &format_args!("{text:?}"));
+        }
     }
 }
 

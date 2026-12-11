@@ -1714,12 +1714,12 @@ impl Connection {
                 // The until value is never logged; only the number of terms and whether there is a limit.
                 // Of `expand`, only the number of paths, then of nodes and of their rows.
                 let terms = order_by.as_ref().map_or(0, Vec::len);
-                // The id and the address are the client's text: recorded quoted and escaped (`?`), so that they cannot
-                // forge a field of a line of the log.
+                // The id and the address are the client's text: the text log of the binary quotes and escapes each
+                // field (`ferrobase::log_format`), so that they cannot forge a field of a line of the log.
                 let span = tracing::debug_span!(
                     "sub",
-                    id = ?id,
-                    collection = ?collection,
+                    id = %id,
+                    collection = %collection,
                     terms,
                     limit = limit.is_some(),
                     since = since,
@@ -1744,8 +1744,8 @@ impl Connection {
                 // Only the sizes are logged: the filter and the names are the client's text.
                 let span = tracing::debug_span!(
                     "agg",
-                    id = ?id,
-                    collection = ?collection,
+                    id = %id,
+                    collection = %collection,
                     group_fields = group_by.as_ref().map_or(0, Vec::len),
                     measures = measures.len(),
                     groups = Empty,
@@ -1766,7 +1766,7 @@ impl Connection {
                 // Of the values, only their numbers are logged.
                 let span = tracing::debug_span!(
                     "keys",
-                    sub = ?sub,
+                    sub = %sub,
                     n,
                     add = add.as_ref().map(Vec::len),
                     remove = remove.as_ref().map(Vec::len),
@@ -1790,8 +1790,8 @@ impl Connection {
                 Vec::new()
             }
             ClientMessage::Write { id, key, ops } => {
-                // The key is never logged; the id is the client's text, recorded quoted and escaped.
-                let span = tracing::debug_span!("write", id = ?id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
+                // The key is never logged; the id is the client's text, which the text log quotes and escapes.
+                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
             }
         }

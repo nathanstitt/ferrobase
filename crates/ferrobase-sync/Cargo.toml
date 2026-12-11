@@ -36,8 +36,6 @@ ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
 proptest.workspace = true
 # The capture of the log events of a write, with their spans (`tests/logging.rs`).
 ferrobase-testlog = { path = "../ferrobase-testlog" }
-# The text format of the binary's log, for the test that a client's text in a span cannot forge a field.
-tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
