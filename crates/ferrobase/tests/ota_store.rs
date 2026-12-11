@@ -1065,29 +1065,29 @@ fn a_damaged_record_is_replaced_with_an_audit_line() {
     assert_eq!(std::fs::read_to_string(store.root().join("audit.log")).unwrap().lines().count(), 1);
 }
 
-/// A [`tracing`] subscriber whose lines go to a buffer, for the test of a warning.
-#[derive(Clone, Default)]
-struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogLines {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+/// Runs `call` under a log capture of this thread (`ferrobase::test_log`) and gives its result and the `WARN` lines
+/// that it logged.
+fn warnings<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let (result, text) = ferrobase::test_log::capture(call);
+    (result, text.lines().filter(|line| line.contains("WARN")).map(String::from).collect())
 }
 
-/// Runs `call` with a subscriber of its own and gives its result and the `WARN` lines that it logged.
-fn warnings<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
-    let lines = LogLines::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
-    let result = tracing::subscriber::with_default(subscriber, call);
-    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    (result, text.lines().filter(|line| line.contains("WARN")).map(String::from).collect())
+/// A warning line of the test's own thread, from a callsite that another thread with no capture hit first.
+fn probe_warning() {
+    tracing::warn!("probe: the callsite of this line is first hit by a thread with no capture");
+}
+
+/// The cause of a flaky warning test (Task 16 concern): `tracing` caches the interest of a callsite when a thread hits
+/// it first. A thread with no subscriber caches "never" while one scoped subscriber is live, and the thread of that
+/// subscriber then misses its own warning. The capture must see each line of its own thread all the same.
+#[test]
+fn a_warning_is_caught_when_a_thread_with_no_capture_hit_its_callsite_first() {
+    let ((), warned) = warnings(|| {
+        std::thread::spawn(probe_warning).join().unwrap();
+        probe_warning();
+    });
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("probe: the callsite"), "{warned:?}");
 }
 
 /// Ruling of 2026-12-10 (concern 2 of Task 12): `serve` owns the lines that it builds. A serve release of fingerprint
@@ -1198,8 +1198,9 @@ fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
 }
 
 /// Review of Task 15, item 2: a `serve` release never sets another line inactive (it activates only its own line). A
-/// `publish` that makes a new line sets each other line of the channel and platform inactive (its warning line:
-/// `ota_command::a_publish_of_a_new_line_names_each_line_that_it_retires`).
+/// `publish` that makes a new line sets each other line of the channel and platform inactive, with one warning line
+/// that names each of them. Other tests of this file make new lines with no capture on their thread, so the callsite
+/// of that warning is often first hit by them.
 #[test]
 fn only_a_new_line_of_publish_retires_the_other_lines() {
     let work = tempfile::tempdir().unwrap();
@@ -1211,7 +1212,12 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
     import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "android", Source::Serve);
     import_and_release(&store, work.path(), &"staging".parse().unwrap(), "ios", FINGERPRINT, "staging", Source::Serve);
 
-    import_and_release(&store, work.path(), &production(), "ios", THIRD_FINGERPRINT, "c", Source::Publish);
+    let third = import(&store, work.path(), "ios", THIRD_FINGERPRINT, "c");
+    let (_, warned) = warnings(|| store.release(&production(), &third, Source::Publish, NOW).unwrap());
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT] {
+        assert!(warned[0].contains(&format!("production ios {fingerprint}")), "{warned:?}");
+    }
     assert!(active(THIRD_FINGERPRINT));
     assert!(!active(FINGERPRINT) && !active(OTHER_FINGERPRINT), "a new line of publish retires the others");
     let index = store.read_index().unwrap();

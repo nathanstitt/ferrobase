@@ -22,6 +22,8 @@ pub mod schema_version;
 mod static_files;
 #[cfg(feature = "test-support")]
 mod test_hooks;
+#[cfg(feature = "test-support")]
+pub mod test_log;
 
 use std::{
     io::Write,
@@ -471,21 +473,6 @@ mod tests {
         let _ = rolldown::BundlerOptions::default();
     }
 
-    /// The log text of the subscriber of [`capture`].
-    #[derive(Clone, Default)]
-    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
@@ -510,13 +497,10 @@ mod tests {
         std::os::unix::fs::symlink(manifest.join("../../example/node_modules").canonicalize().unwrap(), app.path().join("node_modules"))
             .unwrap();
         let data = tempfile::tempdir().unwrap();
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let log = crate::test_log::Capture::start();
         let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
         super::build_web(app.path(), &data.path().join("web"), false, super::SourceMaps::None, data.path().join("cache")).await.unwrap();
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let text = log.text();
         let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
         assert_eq!(warnings.len(), 1, "{text}");
         assert!(warnings[0].contains("code=react_compiler_restart") && warnings[0].contains("Restart the process"), "{text}");
@@ -532,10 +516,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(data.path().join("ota")).unwrap();
         std::fs::write(data.path().join("ota/index.json"), "{").unwrap();
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let log = crate::test_log::Capture::start();
         let service = super::ota::OtaService::load(data.path(), super::ota::PlainJs::Refuse);
         let native = super::NativeServe::default();
         let released = [super::ota::StartUpdate {
@@ -546,7 +527,7 @@ mod tests {
         }];
         let updates = super::ready_updates(&service, &native, &released);
         assert!(updates.is_empty(), "{updates:?}");
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let text = log.text();
         let errors: Vec<&str> = text.lines().filter(|l| l.contains(" ERROR ") && l.contains("5e9a21c0075632d98638")).collect();
         assert_eq!(errors.len(), 1, "{text}");
     }

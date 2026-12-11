@@ -1944,27 +1944,6 @@ mod tests {
         assert!(!take_synced().contains(&data), "the store exists: no sync of the data directory");
     }
 
-    /// A [`tracing`] subscriber whose lines go to a buffer, for the test of a warning.
-    #[derive(Clone, Default)]
-    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Lines {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl Lines {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
     /// Review of Task 12, finding 4: when the sync after the rename of the index fails, the new index is live: the
     /// release reports it, with a warning, and sweeps.
     #[test]
@@ -1975,18 +1954,14 @@ mod tests {
         store.import(&first_dir, PlainJs::Refuse).unwrap();
         let (second_dir, second) = bundle(work.path(), "second");
         store.import(&second_dir, PlainJs::Refuse).unwrap();
-        let lines = Lines::default();
-        let writer = lines.clone();
-        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
         FAIL_SYNC.set(Some(store.root().to_path_buf()));
-        let released = tracing::subscriber::with_default(subscriber, || store.release(&Channel::production(), &second, Source::Serve, 1));
+        let (released, text) = crate::test_log::capture(|| store.release(&Channel::production(), &second, Source::Serve, 1));
         FAIL_SYNC.set(None);
         let released = released.unwrap();
         assert!(released.changed);
         assert_eq!(released.current, second);
         assert_eq!(named(&store.read_index().unwrap()), std::slice::from_ref(&second));
         assert_eq!(names(&store.root().join("updates")), [second], "the sweep ran: {first} is gone");
-        let text = lines.text();
         assert!(text.contains("WARN") && text.contains("index.json"), "{text}");
     }
 
