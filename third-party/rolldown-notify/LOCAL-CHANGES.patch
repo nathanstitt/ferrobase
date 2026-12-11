@@ -1,6 +1,6 @@
 diff -ruN a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2026-12-10 19:59:28
-+++ b/Cargo.toml	2026-12-10 19:59:28
+--- a/Cargo.toml	2026-12-10 21:51:14
++++ b/Cargo.toml	2026-12-10 21:51:14
 @@ -159,6 +159,11 @@
      "Win32_System_IO",
  ]
@@ -14,8 +14,8 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  allow_attributes = "deny"
  case_sensitive_file_extension_comparisons = "allow"
 diff -ruN a/src/fsevent.rs b/src/fsevent.rs
---- a/src/fsevent.rs	2026-12-10 19:59:28
-+++ b/src/fsevent.rs	2026-12-10 19:59:28
+--- a/src/fsevent.rs	2026-12-10 21:51:14
++++ b/src/fsevent.rs	2026-12-10 21:51:16
 @@ -140,14 +140,24 @@
  unsafe impl Sync for FsEventWatcher {}
  
@@ -136,7 +136,19 @@ diff -ruN a/src/fsevent.rs b/src/fsevent.rs
      }
  }
  
-@@ -793,13 +819,19 @@
+@@ -669,7 +695,10 @@
+                     // is intended to prevent this.
+                     let event_id = fs::FSEventsGetCurrentEventId();
+                     let device = fs::FSEventStreamGetDeviceBeingWatched(stream);
+-                    if !fs::FSEventsPurgeEventsForDeviceUpToEventId(device, event_id) {
++                    // ferrobase patch (purge of no device): a stream of `FSEventStreamCreate` (not
++                    // `FSEventStreamCreateRelativeToDevice`) watches no one device, and its device is 0. The purge of
++                    // device 0 always fails, so each stop logged an error. Such a stream has nothing to purge.
++                    if device != 0 && !fs::FSEventsPurgeEventsForDeviceUpToEventId(device, event_id) {
+                         tracing::error!(
+                             "FSEventsPurgeEventsForDeviceUpToEventId failed for device {device}, event id {event_id}",
+                         );
+@@ -793,13 +822,19 @@
  
          tracing::trace!(?path, ?flag, "FSEvent event received");
  
@@ -159,7 +171,7 @@ diff -ruN a/src/fsevent.rs b/src/fsevent.rs
              ev.paths.push(path.to_path_buf());
  
              let event_handler =
-@@ -1122,6 +1154,39 @@
+@@ -1122,6 +1157,39 @@
              modify.iter().all(|e| e.info() == Some("is: clone")),
              "all events should be annotated as clone-related: {modify:?}"
          );
@@ -200,8 +212,8 @@ diff -ruN a/src/fsevent.rs b/src/fsevent.rs
  
      #[test]
 diff -ruN a/src/inotify.rs b/src/inotify.rs
---- a/src/inotify.rs	2026-12-10 19:59:28
-+++ b/src/inotify.rs	2026-12-10 19:59:28
+--- a/src/inotify.rs	2026-12-10 21:51:14
++++ b/src/inotify.rs	2026-12-10 21:51:16
 @@ -277,10 +277,13 @@
          let mut remove_watches = Vec::new();
          let mut remove_watches_no_syscall = Vec::new();
@@ -375,8 +387,8 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
          }
      }
 diff -ruN a/src/poll.rs b/src/poll.rs
---- a/src/poll.rs	2026-12-10 21:38:48
-+++ b/src/poll.rs	2026-12-10 21:38:49
+--- a/src/poll.rs	2026-12-10 21:51:14
++++ b/src/poll.rs	2026-12-10 21:51:16
 @@ -497,7 +497,10 @@
                          Some(EventKind::Modify(ModifyKind::Metadata(
                              MetadataKind::WriteTime,

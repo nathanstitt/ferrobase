@@ -1,9 +1,9 @@
 # Patched: `rolldown-notify` 11.0.1
 
 This directory is the crates.io package `rolldown-notify` 11.0.1 (Rolldown's fork of `notify`, which
-`rolldown_fs_watcher` 1.3.2 uses), with three local fixes: the inotify race in two parts (a new directory, and a directory
-made again), the order of a late FSEvents removal (macOS), and a race of the poll watcher (a file that goes during a
-scan). The workspace uses it in place of the crates.io package
+`rolldown_fs_watcher` 1.3.2 uses), with four local fixes: the inotify race in two parts (a new directory, and a directory
+made again), the order of a late FSEvents removal (macOS), a race of the poll watcher (a file that goes during a scan),
+and a false error at the stop of an FSEvents stream (macOS). The workspace uses it in place of the crates.io package
 through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 
 ## Source
@@ -20,7 +20,8 @@ through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 patch file and of this file, gives the package byte for byte). It changes four files:
 
 - `src/inotify.rs`: the fix below, in its two parts.
-- `src/fsevent.rs`: the fix of a late removal ("A removal of a path that exists", below).
+- `src/fsevent.rs`: the fix of a late removal ("A removal of a path that exists", below) and of the purge at a stop
+  ("The purge at the stop of a stream", below).
 - `src/poll.rs`: the fix of a hash that cannot be read ("A file that goes during a scan", below).
 - `Cargo.toml`: `[lints.rust] warnings = "allow"`. Cargo caps the lints of a crates.io dependency but not of a path
   dependency, and the workspace builds with `CARGO_BUILD_WARNINGS=deny`: rustc 1.100 warns on this package's macOS
@@ -108,10 +109,24 @@ the copy so that the package's own tests pass.
 Proof: `poll::data::hash_tests::a_hash_that_cannot_be_read_is_no_change_of_the_data` (red before the fix:
 `left: Some(Modify(Data(Any))) right: None`).
 
+### The purge at the stop of a stream (macOS, FSEvents)
+
+At the stop of a stream, upstream purges the events of the stream's device up to the current event id, and logs an
+error when the purge fails. The stream is made with `FSEventStreamCreate`, not with
+`FSEventStreamCreateRelativeToDevice`, so `FSEventStreamGetDeviceBeingWatched` gives 0, and the purge of device 0 always
+fails. So each stop of the watcher (each exit of `ferrobase dev` on macOS) logged `ERROR notify::fsevent:
+FSEventsPurgeEventsForDeviceUpToEventId failed for device 0` (review of Task 25; once for each stop, not a double stop
+or a stop after the device went). The fix: no purge for device 0. The behaviour does not change (the purge did nothing),
+and the false error goes. The changed place has a comment that starts with "ferrobase patch (purge of no device)".
+
+Proof: `sigterm_stops_the_server_in_order` and `sigint_stops_the_server_in_order` (`crates/ferrobase/tests/
+dev_command.rs`) find no such line on stderr after an orderly stop (red before the fix: the line `... failed for device
+0, event id ...`).
+
 `LOCAL-CHANGES.patch` is the output of `diff -ruN a b`, with `a` the files of the crates.io package and `b` the files
-of this copy that the change touches. The section of `src/poll.rs` is the text of that output, added to the file with
-an editor (the rule of the repository: no shell redirection onto a tracked file); `patch -R` still gives the package
-byte for byte.
+of this copy (without the two files of the patch, and without `.cargo-ok` in `a`). After the fix of the purge it was
+made again in this way and copied into place: an editor drops the space at the start of an empty context line.
+`patch -R -p1` gives the package byte for byte.
 
 ## When to remove it
 

@@ -695,7 +695,10 @@ impl FsEventWatcher {
                     // is intended to prevent this.
                     let event_id = fs::FSEventsGetCurrentEventId();
                     let device = fs::FSEventStreamGetDeviceBeingWatched(stream);
-                    if !fs::FSEventsPurgeEventsForDeviceUpToEventId(device, event_id) {
+                    // ferrobase patch (purge of no device): a stream of `FSEventStreamCreate` (not
+                    // `FSEventStreamCreateRelativeToDevice`) watches no one device, and its device is 0. The purge of
+                    // device 0 always fails, so each stop logged an error. Such a stream has nothing to purge.
+                    if device != 0 && !fs::FSEventsPurgeEventsForDeviceUpToEventId(device, event_id) {
                         tracing::error!(
                             "FSEventsPurgeEventsForDeviceUpToEventId failed for device {device}, event id {event_id}",
                         );

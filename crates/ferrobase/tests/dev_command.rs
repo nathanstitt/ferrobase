@@ -352,6 +352,9 @@ async fn a_signal_stops_the_server_in_order(signal: &str, code: i32) {
     let stderr = server.stop();
     assert_eq!(status.code(), Some(code), "{status:?}\n{}", stderr.join("\n"));
     assert_eq!(write_ahead_logs(&data), Vec::<PathBuf>::new(), "{}", stderr.join("\n"));
+    // Review of Task 25: the stop of the macOS watcher logs no error (its stream has no device to purge).
+    let purge: Vec<&String> = stderr.iter().filter(|line| line.contains("FSEventsPurgeEventsForDeviceUpToEventId")).collect();
+    assert!(purge.is_empty(), "{purge:?}");
 }
 
 #[tokio::test]
