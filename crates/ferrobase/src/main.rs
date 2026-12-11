@@ -202,6 +202,9 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
+        /// A test setting: an update of the store that is plain JavaScript is served (a phone runs bytecode).
+        #[arg(long, hide = true)]
+        ota_allow_plain_js: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -646,6 +649,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
+            ota_allow_plain_js,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -666,7 +670,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
-            let settings = ferrobase::Settings { retention, sync };
+            let native = ferrobase::NativeServe { allow_plain_js: ota_allow_plain_js, ..ferrobase::NativeServe::default() };
+            let settings = ferrobase::Settings { retention, sync, native };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {

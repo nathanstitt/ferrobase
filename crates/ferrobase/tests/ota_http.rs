@@ -1,0 +1,534 @@
+//! The handler of `/ota/v1` (spec section 7): the real binary on the example app, a store filled with
+//! `ferrobase ota publish`, and requests on a raw TCP socket (no client rewrites a path).
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
+mod common;
+#[path = "common/ota.rs"]
+#[allow(dead_code, reason = "the bundles of the store tests; this file uses some of them")]
+mod ota_support;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use common::{EXAMPLE, Server, ferrobase, serve_command};
+use ferrobase_build::{FileEntry, IosLinkSet};
+use ota_support::{asset_path, hbc_bundle, write_manifest};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const FP: &str = "5e9a21c0075632d98638";
+const OTHER_FP: &str = "0123456789abcdef0123";
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// `serve` of the example app on `data` with `--ota-allow-plain-js`; its log (`RUST_LOG=info,ota=debug`) goes to
+/// `log`. Waits for the ready line.
+fn start(data: &Path, log: &Path) -> Server {
+    let mut child = serve_command(Path::new(EXAMPLE), data)
+        .arg("--ota-allow-plain-js")
+        .env("RUST_LOG", "info,ota=debug")
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: Value =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}; log: {}", std::fs::read_to_string(log).unwrap()));
+    Server { child, url: ready["url"].as_str().unwrap().to_string() }
+}
+
+/// The lines of the server log that hold each of `parts`.
+fn log_lines(log: &Path, parts: &[&str]) -> Vec<String> {
+    std::fs::read_to_string(log).unwrap().lines().filter(|line| parts.iter().all(|part| line.contains(part))).map(String::from).collect()
+}
+
+/// `ferrobase ota <args>`, which must pass; gives its JSON.
+fn ota(args: &[&str]) -> Value {
+    let mut all = vec!["ota"];
+    all.extend_from_slice(args);
+    all.push("--json");
+    let output: Output = ferrobase(&all).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// A bytecode bundle of version 99 with the text `label` in `<work>/<label>`.
+fn bundle(work: &Path, label: &str, platform: &str, fingerprint: &str) -> PathBuf {
+    let dir = work.join(label);
+    std::fs::create_dir_all(&dir).unwrap();
+    hbc_bundle(&dir, platform, Some(fingerprint), label, 99);
+    dir
+}
+
+/// Publishes a new Android bundle with the text `label`; gives its update id.
+fn publish(data: &Path, work: &Path, label: &str, fingerprint: &str) -> String {
+    let dir = bundle(work, label, "android", fingerprint);
+    ota(&["publish", "--data", text(data), "--bundle", text(&dir), "--allow-plain-js"])["updateId"].as_str().unwrap().to_string()
+}
+
+/// An answer: the status, the headers (names in lower case) and the body bytes.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(&self.body)))
+    }
+}
+
+/// Sends `method path` with `headers` on a new connection (`Connection: close`) and reads the head.
+fn send(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> (BufReader<TcpStream>, u16, Vec<(String, String)>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line.split(' ').nth(1).unwrap_or_else(|| panic!("no status line: {line:?}")).parse().unwrap();
+    let mut head = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        head.push((name.to_ascii_lowercase(), value.trim().to_string()));
+    }
+    (reader, status, head)
+}
+
+/// One request, to the end of the answer. The server sends `Content-Length` (no chunks) on each OTA answer.
+fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
+    let (mut reader, status, headers) = send(server, method, path, headers);
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).unwrap();
+    Answer { status, headers, body }
+}
+
+fn get(server: &Server, path: &str) -> Answer {
+    request(server, "GET", path, &[])
+}
+
+fn manifest_path(platform: &str, fingerprint: &str) -> String {
+    format!("/ota/v1/production/hbc-99/{platform}/{fingerprint}/manifest.json")
+}
+
+/// The `id` of the manifest of the Android line of `FP`.
+fn manifest_id(server: &Server) -> String {
+    let answer = get(server, &manifest_path("android", FP));
+    assert_eq!(answer.status, 200, "{:?}", String::from_utf8_lossy(&answer.body));
+    answer.json()["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn the_manifest_is_served_with_its_headers() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let answer = get(&server, &manifest_path("android", FP));
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body, std::fs::read(data.join("ota/updates").join(&id).join("manifest.json")).unwrap());
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    assert_eq!(answer.header("cache-control"), Some("no-cache"));
+    let etag = format!("\"{id}\"");
+    assert_eq!(answer.header("etag"), Some(etag.as_str()));
+    assert_eq!(answer.header("content-length"), Some(answer.body.len().to_string().as_str()));
+    let again = request(&server, "GET", &manifest_path("android", FP), &[("If-None-Match", &etag)]);
+    assert_eq!(again.status, 304);
+    assert!(again.body.is_empty());
+}
+
+#[test]
+fn an_asset_is_served_with_its_headers() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let dir = bundle(work.path(), "a", "android", FP);
+    ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"]);
+    let server = start(&data, &work.path().join("log"));
+    let manifest = get(&server, &manifest_path("android", FP)).json();
+    let base = format!("/ota/v1/production/hbc-99/android/{FP}/");
+    let files = [
+        (manifest["launchAsset"]["url"].as_str().unwrap().to_string(), "bundle.hbc"),
+        (manifest["assets"][0]["url"].as_str().unwrap().to_string(), asset_path("android")),
+    ];
+    for (url, file) in files {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        for headers in [&[][..], &[("Range", "bytes=0-3")][..]] {
+            let answer = request(&server, "GET", &format!("{base}{url}"), headers);
+            assert_eq!(answer.status, 200, "{url} {headers:?}");
+            assert_eq!(answer.body, bytes, "{url} {headers:?}: the whole file");
+            assert_eq!(answer.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(answer.header("cache-control"), Some("public, max-age=31536000, immutable"));
+            assert_eq!(answer.header("x-content-type-options"), Some("nosniff"));
+            assert_eq!(answer.header("content-length"), Some(bytes.len().to_string().as_str()));
+            let hash = url.strip_prefix("assets/").unwrap();
+            assert_eq!(answer.header("etag"), Some(format!("\"{hash}\"").as_str()));
+        }
+    }
+}
+
+#[test]
+fn head_has_the_headers_and_no_body() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let full = get(&server, &manifest_path("android", FP));
+    let head = request(&server, "HEAD", &manifest_path("android", FP), &[]);
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("content-length"), Some(full.body.len().to_string().as_str()));
+    assert_eq!(head.header("etag"), full.header("etag"));
+    let refused = request(&server, "HEAD", &manifest_path("android", OTHER_FP), &[]);
+    assert_eq!(refused.status, 426);
+    assert!(refused.body.is_empty());
+}
+
+#[test]
+fn another_method_is_405() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let answer = request(&server, method, &manifest_path("android", FP), &[("Content-Length", "0")]);
+        assert_eq!(answer.status, 405, "{method}");
+        assert_eq!(answer.header("allow"), Some("GET, HEAD"), "{method}");
+    }
+}
+
+/// The JSON of a refusal: at most 1024 bytes, with `error` and `message`.
+fn refusal(answer: &Answer, status: u16, code: &str) -> Value {
+    assert_eq!(answer.status, status, "{:?}", String::from_utf8_lossy(&answer.body));
+    assert!(answer.body.len() <= 1024, "{}", answer.body.len());
+    assert_eq!(answer.header("content-type"), Some("application/json"));
+    let value = answer.json();
+    assert_eq!(value["error"], code);
+    assert!(value["message"].as_str().is_some_and(|m| !m.is_empty()), "{value}");
+    value
+}
+
+#[test]
+fn each_refusal_has_its_status_and_body() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    publish(&data, work.path(), "b", OTHER_FP);
+    let server = start(&data, &work.path().join("log"));
+    let no_update = refusal(&get(&server, "/ota/v1/staging/hbc-99/android/5e9a21c0075632d98638/manifest.json"), 404, "no_update");
+    assert_eq!(no_update["message"], "This server has no app for this device.");
+    refusal(&get(&server, &manifest_path("ios", FP)), 404, "no_update");
+    let update_app = refusal(&get(&server, &manifest_path("android", "fedcba9876543210fedc")), 426, "update_app");
+    assert_eq!(update_app["fingerprint"], "fedcba9876543210fedc");
+    assert_eq!(update_app["bytecodeVersion"], 99);
+    assert_eq!(
+        update_app["message"],
+        "This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade."
+    );
+    let older = refusal(&get(&server, &format!("/ota/v1/production/hbc-98/android/{FP}/manifest.json")), 426, "update_app");
+    assert_eq!(older["bytecodeVersion"], 98);
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", OTHER_FP]);
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 426, "update_app");
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+}
+
+#[test]
+fn a_path_part_that_does_not_match_is_400() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let hash42 = "A".repeat(42);
+    let paths = [
+        format!("/ota/v1/Prod/hbc-99/android/{FP}/manifest.json"),
+        format!("/ota/v1/production/hbc-123456/android/{FP}/manifest.json"),
+        format!("/ota/v1/production/hbc-x/android/{FP}/manifest.json"),
+        format!("/ota/v1/production/hbc-99/windows/{FP}/manifest.json"),
+        "/ota/v1/production/hbc-99/android/5e9a21c0075632d9863/manifest.json".to_string(),
+        format!("/ota/v1/production/hbc-99/android/{FP}/assets/{hash42}"),
+        format!("/ota/v1/production/hbc-99/android/{FP}"),
+        format!("/ota/v1/production/hbc-99/android/{FP}/assets/{}/x", "A".repeat(43)),
+        format!("/ota/v1/production/hbc-99/android/{FP}/other.json"),
+        "/ota/v1".to_string(),
+        "/ota/v1/".to_string(),
+    ];
+    for path in paths {
+        refusal(&get(&server, &path), 400, "invalid_request");
+    }
+}
+
+#[test]
+fn hostile_paths_never_give_a_file() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let long = "a".repeat(5000);
+    let paths = [
+        "/ota/v1/production/hbc-99/ios/../../index.json".to_string(),
+        format!("/ota/v1/production/hbc-99/android/{FP}/assets/..%2f..%2findex.json"),
+        format!("/ota/v1/production/hbc-99/android/{FP}/assets/%00"),
+        format!("/ota/v1/production/hbc-99/android/{long}/manifest.json"),
+        "/ota/v1/../ota/index.json".to_string(),
+        format!("/ota/v1/production/hbc-99/android/{FP}/../../../../index.json"),
+    ];
+    for path in paths {
+        let answer = get(&server, &path);
+        assert!(matches!(answer.status, 400 | 404), "{path}: {}", answer.status);
+        assert!(!String::from_utf8_lossy(&answer.body).contains("formatVersion"), "{path}");
+    }
+}
+
+#[test]
+fn an_asset_of_another_line_is_404() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    publish(&data, work.path(), "b", OTHER_FP);
+    let server = start(&data, &work.path().join("log"));
+    let other = get(&server, &manifest_path("android", OTHER_FP)).json();
+    let url = other["launchAsset"]["url"].as_str().unwrap();
+    assert_eq!(get(&server, &format!("/ota/v1/production/hbc-99/android/{OTHER_FP}/{url}")).status, 200);
+    refusal(&get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/{url}")), 404, "no_update");
+    refusal(&get(&server, &format!("/ota/v1/staging/hbc-99/android/{OTHER_FP}/{url}")), 404, "no_update");
+}
+
+#[test]
+fn a_publish_beside_the_server_changes_the_next_manifest() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let first = publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    assert_eq!(manifest_id(&server), first);
+    let second = publish(&data, work.path(), "b", FP);
+    assert_eq!(manifest_id(&server), second);
+}
+
+#[test]
+fn an_asset_of_the_release_before_is_still_served() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let old = get(&server, &manifest_path("android", FP)).json();
+    publish(&data, work.path(), "b", FP);
+    assert_ne!(manifest_id(&server), old["id"].as_str().unwrap());
+    let url = old["launchAsset"]["url"].as_str().unwrap();
+    assert_eq!(get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/{url}")).status, 200);
+}
+
+#[test]
+fn an_index_that_does_not_parse_keeps_the_old_answers_and_logs_one_error() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    assert_eq!(manifest_id(&server), id);
+    // A damaged index with a new generation, as a change that a hand edit broke.
+    std::fs::write(data.join("ota/index.json"), "{").unwrap();
+    std::fs::write(data.join("ota/generation"), "99\n").unwrap();
+    for _ in 0..3 {
+        assert_eq!(manifest_id(&server), id);
+    }
+    let errors = log_lines(&log, &["ERROR"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("ota_store_invalid"), "{errors:?}");
+}
+
+/// The ruling of Task 14: the server reads the index only after the generation changes, never for each request.
+#[test]
+fn the_index_is_read_again_only_after_a_change() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    // A hand edit that the server would see: the line becomes inactive. The generation stays.
+    let path = data.join("ota/index.json");
+    let index = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, index.replace("\"active\": true", "\"active\": false")).unwrap();
+    for _ in 0..3 {
+        assert_eq!(get(&server, &manifest_path("android", FP)).status, 200, "the index is not read again");
+    }
+    // Damaged files that a load would read: no request reads them.
+    let generation: u64 = std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap();
+    assert!(log_lines(&log, &["ERROR"]).is_empty());
+    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+}
+
+#[test]
+fn an_empty_store_answers_404() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let server = start(&data, &work.path().join("log"));
+    assert!(!data.join("ota").exists(), "the server makes no store");
+    refusal(&get(&server, &manifest_path("android", FP)), 404, "no_update");
+    refusal(&get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/assets/{}", "A".repeat(43))), 404, "no_update");
+}
+
+#[test]
+fn each_request_is_a_debug_line() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    let path = manifest_path("android", FP);
+    let answer = get(&server, &path);
+    let lines = log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", &format!("bytes={}", answer.body.len())]);
+    assert_eq!(lines.len(), 1, "{:?}", std::fs::read_to_string(&log).unwrap());
+    request(&server, "HEAD", &path, &[]);
+    assert_eq!(log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", "bytes=0"]).len(), 1);
+}
+
+#[test]
+fn the_426_log_is_bounded() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    let fingerprints: Vec<String> = (0..300).map(|n| format!("{n:020x}")).collect();
+    for fingerprint in &fingerprints {
+        assert_eq!(get(&server, &manifest_path("android", fingerprint)).status, 426);
+    }
+    // The same pair again is not logged again.
+    assert_eq!(get(&server, &manifest_path("android", &fingerprints[0])).status, 426);
+    let warned = log_lines(&log, &["WARN", "update_app"]);
+    assert_eq!(warned.len(), 256, "{}", warned.len());
+    assert_eq!(log_lines(&log, &["WARN", "more refused fingerprints are not logged"]).len(), 1);
+}
+
+#[test]
+fn a_download_ends_after_its_update_is_swept() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    // An update with one asset of 8 MiB.
+    let dir = bundle(work.path(), "big", "android", FP);
+    let big: Vec<u8> = (0..8 * 1024 * 1024).map(|i: u32| (i % 251) as u8).collect();
+    std::fs::create_dir_all(dir.join("raw")).unwrap();
+    std::fs::write(dir.join("raw/big.bin"), &big).unwrap();
+    let mut native: ferrobase_build::NativeManifest = serde_json::from_slice(&std::fs::read(dir.join("native.json")).unwrap()).unwrap();
+    let sha: String = Sha256::digest(&big).iter().map(|b| format!("{b:02x}")).collect();
+    native.files.insert("raw/big.bin".into(), FileEntry { bytes: big.len() as u64, sha256: sha.clone() });
+    write_manifest(&dir, &native);
+    let first =
+        ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"])["updateId"].as_str().unwrap().to_string();
+    let server = start(&data, &work.path().join("log"));
+    let hash = ferrobase_build::asset_hash(&sha).unwrap();
+    let (mut reader, status, head) = send(&server, "GET", &format!("/ota/v1/production/hbc-99/android/{FP}/assets/{hash}"), &[]);
+    assert_eq!(status, 200);
+    assert!(head.contains(&("content-length".to_string(), big.len().to_string())), "{head:?}");
+    let mut start_of_body = vec![0u8; 4096];
+    reader.read_exact(&mut start_of_body).unwrap();
+    for n in 0..10 {
+        publish(&data, work.path(), &format!("more{n}"), FP);
+    }
+    assert!(!data.join("ota/updates").join(&first).exists(), "the update of the download is swept");
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).unwrap();
+    start_of_body.extend(rest);
+    assert_eq!(start_of_body.len(), big.len());
+    assert_eq!(Sha256::digest(&start_of_body).as_slice(), Sha256::digest(&big).as_slice());
+}
+
+#[test]
+fn a_change_of_the_same_size_is_seen() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let x = publish(&data, work.path(), "x", FP);
+    let y = publish(&data, work.path(), "y", FP);
+    let size_after_y = std::fs::metadata(data.join("ota/index.json")).unwrap().len();
+    let server = start(&data, &work.path().join("log"));
+    assert_eq!(manifest_id(&server), y);
+    ota(&["rollback", "--data", text(&data), "--platform", "android"]);
+    assert_eq!(manifest_id(&server), x);
+    ota(&["publish", "--data", text(&data), "--id", &y]);
+    assert_eq!(std::fs::metadata(data.join("ota/index.json")).unwrap().len(), size_after_y, "the same size");
+    assert_eq!(manifest_id(&server), y);
+}
+
+#[test]
+fn a_store_that_does_not_verify_stops_the_start() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let launch = data.join("ota/updates").join(&id).join("bundle.hbc");
+    let mut bytes = std::fs::read(&launch).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&launch, bytes).unwrap();
+    let output = serve_command(Path::new(EXAMPLE), &data).arg("--ota-allow-plain-js").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "no ready line");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ota_store_invalid"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// An iOS update is served only when the binary's record of its fingerprint holds each group that it uses: at the
+/// start, and at a reload (where the old index stays).
+#[test]
+fn an_ios_update_is_served_only_with_its_record() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let record = work.path().join("record.json");
+    std::fs::write(&record, r#"{"groups": ["maps"], "frameworks": []}"#).unwrap();
+    ota(&["register", "--data", text(&data), "--fingerprint", FP, "--record", text(&record)]);
+    let dir = bundle(work.path(), "ios", "ios", FP);
+    let mut native: ferrobase_build::NativeManifest = serde_json::from_slice(&std::fs::read(dir.join("native.json")).unwrap()).unwrap();
+    native.ios_link_set = Some(IosLinkSet::new(["maps".to_string()], Vec::new()));
+    write_manifest(&dir, &native);
+    ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"]);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    assert_eq!(get(&server, &manifest_path("ios", FP)).status, 200);
+    // A record that no longer holds the group (a hand edit), and a new generation: the reload fails.
+    std::fs::write(data.join(format!("ota/binaries/ios/{FP}.json")), "{\"groups\": [], \"frameworks\": []}\n").unwrap();
+    let generation: u64 = std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap();
+    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
+    assert_eq!(get(&server, &manifest_path("ios", FP)).status, 200, "the old index stays");
+    let errors = log_lines(&log, &["ERROR"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("ios_group_not_linked"), "{errors:?}");
+    drop(server);
+    let output = serve_command(Path::new(EXAMPLE), &data).arg("--ota-allow-plain-js").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ios_group_not_linked"), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn a_plain_javascript_update_needs_the_flag() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let dir = work.path().join("plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    ota_support::plain_bundle(&dir, "android", Some(FP), "plain");
+    ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"]);
+    let server = start(&data, &work.path().join("log"));
+    // Plain JavaScript has no bytecode version: it fits each `<n>`.
+    assert_eq!(get(&server, &format!("/ota/v1/production/hbc-98/android/{FP}/manifest.json")).status, 200);
+    drop(server);
+    let output = serve_command(Path::new(EXAMPLE), &data).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("plain_js_refused"), "{}", String::from_utf8_lossy(&output.stderr));
+}

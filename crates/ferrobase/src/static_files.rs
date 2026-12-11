@@ -216,7 +216,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 /// A 500 for a file that changed after the start. Every static response has `nosniff`.
-fn server_error() -> Response {
+pub(crate) fn server_error() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
@@ -303,7 +303,7 @@ fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
 }
 
 /// True when `If-None-Match` has `*` or the tag (weak comparison: a `W/` prefix is ignored).
-fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+pub(crate) fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     let Some(condition) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
         return false;
     };

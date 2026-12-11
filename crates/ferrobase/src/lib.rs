@@ -103,6 +103,22 @@ pub struct Settings {
     pub retention: Retention,
     /// Connections, origins and times.
     pub sync: SyncSettings,
+    /// The native bundles of `serve` and the update store.
+    pub native: NativeServe,
+}
+
+/// The native side of `serve`: the platforms whose bundles it builds and releases at start, their channel, prebuilt
+/// bundle directories, and whether the update store takes plain JavaScript (a test setting).
+#[derive(Debug, Clone, Default)]
+pub struct NativeServe {
+    /// The platforms of `--native`.
+    pub platforms: Vec<ferrobase_build::Platform>,
+    /// `--native-channel`; none is `production`.
+    pub channel: Option<ota::Channel>,
+    /// The directories of `--prebuilt-native`.
+    pub prebuilt: Vec<PathBuf>,
+    /// `--ota-allow-plain-js`: an update of plain JavaScript verifies (a phone runs bytecode).
+    pub allow_plain_js: bool,
 }
 
 /// The web build of `serve` of the app in `app`, with the React Compiler cache in `cache`. Each warning of the build
@@ -282,7 +298,7 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let Settings { retention, sync } = settings;
+    let Settings { retention, sync, native } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -331,6 +347,16 @@ pub async fn serve(
         write_key_retention: retention.write_keys,
         ..Options::default()
     };
+    // The update store: an index or an update that does not verify stops the start, before the database opens.
+    let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
+    let ota_service = ota::OtaService::load(data, plain_js).map_err(|error| {
+        anyhow::anyhow!(
+            "the update store in {} does not verify ({}): {}",
+            data.join("ota").display(),
+            error.code(),
+            build_command::printable(&error.to_string())
+        )
+    })?;
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
     let database = Database::open(&db_dir, app.schema.clone(), options)
@@ -385,7 +411,7 @@ pub async fn serve(
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
-    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
+    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site, ota_service)).await?;
     Ok(())
 }
 
