@@ -465,7 +465,30 @@ fn storage_settings(wal_ceiling_mb: u64) -> ferrobase::StorageSettings {
     ferrobase::StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
 }
 
+/// A test step at the first step of `main` (feature `test-support`): with `FERROBASE_TEST_HOLD_MAIN` set, the process
+/// writes one line to stderr and waits for a line on stdin, so that a test can send a signal there.
+#[cfg(feature = "test-support")]
+fn hold_at_the_first_step() {
+    if std::env::var_os("FERROBASE_TEST_HOLD_MAIN").is_some() {
+        eprintln!("held at the first step of main");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 fn main() -> ExitCode {
+    // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
+    // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
+    // it with a log line.
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: the async runtime did not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let caught = runtime.block_on(async { ferrobase::catch_hangups() });
+    #[cfg(feature = "test-support")]
+    hold_at_the_first_step();
     let cli = Cli::parse();
     if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
         && !dev_user.is_empty()
@@ -484,14 +507,18 @@ fn main() -> ExitCode {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
     }
     init_tracing(cli.command.default_log_filter(), cli.command.log_format());
+    if let Err(error) = caught {
+        // `serve` tries again at its start, and fails there when it cannot catch the signal.
+        tracing::warn!(error = %error, "the first step could not catch SIGHUP");
+    }
+    if !matches!(cli.command, Command::Serve { .. }) {
+        runtime.spawn(ferrobase::ignore_hangups());
+    }
     let json = cli.command.json();
-    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
-        let result = runtime.block_on(run(cli.command));
-        // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
-        // this gives it a short time and then ends the process.
-        runtime.shutdown_timeout(std::time::Duration::from_millis(200));
-        result
-    });
+    let result = runtime.block_on(run(cli.command));
+    // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
+    // it a short time and then ends the process.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);

@@ -199,3 +199,55 @@ async fn two_signals_in_a_row_run_two_reloads_one_after_the_other_and_the_last_b
     assert!(seq(&second, "started_seq") > seq(&first, "ended_seq"), "the second reload started before the first ended: {first} {second}");
     assert_eq!(rejected_reason(&write_note(&server, "n1", "a note").await), Some("hook_b"));
 }
+
+/// Review 7 of 3a, item 7: the handler of `SIGHUP` is the first step of `main`, before the arguments and the log. A
+/// `SIGHUP` that comes there never ends the process: it is kept, and its reload runs after the ready line. The binary
+/// holds at its first step while the variable `FERROBASE_TEST_HOLD_MAIN` is set (feature `test-support`) and goes on at
+/// a line on stdin. Red before the fix: the signal ended the process (no ready line). Mutation: the handler is made
+/// after the hold → the same red.
+#[test]
+fn a_sighup_before_the_arguments_are_read_is_kept_and_reloads_after_ready() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let mut command = ferrobase(&[
+        "serve",
+        "--app",
+        app.path().to_str().unwrap(),
+        "--data",
+        data.path().to_str().unwrap(),
+        "--port",
+        "0",
+        "--insecure-dev-auth",
+        "--test-held-limits",
+        "--log-format",
+        "json",
+    ]);
+    command.args(dev_users()).env("RUST_LOG", "ferrobase=info").env("FERROBASE_TEST_HOLD_MAIN", "1");
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut held = String::new();
+    stderr.read_line(&mut held).unwrap();
+    assert_eq!(held.trim(), "held at the first step of main", "{held:?}");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGHUP).unwrap();
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let (sent, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines() {
+            let Ok(line) = line else { break };
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && sent.send(value).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let server = Server { child, url: String::new() };
+    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    assert_eq!(ready["event"], "ready");
+    let ended = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
+    assert_eq!(ended["fields"]["event"], "reloaded", "{ended}");
+    drop(server);
+}

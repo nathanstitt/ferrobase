@@ -22,7 +22,13 @@ mod server_code_settings;
 mod static_files;
 pub mod types_command;
 
-use std::{future::Future, io::Write, path::Path, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use app::App;
@@ -413,9 +419,14 @@ where
     let Ends { stop, kept, ready } = ends;
     tokio::pin!(stop);
     tokio::pin!(kept);
-    // From the first step on: the default action of SIGHUP ends the process. A SIGHUP during the start is kept, and its
-    // reload runs after the start.
-    let mut hangups = Hangups::new().context("cannot catch SIGHUP")?;
+    // The signals that `main` caught at its first step (review 7 of 3a, item 7), else the signals from here on: the
+    // default action of SIGHUP ends the process. A SIGHUP before or during the start is kept, and its reload runs after
+    // the start.
+    let early = EARLY_HANGUPS.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let mut hangups = match early {
+        Some(hangups) => hangups,
+        None => Hangups::new().context("cannot catch SIGHUP")?,
+    };
     let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
     let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs, reloader } = tokio::select! {
         started = start => started?,
@@ -505,6 +516,33 @@ struct Started {
     build_id: String,
     /// The reload on `SIGHUP` (spec 7.6).
     reloader: Arc<reload::Reloader>,
+}
+
+/// The `SIGHUP` signals that the first step of `main` catches (`catch_hangups`), for `serve_until` or for
+/// `ignore_hangups`.
+static EARLY_HANGUPS: Mutex<Option<Hangups>> = Mutex::new(None);
+
+/// Catches `SIGHUP` from now on: the default action of the signal (the end of the process) never runs after this
+/// call. `main` calls it as its first step, before it reads the arguments and sets up the log (review 7 of 3a, item 7):
+/// a signal that comes before `serve` is ready is kept, and its reload runs after the ready line; another command
+/// logs and ignores it (`ignore_hangups`). It must run inside the tokio runtime that later runs the command.
+///
+/// # Errors
+///
+/// The handler of the signal could not be installed.
+pub fn catch_hangups() -> std::io::Result<()> {
+    let hangups = Hangups::new()?;
+    *EARLY_HANGUPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(hangups);
+    Ok(())
+}
+
+/// For a command that does not reload: each `SIGHUP` that `catch_hangups` caught is ignored with one `info` line.
+pub async fn ignore_hangups() {
+    let Some(mut hangups) = EARLY_HANGUPS.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
+    loop {
+        hangups.next().await;
+        tracing::info!(event = "sighup_ignored", "SIGHUP is ignored: only serve reloads");
+    }
 }
 
 /// The `SIGHUP` signals from its creation on. On a system with no Unix signals there are none.
