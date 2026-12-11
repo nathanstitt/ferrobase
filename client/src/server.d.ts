@@ -276,7 +276,10 @@ declare module 'ferrobase:server' {
         error(context: string, message: string, extra?: unknown): void
     }
 
-    /** A new ULID. In a job run, the next id of the run: each run of the job makes the same ids (spec section 11.4). */
+    /**
+     * A new ULID. In a job run, the next id of the run: each run of the job makes the same ids until the run diverges;
+     * then the ids are random (spec section 11.4).
+     */
     export function newId(): string
 
     // Only the declarations above with `export` are the module's exports.

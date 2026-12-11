@@ -510,17 +510,31 @@ function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {
         const record = writeValue(name, item.record)
-        if (record.id === undefined) defineValue(record, 'id', makeId())
-        return { create: collectionArg(name, item.create), record }
+        return createOp(collectionArg(name, item.create), record)
     }
     if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: writeValue(name, item.set) }
     if (item.delete !== undefined) return { delete: collectionArg(name, item.delete), id: idArg(name, item.id) }
     throw typeError(name, 'an item has create, update or delete')
 }
 
-/** Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. */
+/**
+ * The create op of `record` in `collection`. A record with no id gets one (`makeId`); in a job run the op says so
+ * (`generated`), so that Rust can give it a random id when the write diverges (spec 11.4).
+ */
+function createOp(collection, record) {
+    if (record.id !== undefined) return { create: collection, record }
+    const generated = jobRunId !== null
+    defineValue(record, 'id', makeId())
+    return { create: collection, record, generated }
+}
+
+/**
+ * Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. An answer that
+ * says that the job run diverged (spec 11.4) makes the ids of the rest of the run random.
+ */
 async function ask(message) {
     const answer = JSONParse(await native.request(JSONStringify(message)))
+    if (answer.diverged === true) jobRunId = null
     if (answer.error !== undefined) {
         const error = answer.error
         throw new FerrobaseError(error.code, error.message, {
@@ -599,8 +613,7 @@ function makeView(view, as, prefix) {
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
             const key = writeKeyOption(name('create'), view, options)
-            if (row.id === undefined) defineValue(row, 'id', makeId())
-            return (await write('create', [{ create: collection, record: row }], key))[0]
+            return (await write('create', [createOp(collection, row)], key))[0]
         },
         async update(collection, target, set, options) {
             checkScope(name('update'), view)

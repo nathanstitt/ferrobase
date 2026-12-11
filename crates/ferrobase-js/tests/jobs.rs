@@ -184,11 +184,6 @@ impl Server {
         self.results().len()
     }
 
-    /// The runs that the jobs marked with `__test.mark('run')`.
-    fn marked_runs(&self) -> usize {
-        self.pool.requests_for_tests().iter().filter(|text| *text == "mark:run").count()
-    }
-
     /// The attempts that the result rows of `name` recorded, in order.
     fn attempts_of(&self, name: &str) -> Vec<i64> {
         let mut attempts: Vec<i64> =
@@ -227,11 +222,10 @@ impl Server {
     }
 }
 
-/// The job `always-fails` counts its runs with the mark `run`, then throws. (A count in a row of the database would be
-/// a write that each attempt makes again with other values: a divergence of the job write keys, whose new write of the
-/// same deterministic id is `conflict`; spec 11.4.)
-const FAILS_ALWAYS: &str = "jobs.define('always-fails', async () => {
-    __test.mark('run')
+/// The job `always-fails` counts its runs in a row (with its attempt), then throws. A run again writes other values at
+/// write 0: a divergence of the job write keys, so the row is a new write with a random id (spec 11.4).
+const FAILS_ALWAYS: &str = "jobs.define('always-fails', async ({ job }) => {
+    await db.create('notes/results', { name: 'always-fails', attempt: job.attempt })
     throw new Error('the job fails')
 })
 ";
@@ -273,18 +267,18 @@ async fn a_job_that_fails_5_times_runs_at_the_stated_delays_and_then_fails() {
     let server = server_with_jobs(SCHEMA, FAILS_ALWAYS);
     server.enqueue("always-fails", "{}");
     server.idle().await;
-    assert_eq!(server.marked_runs(), 1);
+    assert_eq!(server.runs(), 1);
     for (attempt, delay_ms) in [(2, 10_000), (3, 20_000), (4, 40_000), (5, 80_000)] {
         server.advance(ms(delay_ms - 1));
         server.idle().await;
-        assert_eq!(server.marked_runs(), attempt - 1, "no run before the delay of attempt {attempt}");
+        assert_eq!(server.runs(), attempt - 1, "no run before the delay of attempt {attempt}");
         server.advance(ms(1));
         server.idle().await;
-        assert_eq!(server.marked_runs(), attempt);
+        assert_eq!(server.runs(), attempt);
     }
     server.advance(ms(3_600_000));
     server.idle().await;
-    assert_eq!(server.marked_runs(), 5, "no sixth run");
+    assert_eq!(server.runs(), 5, "no sixth run");
     let row = &server.job_rows()[0];
     assert_eq!((row.state.as_str(), row.attempts), ("failed", 5));
     assert!(row.error.as_deref().is_some_and(|error| error.contains("the job fails")), "{row:?}");
@@ -303,8 +297,8 @@ async fn a_job_that_fails_5_times_runs_at_the_stated_delays_and_then_fails() {
 async fn the_attempts_of_jobs_define_replace_the_default() {
     let server = server_with_jobs(
         SCHEMA,
-        "jobs.define('two', async () => {
-    __test.mark('run')
+        "jobs.define('two', async ({ job }) => {
+    await db.create('notes/results', { name: 'two', attempt: job.attempt })
     throw new Error('the job fails')
 }, { attempts: 2 })
 ",
@@ -313,12 +307,12 @@ async fn the_attempts_of_jobs_define_replace_the_default() {
     server.idle().await;
     server.advance(ms(10_000));
     server.idle().await;
-    assert_eq!(server.marked_runs(), 2);
+    assert_eq!(server.runs(), 2);
     let row = server.job_row("two");
     assert_eq!((row.state.as_str(), row.attempts), ("failed", 2));
     server.advance(ms(3_600_000));
     server.idle().await;
-    assert_eq!(server.marked_runs(), 2, "a third run");
+    assert_eq!(server.runs(), 2, "a third run");
 }
 
 /// R5: with a largest delay of 15 s, the second and the third delay are 15 s (not 20 s and 40 s).
@@ -329,14 +323,14 @@ async fn the_retry_delay_stops_at_the_largest() {
     server.idle().await;
     server.advance(ms(10_000));
     server.idle().await;
-    assert_eq!(server.marked_runs(), 2);
+    assert_eq!(server.runs(), 2);
     for attempt in [3, 4] {
         server.advance(ms(14_999));
         server.idle().await;
-        assert_eq!(server.marked_runs(), attempt - 1, "a run before the largest delay");
+        assert_eq!(server.runs(), attempt - 1, "a run before the largest delay");
         server.advance(ms(1));
         server.idle().await;
-        assert_eq!(server.marked_runs(), attempt, "no run at the largest delay");
+        assert_eq!(server.runs(), attempt, "no run at the largest delay");
     }
     let row = server.job_row("always-fails");
     assert_eq!(row.run_at, server.clock_ms() + 15_000);

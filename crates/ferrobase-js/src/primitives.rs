@@ -72,6 +72,11 @@ impl JobRun {
         }
     }
 
+    /// True after a divergence of the run.
+    pub(crate) fn has_diverged(&self) -> bool {
+        self.diverged.load(Ordering::SeqCst)
+    }
+
     /// Takes `refusal`, the answer of the write with the key `key`: `key_reused` at an order number is a divergence
     /// (spec 11.4), and gives true: the run stops its replay (the first divergence logs `job_replay_diverged`), and the
     /// write goes out again as a new write with no key. A job never fails because of a key that does not match.
@@ -146,6 +151,8 @@ struct Parsed {
     request: Request,
     key: Option<WriteKey>,
     result: Option<String>,
+    /// The places of the create ops of a write whose id the run made (`makeId`).
+    generated: Vec<usize>,
 }
 
 fn error(code: &'static str, message: impl Into<String>) -> DbError {
@@ -288,6 +295,8 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
         None => Authority::Full,
     };
     let op = text_of(&message, "op", &name)?;
+    // The places of the create ops of a job run whose id `makeId` made (spec 11.4).
+    let mut generated = Vec::new();
     let request = match op {
         "begin" => Request::Begin,
         "commit" => Request::Commit,
@@ -309,6 +318,12 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
                 return Err(invalid(&name, "a write has a list of ops"));
             };
             let ops = items.iter().map(|item| op_of(item, &name)).collect::<Result<Vec<Op>, DbError>>()?;
+            generated = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.get("generated") == Some(&Value::Bool(true)))
+                .map(|(place, _)| place)
+                .collect();
             Request::Data(TxRequest::Write { authority, ops })
         }
         "check" => {
@@ -369,7 +384,7 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
         (Some(Value::String(result)), Request::Commit) => Some(result.clone()),
         (Some(_), _) => return Err(invalid(&name, "only a commit has a result, and a result is JSON text")),
     };
-    Ok(Parsed { name, view, request, key, result })
+    Ok(Parsed { name, view, request, key, result, generated })
 }
 
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
@@ -416,13 +431,25 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 
 /// Serves one request of a call on a shared thread, and changes `scope` at the begin and the end of a transaction.
 /// The answer is the JSON text for the JS half.
+/// After a divergence of the job run, each answer says so (`diverged: true`): the JS half then makes the ids of the
+/// rest of the run random (spec 11.4).
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    match parse(request) {
+    let text = match parse(request) {
         Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
             Answer::Reply(reply) => reply_text(&reply),
             Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
         },
         Err(refusal) => reply_text(&TxReply::Failed(refusal)),
+    };
+    if !outside.job.as_ref().is_some_and(JobRun::has_diverged) {
+        return text;
+    }
+    match serde_json::from_str::<Map<String, Value>>(&text) {
+        Ok(mut answer) => {
+            answer.insert("diverged".to_string(), Value::Bool(true));
+            Value::Object(answer).to_string()
+        }
+        Err(_) => text,
     }
 }
 
@@ -436,7 +463,7 @@ enum Answer {
 }
 
 async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> Answer {
-    let Parsed { name, view, request, key, result } = parsed;
+    let Parsed { name, view, request, key, result, generated } = parsed;
     let (in_transaction, transaction_key) = match scope {
         CallScope::InTransaction { tx, key } => (Some(tx.clone()), key.clone()),
         CallScope::Outside => (None, None),
@@ -481,7 +508,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
                 Err(refusal) => TxReply::Failed(refusal),
             }
         }
-        (None, _, Request::Data(request)) => outside_request(outside, request, job_key).await,
+        (None, _, Request::Data(request)) => outside_request(outside, request, job_key, generated).await,
     };
     Answer::Reply(reply)
 }
@@ -588,8 +615,8 @@ async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
 }
 
 /// A request of a call outside a transaction: a read on a reader connection, a write through a server session. `key`
-/// is the key of a record write of a job run.
-async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobWriteKey>) -> TxReply {
+/// is the key of a record write of a job run; `generated` the places of its create ops whose id the run made.
+async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobWriteKey>, generated: Vec<usize>) -> TxReply {
     let database = outside.database.clone();
     let answer = match request {
         TxRequest::Get { authority, collection, id } => {
@@ -638,7 +665,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             // the claim.
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
-            let target = Target { authority, origin, ops, key, run: outside.job.clone() };
+            let target = Target { authority, origin, ops, key, run: outside.job.clone(), generated };
             let written = blocking(move || write(&pool, &database, target, ends, &held)).await;
             drop(claim);
             written
@@ -673,6 +700,28 @@ struct Target {
     key: Option<JobWriteKey>,
     /// The job run of the call, for a write with a key.
     run: Option<JobRun>,
+    /// The places of the create ops whose id the run made (`makeId`).
+    generated: Vec<usize>,
+}
+
+/// Gives each create op at a place of `generated` a new random id.
+fn give_random_ids(ops: &mut [Op], generated: &[usize]) {
+    for place in generated {
+        if let Some(Op::Insert { row, .. }) = ops.get_mut(*place) {
+            row.insert("id".to_string(), RowValue::Text(random_id()));
+        }
+    }
+}
+
+/// A new random ULID of the time now.
+fn random_id() -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    let mut random = [0_u8; 10];
+    // With no random source the id still differs by its time and from the fixed ids of the run.
+    let _ = getrandom::fill(&mut random);
+    ferrobase_data::new_ulid(now_ms, random)
 }
 
 /// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
@@ -681,7 +730,7 @@ struct Target {
 /// gives its stored answer with no session and no guard; a refusal of a guard is stored with the key. A key whose
 /// order number holds another write is a divergence (spec 11.4): the write goes out as a new write with no key.
 fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, claim: &Arc<WriteClaim>) -> Result<TxReply, DbError> {
-    let Target { authority, origin, ops, key, run } = target;
+    let Target { authority, origin, mut ops, key, run, generated } = target;
     let authority = &authority;
     let ended = || error("hook_timeout", "the call ended before its write ran");
     if claim.is_gone() {
@@ -694,12 +743,17 @@ fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, c
         Some(key) => database.stored_job_answer(key, authority, &ops).map_err(|cause| DbError::from(&cause))?,
         None => None,
     };
-    let (key, replayed) = match (stored, key, run) {
+    let (key, replayed) = match (stored, key, &run) {
         (Some(Err(refusal)), Some(key), Some(run)) if run.diverges(&key, &DbError::from(&refusal)) => (None, false),
         (Some(Err(refusal)), ..) => return Err(DbError::from(&refusal)),
         (Some(Ok(_)), key, _) => (key, true),
         (None, key, _) => (key, false),
     };
+    // A run that diverged gains nothing from fixed ids: an id that the run made gets a random one, so that this new
+    // write does not meet the row of the earlier run (spec 11.4).
+    if run.as_ref().is_some_and(JobRun::has_diverged) {
+        give_random_ids(&mut ops, &generated);
+    }
     let mut session = if replayed { None } else { pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))? };
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
         let ids: Vec<(CollectionName, RowId)> = ops
