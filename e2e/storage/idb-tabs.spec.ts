@@ -1,5 +1,6 @@
-import { type BrowserContext, type BrowserServer, expect, type Page, test } from '@playwright/test'
+import { type BrowserContext, expect, type Page, test } from '@playwright/test'
 import type {} from '../../client/tests/browser/contract-entry'
+import { chromiumWithCache, MadeForTest } from './made-for-test'
 import { type StoragePage, startStoragePage } from './serve'
 
 // The IndexedDB adapter of the queue over several pages (tabs) of one origin (plan Task 9): owners by Web Locks, the
@@ -473,22 +474,31 @@ test.describe('the renewal of a request for the lock of an owner in the back/for
     })
 })
 
+test('the afterEach of a test whose beforeEach failed closes nothing that the test before made', async ({ browserName }) => {
+    test.skip(browserName !== 'chromium', 'it uses no browser: one project runs it')
+    const closed: string[] = []
+    const made = new MadeForTest<string>()
+    await made.make(async () => ({ value: 'first', close: async () => void closed.push('first') }))
+    expect(made.value).toBe('first')
+    await made.close()
+    await expect(made.make(() => Promise.reject(new Error('the launch failed')))).rejects.toThrow('the launch failed')
+    await made.close()
+    expect(closed).toEqual(['first'])
+    expect(() => made.value).toThrow('the beforeEach of this test made nothing')
+})
+
 test.describe('with the back/forward cache of Chromium on', () => {
     // As in locks.spec.ts: the full Chromium without --disable-back-forward-cache; it is ended with kill() (its graceful
     // close on macOS can take longer than the test).
     test.skip(({ browserName }) => browserName !== 'chromium', 'only Chromium has a switch of Playwright that turns its back/forward cache off')
 
-    let launched: BrowserServer
+    const made = new MadeForTest<BrowserContext>()
     let context: BrowserContext
     test.beforeEach(async ({ playwright }) => {
-        launched = await playwright.chromium.launchServer({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
-        const browser = await playwright.chromium.connect(launched.wsEndpoint())
-        context = await browser.newContext()
+        await made.make(() => chromiumWithCache(playwright.chromium))
+        context = made.value
     })
-    test.afterEach(async () => {
-        await context.close()
-        await launched.kill()
-    })
+    test.afterEach(() => made.close())
 
     test('a clearOlder that waits for a living page ends when that page goes into the back/forward cache: the page tells at pagehide, and the waiting store asks again', async () => {
         const s = serverOf()
