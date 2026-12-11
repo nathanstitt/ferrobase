@@ -210,6 +210,12 @@ async fn n2_the_hermes_text_has_no_module_syntax_and_a_module_scope() {
     for platform in PLATFORMS {
         let (dev, task) = start(&app, platform).await;
         let lowered = lower(&output(platform, &task).chunk).unwrap();
+        // The ruling of 2026-12-11: the notice line of a dev bundle says development values.
+        assert_eq!(
+            lowered.lines().next(),
+            Some("// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), development values."),
+            "{platform}"
+        );
         assert!(!lowered.lines().any(|line| line.trim_start().starts_with("export ")), "{platform}: an export statement");
         assert!(!lowered.contains("import.meta"), "{platform}: import.meta");
         let prelude_end = lowered.find("process.env.TAMAGUI_TARGET").expect("the prelude");

@@ -96,14 +96,25 @@ fn prelude(platform: Platform, mode: NativeMode) -> String {
     let prelude = PRELUDE.replace("__PLATFORM__", platform.as_str()).replace("__DEV_VALUE__", dev).replace("__NODE_ENV_VALUE__", node_env);
     match mode {
         NativeMode::Production => prelude,
-        NativeMode::Dev { .. } => format!("{prelude}\n{}\n{}\n", dev::STAND_IN_SHELL, swc::MODULE_SCOPE_MARKER),
+        NativeMode::Dev { .. } => {
+            // The first line is the notice; a dev bundle's notice names development values.
+            let rest = prelude.strip_prefix(notice(NativeMode::Production)).unwrap_or(&prelude);
+            format!("{}{rest}\n{}\n{}\n", notice(mode), dev::STAND_IN_SHELL, swc::MODULE_SCOPE_MARKER)
+        }
     }
 }
 
-/// The first line of the prelude: vxrn's notice.
-fn notice() -> &'static str {
-    PRELUDE.lines().next().unwrap_or_default()
+/// The first line of the prelude: vxrn's notice. The file's line says production values; a dev bundle's line says
+/// development values (the ruling of 2026-12-11), and the production line stays as it is.
+fn notice(mode: NativeMode) -> &'static str {
+    match mode {
+        NativeMode::Production => PRELUDE.lines().next().unwrap_or_default(),
+        NativeMode::Dev { .. } => DEV_NOTICE,
+    }
 }
+
+/// The notice line of a dev bundle.
+const DEV_NOTICE: &str = "// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), development values.";
 
 /// The platform of a native bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -941,7 +952,7 @@ fn production_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
         intro: Some(rolldown::AddonOutputOption::String(Some(prelude(options.platform, mode)))),
         // The prelude's first line is vxrn's notice. The SWC pass of `render_chunk` prints no comment;
         // the post-banner is added after that pass and after minification, so the notice is the bundle's first line.
-        post_banner: Some(rolldown::AddonOutputOption::String(Some(notice().to_string()))),
+        post_banner: Some(rolldown::AddonOutputOption::String(Some(notice(NativeMode::Production).to_string()))),
         minify: Some(RawMinifyOptions::Bool(options.minify)),
         keep_names: Some(!options.minify),
         define: Some(defines.iter().cloned().collect()),
@@ -1197,6 +1208,18 @@ mod tests {
         for text in [&production, &dev] {
             assert!(!text.contains("__DEV_VALUE__") && !text.contains("__NODE_ENV_VALUE__") && !text.contains("__PLATFORM__"));
         }
+    }
+
+    /// The ruling of 2026-12-11: the notice line of a dev bundle says development values; production is unchanged.
+    #[test]
+    fn the_notice_line_names_the_values_of_its_mode() {
+        let production = "// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), production values.";
+        let dev = "// Copied from vxrn 2.24.0 src/runtime/native-prelude.ts (MIT), development values.";
+        assert_eq!(notice(NativeMode::Production), production);
+        assert_eq!(notice(NativeMode::Dev { fast_refresh: true }), dev);
+        assert_eq!(prelude(Platform::Ios, NativeMode::Production).lines().next(), Some(production));
+        assert_eq!(prelude(Platform::Ios, NativeMode::Dev { fast_refresh: false }).lines().next(), Some(dev));
+        assert_eq!(prelude(Platform::Ios, NativeMode::Dev { fast_refresh: false }).matches("Copied from vxrn").count(), 1);
     }
 
     #[test]

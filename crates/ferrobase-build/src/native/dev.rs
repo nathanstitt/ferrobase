@@ -152,7 +152,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// A [`BuildError::NativeTransform`] with the step `hermes-dev` when `code` does not parse or imports a module.
 pub fn lower(code: &str) -> Result<String, BuildError> {
     let text = swc::hermes_dev_text(code, swc::HermesText::Chunk)?;
-    Ok(if code.starts_with(notice()) { format!("{}\n{text}", notice()) } else { text })
+    let notice = notice(NativeMode::Dev { fast_refresh: false });
+    Ok(if code.starts_with(notice) { format!("{notice}\n{text}") } else { text })
 }
 
 /// The lowering step for a patch: as [`lower`], with no module scope function (a patch has no prelude) and with
