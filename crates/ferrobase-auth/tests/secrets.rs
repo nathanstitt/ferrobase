@@ -1,0 +1,362 @@
+//! The master key and its sources, the sub-keys, the encryption at rest and the signing keys (spec section 10).
+//! The tables are made here with the DDL of spec 5.2; Task 6 makes them for the product.
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use data_encoding::BASE64URL_NOPAD;
+use ferrobase_auth::{
+    keys::SigningKeys,
+    secrets::{EnvValues, KeySource, Label, MasterKey},
+};
+use ferrobase_data::{Database, Options, Schema};
+use ferrobase_sync::test_support::TestClock;
+
+/// The DDL of `_signing_keys` in spec 5.2.
+const SIGNING_KEYS: &str = "CREATE TABLE _signing_keys (kid TEXT PRIMARY KEY NOT NULL, public BLOB NOT NULL, secret BLOB, \
+     created_at INTEGER NOT NULL, retired_at INTEGER) STRICT";
+
+const START: i64 = 1_000_000_000_000;
+const MINUTE: u64 = 60_000;
+
+const ALL_LABELS: [Label; 6] =
+    [Label::WrapSigningKey, Label::WrapTotp, Label::WrapOauth, Label::MacCode, Label::MacThrottle, Label::SignFileUrl];
+
+fn key_text(byte: u8) -> String {
+    BASE64URL_NOPAD.encode(&[byte; 32])
+}
+
+fn process_env(value: &str) -> EnvValues {
+    EnvValues::new(BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), value.to_string())]), BTreeMap::new())
+}
+
+fn file_env(value: &str) -> EnvValues {
+    EnvValues::new(BTreeMap::new(), BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), value.to_string())]))
+}
+
+fn no_env() -> EnvValues {
+    EnvValues::new(BTreeMap::new(), BTreeMap::new())
+}
+
+/// A fingerprint of a master key that the test can compare: the keyed hash of a fixed text with one sub-key.
+fn fingerprint(key: &MasterKey) -> [u8; 32] {
+    key.sub_key(Label::MacThrottle).mac(&[b"fingerprint"])
+}
+
+/// Each file of `dir` with its bytes and its mode, to prove that a step made or changed none.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("read the directory") {
+        let path = entry.expect("an entry").path();
+        let meta = std::fs::symlink_metadata(&path).expect("metadata");
+        let bytes = if meta.is_file() { std::fs::read(&path).unwrap_or_default() } else { Vec::new() };
+        files.insert(path, (bytes, meta.permissions().mode()));
+    }
+    files
+}
+
+fn write_key_file(dir: &Path, bytes: &[u8], mode: u32) -> PathBuf {
+    let path = dir.join("secret.key");
+    std::fs::write(&path, bytes).expect("write the key file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("set the mode");
+    path
+}
+
+fn open_database(dir: &Path) -> Database {
+    let database = Database::open(&dir.join("db"), Schema::default(), Options::default()).expect("open the database");
+    database.with_writer(|conn| conn.execute_batch(SIGNING_KEYS)).expect("the writer").expect("make _signing_keys");
+    database
+}
+
+/// Asserts that `message` names `name` and holds none of the `secrets` texts.
+fn assert_names(message: &str, name: &str, secrets: &[&str]) {
+    assert!(message.contains(name), "the message does not name {name}: {message}");
+    for secret in secrets {
+        assert!(!secret.is_empty() && !message.contains(secret), "the message holds a secret: {message}");
+    }
+}
+
+/// Puts a wrong key file (or a directory) into a data directory and returns its path.
+type MakeKeyFile = fn(&Path) -> PathBuf;
+
+#[test]
+fn key_sources_fail_closed() {
+    let short = BASE64URL_NOPAD.encode(&[7_u8; 31]);
+    let bad = "!!!".to_string();
+    // The environment: each refusal names the variable, and no file is made.
+    for (case, env, secret) in [
+        ("env, 31 bytes", process_env(&short), short.clone()),
+        ("env, not base64url", process_env(&bad), bad.clone()),
+        (".env, 31 bytes", file_env(&short), short.clone()),
+        (".env, not base64url", file_env(&bad), bad.clone()),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = snapshot(dir.path());
+        let error = MasterKey::load(dir.path(), &env).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
+        assert_names(&error.message, "FERROBASE_SECRET_KEY", &[&secret]);
+        assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
+    }
+    // The positive controls of the environment: a right key from each.
+    for env in [process_env(&key_text(1)), file_env(&key_text(1))] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_key, source) = MasterKey::load(dir.path(), &env).expect("a right key");
+        assert!(matches!(source, KeySource::Env | KeySource::EnvFile), "{source:?}");
+        assert!(snapshot(dir.path()).is_empty(), "a key file was made beside a key of the environment");
+    }
+
+    // The file: each refusal names the path, and nothing changes.
+    let cases: [(&str, MakeKeyFile); 4] = [
+        ("an empty file", |dir| write_key_file(dir, &[], 0o600)),
+        ("a file of 31 bytes", |dir| write_key_file(dir, &[9; 31], 0o600)),
+        ("a directory", |dir| {
+            let path = dir.join("secret.key");
+            std::fs::create_dir(&path).expect("mkdir");
+            path
+        }),
+        ("a file that cannot be read", |dir| write_key_file(dir, &[9; 32], 0o000)),
+    ];
+    for (case, make) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = make(dir.path());
+        let before = snapshot(dir.path());
+        let error = MasterKey::load(dir.path(), &no_env()).err().unwrap_or_else(|| panic!("{case}: the key was taken"));
+        assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
+        assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_key_file(dir.path(), &[9; 32], 0o600);
+    let (_key, source) = MasterKey::load(dir.path(), &no_env()).expect("a right key file");
+    assert_eq!(source, KeySource::File(dir.path().join("secret.key")));
+
+    // A key that does not match the check value of a database that holds a signing key.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    first.check(&database).expect("a database with no auth rows takes each key");
+    SigningKeys::load(&database, &first, &TestClock::at(START)).expect("the first signing key");
+    let before = snapshot(dir.path());
+    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2 is a valid key");
+    let error = second.check(&database).expect_err("another key was taken by a database with a signing key");
+    assert_names(&error.message, "ferrobase auth reset-secrets", &[&key_text(1), &key_text(2)]);
+    assert_eq!(snapshot(dir.path()).keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "a file was made");
+    // The positive control: the right key passes the check.
+    first.check(&database).expect("the right key");
+}
+
+#[test]
+fn a_database_with_no_auth_rows_takes_each_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    for byte in [1, 2, 1] {
+        let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(byte))).expect("a key");
+        key.check(&database).expect("no auth rows: each key is taken");
+    }
+}
+
+#[test]
+fn master_key_file_is_made_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secret.key");
+    let (first, source) = MasterKey::load(dir.path(), &no_env()).expect("a new key file");
+    assert_eq!(source, KeySource::NewFile(path.clone()));
+    let bytes = std::fs::read(&path).expect("the key file");
+    assert_eq!(bytes.len(), 32);
+    let (second, source) = MasterKey::load(dir.path(), &no_env()).expect("the same key file");
+    assert_eq!(source, KeySource::File(path.clone()));
+    assert_eq!(fingerprint(&first), fingerprint(&second));
+    assert_eq!(std::fs::read(&path).expect("the key file"), bytes, "the second load changed the file");
+    // Another directory gets another key.
+    let other = tempfile::tempdir().expect("tempdir");
+    let (third, _) = MasterKey::load(other.path(), &no_env()).expect("a new key file");
+    assert_ne!(fingerprint(&first), fingerprint(&third));
+}
+
+#[test]
+fn env_wins_over_envfile_over_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_key_file(dir.path(), &[3; 32], 0o600);
+    let both = EnvValues::new(
+        BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), key_text(1))]),
+        BTreeMap::from([("FERROBASE_SECRET_KEY".to_string(), key_text(2))]),
+    );
+    let reference = |byte: u8| {
+        let empty = tempfile::tempdir().expect("tempdir");
+        fingerprint(&MasterKey::load(empty.path(), &process_env(&key_text(byte))).expect("a key").0)
+    };
+    let (key, source) = MasterKey::load(dir.path(), &both).expect("the process env");
+    assert_eq!((source, fingerprint(&key)), (KeySource::Env, reference(1)));
+    let (key, source) = MasterKey::load(dir.path(), &file_env(&key_text(2))).expect("the .env file");
+    assert_eq!((source, fingerprint(&key)), (KeySource::EnvFile, reference(2)));
+    let (key, source) = MasterKey::load(dir.path(), &no_env()).expect("the key file");
+    assert_eq!((source, fingerprint(&key)), (KeySource::File(dir.path().join("secret.key")), reference(3)));
+}
+
+#[test]
+fn sub_keys_differ() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let macs: Vec<[u8; 32]> = ALL_LABELS.iter().map(|label| key.sub_key(*label).mac(&[b"x"])).collect();
+    for (i, a) in macs.iter().enumerate() {
+        for b in &macs[i + 1..] {
+            assert_ne!(a, b, "two labels give one sub-key");
+        }
+    }
+    let sealed = key.sub_key(Label::WrapTotp).seal("_totp", b"u1", b"secret").expect("seal");
+    assert!(key.sub_key(Label::WrapOauth).open("_totp", b"u1", &sealed).is_err(), "another sub-key opened the value");
+    assert_eq!(key.sub_key(Label::WrapTotp).open("_totp", b"u1", &sealed).expect("open").as_slice(), b"secret");
+    // The parts of a mac are length-prefixed: ("ab", "c") and ("a", "bc") differ.
+    let throttle = key.sub_key(Label::MacThrottle);
+    assert_ne!(throttle.mac(&[b"ab", b"c"]), throttle.mac(&[b"a", b"bc"]));
+}
+
+#[test]
+fn seal_binds_table_and_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let wrap = key.sub_key(Label::WrapTotp);
+    let sealed = wrap.seal("_totp", b"u1", b"the secret").expect("seal");
+    assert_eq!(wrap.open("_totp", b"u1", &sealed).expect("open").as_slice(), b"the secret");
+    assert!(wrap.open("_oauth_providers", b"u1", &sealed).is_err(), "another table");
+    assert!(wrap.open("_totp", b"u2", &sealed).is_err(), "another row");
+    // The table name and the row key are not mixed up: ("_totp", "u1") is not ("_tot", "pu1").
+    assert!(wrap.open("_tot", b"pu1", &sealed).is_err(), "a moved boundary between table and row");
+    for at in [0, 23, 24, sealed.len() - 1] {
+        let mut changed = sealed.clone();
+        changed[at] ^= 1;
+        assert!(wrap.open("_totp", b"u1", &changed).is_err(), "a changed byte at {at}");
+    }
+    assert!(wrap.open("_totp", b"u1", &sealed[..20]).is_err(), "a short value");
+    let again = wrap.seal("_totp", b"u1", b"the secret").expect("seal");
+    assert_ne!(sealed, again, "two seals of one text are equal");
+    let blob_row: &[u8] = &[0, 255, 7, 0];
+    let sealed = wrap.seal("_pending", blob_row, b"x").expect("seal with a blob row key");
+    assert_eq!(wrap.open("_pending", blob_row, &sealed).expect("open").as_slice(), b"x");
+    assert!(wrap.open("_pending", &[0, 255, 7], &sealed).is_err(), "a shorter row key");
+}
+
+#[test]
+fn secrets_wrapped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let master_bytes = [5_u8; 32];
+    let (key, _) = MasterKey::load(dir.path(), &process_env(&BASE64URL_NOPAD.encode(&master_bytes))).expect("a key");
+    let database = open_database(dir.path());
+    key.check(&database).expect("check");
+    SigningKeys::load(&database, &key, &TestClock::at(START)).expect("the first signing key");
+    let rows: Vec<(String, Vec<u8>)> = database
+        .with_writer(|conn| {
+            conn.prepare("SELECT kid, secret FROM _signing_keys")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("the writer")
+        .expect("read the keys");
+    assert_eq!(rows.len(), 1);
+    let (kid, sealed) = &rows[0];
+    let secret = key.sub_key(Label::WrapSigningKey).open("_signing_keys", kid.as_bytes(), sealed).expect("the secret opens");
+    assert_eq!(secret.len(), 32);
+    // The bytes on disk: the database file and its WAL.
+    let mut stored = Vec::new();
+    for entry in std::fs::read_dir(dir.path().join("db")).expect("the database directory") {
+        let path = entry.expect("an entry").path();
+        if path.is_file() {
+            stored.extend(std::fs::read(&path).expect("read"));
+        }
+    }
+    assert!(!stored.is_empty(), "no database bytes were read");
+    assert!(
+        stored.windows(sealed.len()).any(|window| window == sealed.as_slice()),
+        "the sealed value is not on disk: the scan reads the wrong files"
+    );
+    for (name, plain) in [("the signing secret", secret.as_slice()), ("the master key", &master_bytes[..])] {
+        assert!(!stored.windows(32).any(|window| window == plain), "{name} is on disk in clear");
+    }
+}
+
+#[test]
+fn rotate_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (master, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let database = open_database(dir.path());
+    let clock = TestClock::at(START);
+    let keys = SigningKeys::load(&database, &master, &clock).expect("the first signing key");
+    let (old_kid, old_signature) = keys.sign(b"before");
+    assert_eq!(old_kid.len(), 8);
+    assert!(keys.verify(&old_kid, b"before", &old_signature));
+    assert!(!keys.verify(&old_kid, b"changed", &old_signature), "a changed message verified");
+
+    clock.advance(Duration::from_millis(MINUTE));
+    let new_kid = SigningKeys::rotate(&database, &master, &clock).expect("rotate");
+    assert_ne!(new_kid, old_kid);
+    keys.reload(&database, &master).expect("reload");
+    let (kid, signature) = keys.sign(b"after");
+    assert_eq!(kid, new_kid, "the new key does not sign");
+    assert!(keys.verify(&new_kid, b"after", &signature));
+    assert!(keys.verify(&old_kid, b"before", &old_signature), "the old key stopped at once");
+    assert!(!keys.verify(&new_kid, b"before", &old_signature), "a signature verified under another kid");
+    let secrets: BTreeMap<String, Option<Vec<u8>>> = database
+        .with_writer(|conn| {
+            conn.prepare("SELECT kid, secret FROM _signing_keys")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+        })
+        .expect("the writer")
+        .expect("read the keys");
+    assert_eq!(secrets.len(), 2);
+    assert_eq!(secrets[&old_kid], None, "the old secret is kept");
+    assert!(secrets[&new_kid].is_some());
+
+    // The old key verifies for 60 minutes after the rotation, then the trim removes it.
+    clock.advance(Duration::from_millis(60 * MINUTE - 1));
+    assert_eq!(SigningKeys::remove_retired(&database, &clock).expect("trim"), 0, "removed before 60 minutes");
+    keys.reload(&database, &master).expect("reload");
+    assert!(keys.verify(&old_kid, b"before", &old_signature));
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(SigningKeys::remove_retired(&database, &clock).expect("trim"), 1);
+    keys.reload(&database, &master).expect("reload");
+    assert!(!keys.verify(&old_kid, b"before", &old_signature), "a removed key verified");
+    assert!(keys.verify(&new_kid, b"after", &signature), "the new key stopped");
+    assert!(!keys.verify("nokid000", b"after", &signature), "an unknown kid verified");
+
+    // A second load takes the stored key and makes none.
+    let again = SigningKeys::load(&database, &master, &clock).expect("load again");
+    assert_eq!(again.sign(b"x").0, new_kid);
+    let count: i64 = database
+        .with_writer(|conn| conn.query_row("SELECT count(*) FROM _signing_keys", [], |row| row.get(0)))
+        .expect("the writer")
+        .expect("count");
+    assert_eq!(count, 1);
+    // A clock that went back does not remove a key early.
+    SigningKeys::rotate(&database, &master, &clock).expect("rotate");
+    clock.set(START);
+    assert_eq!(SigningKeys::remove_retired(&database, &clock).expect("trim"), 0);
+}
+
+fn check_key_file_mode() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_key, source) = MasterKey::load(dir.path(), &no_env()).expect("a new key file");
+    let path = dir.path().join("secret.key");
+    assert_eq!(source, KeySource::NewFile(path.clone()));
+    assert_eq!(std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777, 0o600);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let bytes = std::fs::read(&path).expect("read");
+    let error = MasterKey::load(dir.path(), &no_env()).expect_err("a key file that others can read was taken");
+    assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&bytes)]);
+    assert_eq!(std::fs::read(&path).expect("read"), bytes, "the refused file changed");
+    // The positive control: the same file with mode 0600.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(MasterKey::load(dir.path(), &no_env()).expect("mode 0600").1, KeySource::File(path));
+}
+
+#[test]
+fn key_file_mode() {
+    check_key_file_mode();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn key_file_mode_on_macos() {
+    check_key_file_mode();
+}

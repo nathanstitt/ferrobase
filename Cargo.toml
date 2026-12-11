@@ -50,9 +50,20 @@ walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # Password hashing of the auth crate: Argon2id (part 1c, spec section 13).
 argon2 = "=0.6.0"
+# The secrets of the auth crate (part 1c, spec section 10): the signing keys (ed25519), the sub-keys (HKDF), the
+# keyed hashes (HMAC), the encryption at rest (XChaCha20-Poly1305), constant-time compares, the erase of key
+# bytes, random bytes, and base64url.
+ed25519-dalek = { version = "=3.0.0", features = ["pkcs8", "zeroize", "rand_core"] }
+hkdf = "0.13"
+hmac = "0.13"
+chacha20poly1305 = "0.11"
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["derive"] }
+getrandom = "0.4"
+data-encoding = "2.11"
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock
 # has them.
