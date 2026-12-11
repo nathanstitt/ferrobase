@@ -1,0 +1,16 @@
+# The flow of e2e-native/spike/dev-spike.sh (fact N1). MODE=home: the debug binary shows the home screen of the bundle
+# from the dev server, loads the dynamic import, and marks the step. MODE=red: the red screen of a failed bundle. Each
+# run takes a screenshot (${SHOT}).
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${MODE == "home"}
+    commands:
+      - assertVisible:
+          id: "home-title"
+      - tapOn:
+          id: "load-button"
+      - assertVisible: "fixture:ab1A"
+      - runFlow: mark.yaml
+- takeScreenshot: ${SHOT}

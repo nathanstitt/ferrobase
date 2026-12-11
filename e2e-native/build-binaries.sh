@@ -18,7 +18,7 @@
 # debug is the stock React Native debug binary (part 5e, native dev mode): it has no embedded bundle and loads its
 # bundle from the dev server on the stock dev port 8081.
 #   iOS      bin/Fixture-debug.app     (simulator, Debug configuration)
-#   Android  bin/fixture-debug.apk     (assembleDebug, signed with the debug keystore)
+#   Android  bin/fixture-debug.apk     (assembleDebug, arm64-v8a only, signed with the debug keystore)
 # Its record has the line `fingerprint <runtime version> debug`.
 #
 # Needs: pnpm, cargo (the caller's CARGO_HOME is used), Xcode and CocoaPods for iOS, JAVA_HOME (JDK 17) and
@@ -243,7 +243,10 @@ GRADLE
         # A bundle or an embedded manifest that an earlier release build left in the sources would go into the APK.
         rm -f "$ASSETS/index.android.bundle" "$ASSETS/one-updates-embedded.json"
         # React Native's Gradle plugin does not bundle a debuggable variant: the debug APK has no bundle.
-        { ./gradlew --no-daemon generateCodegenArtifactsFromSchema && ./gradlew --no-daemon assembleDebug; } \
+        # One ABI: the debug binary runs on the arm64 emulator of an M-series Mac and on arm64 phones. With the four ABIs
+        # the APK is 473 MB, and the emulator's data partition (6 GB) refused it (INSTALL_FAILED_INSUFFICIENT_STORAGE).
+        { ./gradlew --no-daemon generateCodegenArtifactsFromSchema \
+            && ./gradlew --no-daemon -PreactNativeArchitectures=arm64-v8a assembleDebug; } \
             > "$LOGS/android-gradle-debug.log" 2>&1 \
             || { grep -E "error|FAILURE|What went wrong" -A3 "$LOGS/android-gradle-debug.log" | head -40; exit 1; }
         cp app/build/outputs/apk/debug/app-debug.apk "$DST"

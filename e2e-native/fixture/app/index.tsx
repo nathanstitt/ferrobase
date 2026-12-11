@@ -3,7 +3,7 @@ import { Link } from 'one'
 import { useState } from 'react'
 import { Image, type ImageSourcePropType, Pressable, Text, View } from 'react-native'
 import logo from '../assets/logo.png'
-import { bytecodeVersion, unsetEnv } from '../lib/app-log'
+import { bytecodeVersion, log, unsetEnv } from '../lib/app-log'
 import { buildLabel } from '../lib/build-label'
 import { platformName } from '../lib/platform'
 
@@ -14,6 +14,8 @@ export default function Home() {
     const [lazy, setLazy] = useState('')
     const load = async () => {
         const mod = await import('../lib/lazy')
+        // The dev runner (e2e-native/spike/dev-spike.sh) reads this line: import() works on the device.
+        log(`dynamic-import ${mod.lazyResult}`)
         setLazy(mod.lazyResult)
     }
     return (

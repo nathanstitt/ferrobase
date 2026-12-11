@@ -6,9 +6,26 @@ The stop gate: N1 and N2 stop the plan when they are false. N3, N4 and N6 have a
 
 ## N1: a debug binary of the fixture loads a plain JavaScript bundle from ferrobase
 
-State: Not proved (Task 3)
-Evidence: none yet. The task records, for the iOS simulator and the Android emulator: the path and the query of the bundle request; if `Accept` has `multipart/mixed`; if the query has `bytecode=hermes`; the line of the dynamic import in the device log; the line that the Android watcher saw when the app ended; the `Origin` and `Host` of each request and upgrade; the query and the frames of `/message` and `/hot`; the fields of the JSON error that the native red screen shows.
-Consequence: if false, STOP.
+State: Proved (Task 3, 2026-12-11), with the bundle of the dev engine itself (`DevNative`, ESM form, lowered for Hermes; the stand-in shell of Task 2), so this is also the device half of N2. The fallback of Step 6 (the production-form chunk) was not needed.
+Evidence:
+- `e2e-native/spike/dev-spike.sh ios` and `android`, each `<platform>: 5 checks ok, 0 failed` (results in `e2e-native/out/spike-dev-<platform>/`; the scratch server is `crates/ferrobase/examples/native_dev_spike.rs`). Debug binaries of Task 1; iOS simulator "iPhone 17 Pro Max" (iOS 26.5), Android AVD Medium_Phone (`sdk_gphone16k_arm64`, API 37).
+  - The start line has the nonce of the run: iOS `[fixture] start updateId=embedded embedded=true runtimeVersion=02a9401111a4cc9d666a hbc=99 nonce=<this run>`; Android `[fixture] start updateId=null embedded=true runtimeVersion=6ab6b87db12218f45f67 hbc=99 nonce=<this run>`. (One.Updates calls a debug launch "embedded"; the nonce proves the bundle. `hbc=99` is Hermes' bytecode version property, also for a plain text bundle.)
+  - No line of `ERRORS` (no missing view config, no uncaught JS error, no crash).
+  - `[fixture] dynamic-import fixture:ab1A` on both: `import()` of app code works on the device.
+  - The watcher: after `simctl terminate` the iOS read ended with `{"runner":"app-ended","pid":63913,"detail":"the process ended"}`; after `am force-stop` the Android read ended with the line `I am_kill : [0,2117,org.ferrobase.e2e.fixture,0,stop org.ferrobase.e2e.fixture due to from pid 3904,485616]`.
+- The bundle request (both with `Accept: multipart/mixed`, no `Origin`, a `GET /status` first):
+  - iOS: `GET /index.bundle?platform=ios&dev=true&lazy=true&minify=false&inlineSourceMap=false&modulesOnly=false&runModule=true&excludeSource=true&sourcePaths=url-server&app=org.ferrobase.e2e.fixture&bytecode=hermes`, `Host: localhost:8081`, user agent `Fixture/1 CFNetwork/...`. It has `bytecode=hermes`; the plain text bundle runs all the same.
+  - Android: `GET /index.bundle?platform=android&dev=true&lazy=true&minify=false&app=org.ferrobase.e2e.fixture&modulesOnly=false&runModule=true&excludeSource=true&sourcePaths=url-server`, `Host: 10.0.2.2:8081` (with `adb reverse tcp:8081` set too), user agent `okhttp/4.12.0`. No `bytecode`.
+- The sockets:
+  - iOS: `GET /message?role=ios`, `GET /hot`, `GET /inspector/device?name=iPhone%2017%20Pro%20Max&app=org.ferrobase.e2e.fixture&device=<hash>&profiling=false`, each with `Origin: http://localhost:8081`. On `/hot` the stock HMRClient sent `{"type":"log-opt-in"}` and `{"type":"register-entrypoints","entryPoints":["http://localhost:8081/index.bundle?…"]}`. No frame on `/message`.
+  - Android: `GET /message?device=sdk_gphone16k_arm64%20-%2017%20-%20API%2037&app=org.ferrobase.e2e.fixture&clientid=BridgelessDevSupportManager` (no `Origin`), `GET /hot` with `Origin: http://10.0.2.2:8081`, `GET /inspector/device?…` (no `Origin`). The same two `/hot` frames. No frame on `/message`.
+  - Both ask for `/inspector/device` again and again, and LogBox posts `POST /symbolicate` and asks for `/assets/...?platform=<p>&hash=<h>` (the LogBox images and the app's `assets/logo.png`).
+- The red screen of the JSON error (`out/spike-dev-<platform>/red.png`): iOS shows only `message` (`app/index.tsx: the spike failed this build on purpose`), with Dismiss, Reload, Copy, Extra Info; no `errors[].description`, `filename` or `lineNumber`. Android shows `The development server returned response error code: 500`, the URL, and `Body:` with the whole JSON as raw text.
+- Facts for later tasks:
+  - API 37 has the runtime permission `ACCESS_LOCAL_NETWORK` ("nearby devices"). Its prompt paused the debug app before its first request, and no event of the runner ends that wait (the app does not end). The runner installs with `adb install -g` (Maestro's `launchApp` grants it in `run.sh`). Spec 12 (`dev device`) and the owner's checklist must name it.
+  - Another app on the shared AVD (`org.tinycld.app`, a debug build of another project) opened `/message` on port 8081 while the spike ran.
+  - The Android debug APK with four ABIs (473 MB) did not install on the AVD (6 GB data, `INSTALL_FAILED_INSUFFICIENT_STORAGE`); the debug binary is now arm64-v8a only (149 MB).
+Consequence: none for stage 1. Spec 4 (P7), 7 (the stock requests, `bytecode=hermes`, `/inspector/*`, the JSON error, the `/message` row) and 16 (`reload` by `/message`) are corrected to what was seen.
 
 ## N2 (ESM form): a Rolldown dev build of the native entry runs on Hermes after the lowering step
 
