@@ -32,20 +32,20 @@ pub use aggregate::{
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use authority::{Authority, CheckOperation};
-#[cfg(any(test, feature = "test-support"))]
-pub use database::FrozenTimer;
 pub use database::{
-    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta,
-    Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options, QueryError, RequestFault, Resume,
-    ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteClaim, WriteError, WriterEnd, WriterError,
-    replace_database_id, timer_is_held,
+    Change, Clock, Commit, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION,
+    Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options,
+    QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteClaim, WriteError,
+    WriterEnd, WriterError, replace_database_id, timer_is_held,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use database::{FrozenTimer, TestClock};
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError};
-pub use jobs::{MAX_JOB_PAYLOAD, NewJob};
+pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;

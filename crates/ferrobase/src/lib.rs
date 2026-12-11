@@ -26,7 +26,7 @@ use app::App;
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer};
-use ferrobase_js::{Bundle, Pool, PoolSettings};
+use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig, Limits},
@@ -390,7 +390,7 @@ where
     tokio::pin!(stop);
     tokio::pin!(kept);
     let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool } = tokio::select! {
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool, jobs } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -442,7 +442,9 @@ where
         }
     };
     // The listener stops with the dropped server. No connection and no call of server code is waited for (spec
-    // section 8.10): the writer ends the command that runs and removes the mark of an open database.
+    // section 8.10): the writer ends the command that runs and removes the mark of an open database. The runner stops
+    // first, so that it claims no job; a run that it cuts stays `running` and the next start recovers it (spec 11.5).
+    drop(jobs);
     tokio::task::spawn_blocking(move || database.close())
         .await
         .context("the stop of the database did not end")?
@@ -459,6 +461,8 @@ struct Started {
     lock: std::fs::File,
     database: Arc<Database>,
     pool: Arc<Pool>,
+    /// The job runner: its drop stops it, before the database closes.
+    jobs: Arc<Jobs>,
     hub: Arc<Hub>,
     site: Arc<StaticSite>,
     listener: tokio::net::TcpListener,
@@ -525,7 +529,9 @@ async fn start(
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes = server.code.len();
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
-    let pool = start_pool_with_timer(server, app.schema.clone(), PoolSettings::default(), timer.clone())
+    let pool_settings = PoolSettings::default();
+    let job_settings = JobSettings::for_pool(&pool_settings);
+    let pool = start_pool_with_timer(server, app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
@@ -548,6 +554,7 @@ async fn start(
         }),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
+        failed_job_retention: job_settings.failed_retention,
         durability: Durability::Normal,
         wal_ceiling: storage.wal_ceiling,
         hook_timer: timer,
@@ -600,10 +607,13 @@ async fn start(
     hub.attach(database.clone(), version);
     pool.attach(database.clone());
     hub.attach_server_code(pool.clone());
+    // After the migrations: the recovery of the runs that a stop cut (spec 11.5), then the runner.
+    let jobs = Jobs::start(pool.clone(), database.clone(), job_settings)
+        .map_err(|error| anyhow::anyhow!("the job runner did not start: {error}"))?;
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, pool, hub, site, listener, seq, build_id })
+    Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id })
 }
 
 /// The first SIGTERM or SIGINT from the call on, by its name. On a system with no Unix signals: Ctrl-C.

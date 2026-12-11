@@ -379,7 +379,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::write_job_unless_gone", Bound::Authority),
     (
         "database::Database::stored_job_answer",
-        Bound::Unruled("reads `_writes` only (the stored answer of a job key; the authority is part of the key's hash), a table of the server"),
+        Bound::Unruled(
+            "reads `_writes` only (the stored answer of a job key; the authority is part of the key's hash), a table of the server",
+        ),
     ),
     (
         "database::Database::stored_job_transaction",
@@ -409,6 +411,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
     ("database::Database::enqueue_job", Bound::NoRows),
     ("database::Database::job_wake", Bound::NoRows),
+    // The commands of the job runner read and write `_jobs` only (plan 2, Task 3).
+    ("database::Database::claim_job", Bound::NoRows),
+    ("database::Database::end_job", Bound::NoRows),
+    ("database::Database::recover_jobs", Bound::NoRows),
+    ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::clock", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
     ("database::Database::script_reads_for_tests", Bound::NoRows),

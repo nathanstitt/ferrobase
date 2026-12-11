@@ -14,6 +14,8 @@
 //! can need a hook takes a write runtime (`Lease`) from one queue in arrival order, runs its guards before the
 //! transaction, and runs its hooks on that runtime inside the transaction.
 //!
+//! `Jobs` runs the jobs of `_jobs`: it claims a due job, runs it on a place of a shared thread, and retries or fails it.
+//!
 //! A known open class: the engine does not poll the interrupt handler in some of its native loops (`join`, `sort`, a
 //! spread and others on a sparse array or an array-like with a length of 2^32 or more; `tests/native_loops.rs` lists
 //! them). A load that reaches one ends with `LoadError::Timeout` after its limit plus `THREAD_GRACE`, and its thread is
@@ -25,6 +27,7 @@ mod after;
 mod call;
 mod engine;
 mod error;
+mod jobs;
 mod lease;
 mod pool;
 mod primitives;
@@ -37,6 +40,7 @@ mod watchdog;
 
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
+pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};

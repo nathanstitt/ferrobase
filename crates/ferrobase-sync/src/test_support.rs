@@ -3,10 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::IntoFuture,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
@@ -74,28 +71,9 @@ struct Reopen {
     code: Option<Arc<dyn ServerCode>>,
 }
 
-/// A clock for the writer that moves only when the test moves it, in milliseconds since the Unix epoch.
-#[derive(Debug, Clone, Default)]
-pub struct TestClock(Arc<AtomicI64>);
-
-impl TestClock {
-    /// A clock at `ms`.
-    #[must_use]
-    pub fn at(ms: i64) -> TestClock {
-        TestClock(Arc::new(AtomicI64::new(ms)))
-    }
-
-    /// Moves the clock forward by `by`.
-    pub fn advance(&self, by: Duration) {
-        self.0.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
-    }
-}
-
-impl Clock for TestClock {
-    fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
+/// A clock for the writer and the job runner that moves only when the test moves it, in milliseconds since the Unix
+/// epoch: `advance` ends each `sleep_until` whose time it reaches (plan 2, E1).
+pub use ferrobase_data::TestClock;
 
 impl TestServer {
     /// Adds users with the default role `member` to `users`, as `--dev-user <id>` does for the real server. Raw SQL on the writer: no commit goes out.

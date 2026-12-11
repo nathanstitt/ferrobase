@@ -155,6 +155,11 @@ impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// No test of this file runs the job runner, so nothing waits on this clock: a wait never ends.
+    fn sleep_until(&self, _at_ms: i64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(std::future::pending())
+    }
 }
 
 /// A database with a test clock at `start` ms, and the commits that `on_commit` got.

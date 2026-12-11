@@ -1,8 +1,10 @@
 //! The SQLite database: one writer thread and a few reader connections.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -137,13 +139,19 @@ pub const DEFAULT_TOMBSTONE_RETENTION: Duration = Duration::from_secs(7 * 24 * 3
 /// How long a write key is kept by default: 7 days. A write sent again after it runs again.
 pub const DEFAULT_WRITE_KEY_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// How long a `failed` job is kept by default: 7 days (spec 11.1).
+pub const DEFAULT_FAILED_JOB_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+
 /// The writer trims tombstones and write keys before a write batch at most once in this time: 1 hour.
 pub const TRIM_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// The time of the writer: for the `at` of tombstones and write keys, and for the trim.
+/// The time of the writer: for the `at` of tombstones and write keys, for the trim, and for the job runner (plan 2, E1).
 pub trait Clock: Send + Sync {
     /// The current time in milliseconds since the Unix epoch. It can go back; the trim stays correct.
     fn now_ms(&self) -> i64;
+
+    /// Resolves when the time of this clock is at `at_ms` or later (the `run_at` of the next job; spec 11.3).
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 }
 
 /// The clock of the system.
@@ -156,6 +164,61 @@ impl Clock for SystemClock {
             Err(before) => i64::try_from(before.duration().as_millis()).map_or(i64::MIN, |ms| -ms),
         }
     }
+
+    /// The wait is computed from `now_ms` once; a waiter that wakes early reads the clock again.
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let rest = u64::try_from(at_ms.saturating_sub(self.now_ms())).unwrap_or(0);
+        Box::pin(tokio::time::sleep(Duration::from_millis(rest)))
+    }
+}
+
+/// A clock of tests (feature `test-support`) that moves only when the test moves it, in milliseconds since the Unix
+/// epoch. `advance` ends each `sleep_until` whose time it reaches.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone)]
+pub struct TestClock(Arc<tokio::sync::watch::Sender<i64>>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestClock {
+    /// A clock at `ms`.
+    #[must_use]
+    pub fn at(ms: i64) -> TestClock {
+        TestClock(Arc::new(tokio::sync::watch::Sender::new(ms)))
+    }
+
+    /// Moves the clock forward by `by`, and wakes each waiter whose time is reached.
+    ///
+    /// # Panics
+    ///
+    /// When `by` does not fit in an `i64` of milliseconds.
+    pub fn advance(&self, by: Duration) {
+        let by = i64::try_from(by.as_millis()).expect("a test duration fits an i64 of milliseconds");
+        self.0.send_modify(|now| *now += by);
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Default for TestClock {
+    fn default() -> Self {
+        TestClock::at(0)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        *self.0.borrow()
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let mut now = self.0.subscribe();
+        Box::pin(async move {
+            // The sender lives as long as the clock; a clock that is gone never reaches the time.
+            if now.wait_for(|now| *now >= at_ms).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
 }
 
 /// What `Database::open` runs on the writer thread.
@@ -167,6 +230,8 @@ pub struct Options {
     pub tombstone_retention: Duration,
     /// How long the trim keeps a write key ([`DEFAULT_WRITE_KEY_RETENTION`]).
     pub write_key_retention: Duration,
+    /// How long the trim keeps a `failed` job after its last change ([`DEFAULT_FAILED_JOB_RETENTION`]; spec 11.1).
+    pub failed_job_retention: Duration,
     /// The time of the writer ([`SystemClock`]); a test gives its own.
     pub clock: Arc<dyn Clock>,
     /// How a commit waits for the disk ([`Durability::Normal`], the default). A commit survives a crash of the
@@ -274,6 +339,7 @@ impl Default for Options {
             on_commit: Box::new(|_| {}),
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
+            failed_job_retention: DEFAULT_FAILED_JOB_RETENTION,
             clock: Arc::new(SystemClock),
             durability: Durability::Normal,
             wal_ceiling: DEFAULT_WAL_CEILING,
@@ -2293,16 +2359,20 @@ fn millis(duration: Duration) -> i64 {
 /// retention go, and the horizon becomes at least the largest sequence number of a removed tombstone.
 /// The horizon is a sequence number, not a time, so a clock that goes back can only make a reconnect
 /// take a snapshot, never make a delta incomplete.
-fn trim(conn: &mut Connection, now: i64, tombstone_retention: Duration, write_key_retention: Duration) -> rusqlite::Result<TrimReport> {
+fn trim(conn: &mut Connection, now: i64, retention: &Retention) -> rusqlite::Result<TrimReport> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let deleted: Vec<i64> = tx
         .prepare_cached("DELETE FROM _tombstones WHERE at < ?1 RETURNING seq")?
-        .query_map([now.saturating_sub(millis(tombstone_retention))], |r| r.get(0))?
+        .query_map([now.saturating_sub(millis(retention.tombstones))], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     if let Some(largest) = deleted.iter().max() {
         tx.execute("UPDATE _meta SET value = max(value, ?1) WHERE key = 'horizon'", [largest])?;
     }
-    let write_keys = tx.execute("DELETE FROM _writes WHERE at < ?1", [now.saturating_sub(millis(write_key_retention))])?;
+    let write_keys = tx.execute("DELETE FROM _writes WHERE at < ?1", [now.saturating_sub(millis(retention.write_keys))])?;
+    let failed_jobs = crate::jobs::trim_failed(&tx, now.saturating_sub(millis(retention.failed_jobs)))?;
+    if failed_jobs > 0 {
+        tracing::debug!(failed_jobs, "the trim removed failed jobs");
+    }
     let horizon = read_meta(&tx, "horizon")?;
     tx.commit()?;
     tracing::debug!(tombstones = deleted.len(), write_keys, horizon, "trim");
@@ -2443,6 +2513,13 @@ pub(crate) enum WriterCommand {
         span: tracing::Span,
         reply: Sender<Result<TrimReport, WriterError>>,
     },
+    /// A command of the job runner (spec 11.3 and 11.5): a claim, the end of a run, or the recovery after a stop. Each
+    /// is its own small transaction on `_jobs`, at the writer's time.
+    Jobs {
+        command: crate::jobs::JobCommand,
+        span: tracing::Span,
+        reply: Sender<Result<crate::jobs::JobAnswer, WriteError>>,
+    },
     /// Stores a decided refusal under a write key (a guard's refusal, before any transaction), then answers with what
     /// the key holds after it: the refusal, or the answer of a write that took the key first.
     StoreRefusal {
@@ -2579,6 +2656,8 @@ pub struct Database {
     /// The hook timer and the limits of the writer: a raw read on a reader has the same clock and limit.
     timer: Arc<dyn HookTimer>,
     limits: HookLimits,
+    /// The clock of the writer, for the job runner.
+    clock: Arc<dyn Clock>,
     /// The end of the writer thread, when it ended.
     life: Arc<WriterLife>,
     /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
@@ -2744,18 +2823,19 @@ fn restore_writer(conn: &Connection) -> Result<(), String> {
     }
 }
 
+/// What the trim keeps, and for how long (`Options`).
+struct Retention {
+    tombstones: Duration,
+    write_keys: Duration,
+    failed_jobs: Duration,
+}
+
 /// Trims at most once in the interval, before a write. A clock that went back trims at once (harmless: the
 /// horizon only rises).
-fn trim_when_due(
-    conn: &mut Connection,
-    last_trim: &mut Option<i64>,
-    now: i64,
-    tombstone_retention: Duration,
-    write_key_retention: Duration,
-) {
+fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, retention: &Retention) {
     if last_trim.is_none_or(|last| now < last || now - last >= millis(TRIM_INTERVAL)) {
         *last_trim = Some(now);
-        if let Err(error) = trim(conn, now, tombstone_retention, write_key_retention) {
+        if let Err(error) = trim(conn, now, retention) {
             // The write still runs: a late trim keeps old tombstones longer, which is safe.
             tracing::error!(error = %error, "the trim failed");
         }
@@ -2799,6 +2879,7 @@ fn writer_loop(
         on_commit,
         tombstone_retention,
         write_key_retention,
+        failed_job_retention,
         clock,
         durability: _,
         wal_ceiling: _,
@@ -2808,9 +2889,20 @@ fn writer_loop(
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
-        Options { on_commit, tombstone_retention, write_key_retention, clock, durability: _, wal_ceiling: _, hook_limits, hook_timer },
+        Options {
+            on_commit,
+            tombstone_retention,
+            write_key_retention,
+            failed_job_retention,
+            clock,
+            durability: _,
+            wal_ceiling: _,
+            hook_limits,
+            hook_timer,
+        },
         request_fault,
     ) = (options, None::<RequestFault>);
+    let retention = Retention { tombstones: tombstone_retention, write_keys: write_key_retention, failed_jobs: failed_job_retention };
     // The answer of an orderly stop; `None` when the loop ends in any other way, which leaves the mark of an open
     // database (spec section 8.10).
     let mut shutdown = None;
@@ -2839,7 +2931,7 @@ fn writer_loop(
                     continue;
                 }
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
@@ -2919,7 +3011,7 @@ fn writer_loop(
                 let TransactionCommand { origin, mut session, requests, begun, ended, span } = *command;
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
@@ -2953,7 +3045,7 @@ fn writer_loop(
                     continue;
                 }
                 let now = clock.now_ms();
-                trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
+                trim_when_due(&mut conn, &mut last_trim, now, &retention);
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let result = run_sql_command(&mut conn, &schema, &feed, tools, &command, now);
@@ -3041,7 +3133,17 @@ fn writer_loop(
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 last_trim = Some(now);
-                let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
+                let _ = reply.send(trim(&mut conn, now, &retention).map_err(WriterError::Storage));
+            }
+            WriterCommand::Jobs { command, span, reply } => {
+                let _entered = span.enter();
+                let answer = crate::jobs::serve(&mut conn, clock.now_ms(), command);
+                if let Err(problem) = close_open_transaction(&conn, "jobs") {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a job command; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer);
             }
             WriterCommand::Shutdown { reply } => {
                 shutdown = Some(reply);
@@ -3676,7 +3778,7 @@ impl Database {
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
         let (durability, wal_ceiling) = (options.durability, options.wal_ceiling);
-        let (timer, limits) = (options.hook_timer.clone(), options.hook_limits);
+        let (timer, limits, clock) = (options.hook_timer.clone(), options.hook_limits, options.clock.clone());
         let reads = ReadRegistry::default();
         let wal = WalCeiling { path: wal_path(dir), ceiling: wal_ceiling, next_round: 0, reads: reads.clone() };
         let life = Arc::new(WriterLife::default());
@@ -3735,9 +3837,16 @@ impl Database {
             reads,
             timer,
             limits,
+            clock,
             life,
             wake,
         })
+    }
+
+    /// The clock of the writer (`Options::clock`): the job runner reads the time and waits on it (spec 11.3).
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
     }
 
     /// Enqueues a job in its own small write transaction (spec 11.2): a row of `_jobs` only, with no sequence number
@@ -3761,6 +3870,66 @@ impl Database {
     #[must_use]
     pub fn job_wake(&self) -> tokio::sync::watch::Receiver<u64> {
         self.wake.subscribe()
+    }
+
+    /// Claims the next due job (spec 11.3): the waiting job with the lowest `run_at` (then id) whose `run_at` is at or
+    /// before the writer's time becomes `running`, and its `attempts` goes up by one. `None` when no job is due. The
+    /// writer is single, so one claim gives a job to one run.
+    ///
+    /// # Errors
+    ///
+    /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
+    pub fn claim_job(&self) -> Result<Option<crate::jobs::ClaimedJob>, WriteError> {
+        match self.job_command(crate::jobs::JobCommand::Claim)? {
+            crate::jobs::JobAnswer::Claimed(claimed) => Ok(claimed),
+            other => Err(write_storage(format!("the claim of a job got the answer {other:?}"))),
+        }
+    }
+
+    /// Ends the run of the job `id` (spec 11.4): `Done` deletes the row; `Retry` sets it back to `waiting` at its time
+    /// with its error; `Failed` sets it to `failed` with its error. The stored error is at most 8 KiB.
+    ///
+    /// # Errors
+    ///
+    /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
+    pub fn end_job(&self, id: &str, end: crate::jobs::JobEnd) -> Result<(), WriteError> {
+        match self.job_command(crate::jobs::JobCommand::End { id: id.to_string(), end })? {
+            crate::jobs::JobAnswer::Ended => Ok(()),
+            other => Err(write_storage(format!("the end of a job got the answer {other:?}"))),
+        }
+    }
+
+    /// Sets each `running` row to `waiting` with `run_at = now`, or to `failed` when its attempts are at `limit_of(name)`
+    /// (spec 11.5): the runs that a stop of the server cut. Returns the count. The runner calls it before it starts.
+    ///
+    /// # Errors
+    ///
+    /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
+    pub fn recover_jobs(&self, limit_of: &dyn Fn(&str) -> u32) -> Result<usize, WriteError> {
+        let running = self
+            .with_reader(|conn| crate::jobs::running_rows(conn).map_err(storage))
+            .map_err(|error| write_storage(format!("the running jobs could not be read: {error}")))?;
+        let decided = running.into_iter().map(|(id, name, attempts)| (id, attempts >= limit_of(&name))).collect();
+        match self.job_command(crate::jobs::JobCommand::Recover(decided))? {
+            crate::jobs::JobAnswer::Recovered(count) => Ok(count),
+            other => Err(write_storage(format!("the recovery of the jobs got the answer {other:?}"))),
+        }
+    }
+
+    /// The `run_at` of the next waiting job, if one waits (read on a reader connection).
+    ///
+    /// # Errors
+    ///
+    /// A failure of SQLite; [`QueryError::Stopped`] when a stop round of the writer stopped the read.
+    pub fn next_job_at(&self) -> Result<Option<i64>, QueryError> {
+        self.with_reader(|conn| crate::jobs::next_run_at(conn).map_err(storage))
+    }
+
+    /// Sends one command of the job runner to the writer and waits for its answer.
+    fn job_command(&self, command: crate::jobs::JobCommand) -> Result<crate::jobs::JobAnswer, WriteError> {
+        let (reply, answer) = mpsc::channel();
+        self.writer.send(WriterCommand::Jobs { command, span: tracing::Span::current(), reply }).map_err(|_| writer_gone())?;
+        answer.recv().map_err(|_| writer_gone())?
     }
 
     /// Blocks until the writer thread ends, and gives how: `Closed` after an orderly stop (`close`, the drop) or

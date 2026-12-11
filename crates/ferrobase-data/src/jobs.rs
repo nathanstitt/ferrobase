@@ -1,11 +1,12 @@
-//! The jobs table and the enqueue (docs/specs/2026-12-06-js-runtime-3-design.md, sections 10.4, 11.1 and 11.2).
+//! The jobs table, the enqueue, and the commands of the runner (docs/specs/2026-12-06-js-runtime-3-design.md, sections
+//! 10.4 and 11.1 to 11.5).
 //!
 //! Jobs are rows of `_jobs` in the main database, so that an enqueue is part of the transaction of its write. The name
 //! starts with `_`, so the change capture ignores the table: an enqueue is counted in `Batch::jobs_added`, and
 //! `commits` makes it a change of its transaction (plan 2, E10). The statements are constants with bound values.
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::database::{Batch, Feed};
+use crate::database::{Batch, Feed, WriteError, write_storage};
 use crate::session::{DbError, Origin};
 
 /// The most bytes of the payload of a job: 256 KiB.
@@ -91,6 +92,150 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
             reason: None,
         }),
     }
+}
+
+/// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
+pub const MAX_JOB_ERROR: usize = 8 * 1024;
+
+/// A job that the runner claimed: it is `running`, and `attempts` counts this run (1 for the first run).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedJob {
+    /// The id of the job.
+    pub id: String,
+    /// The name of the job.
+    pub name: String,
+    /// The payload as JSON text.
+    pub payload: String,
+    /// The runs that started, this one included.
+    pub attempts: u32,
+    /// The request id of the enqueue.
+    pub origin: Option<String>,
+}
+
+/// How a run of a job ends (spec 11.4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobEnd {
+    /// Delete the row.
+    Done,
+    /// Back to `waiting` at `run_at_ms`, with the error of the run.
+    Retry {
+        /// The time of the next run, in ms.
+        run_at_ms: i64,
+        /// The error of the run; at most [`MAX_JOB_ERROR`] bytes are stored.
+        error: String,
+    },
+    /// Set to `failed`, with the error of the run.
+    Failed {
+        /// The error of the run; at most [`MAX_JOB_ERROR`] bytes are stored.
+        error: String,
+    },
+}
+
+/// A command of the job runner on the writer (`WriterCommand::Jobs`).
+#[derive(Debug)]
+pub(crate) enum JobCommand {
+    /// The claim of the next due job.
+    Claim,
+    /// The end of the run of the job `id`.
+    End { id: String, end: JobEnd },
+    /// The recovery after a stop: each `running` row, with true when its attempts are at its limit.
+    Recover(Vec<(String, bool)>),
+}
+
+/// The answer of a [`JobCommand`].
+#[derive(Debug)]
+pub(crate) enum JobAnswer {
+    Claimed(Option<ClaimedJob>),
+    Ended,
+    Recovered(usize),
+}
+
+/// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
+const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
+     WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     RETURNING id, name, payload, attempts, origin";
+
+/// The error that a recovered row at its limit gets: the stop of the server cut its last run.
+const STOPPED_AT_LIMIT: &str = "server_stopped: the server stopped during the last attempt";
+
+/// Serves one command of the job runner on the writer's connection, at the writer's time `now_ms`, in its own small
+/// transaction.
+pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> Result<JobAnswer, WriteError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    let answer = match command {
+        JobCommand::Claim => {
+            let claimed = tx
+                .query_row(CLAIM, [now_ms], |row| {
+                    Ok(ClaimedJob { id: row.get(0)?, name: row.get(1)?, payload: row.get(2)?, attempts: row.get(3)?, origin: row.get(4)? })
+                })
+                .optional()
+                .map_err(write_storage)?;
+            JobAnswer::Claimed(claimed)
+        }
+        JobCommand::End { id, end } => {
+            match end {
+                JobEnd::Done => tx.execute("DELETE FROM _jobs WHERE id = ?1", [&id]),
+                JobEnd::Retry { run_at_ms, error } => tx.execute(
+                    "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                    params![id, run_at_ms, capped(&error), now_ms],
+                ),
+                JobEnd::Failed { error } => tx.execute(
+                    "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, capped(&error), now_ms],
+                ),
+            }
+            .map_err(write_storage)?;
+            JobAnswer::Ended
+        }
+        JobCommand::Recover(rows) => {
+            let mut count = 0;
+            for (id, at_limit) in rows {
+                count += if at_limit {
+                    tx.execute(
+                        "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
+                        params![id, STOPPED_AT_LIMIT, now_ms],
+                    )
+                } else {
+                    tx.execute(
+                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, updated_at = ?2 WHERE id = ?1 AND state = 'running'",
+                        params![id, now_ms],
+                    )
+                }
+                .map_err(write_storage)?;
+            }
+            JobAnswer::Recovered(count)
+        }
+    };
+    tx.commit().map_err(write_storage)?;
+    Ok(answer)
+}
+
+/// The id, the name and the attempts of each `running` row.
+pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u32)>> {
+    let mut statement = conn.prepare("SELECT id, name, attempts FROM _jobs WHERE state = 'running' ORDER BY id")?;
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+}
+
+/// The `run_at` of the next waiting job.
+pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))
+}
+
+/// Deletes each `failed` row whose last change is before `before_ms` (the trim; spec 11.1). Returns the count.
+pub(crate) fn trim_failed(conn: &Connection, before_ms: i64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM _jobs WHERE state = 'failed' AND updated_at < ?1", [before_ms])
+}
+
+/// The first [`MAX_JOB_ERROR`] bytes of `error` at most, cut at a character boundary.
+fn capped(error: &str) -> &str {
+    if error.len() <= MAX_JOB_ERROR {
+        return error;
+    }
+    let mut end = MAX_JOB_ERROR;
+    while !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    &error[..end]
 }
 
 /// True when the transaction commits: it has a net change of its records, or it added a job (spec 10.4; plan 2, E10).
