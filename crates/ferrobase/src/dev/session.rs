@@ -100,6 +100,41 @@ pub struct BackendHooks {
     database: Arc<std::sync::Mutex<Option<Arc<ferrobase_data::Database>>>>,
     stop_limit: tokio::sync::watch::Sender<StopLimit>,
     layout: Arc<std::sync::Mutex<Layout>>,
+    /// What the next starts of a backend do in place of a start.
+    starts: Arc<std::sync::Mutex<std::collections::VecDeque<StartHook>>>,
+    /// The number of the starts that a hook took, for their messages.
+    hooked_starts: Arc<std::sync::atomic::AtomicU64>,
+    /// The number of checks of the tables (step 3) that started.
+    checks: tokio::sync::watch::Sender<u64>,
+}
+
+/// What a start of a backend does under the test hooks.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartHook {
+    /// It fails before the migrations (`StartFailure::Unchanged`), with the message `test hook: start <n> failed`.
+    Fail,
+    /// Its thread panics with the message `test hook: the start panicked`.
+    Panic,
+}
+
+/// A start hook that the next start runs on its thread.
+#[cfg(feature = "test-support")]
+enum StartHookRun {
+    /// Fail as start number `n` of the hooks.
+    Fail(u64),
+    Panic,
+}
+
+#[cfg(feature = "test-support")]
+impl StartHookRun {
+    /// Runs on the thread of the start, in place of `start_backend`.
+    fn run(self) -> StartFailure {
+        match self {
+            StartHookRun::Fail(number) => StartFailure::Unchanged(anyhow::anyhow!("test hook: start {number} failed")),
+            StartHookRun::Panic => std::panic::panic_any("test hook: the start panicked"),
+        }
+    }
 }
 
 /// The limit of a stop under the test hooks.
@@ -121,6 +156,38 @@ impl BackendHooks {
             database: Arc::default(),
             stop_limit: tokio::sync::watch::Sender::new(StopLimit::Time),
             layout: Arc::new(std::sync::Mutex::new(layout)),
+            starts: Arc::default(),
+            hooked_starts: Arc::default(),
+            checks: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    /// The next start of a backend fails before its migrations (after the starts that hooks hold already).
+    pub fn fail_start(&self) {
+        self.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Fail);
+    }
+
+    /// The thread of the next start of a backend panics (after the starts that hooks hold already).
+    pub fn panic_start(&self) {
+        self.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Panic);
+    }
+
+    /// Ends when a check of the tables (step 3 of the backend procedure) has started.
+    pub async fn until_check_started(&self) {
+        // The sender lives as long as the hooks.
+        let _ = self.checks.subscribe().wait_for(|checks| *checks > 0).await;
+    }
+
+    /// What the next start does: `Ok` for a real start.
+    fn next_start(&self) -> Result<(), StartHookRun> {
+        let hook = self.starts.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+        match hook {
+            None => Ok(()),
+            Some(StartHook::Fail) => {
+                let number = self.hooked_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                Err(StartHookRun::Fail(number))
+            }
+            Some(StartHook::Panic) => Err(StartHookRun::Panic),
         }
     }
 
@@ -232,6 +299,9 @@ pub struct DevSession {
     /// The inputs of the last backend that started (the backend procedure compares a new load with them, and starts
     /// them again when a new start fails before its migrations).
     inputs: Arc<BackendInputs>,
+    /// The schema version of the last backend that started (it stays when no backend runs after a failure): a new
+    /// backend with another version is rule 3 of spec 10 (review of Task 24).
+    last_version: String,
     /// The users and the settings of each start of a backend.
     dev_users: Vec<DevUser>,
     settings: Settings,
@@ -309,6 +379,20 @@ fn start_on_blocking_thread(
     async move { started.await.context("the start of the backend did not end") }
 }
 
+/// The message of a start of a backend whose blocking task did not end: the text of its panic, when it has one.
+fn start_panic_text(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return format!("the start of the backend did not end: {error}");
+    }
+    let payload = error.into_panic();
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(ToString::to_string)
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no text".to_string());
+    format!("the start of the backend panicked: {text}")
+}
+
 /// The layout of `app` for the classes: its linked packages, and the files of the last loads.
 fn layout_of(app: &Path) -> anyhow::Result<Layout> {
     let mut layout = Layout { app: app.to_path_buf(), ..Layout::default() };
@@ -365,6 +449,7 @@ impl DevSession {
             client_events,
             lazy_requests,
             seq: backend.seq,
+            last_version: backend.schema_version.clone(),
             backend: Some(backend),
             inputs,
             dev_users,
@@ -546,18 +631,8 @@ impl DevSession {
             };
             batch_first = !matches!(next, Work::Batch(_));
             match next {
-                Work::Client(event) => {
-                    self.client_event(event).await;
-                    self.record(Turn::Client);
-                }
-                // The page went away before the loop took its request: nothing to compile.
-                Work::Lazy(request) if request.answer.is_closed() => self.record(Turn::LazyDropped),
-                Work::Lazy(request) => {
-                    let answer = self.lazy(&request.id, &request.client).await;
-                    // A request whose connection closed has no one to answer.
-                    let _ = request.answer.send(answer);
-                    self.record(Turn::Lazy);
-                }
+                Work::Client(event) => self.client_turn(event).await,
+                Work::Lazy(request) => self.lazy_turn(request).await,
                 Work::Batch(Some(waiting)) => {
                     self.batch(waiting).await;
                     self.record(Turn::Batch);
@@ -577,6 +652,25 @@ impl DevSession {
             self.stop_backend(backend).await.with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
         }
         Ok(())
+    }
+
+    /// One turn for an event of a dev socket.
+    async fn client_turn(&mut self, event: ClientEvent) {
+        self.client_event(event).await;
+        self.record(Turn::Client);
+    }
+
+    /// One turn for a lazy request.
+    async fn lazy_turn(&mut self, request: LazyRequest) {
+        // The page went away before the loop took its request: nothing to compile.
+        if request.answer.is_closed() {
+            self.record(Turn::LazyDropped);
+            return;
+        }
+        let answer = self.lazy(&request.id, &request.client).await;
+        // A request whose connection closed has no one to answer.
+        let _ = request.answer.send(answer);
+        self.record(Turn::Lazy);
     }
 
     fn emit(&self, event: Event) {
@@ -731,10 +825,16 @@ impl DevSession {
         }
         let classes = classified.iter().fold(Classes::default(), |all, (_, classes)| all.union(*classes));
         let changed: Vec<String> = classified.iter().filter_map(|(change, _)| app_path(&self.layout, &change.path)).collect();
+        // Step 9, the backend procedure (spec 15). Its steps 1 to 3 go first: the check of step 3 waits for the writer,
+        // and while it waits the loop serves the dev sockets and the lazy requests, before the web task of the batch
+        // (review of Task 24). Its steps 4 to 7 run after the web task and before the frames of the pages: a new schema
+        // version is rule 3 of spec 10.
+        let restart = if classes.server { self.backend_procedure().await } else { None };
         let web = self.work(&classified, classes).await;
-        // Step 9, the backend procedure (spec 15), runs after the web task and before the frames of the pages: a new
-        // schema version is rule 3 of spec 10.
-        let schema_changed = if classes.server { self.backend_procedure().await } else { false };
+        let schema_changed = match restart {
+            Some(new) => self.restart(new).await,
+            None => false,
+        };
         match web {
             Ok((task, css_changed)) => self.good(changed, classes, task.as_ref(), css_changed, schema_changed, started).await,
             Err(errors) => self.fail(changed, errors),
@@ -746,13 +846,13 @@ impl DevSession {
         self.hooks_after_batch();
     }
 
-    /// The backend procedure of spec 15 for a batch with a Server path: `true` when a new backend started with another
-    /// schema version. It sends the `backend` event, and the frames `error` and `clear` of the kinds `backend` and
-    /// `schema`.
-    async fn backend_procedure(&mut self) -> bool {
+    /// Steps 1 to 3 of the backend procedure of spec 15 for a batch with a Server path: the new inputs when the backend
+    /// must start again with them (steps 4 to 7, [`DevSession::restart`]), else `None`, with the `backend` event and the
+    /// frames `error` and `clear` of the kinds `backend` and `schema` made.
+    async fn backend_procedure(&mut self) -> Option<Arc<BackendInputs>> {
         if let Some(message) = self.stop_failed.clone() {
             self.backend_failed_with(message);
-            return false;
+            return None;
         }
         // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
         let mut read = BTreeSet::new();
@@ -765,59 +865,86 @@ impl DevSession {
                 self.layout.server_read.extend(read);
                 self.layout.backend_failed = true;
                 self.backend_failed_with(format!("{error:#}"));
-                return false;
+                return None;
             }
         };
         self.layout.server_read.clone_from(&new.read);
         self.layout.backend_failed = false;
         let new = Arc::new(new);
-        if let Some(running) = &self.backend {
-            // Step 2.
-            if new.same_as(&self.inputs) {
-                let schema_version = running.schema_version.clone();
-                self.clear_backend_error();
-                self.backend_event = Some(Event::Backend { state: BackendState::Unchanged, schema_version, message: None });
-                return false;
-            }
-            // Step 3: no new migration file, and tables that do not match the new schemas (a read of the running
-            // database, on a blocking thread: it waits for the writer, at most until the limit of a stop).
-            if new.same_migration_names(&self.inputs) {
-                let (inputs, database) = (new.clone(), running.database.clone());
-                let checked = tokio::task::spawn_blocking(move || schema_pending(&inputs, &database));
-                let limit = self.limit();
-                let checked = tokio::select! {
-                    biased;
-                    checked = checked => checked,
-                    () = limit => {
-                        self.backend_failed_with(format!("the check of the tables did not end in {} s: a write still runs", STOP_LIMIT.as_secs()));
-                        return false;
-                    }
-                };
-                match checked {
-                    Ok(Ok(Some(text))) => {
-                        self.backend_pending(text);
-                        return false;
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        self.backend_failed_with(format!("{error:#}"));
-                        return false;
-                    }
-                    Err(error) => {
-                        self.backend_failed_with(format!("the check of the tables did not end: {error}"));
-                        return false;
-                    }
+        let Some(running) = &self.backend else {
+            // Steps 2 and 3 are skipped when no backend runs.
+            return Some(new);
+        };
+        // Step 2.
+        if new.same_as(&self.inputs) {
+            let schema_version = running.schema_version.clone();
+            self.clear_backend_error();
+            self.backend_event = Some(Event::Backend { state: BackendState::Unchanged, schema_version, message: None });
+            return None;
+        }
+        // Step 3: no new migration file, and tables that do not match the new schemas.
+        if new.same_migration_names(&self.inputs) {
+            let database = running.database.clone();
+            match self.check_tables(new.clone(), database).await {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    self.backend_pending(text);
+                    return None;
+                }
+                Err(message) => {
+                    self.backend_failed_with(message);
+                    return None;
                 }
             }
         }
-        // Step 4 (steps 2 and 3 are skipped when no backend runs).
-        self.restart(new).await
+        Some(new)
+    }
+
+    /// The check of step 3: a read of the running database on a blocking thread, which waits for the writer, at most until
+    /// the limit of a stop. It does not hold the loop (review of Task 24): while it waits, the loop takes the events of
+    /// the dev sockets and the lazy requests (the batch waits). At the limit the loop gives the check up: its thread
+    /// ends alone, and no one reads its answer. `Ok(Some(text))` is a schema with no migration file; `Err` a failure.
+    async fn check_tables(
+        &mut self,
+        inputs: Arc<BackendInputs>,
+        database: Arc<ferrobase_data::Database>,
+    ) -> Result<Option<String>, String> {
+        /// What the wait for the check takes next.
+        enum Next {
+            Checked(Result<anyhow::Result<Option<String>>, tokio::task::JoinError>),
+            Limit,
+            Client(ClientEvent),
+            Lazy(LazyRequest),
+        }
+        let mut checked = tokio::task::spawn_blocking(move || schema_pending(&inputs, &database));
+        #[cfg(feature = "test-support")]
+        self.hooks.checks.send_modify(|checks| *checks += 1);
+        let limit = self.limit();
+        tokio::pin!(limit);
+        loop {
+            let next = tokio::select! {
+                biased;
+                checked = &mut checked => Next::Checked(checked),
+                () = &mut limit => Next::Limit,
+                Some(event) = self.client_events.recv() => Next::Client(event),
+                Some(request) = self.lazy_requests.recv() => Next::Lazy(request),
+            };
+            match next {
+                Next::Checked(Ok(Ok(pending))) => return Ok(pending),
+                Next::Checked(Ok(Err(error))) => return Err(format!("{error:#}")),
+                Next::Checked(Err(error)) => return Err(format!("the check of the tables did not end: {error}")),
+                Next::Limit => {
+                    return Err(format!("the check of the tables did not end in {} s: a write still runs", STOP_LIMIT.as_secs()));
+                }
+                Next::Client(event) => self.client_turn(event).await,
+                Next::Lazy(request) => self.lazy_turn(request).await,
+            }
+        }
     }
 
     /// Steps 4 to 7: stop the running backend, start one with `new`. `true` when it started with another schema
     /// version.
     async fn restart(&mut self, new: Arc<BackendInputs>) -> bool {
-        let old_version = self.backend.as_ref().map(|backend| backend.schema_version.clone());
         if let Some(running) = self.backend.take() {
             // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
             // end of the statement, so the stop does not wait with the lock held.
@@ -832,7 +959,8 @@ impl DevSession {
         }
         let failure = match self.start_with(new.clone()).await {
             Ok(backend) => {
-                let schema_changed = old_version.is_some_and(|old| old != backend.schema_version);
+                // Compared with the last backend that ran, also when none runs now (after a failure of step 6).
+                let schema_changed = backend.schema_version != self.last_version;
                 let schema_version = backend.schema_version.clone();
                 self.run_backend(new, backend).await;
                 self.clear_backend_error();
@@ -847,11 +975,21 @@ impl DevSession {
             StartFailure::Unchanged(error) => {
                 let message = format!("{error:#}");
                 match self.start_with(self.inputs.clone()).await {
-                    Ok(backend) => self.run_backend(self.inputs.clone(), backend).await,
-                    Err(StartFailure::NotStopped(_, stop)) => self.stop_failed = Some(format!("the backend did not stop: {stop}")),
-                    Err(_) => {}
+                    Ok(backend) => {
+                        self.run_backend(self.inputs.clone(), backend).await;
+                        self.backend_failed_with(message);
+                    }
+                    // The slot stays `None` (no backend runs); the message has both errors (review of Task 24).
+                    Err(again) => {
+                        // A database that opened and did not stop must not open again in the process.
+                        let not_stopped = matches!(again, StartFailure::NotStopped(..));
+                        let both = format!("{message}; the last backend did not start again: {:#}", again.into_error());
+                        if not_stopped {
+                            self.stop_failed = Some(both.clone());
+                        }
+                        self.backend_failed_with(both);
+                    }
                 }
-                self.backend_failed_with(message);
             }
             // A database that opened did not stop: it must not open again in the process.
             StartFailure::NotStopped(failure, stop) => {
@@ -867,18 +1005,30 @@ impl DevSession {
         false
     }
 
-    /// `start_backend` with `inputs` on a blocking thread; a blocking task that did not end is `Unchanged` (it never
-    /// returned a database).
+    /// `start_backend` with `inputs` on a blocking thread; a blocking task that did not end (a panic) is `After`, with
+    /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        let start = start_on_blocking_thread(inputs, &self.data, &self.dev_users, &self.settings);
-        async move { start.await.unwrap_or_else(|error| Err(StartFailure::Unchanged(error))) }
+        #[cfg(feature = "test-support")]
+        let hook = self.hooks.next_start();
+        let (data, dev_users, settings) = (self.data.clone(), self.dev_users.clone(), self.settings.clone());
+        let started = tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "test-support")]
+            if let Err(hook) = hook {
+                return Err(hook.run());
+            }
+            start_backend(&inputs, &data, &dev_users, &settings)
+        });
+        // A thread that panicked can have committed migrations, or left the database in any state: it is not
+        // `Unchanged` (whose answer starts the last inputs again), but a failure after the migrations (review of Task 24).
+        async move { started.await.unwrap_or_else(|error| Err(StartFailure::After(anyhow::anyhow!("{}", start_panic_text(error))))) }
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router.
     async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
         *self.shared.hub.write().await = Some(backend.hub.clone());
         self.inputs = inputs;
+        self.last_version.clone_from(&backend.schema_version);
         self.backend = Some(backend);
     }
 

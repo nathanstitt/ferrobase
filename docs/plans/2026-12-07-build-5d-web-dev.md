@@ -1395,6 +1395,13 @@ The procedure (spec 15), with the names of this plan:
 - Test hooks (feature `test-support`): `DevSession::backend_hooks()` gives `BackendHooks` (`hold_write`, `take_stop_limit`, `fire_stop_limit`, `layout`). The harness's `web_only` skips the `backend` events for the tests of the web steps.
 - The exit after a stop that is stuck: `main` already ends its runtime with `shutdown_timeout(200 ms)`; Task 25 has the test of the binary.
 
+**Corrections after the review of Task 24 (the fix round "Review 24 fixes"; they replace the text above where it differs):**
+- The session keeps the schema version of the last backend that started (`last_version`, beside `inputs`). A start after a failure of step 6 (no backend runs) compares with it: a new version is rule 3 (`reload` with the reason "schema version").
+- When the new inputs fail before their migrations and the last inputs do not start again either, `failed` has both errors and no backend runs (`/ws` is 503). A start whose blocking thread panicked is `StartFailure::After` with the text of the panic (its database can be in any state), not `Unchanged`.
+- The procedure runs in two parts: steps 1 to 3 before the web task of the batch, steps 4 to 7 after it (still before the frames). While the check of step 3 waits for the writer, the loop takes the events of the dev sockets and the lazy requests; the batch waits. At the limit the loop gives the check up (its thread ends alone).
+- The watcher (ruling; the owner can veto): a `Delete` of a path that exists now is no `Delete`: the handler walks the path and gives the differences with the files that it knows below it (`Create`, `Update`, `Delete` of each file). The patch of `rolldown-notify` gives `Remove`, then `Create`, and the debouncer can flush them in two batches; the debouncer is not patched.
+- Test hooks (`BackendHooks`): `fail_start`, `panic_start`, `until_check_started`.
+
 ### Task 25: The command `ferrobase dev`
 
 **Files:**

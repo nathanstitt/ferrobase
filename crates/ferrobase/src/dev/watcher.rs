@@ -246,12 +246,29 @@ impl FsEventHandler for Handler {
 impl Handler {
     /// The body of `handle_rescan`; `after_walk` runs between the walk and the stamps (a test removes a file there).
     fn rescan(&mut self, after_walk: impl FnOnce()) {
-        let found = walk(&self.roots, &self.ignored);
+        let roots = self.roots.clone();
+        let batch = self.differences(&roots, after_walk);
+        // The answers about tags are made again from the disk.
+        self.tagged.clear();
+        if !batch.is_empty() {
+            // The send fails only when the source was dropped: then no one waits for the batch.
+            let _ = self.sender.send(batch);
+        }
+    }
+
+    /// Walks `tops` (each a root, or a path below a root) and compares what it finds with the known files below them:
+    /// a new file is a `Create`, a file that is gone a `Delete`, a file whose stamp changed an `Update`. The known files
+    /// below `tops` become those that the walk found. Below a path that the walk could not read, nothing is known now:
+    /// the known files there stay, with no `Delete`. Sorted by path. `after_walk` runs between the walk and the stamps
+    /// (a test removes a file there).
+    fn differences(&mut self, tops: &[PathBuf], after_walk: impl FnOnce()) -> Vec<FileChange> {
+        let found = walk(tops, &self.ignored);
         after_walk();
         let mut now = stamped(found.files);
-        for (path, known) in &self.files {
+        let below: Vec<PathBuf> = self.files.keys().filter(|path| tops.iter().any(|top| path.starts_with(top))).cloned().collect();
+        for path in &below {
             if found.failed.iter().any(|failed| path.starts_with(failed)) {
-                now.entry(path.clone()).or_insert(*known);
+                now.entry(path.clone()).or_insert(self.files.get(path).copied().flatten());
             }
         }
         let mut batch: Vec<FileChange> = Vec::new();
@@ -265,19 +282,14 @@ impl Handler {
             }
         }
         batch.extend(
-            self.files
-                .keys()
-                .filter(|path| !now.contains_key(*path))
-                .map(|path| FileChange { path: path.clone(), kind: ChangeKind::Delete }),
+            below.iter().filter(|path| !now.contains_key(*path)).map(|path| FileChange { path: path.clone(), kind: ChangeKind::Delete }),
         );
         batch.sort_by(|a, b| a.path.cmp(&b.path));
-        self.files = now;
-        // The answers about tags are made again from the disk.
-        self.tagged.clear();
-        if !batch.is_empty() {
-            // The send fails only when the source was dropped: then no one waits for the batch.
-            let _ = self.sender.send(batch);
+        for path in below {
+            self.files.remove(&path);
         }
+        self.files.extend(now);
+        batch
     }
 
     /// The body of `handle_events`.
@@ -293,9 +305,20 @@ impl Handler {
         }
         let mut batch: Vec<FileChange> = Vec::with_capacity(events.len());
         for event in events {
-            if !self.is_below_a_tag(&event.path) {
-                batch.push(FileChange { kind: self.kind(&event), path: event.path });
+            if self.is_below_a_tag(&event.path) {
+                continue;
             }
+            // The removal of a path that exists again (review of Task 24, a ruling): the patch of `rolldown-notify` gives
+            // `Remove`, then `Create`, and the debouncer can flush them in two batches. A `Delete` would make the session
+            // delete files that exist; the differences below the path are what changed.
+            if matches!(event.kind, WatcherChangeKind::Delete)
+                && std::fs::symlink_metadata(&event.path).is_ok()
+                && !event.path.join(CACHEDIR_TAG).is_file()
+            {
+                batch.extend(self.differences(std::slice::from_ref(&event.path), || {}));
+                continue;
+            }
+            batch.push(FileChange { kind: self.kind(&event), path: event.path });
         }
         if !batch.is_empty() {
             // The send fails only when the source was dropped: then no one waits for the batch.
@@ -621,6 +644,58 @@ mod tests {
         );
         handler.handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update)]);
         assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: new, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 24, item 2 (probe `probe24_watch`, made deterministic): the patch of `rolldown-notify` turns a late
+    /// FSEvents removal of a path that exists into `Remove`, then `Create`, and the debouncer can flush the two in two
+    /// batches. The first batch alone holds `Delete` of a directory that exists again, with files below it that the
+    /// handler knew, files that are new, and files that are gone. The handler checks the path before it gives a
+    /// `Delete`: the path exists, so it gives the differences below it (`Create`, `Update`, `Delete` of a file) and no
+    /// `Delete` of the path. The `Create` events of the second batch then name files that the handler knows: `Update`.
+    /// After the merge with the files that the session knows, no file that exists is deleted.
+    #[test]
+    fn a_delete_of_a_path_that_exists_again_gives_the_differences_below_it() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let lib = root.join("lib");
+        let (a, b, c, new) = (root.join("a.ts"), lib.join("b.ts"), lib.join("c.ts"), lib.join("new.ts"));
+        std::fs::write(&c, "1").unwrap();
+        handler.handle_events(vec![FsEvent::new(c.clone(), WatcherChangeKind::Create)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: c.clone(), kind: ChangeKind::Create }]));
+        // The directory is made again: `b.ts` with other bytes, `new.ts`, and no `c.ts`; `a.ts` is made again too.
+        std::fs::remove_dir_all(&lib).unwrap();
+        std::fs::create_dir(&lib).unwrap();
+        std::fs::write(&b, "a longer text").unwrap();
+        std::fs::write(&new, "1").unwrap();
+        std::fs::remove_file(&a).unwrap();
+        std::fs::write(&a, "another text").unwrap();
+        // The first flush: the removals only.
+        handler
+            .handle_events(vec![FsEvent::new(lib.clone(), WatcherChangeKind::Delete), FsEvent::new(a.clone(), WatcherChangeKind::Delete)]);
+        let first = batches.try_recv().expect("a batch for the first flush");
+        assert_eq!(
+            first,
+            vec![
+                FileChange { path: b.clone(), kind: ChangeKind::Update },
+                FileChange { path: c.clone(), kind: ChangeKind::Delete },
+                FileChange { path: new.clone(), kind: ChangeKind::Create },
+                FileChange { path: a.clone(), kind: ChangeKind::Update },
+            ]
+        );
+        // The second flush: the creates of the patch and of the walk of the new directory.
+        handler.handle_events(vec![
+            FsEvent::new(lib.clone(), WatcherChangeKind::Create),
+            FsEvent::new(b.clone(), WatcherChangeKind::Create),
+            FsEvent::new(new.clone(), WatcherChangeKind::Create),
+            FsEvent::new(a.clone(), WatcherChangeKind::Create),
+        ]);
+        let second = batches.try_recv().expect("a batch for the second flush");
+        let known: BTreeSet<PathBuf> = [a.clone(), b.clone(), c.clone()].into();
+        let merged = crate::dev::change::merge(vec![first, second], &known);
+        let deleted: Vec<&FileChange> = merged.iter().filter(|change| change.kind == ChangeKind::Delete).collect();
+        assert_eq!(deleted, [&FileChange { path: c, kind: ChangeKind::Delete }], "{merged:#?}");
+        for file in [&a, &b, &new] {
+            assert!(merged.iter().any(|change| change.path == *file && change.kind != ChangeKind::Delete), "{file:?}: {merged:#?}");
+        }
     }
 
     /// Review of Task 14: a file that the walk found and that is gone before its stamp is a `Delete`, not an `Update`.

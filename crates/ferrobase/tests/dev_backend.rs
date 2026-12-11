@@ -346,3 +346,90 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
     assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
     assert_eq!(ws_refusal(&h).await, Some(503));
 }
+
+/// A new migration file that adds a column that `schema.ts` does not declare: step 6 fails, and no backend runs.
+async fn a_shape_failure(h: &mut Harness, page: &mut DevSocket) {
+    let migration = h.write(
+        "packages/notes/migrations/0004_tag.sql",
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
+    );
+    h.send_one(migration);
+    let (state, _, message) = backend(h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+}
+
+/// Review of Task 24, item 1 (probe p4): after a step-6 failure no backend runs, and the start that fixes it compares
+/// its schema version with the version of the last backend that ran. A new version is rule 3 of spec 10: the page's
+/// `reload` says "schema version".
+#[tokio::test]
+async fn the_fix_of_a_shape_failure_reloads_for_the_schema_version() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (_client, ready) = alice(&h).await;
+    a_shape_failure(&mut h, &mut page).await;
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let (build, _) = built(&mut h).await;
+    let (state, version, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_ne!(version, ready["schemaVersion"].as_str().unwrap());
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["build"], build, "{frame}");
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+}
+
+/// Review of Task 24, item 3: when the new inputs do not start (before their migrations) and the last inputs do not
+/// start again either, the `failed` message has both errors, and no backend runs (`/ws` is 503). The next Server batch
+/// starts a backend (the steps 2 and 3 are skipped with no running backend).
+#[tokio::test]
+async fn a_restart_whose_last_backend_does_not_start_again_reports_both_errors() {
+    let mut h = start().await;
+    h.hooks.fail_start();
+    h.hooks.fail_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let message = message.unwrap();
+    assert!(message.contains("test hook: start 1 failed") && message.contains("test hook: start 2 failed"), "{message}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    h.send_one(replace(&h, SERVER, "'NEW:'", "'NEWER:'"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(ws_refusal(&h).await, None);
+}
+
+/// Review of Task 24, item 3: a start whose thread panicked is `failed` with the panic's message. Its database can be in
+/// any state, so it is not taken as "unchanged": the last inputs do not start again, and `/ws` is 503.
+#[tokio::test]
+async fn a_start_that_panics_is_failed_with_its_message() {
+    let mut h = start().await;
+    h.hooks.panic_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    assert!(message.as_deref().is_some_and(|m| m.contains("test hook: the start panicked")), "{message:?}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+}
+
+/// Review of Task 24, item 4: the check of the tables (step 3) waits for the writer, and it does not hold the loop: while
+/// it waits for a held write, a lazy request gets its answer. When the write ends, the procedure goes on.
+#[tokio::test]
+async fn the_check_of_the_tables_does_not_hold_the_loop() {
+    let mut h = start().await;
+    let socket = page(&mut h).await;
+    h.hooks.take_stop_limit();
+    let held = h.hooks.hold_write();
+    // A server file only: no new migration file, so step 3 reads the running database.
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.hooks.until_check_started())
+        .await
+        .expect("the check of the tables did not start");
+    let lazy = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.lazy("app/index.tsx?rolldown-lazy=1", &socket.client))
+        .await
+        .expect("the lazy request got no answer while the check of the tables waited");
+    assert_eq!(lazy.0, 200, "{}", lazy.1);
+    drop(held);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+}
