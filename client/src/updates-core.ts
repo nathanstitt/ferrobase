@@ -82,6 +82,29 @@ export class UpdatesError extends Error {
 
 const BAD_UPDATE_MESSAGE = 'This update failed on this device.'
 
+/**
+ * The most characters of a message that the module shows or logs: the server's refusal body is at most 1024 bytes
+ * (section 15), so a longer message did not come from it whole (ruling after Task 18, review 17 probe P19).
+ */
+export const MAX_MESSAGE_LENGTH = 1024
+
+/** `text` cut to MAX_MESSAGE_LENGTH characters, with no half of a surrogate pair at the end. */
+function capped(text: string): string {
+    if (text.length <= MAX_MESSAGE_LENGTH) return text
+    const end = /[\uD800-\uDBFF]/.test(text.charAt(MAX_MESSAGE_LENGTH - 1)) ? MAX_MESSAGE_LENGTH - 1 : MAX_MESSAGE_LENGTH
+    return text.slice(0, end)
+}
+
+/**
+ * JSON.parse that builds each object with no prototype: a `__proto__` key is an own key with no effect, and a key that
+ * the text does not have reads as undefined, also when Object.prototype has it (ruling after Task 18, probe P19).
+ */
+function parseJson(text: string): unknown {
+    return JSON.parse(text, (_key, value: unknown) =>
+        typeof value === 'object' && value !== null && !Array.isArray(value) ? Object.assign(Object.create(null) as object, value) : value
+    )
+}
+
 /** The refusals of section 7 that the app shows: the status and the `error` word of the body go together. */
 const REFUSALS: Record<number, { error: string; reason: RefusalReason }> = {
     426: { error: 'update_app', reason: 'update_app' },
@@ -136,6 +159,41 @@ function isLocalHost(host: string): boolean {
     return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
 }
 
+/**
+ * Refuses a host name that is not a DNS name (ruling after Task 18, review 17 probe P21): each label 1 to 63
+ * characters, no "-" at a label's start or end, no empty label (also no "." at the end), at most 253 characters. A host
+ * whose last label is a number is an IPv4 address for a URL parser, so it must be one in dotted form with no leading
+ * zero (no "1.2.3", "0x7f.0.0.1" or "01.2.3.4").
+ */
+function checkHostName(server: string, host: string): void {
+    const labels = host.split('.')
+    if (host.length > 253 || !labels.every((label) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+        throw invalidUrl(server, 'the host must be a DNS name: labels of 1 to 63 letters, digits and "-", with no "-" at a label\'s start or end')
+    }
+    const lastLabel = labels[labels.length - 1] ?? ''
+    if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(lastLabel) && !ipv4(host)) {
+        throw invalidUrl(server, 'a host that ends in a number must be an IPv4 address of 4 numbers from 0 to 255, with no leading zero')
+    }
+}
+
+/**
+ * Refuses a path that a server or a proxy can read in another form (ruling after Task 18, probe P21): an empty part
+ * ("//"), a part "." or ".." (also percent-encoded), a "%" that is not followed by two hex digits, and the parts
+ * "ota/v1" (the reserved path: the URL must be of the server, not of its updates).
+ */
+function checkPath(server: string, path: string): void {
+    if (path === '') return
+    const parts = path.slice(1).split('/')
+    if (/%(?![0-9A-Fa-f]{2})/.test(path)) throw invalidUrl(server, 'a "%" in the path must have two hex digits after it')
+    for (const [index, part] of parts.entries()) {
+        if (part === '') throw invalidUrl(server, 'the path has an empty part ("//")')
+        if (/^(?:\.|%2e){1,2}$/i.test(part)) throw invalidUrl(server, 'the path has a part "." or ".."')
+        if (part === 'ota' && parts[index + 1] === 'v1') {
+            throw invalidUrl(server, 'the path has "ota/v1", the reserved path of updates: give the URL of the server')
+        }
+    }
+}
+
 /** `<server>/ota/v1/<channel>/hbc-<n>`; throws UpdatesError for a URL or a channel that section 11 refuses. */
 export function updatesUrl(server: string, channel: string, bytecodeVersion: number): string {
     if (!CHANNEL.test(channel)) {
@@ -166,16 +224,20 @@ export function updatesUrl(server: string, channel: string, bytecodeVersion: num
         if (host === '' || ![...host].every((c) => HOST_CHARACTER.test(c))) {
             throw invalidUrl(server, 'the host must have only letters, digits, "." and "-"')
         }
+        checkHostName(server, host)
     }
     if (port !== '') {
         const value = /^:([0-9]{1,5})$/.exec(port)?.[1]
         if (value === undefined || Number(value) < 1 || Number(value) > 65_535) {
             throw invalidUrl(server, 'the port must be a number from 1 to 65535')
         }
+        // One port has one form: no leading zero.
+        port = `:${Number(value)}`
     }
     if (![...path].every((c) => PATH_CHARACTER.test(c))) {
         throw invalidUrl(server, 'the path has a character that a URL must encode')
     }
+    checkPath(server, path)
     if (scheme === 'http' && !isLocalHost(host)) {
         throw invalidUrl(server, 'http:// is allowed only to localhost, a .local name, or a private or link-local address; use https://')
     }
@@ -188,7 +250,7 @@ export function updatesUrl(server: string, channel: string, bytecodeVersion: num
 export function parseRefusal(message: string): { status: number; body: string } | undefined {
     let value: unknown
     try {
-        value = JSON.parse(message)
+        value = parseJson(message)
     } catch {
         return undefined
     }
@@ -205,19 +267,19 @@ function refusalState(message: string): UpdateState | undefined {
     if (!refusal || !known) return undefined
     let body: unknown
     try {
-        body = JSON.parse(refusal.body)
+        body = parseJson(refusal.body)
     } catch {
         return undefined
     }
     if (typeof body !== 'object' || body === null) return undefined
     const { error, message: text } = body as { error?: unknown; message?: unknown }
     if (error !== known.error || typeof text !== 'string') return undefined
-    return { status: 'refused', reason: known.reason, message: text, httpStatus: refusal.status }
+    return { status: 'refused', reason: known.reason, message: capped(text), httpStatus: refusal.status }
 }
 
 function errorCode(error: unknown): string {
     const code = (error as { code?: unknown } | null)?.code
-    return typeof code === 'string' && code !== '' ? code : 'E_UPDATES_UNKNOWN'
+    return typeof code === 'string' && code !== '' ? capped(code) : 'E_UPDATES_UNKNOWN'
 }
 
 function errorMessage(error: unknown): string {
@@ -281,7 +343,7 @@ function parseStored(text: string | undefined): Stored {
     if (!text) return empty
     let value: unknown
     try {
-        value = JSON.parse(text)
+        value = parseJson(text)
     } catch {
         return empty
     }
@@ -361,7 +423,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
                     listener(state)
                 } catch (error) {
                     // One listener that throws must not keep the state from the others.
-                    deps.log(`listener error message=${errorMessage(error)}`)
+                    deps.log(`listener error message=${capped(errorMessage(error))}`)
                 }
             }
         }
@@ -390,14 +452,18 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     // result (no write, no reload, no state).
     let generation = 0
 
+    // True when a check of this start found the reload guard: this start follows a reload that the launcher did not
+    // apply, so it reloads no more (at most one reload in each start sequence).
+    let afterReload = false
+
     const failed = async (error: unknown, url: string, stored: Stored, mode: Mode, live: () => boolean): Promise<UpdateState> => {
         const code = errorCode(error)
         const message = errorMessage(error)
-        deps.log(`error code=${code} message=${message}`)
+        deps.log(`error code=${code} message=${capped(message)}`)
         if (!live()) return last
         if (code === 'E_UPDATES_BAD_UPDATE') {
             const bad = parseBadUpdate(message)
-            deps.log(bad ? `bad update id=${bad.id} reason=${bad.reason}` : `bad update ${message}`)
+            deps.log(bad ? `bad update id=${capped(bad.id)} reason=${capped(bad.reason)}` : `bad update ${capped(message)}`)
             // The launcher's refused list is the guard now; after its 24 hours the phone tries one time again.
             await writeStored({ ...stored, reloadedFor: null, reloadedFrom: null })
         }
@@ -431,11 +497,19 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             }
             const id = manifestId(checked)
             if (id === undefined) throw badManifest('E_UPDATES_CHECK', 'check')
-            deps.log(`check available id=${id}`)
-            const sameUrl = stored.url === url
-            if (sameUrl && (stored.reloadedFor === id || (stored.reloadedFrom !== null && stored.reloadedFrom === runningId))) {
-                // The launcher still runs the bundle that ran before the last reload: never reload in a loop.
+            deps.log(`check available id=${capped(id)}`)
+            const guard = stored.url === url ? stored.reloadedFor : null
+            // The launcher did not start the update of the last reload: the same id, or still the bundle from before it.
+            const holds = guard !== null && (guard === id || stored.reloadedFrom === runningId)
+            if (holds) afterReload = true
+            if (holds || (afterReload && mode.reload)) {
                 lastChecked = deps.now()
+                if (guard !== null && guard !== id) {
+                    // Ruling after Task 18: the guard holds only for its id, so the next start tries this newer release.
+                    // This start does not: at most one reload in each start sequence.
+                    deps.log(`guard cleared for id=${id}`)
+                    await writeStored({ ...stored, reloadedFor: null, reloadedFrom: null })
+                }
                 if (mode.background) return last
                 return setState({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
             }
@@ -542,7 +616,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
                 }
                 deps.log('foreground check')
                 startFlight({ reload: false, background: true }).promise.catch((error: unknown) => {
-                    deps.log(`error code=${errorCode(error)} message=${errorMessage(error)}`)
+                    deps.log(`error code=${errorCode(error)} message=${capped(errorMessage(error))}`)
                 })
             })
         },
@@ -571,7 +645,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
 
 function parseBadUpdate(message: string): { id: string; reason: string } | undefined {
     try {
-        const value: unknown = JSON.parse(message)
+        const value: unknown = parseJson(message)
         const { id, reason } = (value ?? {}) as { id?: unknown; reason?: unknown }
         return typeof id === 'string' && typeof reason === 'string' ? { id, reason } : undefined
     } catch {

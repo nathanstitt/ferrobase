@@ -9,6 +9,7 @@ import {
     CHECK_INTERVAL_MS,
     createUpdates,
     DEFAULT_CHANNEL,
+    MAX_MESSAGE_LENGTH,
     opensScreens,
     parseConnectLink,
     parseRefusal,
@@ -152,12 +153,18 @@ describe('checkUpdates at start', () => {
         const updates = createUpdates(fake.deps)
         expect(await updates.checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
         expect(fake.calls).toEqual(['check'])
-        // A later update with another id is fetched and reloaded.
+        // A later update with another id clears the guard, but this start reloaded already: no second reload.
         fake.native.script.check = [available('y')]
-        fake.native.script.fetch = [fetched('y')]
-        await updates.checkUpdates()
-        expect(fake.calls).toEqual(['check', 'check', 'fetch', 'reload'])
-        expect(storedState(fake.files).reloadedFor).toBe('y')
+        expect(await updates.checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
+        expect(fake.calls).toEqual(['check', 'check'])
+        expect(storedState(fake.files).reloadedFor).toBeNull()
+        // The next start fetches and reloads it.
+        const next = fakeUpdates({ updateId: 'old', files: Object.fromEntries(fake.files) })
+        next.native.script.check = [available('y')]
+        next.native.script.fetch = [fetched('y')]
+        await createUpdates(next.deps).checkUpdates()
+        expect(next.calls).toEqual(['check', 'fetch', 'reload'])
+        expect(storedState(next.files).reloadedFor).toBe('y')
     })
 
     it('a_reload_for_another_url_is_no_guard', async () => {
@@ -320,6 +327,42 @@ describe('checkUpdates at start', () => {
         expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: false })
     })
 
+    // Ruling after Task 18, review 17 probe P19: the state file is read into objects with no prototype, so a key of
+    // Object.prototype, or a `__proto__` key in the file, gives no pair.
+    it('the_state_file_gives_no_value_through_a_prototype', async () => {
+        const proto = Object.prototype as Record<string, unknown>
+        proto.url = URL
+        proto.updateId = 'u1'
+        try {
+            for (const text of ['{}', `{"__proto__":{"url":"${URL}","updateId":"u1"}}`]) {
+                const fake = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL, [STATE_FILE]: text } })
+                fake.native.script.check = [nativeError('E_UPDATES_CHECK', 'offline')]
+                expect(await createUpdates(fake.deps).checkUpdates(), text).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: false })
+            }
+        } finally {
+            delete proto.url
+            delete proto.updateId
+        }
+        const own = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL, [STATE_FILE]: `{"__proto__":{"x":1},"url":"${URL}","updateId":"u1"}` } })
+        own.native.script.check = [nativeError('E_UPDATES_CHECK', 'offline')]
+        expect(await createUpdates(own.deps).checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: true })
+    })
+
+    // Ruling after Task 18, review 17 probe P19: the message of a refusal is capped where the module shows or logs it.
+    it('a_long_refusal_message_is_capped', async () => {
+        const long = JSON.stringify({ status: 426, body: JSON.stringify({ error: 'update_app', message: 'm'.repeat(5_000_000) }) })
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [nativeError('E_UPDATES_REFUSED', long)]
+        const state = await createUpdates(fake.deps).checkUpdates()
+        expect(state).toMatchObject({ status: 'refused', reason: 'update_app', httpStatus: 426 })
+        expect((state as { message: string }).message).toBe('m'.repeat(MAX_MESSAGE_LENGTH))
+        expect(fake.lines.length).toBeGreaterThan(0)
+        for (const line of fake.lines) expect(line.length).toBeLessThanOrEqual(MAX_MESSAGE_LENGTH + 100)
+        // A short message stays whole.
+        expect(stateOfError(nativeError('E_UPDATES_REFUSED', MESSAGE_426), false)).toMatchObject({ status: 'refused' })
+        expect(MAX_MESSAGE_LENGTH).toBe(1024)
+    })
+
     it('state_of_error_is_the_rule_of_each_rejection', () => {
         expect(stateOfError(nativeError('E_UPDATES_CHECK', 'x'), true)).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: true })
         expect(stateOfError('a text', false)).toEqual({ status: 'offline', code: 'E_UPDATES_UNKNOWN', usable: false })
@@ -456,6 +499,53 @@ describe('connectUpdates and disconnectUpdates', () => {
             if (vector.url === null && vector.fileHex !== null) expect(vector.name).toBe('upper-scheme')
         }
         expect(refused).toBeGreaterThan(10)
+    })
+
+    // Ruling after Task 18, review 17 probe P21: each edge of a server URL is refused, or written in one form.
+    it('each_edge_of_a_server_url_is_refused_or_written_in_one_form', () => {
+        const refused = [
+            'https://a.example/%zz',
+            'https://a.example/%4',
+            'https://a.example/../x',
+            'https://a.example/./x',
+            'https://a.example/a/..',
+            'https://a.example//x',
+            'http://-.local',
+            'http://a-.local',
+            'http://a..local',
+            'https://a..b',
+            'https://.',
+            'https://a.example.',
+            `https://${'a'.repeat(64)}.example`,
+            'https://1.2.3',
+            'https://256.1.1.1',
+            'https://01.2.3.4',
+            'https://0x7f.0.0.1',
+            'http://[::ffff:127.0.0.1]',
+            'http://[fe80::1%25en0]',
+            'https://a.example:0',
+            'http://127.0.0.1.',
+            'https://a.example\\@b',
+            'https://a.example/ota/v1/x',
+            'https://a.example/ota/v1',
+            'https://a.example/p/ota/v1/',
+        ]
+        for (const server of refused) {
+            expect(() => updatesUrl(server, 'production', 99), server).toThrow(UpdatesError)
+        }
+        const written = [
+            ['https://a.example:080', 'https://a.example:80'],
+            ['HTTPS://A.EXAMPLE/P', 'https://a.example/P'],
+            ['http://a.local', 'http://a.local'],
+            ['https://a-b.example/ota', 'https://a-b.example/ota'],
+            [`https://${'a'.repeat(63)}.example`, `https://${'a'.repeat(63)}.example`],
+            ['https://a.example/%41', 'https://a.example/%41'],
+        ]
+        for (const [server, base] of written) {
+            const url = updatesUrl(server ?? '', 'production', 99)
+            expect(url, server).toBe(`${base}/ota/v1/production/hbc-99`)
+            expect(launcherAccepts(url), url).toBe(true)
+        }
     })
 
     it('disconnect_gives_no_server', async () => {
@@ -758,28 +848,75 @@ describe('review 17', () => {
     /** The count of `reload` in `calls`. */
     const reloads = (calls: string[]) => calls.filter((call) => call === 'reload').length
 
+    const NOT_APPLIED: UpdateState = { status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false }
+
     // P17: each start is a new module over the same files, as a reload gives; the launcher never runs what was fetched.
-    it('a_server_that_alternates_ids_gets_at_most_one_reload', async () => {
+    // Ruling after Task 18: at most one reload in each start sequence (a start and the start that its reload gives).
+    it('a_server_that_alternates_ids_gets_at_most_one_reload_in_each_start_sequence', async () => {
         const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
         const states: UpdateState[] = []
         for (let start = 0; start < 6; start += 1) {
             const id = start % 2 === 0 ? 'A' : 'B'
             fake.native.script.check.push(available(id))
-            if (start === 0) fake.native.script.fetch.push(fetched(id))
+            if (start % 2 === 0) fake.native.script.fetch.push(fetched(id))
             states.push(await createUpdates(fake.deps).checkUpdates())
         }
-        expect(reloads(fake.calls)).toBe(1)
-        expect(states.slice(1)).toEqual(new Array(5).fill({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false }))
+        expect(reloads(fake.calls)).toBe(3)
+        const staged = (id: string): UpdateState => ({ status: 'staged', updateId: id })
+        expect(states).toEqual([staged('A'), NOT_APPLIED, staged('A'), NOT_APPLIED, staged('A'), NOT_APPLIED])
     })
 
     // P18: the fetch gives another id than the check.
-    it('a_fetch_id_that_is_not_the_check_id_gets_at_most_one_reload', async () => {
+    it('a_fetch_id_that_is_not_the_check_id_gets_at_most_one_reload_in_each_start_sequence', async () => {
         const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
         fake.native.script.check = [available('A'), available('A'), available('A'), available('A')]
-        fake.native.script.fetch = [fetched('B0')]
+        fake.native.script.fetch = [fetched('B0'), fetched('B0')]
         for (let start = 0; start < 4; start += 1) await createUpdates(fake.deps).checkUpdates()
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload', 'check', 'check', 'fetch', 'reload', 'check'])
+    })
+
+    // Ruling after Task 18: the guard holds only for the id that it guards. A newer release of the server is tried at
+    // the next start, so the app does not stay on E_UPDATES_NOT_APPLIED.
+    it('a_newer_release_after_a_reload_that_did_not_apply_is_tried_at_the_next_start', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('A')]
+        fake.native.script.fetch = [fetched('A')]
+        await createUpdates(fake.deps).checkUpdates()
+        // The launcher still runs the bundle from before the reload, and the server has a newer release N.
+        fake.native.script.check = [available('N')]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual(NOT_APPLIED)
+        expect(storedState(fake.files)).toEqual({ url: URL, updateId: null, reloadedFor: null, reloadedFrom: null })
+        fake.native.script.check = [available('N')]
+        fake.native.script.fetch = [fetched('N')]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'staged', updateId: 'N' })
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload', 'check', 'check', 'fetch', 'reload'])
+        expect(storedState(fake.files).reloadedFor).toBe('N')
+    })
+
+    it('the_guarded_id_keeps_the_guard_at_each_start', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('A')]
+        fake.native.script.fetch = [fetched('A')]
+        await createUpdates(fake.deps).checkUpdates()
+        for (let start = 0; start < 3; start += 1) {
+            fake.native.script.check = [available('A')]
+            expect(await createUpdates(fake.deps).checkUpdates()).toEqual(NOT_APPLIED)
+        }
         expect(reloads(fake.calls)).toBe(1)
-        expect(fake.calls).toEqual(['check', 'fetch', 'reload', 'check', 'check', 'check'])
+        expect(storedState(fake.files)).toMatchObject({ reloadedFor: 'A', reloadedFrom: 'running-id' })
+    })
+
+    it('a_start_that_found_the_guard_does_not_reload_for_another_check', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('A')]
+        fake.native.script.fetch = [fetched('A')]
+        await createUpdates(fake.deps).checkUpdates()
+        const updates = createUpdates(fake.deps)
+        fake.native.script.check = [available('N')]
+        expect(await updates.checkUpdates()).toEqual(NOT_APPLIED)
+        fake.native.script.check = [available('N')]
+        expect(await updates.checkUpdates()).toEqual(NOT_APPLIED)
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload', 'check', 'check'])
     })
 
     it('a_launcher_that_runs_the_new_bundle_lets_the_next_update_reload', async () => {
