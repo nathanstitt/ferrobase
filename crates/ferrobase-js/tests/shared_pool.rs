@@ -4,8 +4,7 @@
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
 //! `Pool::wait_for_counts`, on a request that the pool's test server recorded, on a gate, or on the result of a call.
 //! The pools run on a held timer: a test about a limit sees the call at its point and moves the timer past the limit.
-//! The one stress test of the ends of a call runs on the real clock (its doc says why). `HANG_GUARD` is a failure path
-//! only.
+//! `HANG_GUARD` is a failure path only.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
@@ -626,19 +625,23 @@ fn the_limit_of_a_call_runs_from_its_first_attempt_across_two_thread_ends() {
 /// Jobs of the test of the ends of a call: `never-wait` awaits a gate that the test never opens; `throw` throws;
 /// `never` awaits a promise that nothing resolves.
 const ENDS: &str = "jobs.define('never-wait', async () => { await __test.wait('never'); return 1 })
+jobs.define('limit-wait', async () => { await __test.wait('limit'); return 1 })
 jobs.define('throw', () => { throw new Error('x') })
 jobs.define('never', () => new Promise(() => {}))
 ";
 
-/// Runs the call `name` of `class` on `runtime`; `outer`, when given, drops the future of the caller after that time
-/// (in `place` or in `run`).
+/// The limit of a `limit-wait` call of the stress test: the test moves the held timer past it.
+const CHURN_LIMIT: Duration = Duration::from_millis(5);
+
+/// Runs the call `name` of `class` on `runtime`; `outer`, when given, drops the future of the caller when the test
+/// sends on it (in `place` or in `run`, as the order of the tasks makes it).
 fn churn(
     runtime: &tokio::runtime::Runtime,
     pool: &Arc<Pool>,
     name: &str,
     limit: Duration,
     class: Class,
-    outer: Option<Duration>,
+    outer: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> tokio::task::JoinHandle<()> {
     let (pool, call) = (pool.clone(), job_call(pool, name, limit));
     runtime.spawn(async move {
@@ -649,37 +652,46 @@ fn churn(
         };
         match outer {
             Some(outer) => {
-                let _ = tokio::time::timeout(outer, work).await;
+                tokio::select! {
+                    () = work => {}
+                    _ = outer => {}
+                }
             }
             None => work.await,
         }
     })
 }
 
-/// A stress test of the ends of a call: it races limits of a few milliseconds with drops of the caller at a few
-/// milliseconds on purpose, so it runs on the real clock. It asserts only what holds for each order of the ends: each
-/// place and each runtime is free at the end.
+/// A stress test of the ends of a call: each end races the others on purpose (a call ended by its own limit, callers
+/// dropped in `place` or in `run`, a caller that panics, an aborted task, calls that end by themselves), and the test
+/// asserts only what holds for each order: each place and each runtime is free at the end. The pool runs on a held
+/// timer: the test fires the drops (a send) and the limits (it moves the timer when each `limit-wait` call waits).
 #[test]
 fn each_end_of_a_call_frees_its_place_and_its_runtime() {
     let runtime = tokio_runtime();
     let settings = PoolSettings { after_calls: 2, ..shared_settings(1, 4) };
-    let pool = match Pool::start(support::bundle(&format!("{POOL_PRELUDE}{WAITERS}{ENDS}")), Arc::new(pool_schema()), settings) {
-        Ok(pool) => pool,
-        Err(error) => panic!("the pool did not start: {error}"),
-    };
+    let (pool, timer) = support::pool_timed(&format!("{WAITERS}{ENDS}"), settings);
+    let rounds = 150;
     let mut handles = Vec::new();
-    for round in 0..150 {
+    for round in 0..rounds {
         let class = if round % 2 == 0 { Class::After } else { Class::Job };
+        let mut drops = Vec::new();
         // Ended by its own limit; dropped by the caller (in `place` or in `run`).
-        handles.push(churn(&runtime, &pool, "never-wait", Duration::from_millis(5), class, None));
-        handles.push(churn(&runtime, &pool, "never-wait", HOUR, class, Some(Duration::from_millis(3))));
+        handles.push(churn(&runtime, &pool, "limit-wait", CHURN_LIMIT, class, None));
+        let (drop_caller, dropped) = tokio::sync::oneshot::channel();
+        drops.push(drop_caller);
+        handles.push(churn(&runtime, &pool, "never-wait", HOUR, class, Some(dropped)));
         // A caller that panics while its call waits.
         let (panicking, call) = (pool.clone(), job_call(&pool, "never-wait", HOUR));
+        let (panic_now, panics) = tokio::sync::oneshot::channel();
+        drops.push(panic_now);
         handles.push(runtime.spawn(async move {
             if let Some(place) = panicking.place(class).await {
                 let run = place.run(call);
-                let mut run = std::pin::pin!(run);
-                let _ = tokio::time::timeout(Duration::from_millis(2), &mut run).await;
+                tokio::select! {
+                    _ = run => {}
+                    _ = panics => {}
+                }
                 panic!("the caller panics while its call waits");
             }
         }));
@@ -689,6 +701,15 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
             handles.push(churn(&runtime, &pool, name, HOUR, class, None));
         }
         aborted.abort();
+        for drop_caller in drops {
+            let _ = drop_caller.send(());
+        }
+        // The `limit-wait` call of this round ends by its limit, in the race with the other ends of the round: when it
+        // waits at its gate its limit started, so the timer moves past it and the wake ends it. (The timer moves only
+        // here, so no `limit-wait` call ends before its gate.)
+        pool.wait_for_requests_for_tests("wait:limit", round + 1);
+        timer.advance(CHURN_LIMIT);
+        pool.wake_limits_for_tests();
     }
     for handle in handles {
         let _ = runtime.block_on(handle);

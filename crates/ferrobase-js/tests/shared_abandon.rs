@@ -79,29 +79,27 @@ const RELOAD: &str = "a_native_loop_in_the_reload_of_a_write_runtime_abandons_it
 /// load, so the watchdog sees a native loop in it. The bundle runs a native loop at its load while a flag of the test is
 /// set; a hook that reaches the memory limit makes the runtime again, and that load is stuck.
 ///
-/// The pool runs on the real clock: the load limit of the stuck load is the limit under test, and the load gives no
-/// event at its start that a test could wait for before it moves a test clock (the end of the load is read at that
-/// start). The hook ends by its memory limit, not by time.
+/// The pool runs on a held timer. The hook ends by its memory limit; the test waits for the test event of the start of
+/// the reload (its end is set then), moves the timer past the load limit and the grace of the watchdog, and wakes it.
 #[test]
 fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
     let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
     let Some(row) = row else { panic!("the table of native loops has no abandoned row") };
     if in_child(RELOAD) {
         let Some(loop_code) = native_rows::code_of(row) else { panic!("no code for the row {row}") };
+        let load_limit = Duration::from_millis(100);
         let settings = PoolSettings {
-            runtime: ferrobase_js::RuntimeSettings { load_limit: Duration::from_millis(100), memory_bytes: 16 * 1024 * 1024 },
+            runtime: ferrobase_js::RuntimeSettings { load_limit, memory_bytes: 16 * 1024 * 1024 },
             ..support::pool_settings(1)
         };
-        let body = format!(
-            "{}if (__test.flag('reload-native-loop')) {{\n{loop_code}\n}}\n\
-             hooks.guard('notes/notes', 'create', () => {{}})\n\
-             hooks.guard('notes/notes', 'update', () => {{ const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length) }})\n",
-            support::POOL_PRELUDE
+        let (pool, timer) = pool_timed(
+            &format!(
+                "if (__test.flag('reload-native-loop')) {{\n{loop_code}\n}}\n\
+                 hooks.guard('notes/notes', 'create', () => {{}})\n\
+                 hooks.guard('notes/notes', 'update', () => {{ const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length) }})\n"
+            ),
+            settings,
         );
-        let pool = match ferrobase_js::Pool::start(support::bundle(&body), std::sync::Arc::new(support::pool_schema()), settings) {
-            Ok(pool) => pool,
-            Err(error) => panic!("the pool did not start: {error}"),
-        };
         pool.set_flag_for_tests("reload-native-loop", true);
         let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
         let mut update = support::guard_at(1, support::note("n", "x"));
@@ -110,6 +108,9 @@ fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
         if filled == Err(ferrobase_data::HookError::OutOfMemory) {
             println!("hook out of memory");
         }
+        pool.wait_for_write_reloads_for_tests(0, 1);
+        timer.advance(load_limit + ferrobase_js::THREAD_GRACE);
+        pool.wake_limits_for_tests();
         support::wait_for(&pool, |counts| counts.abandoned == 1);
         println!("abandoned {}", pool.counts().abandoned);
         pool.set_flag_for_tests("reload-native-loop", false);

@@ -581,6 +581,25 @@ impl Pool {
     pub fn wake_limits_for_tests(&self) {
         self.shared.threads.wake_limits();
         self.shared.queue.wake_for_tests();
+        // The watchdog reads the timer again too: a turn or a load past its end and its grace is abandoned now.
+        self.shared.watch.notify_one();
+    }
+
+    /// Blocks until the thread of the write runtime `slot` started `count` reloads of its runtime (the test event of
+    /// `Engine::reload_write`): the end of the load is set, so the test can move the timer past the load limit.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the reloads did not start in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_write_reloads_for_tests(&self, slot: usize, count: u64) {
+        let thread = self.shared.queue.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
+        let Some(thread) = thread else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        assert!(
+            control.reload_starts.wait_for(count, WAIT_GUARD),
+            "{count} reloads of the write slot {slot} did not start in {WAIT_GUARD:?}"
+        );
     }
 
     /// Ends the limit of each call whose limit started before now.

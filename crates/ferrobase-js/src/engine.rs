@@ -773,6 +773,9 @@ impl Engine {
         // watchdog sees a native loop in it.
         let end = self.start.timer.now().checked_add(self.start.settings.load_limit);
         self.control.set_running(end.map(|end| (LOAD_CALL, end)));
+        // The test event of the start of a reload: its end is set, so a test can move its clock past the load limit.
+        #[cfg(feature = "test-support")]
+        self.control.reload_starts.note();
         let loaded = unit.load(&self.start.code, self.start.settings.load_limit, self.start.timer.as_ref(), None).await;
         self.control.set_running(None);
         unit.take_fired();

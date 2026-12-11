@@ -174,6 +174,33 @@ pub(crate) struct Control {
     /// the limit of a call runtime on a shared thread, of the runtime on a write thread.
     answer_limit: usize,
     state: Mutex<ControlState>,
+    /// The reloads of the write runtime that started (feature `test-support`): a test waits for one before it moves
+    /// the clock past the load limit, as the end of the load is read at its start.
+    #[cfg(feature = "test-support")]
+    pub(crate) reload_starts: ReloadStarts,
+}
+
+/// The count of the started reloads of a write runtime, and its condition (feature `test-support`).
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub(crate) struct ReloadStarts {
+    count: Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-support")]
+impl ReloadStarts {
+    /// Counts the start of a reload, after its end is set.
+    pub(crate) fn note(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until `count` reloads started; false when they did not start in `guard`.
+    pub(crate) fn wait_for(&self, count: u64, guard: Duration) -> bool {
+        let started = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed.wait_timeout_while(started, guard, |started| *started < count).is_ok_and(|(_, timeout)| !timeout.timed_out())
+    }
 }
 
 /// The part of [`Control`] behind its lock.
@@ -211,6 +238,8 @@ impl Control {
             loads: AtomicU64::new(0),
             answer_limit,
             state: Mutex::new(ControlState::default()),
+            #[cfg(feature = "test-support")]
+            reload_starts: ReloadStarts::default(),
         }
     }
 
@@ -568,6 +597,12 @@ impl RuntimeThread {
     /// Wakes `waker` at each start of a turn of this thread. For the watchdog.
     pub fn on_turn(&self, waker: Arc<tokio::sync::Notify>) {
         self.control.state().wakers.push(waker);
+    }
+
+    /// The control of the thread, for a wait of a test that must not hold the lock of the thread's owner.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn control(&self) -> Arc<Control> {
+        self.control.clone()
     }
 
     /// How many times the thread made its runtime again (a write thread only; a shared thread gives 0).
