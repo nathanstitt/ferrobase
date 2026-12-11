@@ -61,9 +61,19 @@ Consequence: if false, stage 2 is not built (Tasks 22 to 25).
 
 ## N4: the native preamble runs before React Native's renderer, with one copy of react-refresh
 
-State: Not proved (Task 4; the device half in Task 5)
-Evidence: none yet. The build half: the run order `inject`, `react-native`, `entry`. The device half: the log line `refresh-hook same=<true|false> renderers=<n>`; false is `same=false` or `renderers=0`.
-Consequence: if false, stage 2 is not built (Tasks 22 to 25).
+State: Proved (the build half, Task 4, 2026-12-11; the device half is Task 5)
+Evidence:
+- `crates/ferrobase-build/tests/native_dev_facts.rs`, for iOS and Android in each test:
+  - `n4_the_preamble_runs_before_react_natives_module`: `start_plain_for_tests` on `tests/fixture-native-dev-order` with `fast_refresh: true`; the lowered chunk runs in QuickJS after the head line; the result is `[["inject","react-native","entry"],true,"object"]` (the run order, then `__ferrobase_refresh_hook === __REACT_DEVTOOLS_GLOBAL_HOOK__`, then the type of the kept hook);
+  - `n4_the_bundle_has_one_copy_of_react_refresh`: on the fixture copy, 1 module of the engine's graph is `react-refresh/cjs/react-refresh-runtime.development.js` (the preamble's runtime and React Native's `setUpReactRefresh` resolve to one file);
+  - `n4_the_footer_is_only_in_app_and_package_source`: `.ferrobaseEnd()` is in the module `app/index.tsx`, and in none of the modules of `node_modules` (more than 100);
+  - `n4_with_fast_refresh_off_the_chunk_has_no_refresh_code`: no `$RefreshReg$(`, no `.ferrobaseEnd()`, no preamble id, no `__ferrobase_refresh_hook`.
+- `native::entry::tests::n4_the_preamble_is_the_first_import_of_the_native_entry` (a unit test, because `entry_module` is internal to the crate): in dev mode with Fast Refresh, the entry text starts with `import "virtual:ferrobase-native-preamble";`, and the rest is the text with Fast Refresh off.
+- The red run: the test file did not compile (`no method named refresh_copies_for_tests found for struct DevNative`).
+- The preamble finds `react-refresh/runtime` from the directory of `react-native` (`dev_stubs::native_refresh_runtime`), not from the app first as on the web: it is the copy that React Native's own set-up loads.
+- The native preamble sets `$RefreshSig$`, and `$RefreshReg$` through `__rolldown_runtime__.setRefresh` (as the web preamble of 5d Task 27), not with a statement of its own.
+- `start_plain_for_tests` now builds the virtual entry too: the preamble import (with Fast Refresh), then an import of the plain entry by its path. The N2 tests still pass (14 passed in the file).
+Consequence: none.
 
 ## N5: the time and the memory of the first native dev build of the app of 300 routes
 

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange};
 use ferrobase_build::{BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower};
+use rquickjs::CatchResultExt;
 
 const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
 
@@ -388,6 +389,128 @@ async fn n2_the_plain_fixture_runs_in_the_hermes_vm() {
         // The script line after the bundle runs before the jobs of `main`: a module's function is not a global.
         let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\nprint('global ' + typeof loopValues);\n"));
         assert_eq!(printed.trim_end(), "global undefined\n0,1,2 lazy Klass lazy-default", "{platform}");
+        dev.close().await.unwrap();
+    }
+}
+
+// N4 (the build half): the native preamble runs before React Native, with one copy of react-refresh.
+
+fn refresh_options(platform: Platform, fast_refresh: bool) -> NativeDevOptions {
+    NativeDevOptions { fast_refresh, ..options(platform) }
+}
+
+/// A copy of `tests/fixture-native-dev-order`, with its stand-in packages, by its canonical path.
+fn order_app() -> (tempfile::TempDir, PathBuf) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-native-dev-order");
+    let dir = tempfile::tempdir().unwrap();
+    for entry in walkdir::WalkDir::new(&source) {
+        let entry = entry.unwrap();
+        let target = dir.path().join(entry.path().strip_prefix(&source).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+    let root = dir.path().canonicalize().unwrap();
+    (dir, root)
+}
+
+/// Runs `script` in QuickJS and gives the value of `result`, a JSON text that the script makes.
+fn run_in_quickjs(script: &str, result: &str) -> String {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    context.with(|ctx| {
+        ctx.eval::<(), _>(script).catch(&ctx).unwrap();
+        ctx.drain_jobs().unwrap();
+        ctx.eval::<String, _>(result).catch(&ctx).unwrap()
+    })
+}
+
+/// Spec 10 and fact N4: the preamble's `injectIntoGlobalHook` runs before React Native's module, and the entry's own
+/// code runs last. The order in which the factories run, not their place in the chunk.
+#[tokio::test]
+async fn n4_the_preamble_runs_before_react_natives_module() {
+    let (_dir, root) = order_app();
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", refresh_options(platform, true)).await.unwrap();
+        let lowered = lower(&output(platform, &task).chunk).unwrap();
+        let result = run_in_quickjs(
+            &format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n"),
+            "JSON.stringify([globalThis.__order, globalThis.__ferrobase_refresh_hook === globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__, \
+             typeof globalThis.__ferrobase_refresh_hook])",
+        );
+        assert_eq!(result, r#"[["inject","react-native","entry"],true,"object"]"#, "{platform}");
+        dev.close().await.unwrap();
+    }
+}
+
+/// Spec 10: the bundle has one copy of react-refresh, the one beside React Native, which React Native's own set-up
+/// loads too.
+#[tokio::test]
+async fn n4_the_bundle_has_one_copy_of_react_refresh() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start(&app.root, refresh_options(platform, true)).await.unwrap();
+        output(platform, &task);
+        assert_eq!(dev.refresh_copies_for_tests(), 1, "{platform}");
+        dev.close().await.unwrap();
+    }
+}
+
+/// The text of the module `id` in the first chunk: from its `createModuleHotContext("<id>"` to the next one.
+fn module_text<'a>(chunk: &'a str, id: &str) -> &'a str {
+    const CALL: &str = "createModuleHotContext(";
+    let starts: Vec<usize> = chunk.match_indices(CALL).map(|(at, _)| at).collect();
+    let quoted = format!("\"{id}\"");
+    let start = starts
+        .iter()
+        .copied()
+        .find(|at| chunk[at + CALL.len()..].trim_start().starts_with(&quoted))
+        .unwrap_or_else(|| panic!("no module {id} in the chunk"));
+    let end = starts.iter().copied().find(|at| *at > start).unwrap_or(chunk.len());
+    &chunk[start..end]
+}
+
+/// The id of each module of the first chunk: the first argument of each `createModuleHotContext(`.
+fn module_ids(chunk: &str) -> Vec<String> {
+    chunk
+        .split("createModuleHotContext(")
+        .skip(1)
+        .filter_map(|rest| rest.trim_start().strip_prefix('"').and_then(|rest| rest.split('"').next()).map(String::from))
+        .collect()
+}
+
+/// Spec 8 and 5d spec 9: the dev footer is in each module of app and package source, and in no module of
+/// `node_modules`.
+#[tokio::test]
+async fn n4_the_footer_is_only_in_app_and_package_source() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start(&app.root, refresh_options(platform, true)).await.unwrap();
+        let chunk = &output(platform, &task).chunk;
+        assert!(module_text(chunk, "app/index.tsx").contains(".ferrobaseEnd()"), "{platform}: no footer in app/index.tsx");
+        let packages: Vec<String> = module_ids(chunk).into_iter().filter(|id| id.contains("node_modules/")).collect();
+        assert!(packages.len() > 100, "{platform}: {} modules of node_modules", packages.len());
+        for id in &packages {
+            assert!(!module_text(chunk, id).contains(".ferrobaseEnd()"), "{platform}: a footer in {id}");
+        }
+        dev.close().await.unwrap();
+    }
+}
+
+/// Spec 10: with Fast Refresh off, the chunk has no refresh registration, no footer and no preamble.
+#[tokio::test]
+async fn n4_with_fast_refresh_off_the_chunk_has_no_refresh_code() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start(&app.root, refresh_options(platform, false)).await.unwrap();
+        let chunk = &output(platform, &task).chunk;
+        // The dev runtime defines `ferrobaseEnd() {}`; a footer calls it on a module's hot context.
+        for unwanted in ["$RefreshReg$(", ".ferrobaseEnd()", "ferrobase-native-preamble", "__ferrobase_refresh_hook"] {
+            assert!(!chunk.contains(unwanted), "{platform}: the chunk has {unwanted}");
+        }
+        assert_eq!(dev.refresh_copies_for_tests(), 1, "{platform}: React Native's own copy is still one");
         dev.close().await.unwrap();
     }
 }

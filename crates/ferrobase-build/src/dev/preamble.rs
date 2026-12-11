@@ -46,7 +46,7 @@ pub(crate) fn refresh_runtime(app: &Path) -> Result<Option<PathBuf>, BuildError>
 }
 
 /// The canonical `runtime.js` of the package `package` (the export `./runtime` of `react-refresh`), if it is a file.
-fn runtime_file(package: &Path) -> Result<Option<PathBuf>, BuildError> {
+pub(crate) fn runtime_file(package: &Path) -> Result<Option<PathBuf>, BuildError> {
     let file = package.join("runtime.js");
     match file.canonicalize() {
         Ok(found) if found.is_file() => Ok(Some(found)),

@@ -1,5 +1,11 @@
-//! The virtual modules of the native dev build. Part A has only the id of the native shell (phase 2, spec 9); the
-//! stub of React Native's `HMRClient`, the native preamble and the shell itself come with later tasks.
+//! The virtual modules of the native dev build: the id of the native shell (phase 2, spec 9) and the native preamble
+//! of Fast Refresh (spec 10). The stub of React Native's `HMRClient` and the shell itself come with later tasks.
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::dev::preamble::runtime_file;
+use crate::error::BuildError;
+use crate::sources::node_package_root;
 
 /// The id of the native shell, phase 2: a virtual module that the native entry imports after React Native's set-up.
 #[expect(dead_code, reason = "the native shell (plan Task 11) imports it; part A has no shell module")]
@@ -8,3 +14,120 @@ pub(crate) const SHELL: &str = "virtual:ferrobase-dev-native-shell";
 /// The resolved id of [`SHELL`].
 #[expect(dead_code, reason = "the native shell (plan Task 11) loads it; part A has no shell module")]
 pub(crate) const SHELL_RESOLVED: &str = "\0virtual:ferrobase-dev-native-shell";
+
+/// The id of the native preamble and its resolved id.
+pub(crate) const NATIVE_PREAMBLE: &str = "virtual:ferrobase-native-preamble";
+pub(crate) const NATIVE_PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-native-preamble";
+
+/// The file of React's refresh runtime that `react-refresh/runtime` loads in a development build.
+const REFRESH_RUNTIME_FILE: &str = "react-refresh/cjs/react-refresh-runtime.development.js";
+
+/// `react-refresh/runtime` beside `react-native` (the copy that React Native's own set-up loads), or `None`.
+///
+/// The search starts at the directory of `react-native`, as Node resolves `require('react-refresh/runtime')` of
+/// React Native's `setUpReactRefresh`: so the preamble and React Native use one copy, also when the app has another
+/// `react-refresh` of its own.
+///
+/// # Errors
+///
+/// `BuildError::Io` for a file that cannot be read (an error other than not-found).
+pub(crate) fn native_refresh_runtime(app: &Path) -> Result<Option<PathBuf>, BuildError> {
+    let root =
+        |from: &Path, name: &str| node_package_root(from, name).map_err(|(path, source)| BuildError::Io { action: "read", path, source });
+    let Some(native) = root(app, "react-native")? else { return Ok(None) };
+    Ok(root(&native, "react-refresh")?.map(|package| runtime_file(&package)).transpose()?.flatten())
+}
+
+/// The text of the native preamble: imports the runtime at `runtime`, calls `injectIntoGlobalHook(globalThis)`, keeps
+/// the hook that the call made in `globalThis.__ferrobase_refresh_hook` (for the check of fact N4), sets
+/// `globalThis.$RefreshSig$`, and calls `__rolldown_runtime__.setRefresh(runtime)`, which sets `globalThis.$RefreshReg$`
+/// (as the web preamble, `crate::dev::preamble::preamble_module`).
+pub(crate) fn native_preamble_module(runtime: &Path) -> String {
+    let specifier = serde_json::Value::String(runtime.to_string_lossy().into_owned());
+    format!(
+        "import RefreshRuntime from {specifier};\n\
+         RefreshRuntime.injectIntoGlobalHook(globalThis);\n\
+         globalThis.__ferrobase_refresh_hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;\n\
+         globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;\n\
+         globalThis.__rolldown_runtime__.setRefresh(RefreshRuntime);\n"
+    )
+}
+
+/// The import line of the preamble, which `entry_module` and `start_plain_for_tests` put first: the preamble must run
+/// before React Native's renderer starts (spec 10).
+pub(crate) fn preamble_import() -> &'static str {
+    "import \"virtual:ferrobase-native-preamble\";\n"
+}
+
+/// The number of modules of the engine's graph whose file is `react-refresh/cjs/react-refresh-runtime.development.js`.
+pub(crate) fn refresh_copies(module_files: &BTreeSet<PathBuf>) -> usize {
+    module_files.iter().filter(|file| file.to_string_lossy().replace('\\', "/").ends_with(REFRESH_RUNTIME_FILE)).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes a package `name` with a `package.json` and an empty `runtime.js` below `<root>/node_modules`.
+    fn package(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), format!("{{\"name\": \"{name}\"}}")).unwrap();
+        std::fs::write(dir.join("runtime.js"), "").unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_native_runtime_is_the_copy_beside_react_native() {
+        // The app has its own react-refresh, and react-native has another: React Native's copy.
+        let tree = tempfile::tempdir().unwrap();
+        let app = tree.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        package(&app, "react-refresh");
+        let native = package(&app, "react-native");
+        let beside = package(&native, "react-refresh");
+        assert_eq!(native_refresh_runtime(&app).unwrap(), Some(beside.join("runtime.js").canonicalize().unwrap()));
+
+        // A hoisted copy: react-native finds the app's.
+        let tree = tempfile::tempdir().unwrap();
+        let app = tree.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let own = package(&app, "react-refresh");
+        package(&app, "react-native");
+        assert_eq!(native_refresh_runtime(&app).unwrap(), Some(own.join("runtime.js").canonicalize().unwrap()));
+
+        // No react-native: none.
+        let tree = tempfile::tempdir().unwrap();
+        package(tree.path(), "react-refresh");
+        assert_eq!(native_refresh_runtime(tree.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn the_native_preamble_keeps_the_hook_after_the_inject_call() {
+        let text = native_preamble_module(Path::new("/m/node_modules/react-refresh/runtime.js"));
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?} in:\n{text}"));
+        let import = at("import RefreshRuntime from \"/m/node_modules/react-refresh/runtime.js\";");
+        let inject = at("RefreshRuntime.injectIntoGlobalHook(globalThis);");
+        let kept = at("globalThis.__ferrobase_refresh_hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;");
+        let signature = at("globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;");
+        let set = at("globalThis.__rolldown_runtime__.setRefresh(RefreshRuntime);");
+        assert!(import < inject && inject < kept && kept < signature && signature < set, "{text}");
+        assert_eq!(preamble_import(), format!("import \"{NATIVE_PREAMBLE}\";\n"));
+        assert_eq!(NATIVE_PREAMBLE_RESOLVED, format!("\0{NATIVE_PREAMBLE}"));
+    }
+
+    #[test]
+    fn the_copies_of_the_refresh_runtime_are_counted_by_file() {
+        let files: BTreeSet<PathBuf> = [
+            "/a/node_modules/react-refresh/cjs/react-refresh-runtime.development.js",
+            "/a/node_modules/react-native/node_modules/react-refresh/cjs/react-refresh-runtime.development.js",
+            "/a/node_modules/react-refresh/cjs/react-refresh-runtime.production.js",
+            "/a/node_modules/react-refresh/runtime.js",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(refresh_copies(&files), 2);
+        assert_eq!(refresh_copies(&BTreeSet::new()), 0);
+    }
+}

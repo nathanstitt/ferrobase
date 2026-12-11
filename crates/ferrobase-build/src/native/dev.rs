@@ -16,19 +16,17 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use rolldown::{BundlerConfig, InputItem, plugin::__inner::Pluginable};
+use rolldown::{BundlerConfig, plugin::__inner::Pluginable};
 use rolldown_common::{ClientHmrUpdate, HmrUpdate, Output, WatcherChangeKind};
 use rolldown_dev::{BundleOutput, DevEngine, DevWatchOptions, RebuildStrategy};
 use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
 use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
-    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, bundler_options, entry::entry_module, native_app_name, notice,
-    plugin, swc, worklets_version,
+    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, bundler_options, dev_stubs, entry::entry_module,
+    native_app_name, notice, plugin, swc, worklets_version,
 };
-use crate::dev::{
-    ChangeKind, ClientUpdate, FileChange, PageChange, Patch, dedup, fast_refresh_state, joined, page_change, preamble, with_delivery,
-};
+use crate::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch, dedup, fast_refresh_state, joined, page_change, with_delivery};
 use crate::diagnostic::Diagnostic;
 use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines};
 use crate::error::BuildError;
@@ -200,6 +198,14 @@ impl DevNative {
         self.core.engine.notify_payload_delivered(file).await;
     }
 
+    /// The number of copies of React's refresh runtime in the engine's graph (`dev_stubs::refresh_copies`): fact N4.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn refresh_copies_for_tests(&self) -> usize {
+        let files: BTreeSet<PathBuf> = self.core.engine.get_module_ids().iter().map(|id| PathBuf::from(id.as_str())).collect();
+        dev_stubs::refresh_copies(&files)
+    }
+
     /// Closes the engine. A call whose future was dropped still has its task; the close waits for its build.
     ///
     /// # Errors
@@ -223,11 +229,18 @@ impl Core {
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let (native_name, name_warning) = if plain.is_some() { (app_name(&app), None) } else { native_app_name(&app)? };
         let defines = client_defines(target, &native_name, &public, EnvMode::Development);
-        let entry_code = entry_module(&scan.routes);
         let worklets_version = worklets_version(&app)?;
         let uniwind = Uniwind::detect(&app)?;
-        let runtime = if options.fast_refresh { preamble::refresh_runtime(&app)? } else { None };
+        let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
+        let entry_code = match plain {
+            None => entry_module(&scan.routes, fast_refresh),
+            // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
+            Some(entry) => {
+                let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
+                format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()))
+            }
+        };
         let native_options = NativeOptions {
             platform: options.platform,
             minify: false,
@@ -254,6 +267,7 @@ impl Core {
             react_compiler,
             cache: cache.as_ref(),
             mode: NativeMode::Dev { fast_refresh },
+            refresh_runtime: runtime.as_deref().filter(|_| fast_refresh),
         };
         let step = match react_compiler {
             Setting::On => Ok(Arc::new(Step::new(&app, false, Build::Native, cache.clone())?.watched(&options.watch))),
@@ -263,10 +277,7 @@ impl Core {
         let plugin = plugin(&inputs, step.as_ref().ok().cloned(), &findings)?;
         // The dev build always shims a missing export: a second bundle run, as the production build does, is not
         // possible inside one engine (as on the web, `crate::dev`).
-        let mut bundler_options = bundler_options(&inputs, true);
-        if let Some(entry) = plain {
-            bundler_options.input = Some(vec![InputItem { name: Some("main".into()), import: format!("./{entry}") }]);
-        }
+        let bundler_options = bundler_options(&inputs, true);
         let pending = Arc::new(Mutex::new(Pending::default()));
         let engine = DevEngine::new(
             BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]),

@@ -23,8 +23,8 @@ use rolldown::{
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
         HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
-        HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
-        SharedTransformPluginContext,
+        HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
+        SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{Output, ResolvedId, TsConfig};
@@ -58,7 +58,9 @@ pub(crate) mod resolve;
 pub(crate) mod swc;
 mod worklet_sites;
 
+use crate::dev::preamble::FOOTER;
 use assets::{NativeAsset, is_native_asset_extension};
+use dev_stubs::{NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, native_preamble_module};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use output::{
@@ -283,6 +285,11 @@ struct NativePlugin {
     resolutions: Arc<Mutex<ResolutionLog>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
+    /// The package roots of the app, for the source test (`react_compiler::is_source`) that picks the modules that get
+    /// the dev footer. Empty when there is no footer.
+    sources: BTreeMap<PathBuf, String>,
+    /// In dev mode with Fast Refresh: the `runtime.js` that the native preamble imports. `None`: no preamble, no footer.
+    refresh_runtime: Option<PathBuf>,
 }
 
 impl NativePlugin {
@@ -408,6 +415,9 @@ impl Plugin for NativePlugin {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
         }
+        if args.specifier == NATIVE_PREAMBLE && self.refresh_runtime.is_some() {
+            return Ok(Some(HookResolveIdOutput::from_id(NATIVE_PREAMBLE_RESOLVED)));
+        }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
@@ -497,6 +507,11 @@ impl Plugin for NativePlugin {
         if args.id == ENTRY_RESOLVED {
             return Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }));
         }
+        if args.id == NATIVE_PREAMBLE_RESOLVED
+            && let Some(runtime) = &self.refresh_runtime
+        {
+            return Ok(Some(HookLoadOutput { code: native_preamble_module(runtime).into(), ..Default::default() }));
+        }
         if args.id.starts_with('\0') {
             return Ok(None);
         }
@@ -553,11 +568,25 @@ impl Plugin for NativePlugin {
         if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
             return Err(self.fail(file(), worklets_missing(&self.app, file())));
         }
-        match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
-            Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
-            Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
-            Err(error) => Err(self.fail(file(), error)),
-        }
+        let transformed = match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+            Ok(Some(code)) => Some(code),
+            Ok(None) => patched,
+            Err(error) => return Err(self.fail(file(), error)),
+        };
+        // The dev footer goes last, after the compiler step and the SWC steps, so that it is the last statement before
+        // the registrations of the refresh transform (5d fact F3). It follows the last line, so no position moves.
+        let footer = self.refresh_runtime.is_some() && crate::react_compiler::is_source(&self.app, &self.sources, args.id);
+        Ok(match (transformed, footer) {
+            (Some(code), false) => Some(HookTransformOutput { code: Some(code), ..Default::default() }),
+            (None, false) => None,
+            (Some(code), true) => Some(HookTransformOutput { code: Some(format!("{code}{FOOTER}")), ..Default::default() }),
+            // `map: null` (not an omitted map): the module keeps its mappings (5d fact U9).
+            (None, true) => Some(HookTransformOutput {
+                code: Some(format!("{}{FOOTER}", args.code)),
+                map: HookTransformOutputMap::Null,
+                ..Default::default()
+            }),
+        })
     }
 
     /// Lowers block scoping in the one chunk of a production build: Hermes gives a loop one binding for all its turns.
@@ -625,6 +654,9 @@ struct NativeInputs<'a> {
     /// The React Compiler cache of the build, for both bundle runs.
     cache: Option<&'a Arc<Cache>>,
     mode: NativeMode,
+    /// In dev mode with Fast Refresh: the `runtime.js` of `react-refresh` that the native preamble imports
+    /// (`dev_stubs::native_refresh_runtime`). `None`: no preamble and no dev footer.
+    refresh_runtime: Option<&'a Path>,
 }
 
 /// The plugin of one bundle run, or of one dev engine, with `findings` as its shared state and `step` as its React
@@ -635,7 +667,11 @@ struct NativeInputs<'a> {
 /// The error of `server_bundle::package_roots`.
 fn plugin(inputs: &NativeInputs<'_>, step: Option<Arc<Step>>, findings: &Findings) -> Result<NativePlugin, BuildError> {
     let app = inputs.app;
+    // Only the dev footer reads the package roots of the app.
+    let sources = if inputs.refresh_runtime.is_some() { crate::react_compiler::source_packages(app)? } else { BTreeMap::new() };
     Ok(NativePlugin {
+        sources,
+        refresh_runtime: inputs.refresh_runtime.map(Path::to_path_buf),
         app: app.to_path_buf(),
         platform: inputs.options.platform,
         minify: inputs.options.minify,
@@ -1017,7 +1053,7 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = entry_module(&scan.routes);
+    let entry_code = entry_module(&scan.routes, false);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
@@ -1039,6 +1075,7 @@ pub(crate) async fn bundle_native(
         react_compiler,
         cache: cache.as_ref(),
         mode: NativeMode::Production,
+        refresh_runtime: None,
     };
     let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
