@@ -1,185 +1,113 @@
 //! The lock of `e2e-native/fixture/node_modules` for the tests that read that tree (feature `test-support`).
 //!
 //! `e2e-native/build-binaries.sh` deletes, installs and patches the tree in place, and `tools/ota-patch-check.sh`
-//! reads it; both hold a lock while they use it (`e2e-native/lib/fixture-lock.sh`): a directory with a file `owner`
-//! that holds `<pid> <what>`, made by the rename of a temporary directory that already holds the owner (so the lock
-//! never exists with no owner). A lock of a live process is refused (no wait: the message names the holder); the lock
-//! of a process that no longer runs is stale and is taken over (renamed aside first). The tests use the same
-//! protocol. The tests of one process run side by side and only read the tree, so they share one lock: the first
-//! holder makes it, the last one deletes it.
+//! reads it; both hold a lock while they use it (`e2e-native/lib/fixture-lock.sh`). The lock is a kernel lock,
+//! flock(2), on one lock file (review 18, item 1): the shell holds it on a descriptor that it opened, Rust on its own
+//! open file (`File::try_lock`, which is flock(2) on macOS and Linux). A holder that ends, also by kill -9, frees it
+//! at once: no stale lock is ever taken over. A held lock is refused (no wait); the file holds `<pid> <what>` of the
+//! holder, for the message only. The tests of one process run side by side and only read the tree, so they share one
+//! lock: the first holder takes it, the last one frees it.
 use std::{
     collections::HashMap,
+    fs::{File, OpenOptions, TryLockError},
+    io::{Read, Seek, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Mutex, PoisonError},
 };
 
-/// The number of holders of each lock directory in this process.
-static HOLDERS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+/// The open lock file of each lock that this process holds, with its count of holders.
+static HOLDERS: Mutex<Option<HashMap<PathBuf, (usize, File)>>> = Mutex::new(None);
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The lock directory: `FIXTURE_LOCK`, else `<repo>/e2e-native/out/fixture-node-modules.lock`.
+/// The lock file: `FIXTURE_LOCK`, else `<repo>/e2e-native/out/fixture-node-modules.lock`.
 #[must_use]
-pub fn lock_dir() -> PathBuf {
+pub fn lock_file() -> PathBuf {
     std::env::var_os("FIXTURE_LOCK").map_or_else(|| repo_root().join("e2e-native/out/fixture-node-modules.lock"), PathBuf::from)
 }
 
-/// One holder of a lock of this process; the last one that drops deletes the lock.
+/// One holder of a lock of this process; the last one that drops frees the lock.
 #[derive(Debug)]
 #[must_use = "the lock is held only while the guard lives"]
 pub struct Held {
-    dir: PathBuf,
+    file: PathBuf,
 }
 
-/// Holds the lock `dir` for this process (`what` names the holder in `owner`).
+/// The refusal of a held lock: the holder that the file names.
+fn refusal(path: &Path, file: &mut File, what: &str) -> String {
+    let mut text = String::new();
+    let owner = match file.read_to_string(&mut text) {
+        Ok(_) if !text.trim().is_empty() => text.trim().to_string(),
+        _ => "a process that wrote no owner".to_string(),
+    };
+    let (pid, name) = owner.split_once(' ').unwrap_or((owner.as_str(), ""));
+    let alive = pid.parse::<u32>().is_ok_and(|pid| {
+        std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
+    let holder = if alive {
+        format!("{name} (pid {pid})")
+    } else {
+        // The process that took the lock ended, and a child that inherited its descriptor still holds it.
+        format!("a child process of {name} (pid {pid}, which ended; `lsof {}` names it)", path.display())
+    };
+    format!("error: {holder} uses e2e-native/fixture/node_modules now (lock {}): run {what} after it ends", path.display())
+}
+
+/// Takes the lock `path` with no wait and writes the owner into it.
+fn take(path: &Path, what: &str) -> Result<File, String> {
+    let io = |action: &str, error: std::io::Error| format!("error: cannot {action} the lock file {}: {error}", path.display());
+    if path.is_dir() {
+        return Err(format!("error: the lock file {} is a directory (a lock of an older protocol): delete it", path.display()));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io("make the directory of", e))?;
+    }
+    let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(|e| io("open", e))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Err(refusal(path, &mut file, what)),
+        Err(TryLockError::Error(error)) => return Err(io("lock", error)),
+    }
+    file.set_len(0).map_err(|e| io("write", e))?;
+    file.rewind().map_err(|e| io("write", e))?;
+    file.write_all(format!("{} {what}\n", std::process::id()).as_bytes()).map_err(|e| io("write", e))?;
+    Ok(file)
+}
+
+/// Holds the lock `path` for this process (`what` names the holder in the file).
 ///
 /// # Errors
 ///
-/// The message of a refusal: a live process holds the lock, or the lock directory cannot be written.
-pub fn hold(dir: &Path, what: &str) -> Result<Held, String> {
+/// The message of a refusal: another process holds the lock (its owner is named), or the lock file cannot be made.
+pub fn hold(path: &Path, what: &str) -> Result<Held, String> {
     let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let count = holders.get_or_insert_with(HashMap::new).entry(dir.to_path_buf()).or_insert(0);
-    if *count == 0 {
-        take(dir, what)?;
+    let holders = holders.get_or_insert_with(HashMap::new);
+    if let Some((count, _)) = holders.get_mut(path) {
+        *count += 1;
+    } else {
+        holders.insert(path.to_path_buf(), (1, take(path, what)?));
     }
-    *count += 1;
-    Ok(Held { dir: dir.to_path_buf() })
+    Ok(Held { file: path.to_path_buf() })
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let mut holders = HOLDERS.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(count) = holders.as_mut().and_then(|holders| holders.get_mut(&self.dir)) else { return };
+        let Some(holders) = holders.as_mut() else { return };
+        let Some((count, _)) = holders.get_mut(&self.file) else { return };
         *count -= 1;
         if *count == 0 {
-            release_with_hook(&self.dir, &mut |_| {});
+            // The close of the file frees the lock.
+            holders.remove(&self.file);
         }
     }
-}
-
-/// A step of the protocol that changes the lock directory: the hook of [`take_with_hook`] and
-/// [`release_with_hook`] runs before it (the tests change the lock there, as another process can).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Step {
-    /// The rename of the temporary directory (with its owner) to the lock.
-    Claim,
-    /// The rename of a stale lock to a directory beside it.
-    Aside,
-    /// The rename of a lock that was moved aside back to the lock: it was not the stale one.
-    PutBack,
-    /// The rename of this process's lock to a directory beside it, which is then deleted.
-    Release,
-}
-
-fn owner_text(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("owner")).unwrap_or_default().trim().to_string()
-}
-
-/// `<dir>.<kind>.<pid>`: a directory of this process beside the lock (the shell protocol uses the same names).
-fn beside(dir: &Path, kind: &str) -> PathBuf {
-    let name = dir.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-    dir.with_file_name(format!("{name}.{kind}.{}", std::process::id()))
-}
-
-/// A rename that refuses a target that exists (rename(2) replaces an empty directory; the shell's `mv` moves into one).
-fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(to).is_ok() {
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-    }
-    std::fs::rename(from, to)
-}
-
-/// Deletes the lock `dir` when this process owns it: renamed aside first, so that the lock name never exists with no
-/// owner. `hook` runs before the rename.
-pub fn release_with_hook(dir: &Path, hook: &mut dyn FnMut(Step)) {
-    let pid = std::process::id().to_string();
-    if owner_text(dir).split(' ').next() != Some(pid.as_str()) {
-        return;
-    }
-    let gone = beside(dir, "release");
-    let _ = std::fs::remove_dir_all(&gone);
-    hook(Step::Release);
-    if rename_new(dir, &gone).is_ok() {
-        let _ = std::fs::remove_dir_all(&gone);
-    }
-}
-
-/// The claim: the owner is written into `<dir>.tmp.<pid>`, which is then renamed to the lock. True when this process
-/// holds the lock.
-fn claim(dir: &Path, mine: &str, hook: &mut dyn FnMut(Step)) -> Result<bool, String> {
-    let tmp = beside(dir, "tmp");
-    let _ = std::fs::remove_dir_all(&tmp);
-    let made = std::fs::create_dir(&tmp).and_then(|()| std::fs::write(tmp.join("owner"), mine));
-    if let Err(error) = made {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(format!("{}: {error}", tmp.display()));
-    }
-    hook(Step::Claim);
-    if rename_new(&tmp, dir).is_ok() {
-        return Ok(true);
-    }
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok(false)
-}
-
-fn take(dir: &Path, what: &str) -> Result<(), String> {
-    take_with_hook(dir, what, &mut |_| {})
-}
-
-/// The protocol of `e2e-native/lib/fixture-lock.sh`, step for step. A lock directory always has its owner: it is
-/// claimed by a rename of a directory that holds it. A lock with no owner, or the owner of a process that does not run,
-/// is stale: it is renamed aside, and when the directory moved aside has another owner than the one that was read
-/// (another process took the lock in the meantime) it is put back and the take is refused. `hook` runs before each
-/// step that changes the lock.
-///
-/// # Errors
-///
-/// The message of a refusal: a live process holds the lock, or the lock changed while this process took it, or a
-/// directory cannot be written.
-pub fn take_with_hook(dir: &Path, what: &str, hook: &mut dyn FnMut(Step)) -> Result<(), String> {
-    let mine = format!("{} {what}\n", std::process::id());
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    for _ in 0..3 {
-        if claim(dir, &mine, hook)? {
-            return Ok(());
-        }
-        let owner = owner_text(dir);
-        let pid = owner.split(' ').next().unwrap_or_default();
-        let alive = !pid.is_empty()
-            && Command::new("/bin/sh").args(["-c", "kill -0 \"$1\" 2> /dev/null", "sh", pid]).status().is_ok_and(|s| s.success());
-        if alive {
-            return Err(format!("{owner} uses e2e-native/fixture/node_modules now (lock {}): run {what} after it ends", dir.display()));
-        }
-        if std::fs::symlink_metadata(dir).is_err() {
-            continue;
-        }
-        let aside = beside(dir, "stale");
-        let _ = std::fs::remove_dir_all(&aside);
-        hook(Step::Aside);
-        if rename_new(dir, &aside).is_err() {
-            continue;
-        }
-        let moved = owner_text(&aside);
-        if moved != owner {
-            hook(Step::PutBack);
-            return Err(match rename_new(&aside, dir) {
-                Ok(()) => format!("{moved} took the lock {} while {what} took over a stale one: run {what} after it ends", dir.display()),
-                Err(error) => format!(
-                    "{moved} took the lock {} while {what} took over a stale one, and it cannot be put back from {}: {error}",
-                    dir.display(),
-                    aside.display()
-                ),
-            });
-        }
-        let _ = std::fs::remove_dir_all(&aside);
-    }
-    Err(format!("the lock {} changed three times while {what} took it", dir.display()))
 }
 
 /// The native e2e fixture (`e2e-native/fixture`) with its installed `node_modules`, under the lock of that tree.
@@ -205,10 +133,10 @@ impl AsRef<Path> for NativeFixture {
     }
 }
 
-/// Holds the lock of the fixture's `node_modules` and gives the fixture. Panics when a live process holds the lock
+/// Holds the lock of the fixture's `node_modules` and gives the fixture. Panics when another process holds the lock
 /// (a build of the binaries runs) or when the tree is not installed.
 pub fn native_fixture() -> NativeFixture {
-    let held = hold(&lock_dir(), "the tests of ferrobase").unwrap_or_else(|message| panic!("{message}"));
+    let held = hold(&lock_file(), "the tests of ferrobase").unwrap_or_else(|message| panic!("{message}"));
     let path = repo_root().join("e2e-native/fixture");
     assert!(
         path.join("node_modules/one/package.json").is_file(),
