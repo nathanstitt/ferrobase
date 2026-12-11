@@ -438,3 +438,117 @@ fn a_frame_that_is_not_json_is_dropped() {
     phone.frame(0, &serde_json::json!({ "t": "reload", "build": 9, "reason": "r" }));
     assert_eq!(phone.json("reloads.length"), 1, "the socket did not go on after the bad frame");
 }
+
+/// The modules that React Native's `LogBoxData` imports, as stand-ins, by the names that QuickJS gives its relative
+/// imports. Only the module under test is React Native's own text.
+const LOGBOX_DATA_IMPORTS: &[(&str, &str)] = &[
+    (
+        "react-native/src/private/devsupport/rndevtools/FuseboxSessionObserver",
+        "export default { subscribe() { return { unsubscribe() {} }; }, hasActiveSession() { return false; } };",
+    ),
+    (
+        "react-native/src/private/devsupport/rndevtools/TracingStateObserver",
+        "export default { subscribe() { return { unsubscribe() {} }; }, isTracing() { return false; } };",
+    ),
+    ("react-native/src/private/utilities/toExtendedError", "export default (error) => error;"),
+    ("react-native/Libraries/Core/Devtools/parseErrorStack", "export default () => [];"),
+    ("react-native/Libraries/NativeModules/specs/NativeLogBox", "export default null;"),
+    (
+        "react-native/Libraries/LogBox/Data/LogBoxLog",
+        "export default class LogBoxLog { constructor(data) { Object.assign(this, data); this.count = 1; } incrementCount() { this.count += 1; } };",
+    ),
+    (
+        "react-native/Libraries/LogBox/Data/parseLogBoxLog",
+        "export function parseLogBoxException(error) { return { level: 'error', category: error.message, message: { content: error.message, substitutions: [] }, extraData: error.extraData }; }",
+    ),
+    ("react", "export const createElement = () => null;"),
+];
+
+/// `code` with its JSX compiled to `React.createElement` calls (QuickJS has no JSX; the module has one component).
+fn jsx_to_script(code: &str) -> String {
+    let path = std::path::Path::new("LogBoxData.jsx");
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, code, oxc::span::SourceType::from_path(path).unwrap()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let mut program = parsed.program;
+    let scoping = oxc::semantic::SemanticBuilder::new().build(&program).semantic.into_scoping();
+    let mut options = oxc::transformer::TransformOptions::default();
+    options.jsx.runtime = oxc::transformer::JsxRuntime::Classic;
+    let transformed = oxc::transformer::Transformer::new(&allocator, path, &options).build_with_scoping(scoping, &mut program);
+    assert!(transformed.diagnostics.is_empty(), "{:?}", transformed.diagnostics);
+    oxc::codegen::Codegen::new().build(&program).code
+}
+
+/// The note after Task 12: the shell imports React Native's private module `LogBoxData`, which is no public API. This
+/// test runs the module of the pinned React Native (the example's `node_modules`, Flow stripped by the native build) in
+/// QuickJS, at the path that the shell imports, and calls each function that the shell calls on it, as the shell does.
+/// A version of React Native that moves the module, removes one of the functions, or changes what `observe` gives makes
+/// this test fail. The stand-ins of the module's own imports are the minimum to load it.
+#[test]
+fn the_logbox_data_module_of_the_pinned_react_native_has_what_the_shell_calls() {
+    let specifier = SHELL
+        .lines()
+        .find_map(|line| line.strip_prefix("import * as LogBoxData from '")?.strip_suffix("';"))
+        .expect("the shell imports no LogBoxData");
+    let react_native = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules/react-native");
+    let package = std::fs::read_to_string(react_native.join("package.json"))
+        .unwrap_or_else(|e| panic!("{}: {e}: run `pnpm install --frozen-lockfile` in example/", react_native.display()));
+    let version = serde_json::from_str::<serde_json::Value>(&package).unwrap()["version"].clone();
+    let file = react_native.join(format!("{}.js", specifier.strip_prefix("react-native/").unwrap()));
+    let source =
+        std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("React Native {version} has no {specifier} ({}): {e}", file.display()));
+    let code = jsx_to_script(&ferrobase_build::strip_flow_for_tests(specifier, &source).unwrap());
+    let mut called: Vec<&str> = SHELL
+        .split("parts.LogBoxData.")
+        .skip(1)
+        .map(|rest| &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len())])
+        .collect();
+    called.sort_unstable();
+    called.dedup();
+    assert_eq!(called, ["dismiss", "observe"], "the shell calls other functions of LogBoxData: extend this test");
+
+    let runtime = Runtime::new().unwrap();
+    let context = Context::full(&runtime).unwrap();
+    let result = context.with(|ctx| {
+        ctx.eval::<(), _>(
+            "globalThis.global = globalThis; globalThis.immediates = []; globalThis.setImmediate = (run) => { immediates.push(run); return immediates.length; }; globalThis.setTimeout = () => 0; globalThis.clearTimeout = () => {};",
+        )
+        .catch(&ctx)
+        .unwrap();
+        for (name, text) in LOGBOX_DATA_IMPORTS {
+            Module::evaluate(ctx.clone(), *name, *text).catch(&ctx).unwrap().finish::<()>().catch(&ctx).unwrap();
+        }
+        let declared = Module::declare(ctx.clone(), specifier, code.as_str()).catch(&ctx).unwrap();
+        // The calls of the shell: `observe` with an observer that keeps `state.logs`; an entry that LogBox adds (by
+        // `addException`, as `LogBox.addException` does) in `setImmediate`; then `dismiss` of that entry.
+        let probe = format!(
+            r"
+import * as LogBoxData from '{specifier}';
+const kinds = {{}};
+for (const name of {called:?}) {{ kinds[name] = typeof LogBoxData[name]; }}
+const seen = [];
+let entries = [];
+LogBoxData.observe((state) => {{
+    entries = Array.from(state.logs);
+    seen.push(entries.map((entry) => entry.extraData && entry.extraData.ferrobaseDev));
+}});
+const flush = () => {{ while (immediates.length > 0) {{ for (const run of immediates.splice(0)) {{ run(); }} }} }};
+LogBoxData.addException({{ message: 'm', extraData: {{ ferrobaseDev: {{ kind: 'build', clears: 0 }} }} }});
+flush();
+for (const entry of entries) {{ LogBoxData.dismiss(entry); }}
+flush();
+globalThis.result = JSON.stringify({{ kinds, seen }});
+"
+        );
+        let promise = Module::evaluate(ctx.clone(), "probe", probe).catch(&ctx).unwrap();
+        promise.finish::<()>().catch(&ctx).unwrap();
+        drop(declared);
+        ctx.eval::<String, _>("result").catch(&ctx).unwrap()
+    });
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["kinds"], serde_json::json!({ "dismiss": "function", "observe": "function" }), "React Native {version}");
+    // The call at `observe`, the call after the entry came, and the call after `dismiss`: the entry is in
+    // `state.logs` with its `extraData`, and `dismiss` removes it.
+    let entry = serde_json::json!({ "kind": "build", "clears": 0 });
+    assert_eq!(result["seen"], serde_json::json!([[], [entry], []]), "React Native {version}");
+}
