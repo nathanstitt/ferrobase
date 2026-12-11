@@ -177,8 +177,8 @@ fn an_old_thread_of_each_kind_ends_when_its_calls_end() {
 }
 
 /// An old shared thread that ends before its last call (a panic in a primitive) ends its started call as a current
-/// thread does, and is not started again. Mutation (not run): `thread_ended` and `load_slot` do not read `old` → the
-/// slot gets a new thread, and `old_shared` stays 1.
+/// thread does, and is not started again. Mutation (run after review 6 of 3a): `thread_ended` and `load_slot` do not
+/// read `old` → the slot gets a new thread: `the old thread was started again`, `shared_recreations` 1, not 0.
 #[test]
 fn an_old_thread_that_ends_early_is_not_started_again() {
     let runtime = tokio_runtime();
@@ -358,7 +358,9 @@ jobs.define('b', async ({ job }) => { await db.create('notes/results', { name: '
     server.pool.wait_for_counts(|counts| counts.old_shared == 0);
 }
 
-/// S7 (spec 7.6; spec 18.1, Q25): a write of a job of the old code runs the hooks of the current code.
+/// S7 (spec 7.6; spec 18.1, Q25): a write of a job of the old code runs the hooks of the current code. Mutation (run
+/// after review 6 of 3a): `Pool::server_session` reads the table of generation 0, not the current one → the old table
+/// has no hook on `notes/notes`, so the write takes no session: the title is `job`, not `two`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_job_of_the_old_generation_runs_the_hooks_of_the_current_generation() {
     let server = Server::start(
