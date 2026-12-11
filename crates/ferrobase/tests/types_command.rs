@@ -9,7 +9,7 @@ use std::{
     process::Output,
 };
 
-use common::{EXAMPLE, copy_dir, example_copy, ferrobase, start_app, start_app_with};
+use common::{EXAMPLE, copy_dir, example_copy, exit_output, ferrobase, start_app, start_app_with};
 use serde_json::Value;
 
 const ENV: &str = "server/ferrobase-env.d.ts";
@@ -93,7 +93,7 @@ fn example_without_types() -> tempfile::TempDir {
 
 /// `ferrobase types --app <app>`; it must exit 0.
 fn types(app: &Path) -> Output {
-    let output = ferrobase(&["types", "--app", text(app)]).output().unwrap();
+    let output = exit_output(&mut ferrobase(&["types", "--app", text(app)]));
     assert_eq!(output.status.code(), Some(0), "stdout:\n{}\nstderr:\n{}", stdout(&output), stderr(&output));
     output
 }

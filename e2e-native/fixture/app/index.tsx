@@ -53,6 +53,18 @@ export default function Home() {
             <Link testID="go-q6" href="/q6">
                 <Text>Q6 uniwind</Text>
             </Link>
+            <Link testID="go-memo" href="/memo">
+                <Text>Memo</Text>
+            </Link>
+            <Link testID="go-worklet" href="/worklet">
+                <Text>Worklet</Text>
+            </Link>
+            <Link testID="go-sqlite" href="/sqlite">
+                <Text>SQLite</Text>
+            </Link>
+            <Link testID="go-queue" href="/queue">
+                <Text>Queue</Text>
+            </Link>
         </View>
     )
 }

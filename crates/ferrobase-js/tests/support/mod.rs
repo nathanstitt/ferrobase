@@ -451,7 +451,7 @@ impl TxServer for MemoryTx {
 /// The compiled schema of the pool tests: the package `notes` with one collection `notes`. A user reads a note that is
 /// not private, or that the user owns.
 const POOL_SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {

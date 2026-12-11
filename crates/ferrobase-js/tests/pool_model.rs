@@ -43,7 +43,7 @@ fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
 }
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {

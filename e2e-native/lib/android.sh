@@ -16,6 +16,8 @@ APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPT
 # run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
 # Native's own fatal lines by their tag.
 APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
+# The host's loopback as the app reaches it: the emulator's alias of the host's 127.0.0.1.
+HOST_LOOPBACK=10.0.2.2
 
 platform_tools() {
     [ -n "${ANDROID_HOME:-}" ] || fail_setup "set ANDROID_HOME to the Android SDK"
@@ -43,14 +45,14 @@ binary_runtime_version() {
     grep -A1 "string/one_updates_runtime_version" "$RUN/apk-resources.txt" | sed -n 's/.*"\(.*\)".*/\1/p' | head -1
 }
 
-# prepare_binary <build-native out dir> <bundle id>: a copy of the release APK with the new bundle and an embedded
-# manifest whose id is the bundle id, both stored (not compressed), aligned (16 KB pages for the .so files) and signed
-# with the debug keystore. Each step is checked here (the caller runs this in a `||` list, where `set -e` does not
-# act), and the result is compared with the build output.
+# prepare_binary <build-native out dir> <bundle id> <copy dir>: a copy of the release APK in <copy dir> with the new
+# bundle and an embedded manifest whose id is the bundle id, both stored (not compressed), aligned (16 KB pages for
+# the .so files) and signed with the debug keystore. Each step is checked here (the caller runs this in a `||` list,
+# where `set -e` does not act), and the result is compared with the build output.
 prepare_binary() {
-    local bundle="$1" id="$2"
-    local work="$RUN/apk"
-    rm -rf "$work" && mkdir -p "$work/assets" || return 1
+    local bundle="$1" id="$2" copy="$3"
+    local work="$copy/apk"
+    rm -rf "$copy" && mkdir -p "$work/assets" || return 1
     cp "$bundle/bundle.hbc" "$work/assets/index.android.bundle" || return 1
     unzip -p "$BINARY" assets/one-updates-embedded.json > "$work/embedded.json" || return 1
     python3 -I - "$work/embedded.json" "$id" "$work/assets/one-updates-embedded.json" <<'PY' || return 1
@@ -60,10 +62,10 @@ manifest = json.load(open(source))
 manifest['id'] = bundle_id
 open(target, 'w').write(json.dumps(manifest, separators=(',', ':')))
 PY
-    cp "$BINARY" "$RUN/fixture.apk" || return 1
-    (cd "$work" && zip -q -0 "$RUN/fixture.apk" assets/index.android.bundle assets/one-updates-embedded.json) || return 1
-    INSTALL_APK="$RUN/fixture-aligned.apk"
-    "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$RUN/fixture.apk" "$INSTALL_APK" || return 1
+    cp "$BINARY" "$copy/fixture.apk" || return 1
+    (cd "$work" && zip -q -0 "$copy/fixture.apk" assets/index.android.bundle assets/one-updates-embedded.json) || return 1
+    local INSTALL_APK="$copy/fixture-aligned.apk"
+    "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$copy/fixture.apk" "$INSTALL_APK" || return 1
     "$BUILD_TOOLS/zipalign" -c -P 16 4 "$INSTALL_APK" > /dev/null || { echo "zipalign -c -P 16 4 fails on the copy" >&2; return 1; }
     "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android "$INSTALL_APK" || return 1
     unzip -p "$INSTALL_APK" assets/index.android.bundle | cmp - "$bundle/bundle.hbc" \
@@ -112,9 +114,10 @@ device_stop() {
     wait "$EMULATOR_PID" 2> /dev/null || true
 }
 
+# install_clean <copy dir>: installs the copy of prepare_binary in place of the app and its data.
 install_clean() {
     adb_device uninstall "$APP_ID" > /dev/null 2>&1 || true
-    adb_device install "$INSTALL_APK" > /dev/null
+    adb_device install "$1/fixture-aligned.apk" > /dev/null
 }
 
 # The log on Android: Maestro clears the log buffers (`logcat -c` in its AndroidDriver.startDeviceLogCapture, during

@@ -10,7 +10,7 @@ use ferrobase_testlog::Event;
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
 /// `ferrobase-js` does not depend on `ferrobase-sync`).
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": {

@@ -1,0 +1,116 @@
+diff -ruN a/src/event.rs b/src/event.rs
+--- a/src/event.rs	2026-12-11 05:43:31
++++ b/src/event.rs	2026-12-11 05:43:31
+@@ -17,4 +17,12 @@
+ pub trait FsEventHandler: Send + 'static {
+   /// Never called with an empty batch.
+   fn handle_events(&mut self, events: Vec<FsEvent>);
++
++  /// ferrobase patch (lost events): the backend lost events below `paths` (FSEvents `MustScanSubDirs` with
++  /// `UserDropped` or `KernelDropped` in a burst, an inotify queue overflow). No event names the files that changed
++  /// there, so the handler must compare them with what it knows. Upstream drops this event (`event_map.rs`, the last
++  /// arm of `map_notify_event`). The default does nothing, as upstream.
++  fn handle_rescan(&mut self, paths: Vec<PathBuf>) {
++    let _ = paths;
++  }
+ }
+diff -ruN a/src/notify/mod.rs b/src/notify/mod.rs
+--- a/src/notify/mod.rs	2026-12-11 05:43:31
++++ b/src/notify/mod.rs	2026-12-11 05:43:31
+@@ -102,11 +102,96 @@
+ impl<T: FsEventHandler> NotifyEventHandlerAdapter<T> {
+   fn deliver(&mut self, notify_events: impl IntoIterator<Item = Event>) {
+     let mut events = Vec::new();
++    // ferrobase patch (lost events): the paths of each rescan of the batch; `map_notify_event` would drop a rescan
++    // (its last arm).
++    let mut rescans = Vec::new();
++    // ferrobase patch (a rescan with no path): inotify gives the overflow of its queue as a rescan with no path, so
++    // whether a rescan came is its own fact, not "a path came".
++    let mut rescan = false;
+     for notify_event in notify_events {
++      if notify_event.need_rescan() {
++        rescan = true;
++        rescans.extend(notify_event.paths);
++        continue;
++      }
+       event_map::map_notify_event(notify_event, self.filter.as_deref(), &mut events);
+     }
+     if !events.is_empty() {
+       self.handler.handle_events(events);
+     }
++    // ferrobase patch (rescan last): the debouncer puts a rescan first in its batch, also when the other events of
++    // the batch happened before it. So the rescan goes to the handler after them, as one call: the walk of the
++    // handler then sees the state after every event of the batch, and no older event changes what it found.
++    if rescan {
++      self.handler.handle_rescan(rescans);
++    }
++  }
++}
++
++/// ferrobase patch (rescan last): the tests of the order of `deliver`.
++#[cfg(test)]
++mod ferrobase_tests {
++  use std::path::PathBuf;
++
++  use notify::{
++    Event, EventKind,
++    event::{Flag, RemoveKind},
++  };
++
++  use super::NotifyEventHandlerAdapter;
++  use crate::{FsEvent, FsEventHandler};
++
++  /// What the handler got, in order.
++  #[derive(Debug, PartialEq, Eq)]
++  enum Call {
++    Events(Vec<FsEvent>),
++    Rescan(Vec<PathBuf>),
++  }
++
++  struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Call>>>);
++
++  impl FsEventHandler for Recorder {
++    fn handle_events(&mut self, events: Vec<FsEvent>) {
++      self.0.lock().unwrap().push(Call::Events(events));
++    }
++
++    fn handle_rescan(&mut self, paths: Vec<PathBuf>) {
++      self.0.lock().unwrap().push(Call::Rescan(paths));
++    }
++  }
++
++  fn rescan(path: &str) -> Event {
++    Event::new(EventKind::Other).set_flag(Flag::Rescan).add_path(PathBuf::from(path))
++  }
++
++  /// The debouncer puts a rescan first in its batch (`event_queues.rs`, `debounced_events`), also when the events
++  /// after it happened before it. The handler applies the events first and walks last, so that an event that is older
++  /// than the walk never changes what the walk found.
++  #[test]
++  fn a_rescan_goes_to_the_handler_after_the_events_of_its_batch() {
++    let calls = std::sync::Arc::default();
++    let mut adapter =
++      NotifyEventHandlerAdapter { handler: Recorder(std::sync::Arc::clone(&calls)), filter: None };
++    let removed = |path: &str| Event::new(EventKind::Remove(RemoveKind::File)).add_path(PathBuf::from(path));
++    adapter.deliver([rescan("/r"), removed("/r/a"), rescan("/s"), removed("/r/b")]);
++    let delete = |path: &str| FsEvent::new(PathBuf::from(path), rolldown_common::WatcherChangeKind::Delete);
++    assert_eq!(
++      *calls.lock().unwrap(),
++      vec![
++        Call::Events(vec![delete("/r/a"), delete("/r/b")]),
++        Call::Rescan(vec![PathBuf::from("/r"), PathBuf::from("/s")]),
++      ]
++    );
++  }
++
++  /// ferrobase patch (a rescan with no path): inotify gives the overflow of its queue as a rescan with no path. It is a
++  /// rescan all the same: the handler gets it.
++  #[test]
++  fn a_rescan_with_no_path_goes_to_the_handler() {
++    let calls = std::sync::Arc::default();
++    let mut adapter =
++      NotifyEventHandlerAdapter { handler: Recorder(std::sync::Arc::clone(&calls)), filter: None };
++    adapter.deliver([Event::new(EventKind::Other).set_flag(Flag::Rescan)]);
++    assert_eq!(*calls.lock().unwrap(), vec![Call::Rescan(Vec::new())]);
+   }
+ }

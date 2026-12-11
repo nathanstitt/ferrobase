@@ -16,7 +16,7 @@ use ferrobase_sync::test_support::{Client, TestServer, fresh_key, start, start_w
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {
@@ -421,7 +421,7 @@ hooks.before('notes/notes', 'create', ({ record }) => {
 #[tokio::test]
 async fn a_unique_conflict_of_one_field_names_its_field() {
     let schema = r#"{
-        "formatVersion": 4,
+        "formatVersion": 5,
         "collections": {
             "tags": {
                 "fields": {

@@ -92,7 +92,7 @@ fn main() {
 /// The schema of the pool of the measurement: the collections `notes/notes` and `notes/authors`, for a bundle with
 /// hooks on them (the server code of the npm fixture, and of the example app).
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

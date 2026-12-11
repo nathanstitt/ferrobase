@@ -1,0 +1,20 @@
+# Reanimated worklets in compiled components (app/worklet.tsx), with no hand-written 'worklet' directive:
+# useAnimatedStyle reads a shared value and a prop (box width 50, 100 after grow, 120 after the prop changes to 60),
+# and a layout animation's withCallback callback reports through runOnJS to a prop (entered:60:true).
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-worklet"
+- assertVisible: "box w=50"
+- tapOn:
+    id: "worklet-grow"
+- assertVisible: "box w=100"
+- tapOn:
+    id: "worklet-size"
+- assertVisible: "box w=120"
+- tapOn:
+    id: "worklet-show"
+- assertVisible: "entered:60:true"
+- runFlow: mark.yaml

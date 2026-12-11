@@ -20,7 +20,7 @@ use ferrobase_data::{
 use scripted::{Script, Scripted};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },

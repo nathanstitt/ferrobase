@@ -93,6 +93,34 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+/// Whether `c` must not reach a terminal as it is: a control character (C0, DEL, C1), or a format character that
+/// changes the order of a line or hides text. These format characters are the bidi controls (U+061C, U+200E,
+/// U+200F, U+202A to U+202E, U+2066 to U+2069) and the zero-width characters (U+200B to U+200D, U+2060 to U+2064,
+/// U+FEFF). The set is not the whole Unicode category Cf: the standard library has no table of categories, and the
+/// other Cf characters (for example the soft hyphen, or the tags of U+E0000) do not move or hide the text around them.
+#[must_use]
+pub fn hides_text(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// `text` for a line of a terminal or a log: each character of [`hides_text`] is escaped as Rust writes it (`\r`,
+/// `\u{1b}`, `\u{202e}`). A line of the build holds names and messages from the app's files, which must not move the
+/// cursor, change the terminal, or show another name.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else if hides_text(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
+
 /// The line and column (both from 1, in characters) of the first quoted use of `specifier` in `source`:
 /// the module specifier of an import, an export, a dynamic import or a `require`.
 pub(crate) fn locate_specifier(source: &str, specifier: &str) -> Option<(usize, usize)> {

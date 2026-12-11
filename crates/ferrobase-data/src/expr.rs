@@ -779,7 +779,7 @@ mod tests {
 
     /// What SQLite gives for the SQL of `expr` on the one row `(f, g)`: 1, 0 or NULL.
     fn sql_on_row(expr: &Expr, f: &Scalar, g: &Scalar) -> Option<i64> {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let db = crate::connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE x (f TEXT, g INTEGER)").unwrap();
         db.execute("INSERT INTO x VALUES (?, ?)", rusqlite::params![f, g]).unwrap();
         let (sql, params) = expr.to_sql(&user());
@@ -827,7 +827,7 @@ mod tests {
 
     #[test]
     fn pair_equal_sql_is_null_safe_and_never_null() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let db = crate::connection::open_in_memory().unwrap();
         let bound = |value: Scalar| Sql::new("?", vec![value]);
         let text = |value: &str| Scalar::Text(value.into());
         let pairs = [
@@ -1155,7 +1155,7 @@ mod tests {
     /// The truth of `expr` in `eval` and in SQLite, on a row whose real field `r` and int field `n` hold the values.
     fn real_and_int(expr: &Expr, r: f64, n: i64) -> (bool, Option<i64>) {
         let row = row(&[("r", Scalar::Real(r)), ("n", Scalar::Int(n))]);
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let db = crate::connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE x (r REAL, n INTEGER) STRICT").unwrap();
         db.execute("INSERT INTO x VALUES (?, ?)", rusqlite::params![r, n]).unwrap();
         let (sql, params) = expr.to_sql(&user());

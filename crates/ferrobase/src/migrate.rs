@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{PackageName, Schema};
+use ferrobase_data::{PackageName, Schema, connection};
 use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, compare, generate_part, read_shape, render,
     up, wanted_shape,
@@ -141,7 +141,7 @@ impl Current {
     /// Runs core's migrations, reads the shape, then runs the package's files. The runner checks the
     /// files first: names, numbers with no gap or duplicate, and that each parses.
     fn build(package: &PackageMigrations) -> anyhow::Result<Current> {
-        let mut conn = Connection::open_in_memory().context("cannot open an in-memory database")?;
+        let mut conn = connection::open_in_memory().context("cannot open an in-memory database")?;
         let core = core_package::migrations();
         up(&mut conn, std::slice::from_ref(&core))?;
         let core_shape = read_shape(&conn).context("cannot read the tables of the core migrations")?;
@@ -309,10 +309,13 @@ fn written_json(migration: &Migration, path: &str, status: &str) -> Value {
         "losesOnDown": migration.loses_on_down,
         "down": down,
         "downOmittedReason": reason,
+        "fills": migration.fills,
+        "downFills": migration.down_fills,
     })
 }
 
-/// The warning block of a migration that loses data on its up step or has no down section.
+/// The warning block of a migration that loses data on its up step or has no down section, and a note
+/// for each search index that its up or down step fills (the fill reads every row of the table: spec section 7.3).
 fn warnings(migration: &Migration, path: &str) -> String {
     let mut text = String::new();
     if !migration.loses_on_up.is_empty() {
@@ -320,6 +323,12 @@ fn warnings(migration: &Migration, path: &str) -> String {
     }
     if let Down::Omitted(reason) = &migration.down {
         let _ = writeln!(text, "warning: {path} has no down section, so `migrate down` cannot reverse it: {reason}");
+    }
+    for table in &migration.fills {
+        let _ = writeln!(text, "note: the up step of {path} fills the search index of {table}: it reads every row of the table");
+    }
+    for table in &migration.down_fills {
+        let _ = writeln!(text, "note: the down step of {path} fills the search index of {table}: it reads every row of the table");
     }
     text
 }
@@ -443,7 +452,7 @@ pub fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outcome> {
     for package in packages(app)? {
         all.push(migrations_of(&package)?);
     }
-    let conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {} to read", file.display()))?;
     let statuses = ferrobase_migrate::status(&conn, &all)?;
     let mut packages_json = Vec::new();
@@ -492,8 +501,10 @@ pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> any
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
     let migrations = migrations_of(&package)?;
-    let mut conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
+    // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
+    // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to) };
     let reversed = ferrobase_migrate::down(&mut conn, &migrations, target)?;
     if json {
@@ -591,5 +602,31 @@ mod tests {
             .push(MigrationFile::new("0001_wrong.sql", "-- ferrobase migration, format 1\n-- up\nCREATE TABLE notes_x (id TEXT);\n"));
         let error = verify(&mut current, &wrong, &schema, &package).expect_err("refused");
         assert!(error.to_string().contains("notes_x"), "{error}");
+    }
+
+    /// A migration that fills a search index says that it reads every row of the table (spec section 7.3).
+    #[test]
+    fn a_fill_is_named_in_the_warnings_and_in_the_json() {
+        let migration = Migration {
+            up: vec!["SELECT 1;".into()],
+            down: Down::Statements(Vec::new()),
+            loses_on_up: Vec::new(),
+            loses_on_down: Vec::new(),
+            reads_json_on_down: Vec::new(),
+            fills: vec!["notes_notes".into()],
+            down_fills: vec!["notes_memos".into()],
+        };
+        let path = "packages/notes/migrations/0002_search.sql";
+        assert_eq!(
+            warnings(&migration, path),
+            "note: the up step of packages/notes/migrations/0002_search.sql fills the search index of notes_notes: it reads every row of the table\n\
+             note: the down step of packages/notes/migrations/0002_search.sql fills the search index of notes_memos: it reads every row of the table\n"
+        );
+        assert_eq!(written_json(&migration, path, "written")["fills"], json!(["notes_notes"]));
+        assert_eq!(written_json(&migration, path, "written")["downFills"], json!(["notes_memos"]));
+        let none = Migration { fills: Vec::new(), down_fills: Vec::new(), ..migration };
+        assert_eq!(warnings(&none, path), "");
+        assert_eq!(written_json(&none, path, "written")["fills"], json!([]));
+        assert_eq!(written_json(&none, path, "written")["downFills"], json!([]));
     }
 }

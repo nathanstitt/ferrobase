@@ -490,7 +490,7 @@ mod tests {
     use crate::names::PackageName;
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":4,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":5,"collections":{"items":{"fields":{"name":{"type":"text","required":false},"done":{"type":"bool","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
     }
 
@@ -584,6 +584,41 @@ mod tests {
         for (case, raw, expected) in cases {
             assert_eq!(convert(raw), expected, "{case}");
         }
+    }
+
+    /// The hook reports each write of FTS5 to its shadow tables `_<table>:fts_*` (fact F2 of the part 1d spec,
+    /// `tests/fts_facts.rs`), and the capture keeps none of them. The FTS5 SQL may stand only in the engine
+    /// file, so this test writes to tables with the names of the shadow tables from a trigger, as FTS5 does.
+    #[test]
+    fn the_capture_ignores_the_shadow_tables_of_a_search_index() {
+        let conn = crate::connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE "app_items" ("id" TEXT NOT NULL UNIQUE, "name" TEXT, "_doc" INTEGER PRIMARY KEY);
+               CREATE TABLE "_app_items:fts_data" ("id" INTEGER PRIMARY KEY, "block" BLOB);
+               CREATE TABLE "_app_items:fts_idx" ("segid" INTEGER, "term" TEXT, "pgno" INTEGER, PRIMARY KEY ("segid", "term"));
+               CREATE TABLE "_app_items:fts_docsize" ("id" INTEGER PRIMARY KEY, "sz" BLOB);
+               CREATE TRIGGER "_app_items:fts_ai" AFTER INSERT ON "app_items" BEGIN
+                   INSERT INTO "_app_items:fts_data"("block") VALUES (new."name");
+                   INSERT INTO "_app_items:fts_idx" VALUES (new."_doc", new."name", 1);
+                   INSERT INTO "_app_items:fts_docsize" VALUES (new."_doc", NULL);
+               END;
+               CREATE TRIGGER "_app_items:fts_ad" AFTER DELETE ON "app_items" BEGIN
+                   DELETE FROM "_app_items:fts_docsize" WHERE "id" = old."_doc";
+               END;"#,
+        )
+        .unwrap();
+        let capture = Capture::default();
+        capture.install(&conn);
+        conn.execute(r#"INSERT INTO "app_items"("id", "name") VALUES (?1, 'a')"#, [crate::test_id("i1")]).unwrap();
+        conn.execute(r#"DELETE FROM "app_items""#, []).unwrap();
+        let written: i64 = conn.query_row(r#"SELECT count(*) FROM "_app_items:fts_data""#, [], |r| r.get(0)).unwrap();
+        assert_eq!(written, 1, "the trigger wrote to the shadow-named tables");
+        let tables: Vec<String> = capture.take().into_iter().map(|change| change.table).collect();
+        assert_eq!(tables, ["app_items", "app_items"]);
+        // With recording off, only the change of `app_items` counts as unrecorded.
+        capture.set_enabled(false);
+        conn.execute(r#"INSERT INTO "app_items"("id", "name") VALUES (?1, 'b')"#, [crate::test_id("i2")]).unwrap();
+        assert_eq!(capture.take_unrecorded(), 1);
     }
 
     #[test]

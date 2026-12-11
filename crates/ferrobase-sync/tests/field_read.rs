@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 /// admin. `docs` is dependent: a doc is readable by a member of its project and by an admin (who writes the
 /// docs of the tests: a user updates only a row that the user can read), and its `secret` by its owner.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "staff": {
             "fields": {

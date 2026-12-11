@@ -230,7 +230,10 @@ impl ServeSource {
                 let number = self.builds.fetch_add(1, Ordering::SeqCst) + 1;
                 let out = self.data.join("build").join("reloads").join(number.to_string());
                 let maps = if self.source_maps { ferrobase_build::SourceMaps::Served } else { ferrobase_build::SourceMaps::None };
-                if let Err(error) = crate::build_web(&app, &out, false, maps).await {
+                let fields = crate::types_command::generated_types(&app).map_err(|error| Refusal::new("app", &error))?.fields;
+                // The cache of the start: the reload build reads and writes it, as the build of the start does.
+                let cache = self.data.join("cache");
+                if let Err(error) = crate::build_web(&app.dir, Some(fields), &out, false, maps, cache).await {
                     remove_dir(Some(&out));
                     return Err(Refusal::new("build", &error));
                 }

@@ -6,14 +6,14 @@ use ferrobase_data::{
     Authority, CollectionName, DEFAULT_WAL_CEILING, Database, Durability, Op, Options, PackageName, Row, RowId, Schema, Value, WriteError,
     test_id,
 };
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 #[path = "support/events.rs"]
 mod events;
 mod support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -46,7 +46,7 @@ fn off() -> Options {
 
 /// Whether `_meta` has the row `open`, read with a plain connection on the file.
 fn open_mark(dir: &Path) -> bool {
-    let conn = Connection::open(dir.join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.join("data.sqlite")).unwrap();
     conn.query_row("SELECT 1 FROM _meta WHERE key = 'open'", [], |_| Ok(())).optional().unwrap().is_some()
 }
 

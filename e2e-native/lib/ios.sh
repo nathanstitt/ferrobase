@@ -10,6 +10,8 @@ IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
 APP_END_PATTERN=
 # A fatal error of the app (the log has only the app's process and the runner's markers).
 APP_FATAL='FATAL'
+# The host's loopback as the app reaches it: the simulator shares the host's network.
+HOST_LOOPBACK=127.0.0.1
 
 platform_tools() {
     command -v xcrun > /dev/null || fail_setup "xcrun not found: install Xcode"
@@ -26,15 +28,15 @@ tree_hashes() {
     (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256)
 }
 
-# prepare_binary <build-native out dir> <bundle id>: a copy of the release app with the new bundle, its assets and an
-# embedded manifest whose id is the bundle id. The copy also allows landscape (the iPhone build of One's prebuild is
-# portrait only), for the breakpoint step. Each step is checked here (the caller runs this in a `||` list, where
-# `set -e` does not act), and the result is compared with the build output: the bundle byte for byte, the assets by
-# hash, the manifest id by value.
+# prepare_binary <build-native out dir> <bundle id> <copy dir>: a copy of the release app in <copy dir> with the new
+# bundle, its assets and an embedded manifest whose id is the bundle id. The copy also allows landscape (the iPhone
+# build of One's prebuild is portrait only), for the breakpoint step. Each step is checked here (the caller runs this
+# in a `||` list, where `set -e` does not act), and the result is compared with the build output: the bundle byte for
+# byte, the assets by hash, the manifest id by value.
 prepare_binary() {
     local bundle="$1" id="$2"
-    INSTALL_APP="$RUN/Fixture.app"
-    rm -rf "$INSTALL_APP" || return 1
+    local INSTALL_APP="$3/Fixture.app"
+    rm -rf "$3" && mkdir -p "$3" || return 1
     cp -R "$BINARY" "$INSTALL_APP" || return 1
     cp "$bundle/bundle.hbc" "$INSTALL_APP/main.jsbundle" || return 1
     rm -rf "$INSTALL_APP/assets" || return 1
@@ -93,10 +95,11 @@ device_stop() {
     xcrun simctl shutdown "$DEVICE" || true
 }
 
+# install_clean <copy dir>: installs the copy of prepare_binary in place of the app and its data.
 install_clean() {
     xcrun simctl terminate "$DEVICE" "$APP_ID" > /dev/null 2>&1 || true
     xcrun simctl uninstall "$DEVICE" "$APP_ID" > /dev/null 2>&1 || true
-    xcrun simctl install "$DEVICE" "$INSTALL_APP"
+    xcrun simctl install "$DEVICE" "$1/Fixture.app"
 }
 
 # log_dump <file> <start time> <end marker, not used>: the app's lines and the runner's markers from the simulator's log store, from the

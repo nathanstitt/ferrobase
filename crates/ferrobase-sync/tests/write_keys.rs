@@ -14,7 +14,7 @@ use ferrobase_sync::test_support::{Client, TestServer, start_with_server_code, t
 use serde_json::{Value as Json, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {

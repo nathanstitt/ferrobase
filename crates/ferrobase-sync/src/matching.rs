@@ -223,7 +223,7 @@ mod tests {
         let rule = r#"{"_or":[{"private":{"_eq":false}},{"owner":{"_eq":{"_user":"id"}}}]}"#;
         let salary = if salary_rule { r#","read":{"owner":{"_eq":{"_user":"id"}}}"# } else { "" };
         let json = format!(
-            r#"{{"formatVersion":4,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
+            r#"{{"formatVersion":5,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"private":{{"type":"bool","required":false}},"owner":{{"type":"text","required":false}},"salary":{{"type":"int","required":false{salary}}}}},"indexes":[],"rules":{{"read":{},"create":null,"update":null,"delete":null}}}}}}}}"#,
             if read { rule } else { "null" }
         );
         let schema = ferrobase_data::Schema::from_compiled(&ferrobase_data::PackageName::parse("notes").unwrap(), &json).unwrap();

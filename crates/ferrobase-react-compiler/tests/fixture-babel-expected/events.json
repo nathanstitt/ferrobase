@@ -1,0 +1,1749 @@
+{
+    "crates/ferrobase-build/tests/fixture-routes/app/(a)/twin.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "TwinA",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/(b)/twin.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "TwinB",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/(info)/about.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "AboutPage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/+not-found.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "NotFoundPage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "RootLayout",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/files/[...rest].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "FilesPage",
+            "memoSlots": 6
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/hello+api.ts": [],
+    "crates/ferrobase-build/tests/fixture-routes/app/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "HomePage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/items/[id].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "ItemById",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/items/[slug].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "ItemBySlug",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/notes/[id].tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                6,
+                16
+            ],
+            "name": "NotePage",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/notes/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "NotesLayout",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/notes/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "NotesPage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/platform.native.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "PlatformNativePage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/platform.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                16
+            ],
+            "name": "PlatformPage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/app/platform.web.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "PlatformWebPage",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-build/tests/fixture-routes/lib/shared.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Shared",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/array-of-conditional.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "P",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/async-handler.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Loader",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-closure-assign.ts": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Syntax",
+            "reason": "Unexpected context variable kind",
+            "places": [
+                [
+                    9,
+                    18
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-destructured.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Todo",
+            "reason": "Support destructuring of context variables",
+            "places": [
+                [
+                    9,
+                    26
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Todo",
+            "reason": "Support destructuring of context variables",
+            "places": [
+                [
+                    9,
+                    26
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "[InferMutationAliasingEffects] Expected value kind to be initialized",
+            "places": [
+                [
+                    10,
+                    41
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                8
+            ],
+            "name": "Hello",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-nested.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "Expected all references to a variable to be consistently local or context references",
+            "places": [
+                [
+                    8,
+                    33
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "[InferMutationAliasingEffects] Expected value kind to be initialized",
+            "places": [
+                [
+                    10,
+                    41
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-shadow.jsx": [
+        {
+            "kind": "error",
+            "function": [
+                8,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "[InferMutationAliasingEffects] Expected value kind to be initialized",
+            "places": [
+                [
+                    14,
+                    13
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "Expected all references to a variable to be consistently local or context references",
+            "places": [
+                [
+                    9,
+                    33
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-helper-inside.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "Panel",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-iife.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "A",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-inner-component.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Outer",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-module-helper.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                11,
+                8
+            ],
+            "name": "A",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Parsed",
+            "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-call.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-compound.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-derived.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-destructured.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-nested-block.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-read.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-reassign.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-unused-parameter.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                11,
+                8
+            ],
+            "name": "D",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usecallback.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                8
+            ],
+            "name": "useSend",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usememo-jsx.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "A",
+            "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usememo-object.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                8
+            ],
+            "name": "useParsed",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/children.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Frame",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/conditional-hook.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                2,
+                8
+            ],
+            "category": "Hooks",
+            "reason": "Hooks must always be called in a consistent order, and may not be called conditionally. See the Rules of Hooks (https://react.dev/warnings/invalid-hook-call-warning)",
+            "places": [
+                [
+                    4,
+                    21
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/conditional.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Maybe",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/context.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "Themed",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "useToggle",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/default-export.tsx": [],
+    "crates/ferrobase-react-compiler/tests/corpus/defaults.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Greeting",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/effect.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Title",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/eslint-disable-file.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Counter",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                8
+            ],
+            "name": "Label",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/eslint-disable-next-line.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Toggle",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/factory.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                5
+            ],
+            "name": "Label",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "First",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                8
+            ],
+            "name": "Second",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/flow-suppression.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "Suppression",
+            "reason": "React Compiler has skipped optimizing this component because one or more React rule violations were reported by Flow",
+            "places": [
+                [
+                    4,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                9,
+                8
+            ],
+            "name": "Plain",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/generic.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Picker",
+            "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/implicit-arguments.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "List",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Badge",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                10,
+                8
+            ],
+            "name": "Plain",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/js-component.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Counter",
+            "memoSlots": 6
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/js-no-jsx.js": [],
+    "crates/ferrobase-react-compiler/tests/corpus/jsx-component.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "Names",
+            "memoSlots": 6
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Pragma",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/list.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "List",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/loops.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Squares",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/manual-memo.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Manual",
+            "memoSlots": 6
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/memo-local-let.ts": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "MemoDependencies",
+            "reason": "Found missing memoization dependencies",
+            "places": [
+                [
+                    7,
+                    17
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/memo-recursive-local.ts": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "MemoDependencies",
+            "reason": "Found missing memoization dependencies",
+            "places": [
+                [
+                    6,
+                    44
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/mutate-after-create.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Summary",
+            "memoSlots": 8
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/no-component.ts": [],
+    "crates/ferrobase-react-compiler/tests/corpus/outlined-callback.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "useOnline",
+            "memoSlots": 0
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/props.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Props",
+            "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/reducer.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                8
+            ],
+            "name": "Stepper",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/set-state-object-in-render.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "useFixed",
+            "memoSlots": 0
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/state.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Counter",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/two-components.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                1
+            ],
+            "name": "Row",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Rows",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/unused-memo.tsx": [
+        {
+            "kind": "error",
+            "function": null,
+            "category": "VoidUseMemo",
+            "reason": "useMemo() result is unused",
+            "places": [
+                [
+                    3,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Unused",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/use-client.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Client",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/use-no-memo.tsx": [
+        {
+            "kind": "opted-out",
+            "function": [
+                1,
+                53
+            ],
+            "reason": "Skipped due to '[object Object]' directive."
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                7,
+                8
+            ],
+            "name": "Locked",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                13,
+                8
+            ],
+            "name": "Plain",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/violation-ref.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                2,
+                8
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    4,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                2,
+                8
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    4,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                2,
+                8
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    5,
+                    16
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                7,
+                8
+            ],
+            "name": "Good",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/worklet.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Box",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/wrappers.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                70
+            ],
+            "name": "Field",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                27
+            ],
+            "name": null,
+            "memoSlots": 2
+        }
+    ],
+    "e2e-native/fixture/app/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                13,
+                1
+            ],
+            "name": "MarkButton",
+            "memoSlots": 8
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                32,
+                16
+            ],
+            "name": "Layout",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/assets.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                36,
+                1
+            ],
+            "name": "useLoadState",
+            "memoSlots": 8
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                50,
+                16
+            ],
+            "name": "Assets",
+            "memoSlots": 17
+        }
+    ],
+    "e2e-native/fixture/app/depfix.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                6,
+                16
+            ],
+            "name": "Depfix",
+            "memoSlots": 3
+        }
+    ],
+    "e2e-native/fixture/app/gesture.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                29,
+                1
+            ],
+            "name": "TapBox",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                45,
+                16
+            ],
+            "name": "GestureScreen",
+            "memoSlots": 2
+        }
+    ],
+    "e2e-native/fixture/app/index.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                13,
+                16
+            ],
+            "category": "Todo",
+            "reason": "(BuildHIR::lowerExpression) Handle Import expressions",
+            "places": [
+                [
+                    16,
+                    27
+                ]
+            ]
+        }
+    ],
+    "e2e-native/fixture/app/location.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "LocationScreen",
+            "memoSlots": 5
+        }
+    ],
+    "e2e-native/fixture/app/memo.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                1
+            ],
+            "name": "Fixed",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                1
+            ],
+            "name": "Changing",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                25,
+                1
+            ],
+            "name": "Compiled",
+            "memoSlots": 13
+        },
+        {
+            "kind": "opted-out",
+            "function": [
+                43,
+                21
+            ],
+            "reason": "Skipped due to '[object Object]' directive."
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                83,
+                16
+            ],
+            "name": "Memo",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/native-views.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                27,
+                16
+            ],
+            "name": "NativeViews",
+            "memoSlots": 26
+        }
+    ],
+    "e2e-native/fixture/app/q6.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                48,
+                1
+            ],
+            "name": "StyleLog",
+            "memoSlots": 7
+        },
+        {
+            "kind": "error",
+            "function": [
+                64,
+                16
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    67,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                64,
+                16
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    67,
+                    5
+                ]
+            ]
+        }
+    ],
+    "e2e-native/fixture/app/queue.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                63,
+                1
+            ],
+            "name": "useQueuePage",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                172,
+                16
+            ],
+            "name": "QueueScreen",
+            "memoSlots": 15
+        }
+    ],
+    "e2e-native/fixture/app/second.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                16
+            ],
+            "name": "Second",
+            "memoSlots": 7
+        }
+    ],
+    "e2e-native/fixture/app/sqlite.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                34,
+                16
+            ],
+            "name": "SqliteScreen",
+            "memoSlots": 15
+        }
+    ],
+    "e2e-native/fixture/app/styled.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "Styled",
+            "memoSlots": 1
+        }
+    ],
+    "e2e-native/fixture/app/worklet.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                14,
+                1
+            ],
+            "name": "Box",
+            "memoSlots": 17
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                31,
+                1
+            ],
+            "name": "Entering",
+            "memoSlots": 8
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                44,
+                16
+            ],
+            "name": "WorkletScreen",
+            "memoSlots": 20
+        }
+    ],
+    "e2e-native/fixture/lib/app-log.ts": [],
+    "e2e-native/fixture/lib/build-label.ts": [],
+    "e2e-native/fixture/lib/cycle-a.ts": [],
+    "e2e-native/fixture/lib/cycle-b.ts": [],
+    "e2e-native/fixture/lib/lazy.ts": [],
+    "e2e-native/fixture/lib/platform.native.ts": [],
+    "e2e-native/fixture/lib/platform.web.ts": [],
+    "e2e-native/fixture/lib/render-log.ts": [],
+    "example/app/_layout.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "Layout",
+            "memoSlots": 1
+        }
+    ],
+    "example/app/index.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                1
+            ],
+            "name": "useQueue",
+            "memoSlots": 11
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                64,
+                1
+            ],
+            "name": "RefusedRow",
+            "memoSlots": 18
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                84,
+                1
+            ],
+            "name": "SignedOut",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                90,
+                1
+            ],
+            "name": "useCurrentUser",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                101,
+                1
+            ],
+            "name": "useAuthor",
+            "memoSlots": 12
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                122,
+                1
+            ],
+            "name": "useNotes",
+            "memoSlots": 22
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                204,
+                1
+            ],
+            "name": "useSearch",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                234,
+                1
+            ],
+            "name": "SearchRefusal",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                247,
+                1
+            ],
+            "name": "SearchResults",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                257,
+                1
+            ],
+            "name": "useFirstFive",
+            "memoSlots": 0
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                271,
+                1
+            ],
+            "name": "FirstFive",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                296,
+                1
+            ],
+            "name": "NoteRow",
+            "memoSlots": 46
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                322,
+                1
+            ],
+            "name": "AuthorName",
+            "memoSlots": 3
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                335,
+                1
+            ],
+            "name": "ToggleButton",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                351,
+                1
+            ],
+            "name": "RenameButton",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                366,
+                1
+            ],
+            "name": "DeleteButton",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                385,
+                1
+            ],
+            "name": "AuthorForm",
+            "memoSlots": 13
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                403,
+                1
+            ],
+            "name": "DeleteNameButton",
+            "memoSlots": 3
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                417,
+                1
+            ],
+            "name": "ErrorLine",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                429,
+                1
+            ],
+            "name": "useSyncProblem",
+            "memoSlots": 0
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                442,
+                1
+            ],
+            "name": "useSearchProblem",
+            "memoSlots": 0
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                457,
+                1
+            ],
+            "name": "SyncProblem",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                472,
+                1
+            ],
+            "name": "NotesCount",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                479,
+                1
+            ],
+            "name": "usePublicCount",
+            "memoSlots": 3
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                487,
+                1
+            ],
+            "name": "useCountProblem",
+            "memoSlots": 0
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                511,
+                1
+            ],
+            "name": "PublicCount",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                516,
+                16
+            ],
+            "name": "NotesScreen",
+            "memoSlots": 104
+        }
+    ],
+    "example/app/memo.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                1
+            ],
+            "name": "Fixed",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                1
+            ],
+            "name": "Changing",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                25,
+                1
+            ],
+            "name": "Compiled",
+            "memoSlots": 13
+        },
+        {
+            "kind": "opted-out",
+            "function": [
+                43,
+                21
+            ],
+            "reason": "Skipped due to '[object Object]' directive."
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                83,
+                16
+            ],
+            "name": "Memo",
+            "memoSlots": 1
+        }
+    ],
+    "example/lib/db.ts": [],
+    "example/lib/latest-load.ts": [],
+    "example/lib/queue-storage.native.ts": [],
+    "example/lib/queue-storage.web.ts": [],
+    "example/lib/render-log.ts": [],
+    "example/lib/settle.ts": [],
+    "example/lib/users.ts": []
+}

@@ -423,6 +423,21 @@ fn the_readme_tells_that_the_server_bundle_is_not_for_a_static_host() {
     }
 }
 
+/// A diagnostic with a line end (here the message of an error that the server code throws at its load) keeps its line
+/// end on stderr: each line is escaped, and the text `\n` does not take the place of the line end.
+#[test]
+fn a_diagnostic_with_more_than_one_line_keeps_its_line_ends_on_stderr() {
+    let app = example_copy();
+    write(app.path(), "server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline')\n");
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app.path(), &out.path().join("web"), &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = stderr(&output);
+    assert!(text.contains("first line\nsecond \\u{1b}[31mline"), "{text}");
+    assert!(!text.contains("first line\\n"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+}
+
 #[test]
 fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
     let out = tempfile::tempdir().unwrap();
@@ -455,13 +470,14 @@ fn a_build_of_an_older_format_in_the_output_is_refused_with_a_delete_remedy() {
 }
 
 #[test]
-fn a_usage_error_exits_2_and_the_cache_flag_does_not_exist() {
+fn a_usage_error_exits_2() {
     let out = tempfile::tempdir().unwrap();
     let target = out.path().join("web");
     let target = target.to_str().unwrap();
     for args in [
         vec!["build", "--app", EXAMPLE],
-        vec!["build", "--app", EXAMPLE, "--out", target, "--cache", "x"],
+        vec!["build", "--app", EXAMPLE, "--out", target, "--cache"],
+        vec!["build", "--app", EXAMPLE, "--out", target, "--no-react-compiler=true"],
         vec!["build", "--app", EXAMPLE, "--out", target, "--time-limit", "soon"],
         vec!["build", "--app", EXAMPLE, "--out", target, "--time-limit", "-1"],
         // Too large for a `Duration`: a usage error, not a panic (exit 101).
@@ -646,62 +662,86 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
     panic!("no limit stopped the build inside the web step in {SWEEP_RUNS} runs: {runs:#?}");
 }
 
-/// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The
-/// blocking task is the evaluation of a `schema.ts` that loops: QuickJS runs it on a blocking thread until its own
-/// load limit (5 s), and the `schema_evaluation` span closes on that thread when the evaluation ends. The proof is
-/// by events, not by a clock: the limit stopped the build while the evaluation ran (the bundle of the schema was
-/// done, and the result is `time_limit`, not the schema's own timeout), and the process ended before the
-/// evaluation did (no `schema_evaluation` line). A close line of the bundle with its `duration_ms` shows that the
-/// bundle future ended, and the evaluation starts in the same poll (no wait between the two); a bundle that a limit
-/// stopped closes with no `duration_ms`. A limit that fires before the end of the bundle proves nothing, because
-/// then no blocking task runs; one that fires after the evaluation's own limit (5 s after the bundle) gives the
-/// schema's error, not `time_limit`. The bundle time depends on the machine and its load, so the limit is aimed
-/// from evidence: a first run with no limit (the schema's own limit ends it) shows when the bundle ended, the limit
-/// is aimed one second after that, and each run that misses the window gives the evidence for the next limit.
+/// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The proof is by
+/// events, with two test hooks of the binary (feature `test-support`):
+/// - `FERROBASE_TEST_HOLD_SCHEMA_EVALUATION`: the evaluation of a `schema.ts` is held on its blocking thread, after
+///   its bundle, until the process ends; the hook logs `test hook: the schema evaluation is held` first.
+/// - `FERROBASE_TEST_TIME_LIMIT_ON_STDIN`: the time limit fires when a line comes on stdin, not after its time.
+///
+/// The test waits for the line of the held evaluation, then fires the limit, then waits for the end of the process
+/// (`HANG_GUARD` is a failure, not a wait). A process that waited for the blocking task would never end.
 #[test]
 fn a_limit_ends_the_process_promptly() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    use ferrobase_sync::test_support::HANG_GUARD;
+
     let app = example_copy();
-    write(app.path(), "packages/notes/schema.ts", "let n = 0\nwhile (n >= 0) {\n    n++\n}\nexport default n\n");
     let parent = tempfile::tempdir().unwrap();
     let target = parent.path().join("web");
-    let bundle_closed = |log: &str| log.lines().any(|line| line.contains("schema_bundle{package=\"notes\" duration_ms="));
-    // One second after the end of the bundle of a run that passed the window.
-    let aim = |log: &str| -> f64 {
-        log_offset(log, "schema_bundle{package=\"notes\" duration_ms=").unwrap_or_else(|| panic!("no end of the bundle in the log:\n{log}"))
-            + 1.0
-    };
-    let mut limit_seconds = None;
-    let mut tried = Vec::new();
-    let mut runs = Vec::new();
-    for _ in 0..SWEEP_RUNS {
-        let limit = match limit_seconds {
-            Some(seconds) => new_limit(seconds, &mut tried),
-            None => "0".to_string(),
-        };
-        let output = build(app.path(), &target, &["--json", "--time-limit", &limit]);
-        let log = stderr(&output);
-        assert_eq!(output.status.code(), Some(1), "{log}");
-        assert!(!target.exists());
-        let error = json(&output)["error"].clone();
-        if error["code"] != "time_limit" {
-            // The window was passed: the evaluation ran to its own limit. Its log shows when the bundle ended.
-            assert_eq!(error["code"], "app_invalid", "{error}\n{log}");
-            assert!(error["message"].as_str().unwrap().contains("time limit of 5000 ms"), "{error}");
-            assert!(log.contains("schema_evaluation"), "{log}");
-            runs.push(format!("{limit} s: the evaluation ended by its own limit"));
-            limit_seconds = Some(aim(&log));
-            continue;
+    let mut child = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()])
+        .args(["--json", "--time-limit", "1000"])
+        .env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")
+        .env("FERROBASE_TEST_TIME_LIMIT_ON_STDIN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (lines, log) = mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = lines.send(line);
         }
-        assert!(error["message"].as_str().unwrap().contains("loading the app"), "{error}");
-        assert!(!log.contains("schema_evaluation"), "the process waited for the evaluation to end:\n{log}");
-        if bundle_closed(&log) {
-            return;
+    });
+    let mut seen = Vec::new();
+    loop {
+        let line = log.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+            let _ = child.kill();
+            panic!("the schema evaluation was never held:\n{}", seen.join("\n"))
+        });
+        let held = line.contains("test hook: the schema evaluation is held");
+        seen.push(line);
+        if held {
+            break;
         }
-        // The limit fired before the end of the bundle: one more second, less than the 5 s window.
-        runs.push(format!("{limit} s: the limit fired before the end of the bundle"));
-        limit_seconds = limit_seconds.map(|seconds| seconds + 1.0);
     }
-    panic!("no limit fired after the bundle of the schema was done in {SWEEP_RUNS} runs: {runs:#?}");
+    assert!(
+        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close")),
+        "the bundle of the schema ended before the hold:\n{}",
+        seen.join("\n")
+    );
+    // The limit fires now, while the evaluation is held on its blocking thread.
+    child.stdin.take().unwrap().write_all(b"limit\n").unwrap();
+    // The waiter thread owns the child; a failed guard kills the process by its id, so no held process stays.
+    let pid = child.id().to_string();
+    let (ended, end) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let status = child.wait();
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+        }
+        let _ = ended.send((status, stdout));
+        child
+    });
+    let (status, stdout) = end.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
+        panic!("the process did not end after the limit: it waits for the held schema evaluation")
+    });
+    let _ = waiter.join();
+    reader.join().unwrap();
+    seen.extend(log.try_iter());
+    let log = seen.join("\n");
+    assert_eq!(status.unwrap().code(), Some(1), "{log}");
+    let result: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {stdout:?}"));
+    assert_eq!(result["error"]["code"], "time_limit", "{result}\n{log}");
+    assert!(result["error"]["message"].as_str().unwrap().contains("loading the app"), "{result}");
+    assert!(!log.contains("schema_evaluation"), "the evaluation ended before the process:\n{log}");
+    assert!(!target.exists());
 }
 
 #[test]
@@ -854,4 +894,319 @@ fn debug_star_in_the_environment_stops_a_tailwind_build_with_the_tailwind_code_a
     // An app with no Tailwind does not care.
     let example = run(Path::new(EXAMPLE), "example", true);
     assert_eq!(example.status.code(), Some(0), "{}", stderr(&example));
+}
+
+/// The React Compiler fixture of the build crate. The compiler changes 3 of its files (`app/_layout.tsx`,
+/// `app/index.tsx`, `app/memo.tsx`), reads 1 and does not change it (`lib/render-log.ts`), and does not compile
+/// one function (`Violator` in `app/memo.tsx`, which writes a ref during render).
+const COMPILER_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ferrobase-build/tests/fixture-react-compiler");
+
+/// The text of `app/many.tsx`: 25 components that each write a ref during render, as `Violator` does, and a page
+/// that renders them.
+fn many_violators() -> String {
+    let mut text = String::from("import { useRef } from 'react'\nimport { Text, View } from 'react-native'\n\n");
+    for n in 0..25 {
+        text.push_str(&format!(
+            "function Bad{n}() {{\n    const renders = useRef(0)\n    renders.current += 1\n    return <Text>{{`bad {n}`}}</Text>\n}}\n\n"
+        ));
+    }
+    let all: String = (0..25).map(|n| format!("<Bad{n} />")).collect();
+    text.push_str(&format!("export default function Many() {{\n    return <View>{all}</View>\n}}\n"));
+    text
+}
+
+/// A copy of the React Compiler fixture with the example's `node_modules`.
+fn compiler_fixture() -> tempfile::TempDir {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let app = tempfile::tempdir().unwrap();
+    copy(Path::new(COMPILER_FIXTURE), app.path());
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    app
+}
+
+/// `build --json` with more arguments, which must succeed: its JSON.
+fn built(app: &Path, out: &Path, more: &[&str]) -> Value {
+    let output = build(app, out, &[&["--json"], more].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    json(&output)
+}
+
+/// The fields of the report in the JSON, sorted.
+fn report_fields(report: &Value) -> Vec<String> {
+    let mut fields: Vec<String> = report.as_object().unwrap_or_else(|| panic!("no report: {report}")).keys().cloned().collect();
+    fields.sort();
+    fields
+}
+
+/// The fields of `reactCompiler`: the public form of the report.
+const REPORT_FIELDS: [&str; 14] = [
+    "alreadyCompiledFiles",
+    "cacheHits",
+    "cacheMisses",
+    "compiledFiles",
+    "compiler",
+    "failed",
+    "failedFiles",
+    "flowFiles",
+    "notes",
+    "optedOutFunctions",
+    "skipped",
+    "skippedFunctions",
+    "state",
+    "unchangedFiles",
+];
+
+#[test]
+fn the_json_has_the_react_compiler_report() {
+    let app = compiler_fixture();
+    let out = tempfile::tempdir().unwrap();
+    let result = built(app.path(), &out.path().join("web"), &[]);
+    let report = &result["reactCompiler"];
+    assert_eq!(report["state"], "on", "{report}");
+    assert_eq!(report["compiler"], "oxc_react_compiler 0.158.0", "{report}");
+    assert_eq!(report["compiledFiles"], 3, "{report}");
+    assert_eq!(report["unchangedFiles"], 1, "{report}");
+    assert_eq!(report["skippedFunctions"], 1, "{report}");
+    assert_eq!(report["skipped"][0]["file"], "app/memo.tsx", "{report}");
+    assert_eq!(report["skipped"][0]["name"], "Violator", "{report}");
+    assert_eq!(report["cacheHits"], 0, "{report}");
+    assert!(report.get("omittedSkipped").is_none(), "{report}");
+    assert_eq!(report_fields(report), REPORT_FIELDS, "{report}");
+}
+
+#[test]
+fn no_react_compiler_turns_it_off_and_changes_the_build_id() {
+    let app = compiler_fixture();
+    let out = tempfile::tempdir().unwrap();
+    let on = built(app.path(), &out.path().join("on"), &[]);
+    assert_eq!(on["reactCompiler"]["state"], "on", "{on}");
+    let off = built(app.path(), &out.path().join("off"), &["--no-react-compiler"]);
+    assert_eq!(off["reactCompiler"]["state"], "off (option)", "{off}");
+    assert_eq!(off["reactCompiler"]["compiledFiles"], 0, "{off}");
+    assert!(off["reactCompiler"].get("compiler").is_none(), "{off}");
+    assert_ne!(on["buildId"], off["buildId"]);
+}
+
+#[test]
+fn the_text_output_names_the_counts_on_stderr() {
+    let app = compiler_fixture();
+    let out = tempfile::tempdir().unwrap();
+    let target = out.path().join("web");
+    let output = build(app.path(), &target, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{}\n", target.display()));
+    let text = stderr(&output);
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("React Compiler")).collect();
+    // The place, the name and the reason of the function, as the JSON gives them.
+    let skipped = built(app.path(), &out.path().join("json"), &[])["reactCompiler"]["skipped"][0].clone();
+    let place = format!("{}:{}:{}", skipped["file"].as_str().unwrap(), skipped["line"], skipped["column"]);
+    let function = format!("React Compiler: not compiled: {place}: Violator: {}", skipped["reason"].as_str().unwrap());
+    assert_eq!(lines, ["React Compiler: 3 files compiled, 1 unchanged, 0 failed, 1 functions not compiled", function.as_str()], "{text}");
+    // With the compiler off, the output says nothing about it.
+    let off = build(app.path(), &out.path().join("off"), &["--no-react-compiler"]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert!(!stderr(&off).contains("React Compiler"), "{}", stderr(&off));
+}
+
+/// The JSON of a build without the values that a second build changes: the times, the memory and the two counts
+/// of the cache.
+fn without_cache_counts_and_times(mut result: Value) -> Value {
+    let object = result.as_object_mut().unwrap();
+    for key in ["durationMs", "peakMemoryBytes"] {
+        object.remove(key);
+    }
+    let report = object.get_mut("reactCompiler").and_then(Value::as_object_mut).unwrap();
+    for key in ["cacheHits", "cacheMisses"] {
+        report.remove(key).unwrap_or_else(|| panic!("no {key}"));
+    }
+    result
+}
+
+#[test]
+fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
+    let app = compiler_fixture();
+    let work = tempfile::tempdir().unwrap();
+    let cache = work.path().join("c");
+    let cache = cache.to_str().unwrap();
+    let target = work.path().join("web");
+    let counts = |result: &Value| (result["reactCompiler"]["cacheHits"].as_u64(), result["reactCompiler"]["cacheMisses"].as_u64());
+    let cold = built(app.path(), &target, &["--cache", cache]);
+    assert_eq!(counts(&cold), (Some(0), Some(4)), "{cold}");
+    assert!(work.path().join("c/CACHEDIR.TAG").is_file());
+    let warm = built(app.path(), &target, &["--cache", cache]);
+    assert_eq!(counts(&warm), (Some(4), Some(0)), "{warm}");
+    assert_eq!(cold["buildId"], warm["buildId"]);
+    // A cold and a warm cache, and no cache, give the same JSON, but for the two counts of the cache (and the times).
+    let none = built(app.path(), &target, &[]);
+    assert_eq!(counts(&none), (Some(0), Some(0)), "{none}");
+    let cold = without_cache_counts_and_times(cold);
+    assert_eq!(cold, without_cache_counts_and_times(warm));
+    assert_eq!(cold, without_cache_counts_and_times(none));
+}
+
+#[test]
+fn a_cache_directory_inside_the_output_is_refused_before_the_build_writes() {
+    let app = compiler_fixture();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("web");
+    let output = build(app.path(), &target, &["--json", "--cache", target.join("c").to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(json(&output)["error"]["code"], "cache_dir_invalid", "{}", stdout(&output));
+    assert!(!target.exists());
+}
+
+/// With the compiler off, by the flag or by the key of `package.json`, the build does not touch the `--cache`
+/// directory: it does not check it, create it or tag it.
+#[test]
+fn with_the_compiler_off_the_cache_is_not_touched() {
+    let app = compiler_fixture();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("web");
+    // A file is a place that the build refuses with the compiler on.
+    let file = work.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let file = file.to_str().unwrap();
+    let refused = build(app.path(), &target, &["--json", "--cache", file]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(json(&refused)["error"]["code"], "cache_dir_invalid", "{}", stdout(&refused));
+    let new = work.path().join("new");
+    let new = new.to_str().unwrap();
+    for cache in [file, new] {
+        let off = built(app.path(), &target, &["--no-react-compiler", "--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (option)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    set_react_compiler_key(app.path(), false);
+    for cache in [file, new] {
+        let off = built(app.path(), &target, &["--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (package.json)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "not a directory");
+}
+
+/// Sets `"ferrobase": { "reactCompiler": on }` in the `package.json` of `app`.
+fn set_react_compiler_key(app: &Path, on: bool) {
+    let package = app.join("package.json");
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(&package).unwrap()).unwrap();
+    value["ferrobase"] = serde_json::json!({ "reactCompiler": on });
+    std::fs::write(&package, value.to_string()).unwrap();
+}
+
+/// With the flag and the key of `package.json` both off, the state is the one of the flag: `off (option)`.
+#[test]
+fn the_flag_and_the_key_both_off_give_the_state_of_the_flag() {
+    let app = compiler_fixture();
+    set_react_compiler_key(app.path(), false);
+    let out = tempfile::tempdir().unwrap();
+    let key = built(app.path(), &out.path().join("key"), &[]);
+    assert_eq!(key["reactCompiler"]["state"], "off (package.json)", "{key}");
+    let both = built(app.path(), &out.path().join("both"), &["--no-react-compiler"]);
+    assert_eq!(both["reactCompiler"]["state"], "off (option)", "{both}");
+}
+
+#[test]
+fn more_than_20_skipped_functions_are_counted() {
+    let app = compiler_fixture();
+    write(app.path(), "app/many.tsx", &many_violators());
+    let out = tempfile::tempdir().unwrap();
+    let result = built(app.path(), &out.path().join("json"), &[]);
+    let report = &result["reactCompiler"];
+    assert_eq!(report["skippedFunctions"], 26, "{report}");
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 20, "{report}");
+    assert_eq!(report["omittedSkipped"], 6, "{report}");
+    // The text output lists the same 20 and counts the rest.
+    let output = build(app.path(), &out.path().join("text"), &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stderr(&output);
+    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("React Compiler")).collect();
+    assert_eq!(lines.len(), 22, "{text}");
+    assert_eq!(lines[0], "React Compiler: 4 files compiled, 1 unchanged, 0 failed, 26 functions not compiled", "{text}");
+    for (line, skipped) in lines[1..21].iter().zip(report["skipped"].as_array().unwrap()) {
+        let place = format!("{}:{}:{}", skipped["file"].as_str().unwrap(), skipped["line"], skipped["column"]);
+        assert!(line.starts_with(&format!("React Compiler: not compiled: {place}: {}: ", skipped["name"].as_str().unwrap())), "{line}");
+    }
+    // The JSON also lists only 20, so the line does not send the reader to it for the others.
+    assert_eq!(lines[21], "React Compiler: … and 6 more functions not compiled", "{text}");
+}
+
+#[test]
+fn react_18_fails_with_its_code() {
+    let app = tempfile::tempdir().unwrap();
+    write(app.path(), "package.json", "{\"name\": \"tiny\"}");
+    write(app.path(), "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(app.path(), "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    write(app.path(), "node_modules/react/package.json", r#"{"name": "react", "version": "18.3.1"}"#);
+    write(app.path(), "app/index.tsx", "export default function Page() { return 'MARKER_PAGE' }\n");
+    let (result, _) = failure(app.path());
+    assert_eq!(result["error"]["code"], "react_compiler_react_version", "{result}");
+    // The compiler did not run: there is no report.
+    assert!(result.get("reactCompiler").is_none(), "{result}");
+}
+
+/// A bundle step that fails after React Compiler ran keeps the report and the warnings: in the JSON error, and in
+/// the text on stderr.
+#[test]
+fn a_failed_build_keeps_the_react_compiler_report_and_the_warnings() {
+    let app = compiler_fixture();
+    // A syntax error: Rolldown's error, and the compiler's warning for the file that it cannot read.
+    write(app.path(), "app/index.tsx", "export default function Home() {\n    return <View>\n}\n");
+    let (result, _) = failure(app.path());
+    assert_eq!(result["error"]["code"], "syntax_error", "{result}");
+    let report = &result["reactCompiler"];
+    assert_eq!(report["state"], "on", "{result}");
+    assert_eq!(report["failedFiles"], 1, "{result}");
+    assert_eq!(report["failed"][0]["file"], "app/index.tsx", "{result}");
+    assert_eq!(report["skipped"][0]["file"], "app/memo.tsx", "{result}");
+    assert!(report["compiledFiles"].as_u64().unwrap() >= 1, "{result}");
+    let warnings = result["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {result}"));
+    assert!(warnings.iter().any(|w| w["code"] == "react_compiler_failed" && w["file"] == "app/index.tsx"), "{result}");
+    // Without --json: the warning, the counts and the error on stderr, nothing on stdout.
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app.path(), &out.path().join("web"), &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    let text = stderr(&output);
+    assert!(text.lines().any(|l| l.starts_with("warning: app/index.tsx") && l.contains("React Compiler")), "{text}");
+    let counts = text.lines().find(|l| l.starts_with("React Compiler: ") && l.contains(" files compiled, "));
+    assert!(counts.is_some_and(|l| l.contains(", 1 failed, ")), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("error: app/index.tsx")), "{text}");
+}
+
+/// The lines of the long help of `command` from the line of `first` to the line before the next flag.
+fn help_lines(command: &str, first: &str) -> String {
+    let output = ferrobase(&[command, "--help"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let mut lines = text.lines().skip_while(|l| !l.trim_start().starts_with(first));
+    let head = lines.next().unwrap_or_else(|| panic!("no {first} in the help of {command}:\n{text}"));
+    let body: Vec<&str> = lines.take_while(|l| !l.trim_start().starts_with('-')).collect();
+    format!("{head}\n{}", body.join("\n"))
+}
+
+/// The help text of the two flags, as `--help` shows it (clap removes the last period of a one-paragraph text, as for
+/// each other flag).
+#[test]
+fn the_help_of_build_and_build_native_names_the_react_compiler_flags() {
+    let no_compiler = "      --no-react-compiler
+          Do not run React Compiler. The key \"ferrobase\": { \"reactCompiler\": false } of package.json does the same for each command
+";
+    let cache = "      --cache <DIR>
+          Keep the output of React Compiler for each file in this directory, and read it in the next build. The directory must be outside --out and outside the app's sources. Protect it as you protect the source. A relative path starts at the current directory, not at --app
+";
+    for command in ["build", "build-native"] {
+        assert_eq!(help_lines(command, "--no-react-compiler"), no_compiler, "{command}");
+        assert_eq!(help_lines(command, "--cache"), cache, "{command}");
+    }
 }

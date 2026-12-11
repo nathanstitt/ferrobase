@@ -32,7 +32,7 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 /// with `restrict`, which the tables of this test make a deferred foreign key, so that a commit can fail.
 /// `docs`: an editor of the doc's project (a row of `members`) creates a doc.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": true } },
@@ -623,7 +623,7 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
         hook_limits: long_limits(),
         durability: ferrobase_data::Durability::Off,
         on_commit: Box::new(move |_| {
-            let reader = rusqlite::Connection::open(&file).unwrap();
+            let reader = ferrobase_data::connection::open(&file).unwrap();
             sink.lock().unwrap().push(reader.query_row(&count, [], |r| r.get(0)).unwrap());
         }),
         ..Options::default()

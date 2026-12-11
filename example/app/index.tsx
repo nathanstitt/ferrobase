@@ -1,9 +1,103 @@
-import { newId } from '@ferrobase/client'
+import { newId, type RefusedWrite } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
-import { useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import { latestOnly } from '../lib/latest-load'
 import { createSettle, type Outcome, type Settleable } from '../lib/settle'
-import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
+import { authorsCollection, connection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db'
+
+/** The message of a failure, for the page. */
+function messageOf(cause: unknown): string {
+    return cause instanceof Error ? cause.message : String(cause)
+}
+
+// The offline write queue: its status (the count of unsent writes, the mode), and the writes that the server refused,
+// which stay in the list until the user dismisses each one. With the queue, a refusal of the server never comes through
+// the transaction of a write (it settles when the write is stored): it comes through `onRefused` and `refused()`.
+function useQueue() {
+    const status = useSyncExternalStore(writeQueue.subscribe, writeQueue.status)
+    const [refused, setRefused] = useState<RefusedWrite[]>([])
+    const [problem, setProblem] = useState('')
+    const [signedOut, setSignedOut] = useState(false)
+
+    // Loads of the list can end out of order (after a refusal and after a dismiss): only the newest one shows, else a
+    // dismissed row could come back for a moment. A load that succeeds ends the problem of an earlier one.
+    const loadRefused = useMemo(() => {
+        const run = latestOnly<RefusedWrite[]>(
+            (list) => {
+                setRefused(list)
+                setProblem('')
+            },
+            (cause) => setProblem(messageOf(cause))
+        )
+        return () => run(() => writeQueue.refused())
+    }, [])
+    useEffect(() => {
+        void loadRefused()
+        return writeQueue.onRefused(() => void loadRefused())
+    }, [loadRefused])
+
+    const dismiss = (key: string) =>
+        writeQueue.dismiss(key).then(
+            () => loadRefused(),
+            (cause: unknown) => setProblem(messageOf(cause))
+        )
+    // Signing out deletes the stored queue of the user (the unsent writes too) and closes the connection; on a failure, again.
+    const signOut = () =>
+        connection.signOut().then(
+            () => {
+                setSignedOut(true)
+                setProblem('')
+            },
+            (cause: unknown) => setProblem(messageOf(cause))
+        )
+
+    return { status, refused, problem, signedOut, dismiss, signOut }
+}
+
+interface RefusedRowProps {
+    write: RefusedWrite
+    onDismiss: (key: string) => void
+}
+
+// A write that the server refused: its code and message, until the user dismisses it.
+function RefusedRow({ write, onDismiss }: RefusedRowProps) {
+    return (
+        <View style={styles.row} testID={`refused-row-${write.key}`}>
+            <Text style={styles.error} testID={`refused-code-${write.key}`}>
+                {write.code}
+            </Text>
+            <Text style={styles.rowTitle} testID={`refused-message-${write.key}`}>
+                {write.message}
+            </Text>
+            <Pressable style={styles.button} onPress={() => onDismiss(write.key)} testID={`refused-dismiss-${write.key}`}>
+                <Text>Dismiss</Text>
+            </Pressable>
+        </View>
+    )
+}
+
+interface SignedOutProps {
+    isVisible: boolean
+}
+
+function SignedOut({ isVisible }: SignedOutProps) {
+    if (!isVisible) return null
+    return <Text testID="signed-out">signed out</Text>
+}
+
+/**
+ * The message of the newest write of `refused` whose field at fault is `field` and that the device made at `since` or
+ * later: with the queue, the server's refusal of a form's write comes through the refused list, and a newer write of
+ * the form (`since`) clears it from the field. Empty when there is none.
+ */
+function fieldErrorOf(refused: RefusedWrite[], field: string, since: number): string {
+    let newest: RefusedWrite | undefined
+    for (const write of refused) {
+        if (write.field === field && write.createdAt >= since && (newest === undefined || write.createdAt >= newest.createdAt)) newest = write
+    }
+    return newest?.message ?? ''
+}
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
@@ -44,13 +138,20 @@ function useNotes() {
     const { isAdmin } = useCurrentUser()
     const [outcome, setOutcome] = useState<Outcome>({ message: '' })
     // A rejection that names the title shows under the title input; each other one shows on the error line.
-    const titleError = outcome.field === 'title' ? outcome.message : ''
+    const localTitleError = outcome.field === 'title' ? outcome.message : ''
     const error = outcome.field === 'title' ? '' : outcome.message
     const hasError = error !== ''
+    // When the user last added a note (the device's clock): a refusal of the server of an older add leaves the field.
+    const [lastAdd, setLastAdd] = useState(0)
 
-    // Optimistic changes revert when the server rejects them; the rejection is the message to show. A late success of an
-    // older write does not clear a newer rejection (see `createSettle`).
-    const settle = useMemo(() => createSettle(setOutcome), [])
+    // With the offline queue, a write's transaction settles when the write is stored on the device. It rejects only when
+    // the queue does not take the write (a full queue, a storage error, a write the client refuses), and then the change
+    // reverts; that rejection is the message to show. A refusal of the server is in the refused list (`useQueue`); one
+    // that names the title shows under the title input too. A late success of an older write does not clear a newer
+    // rejection (see `createSettle`).
+    // `saving`: the changes on the screen whose store step has not ended (a reload now would lose them).
+    const [saving, setSaving] = useState(0)
+    const settle = useMemo(() => createSettle(setOutcome, (delta) => setSaving((count) => count + delta)), [])
     const author = useAuthor(settle)
 
     // The view asks the server for the author of each note with the notes (`expand`, a prefetch). The client keeps the
@@ -70,6 +171,7 @@ function useNotes() {
     // A new note shows the user's name when the user has an author row.
     const addNote = async () => {
         const noteAuthor = author.hasAuthor ? userId : null
+        setLastAdd(Date.now())
         const transaction = notesCollection.insert({ id: newId(), title, private: isPrivate, owner: userId, author: noteAuthor })
         setTitle('')
         setIsPrivate(false)
@@ -89,8 +191,90 @@ function useNotes() {
                 draft.author = note.author === userId ? null : userId
             })
         )
+    // Rename a note to the text of the title input.
+    const renameNote = async (note: Note) => {
+        const transaction = notesCollection.update(note.id, (draft) => {
+            draft.title = title
+        })
+        setTitle('')
+        await settle(transaction)
+    }
 
-    return { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, titleError, addNote, deleteNote, togglePrivate, toggleSigned }
+    return {
+        notes,
+        isReady,
+        isAdmin,
+        author,
+        title,
+        setTitle,
+        isPrivate,
+        setIsPrivate,
+        error,
+        hasError,
+        localTitleError,
+        lastAdd,
+        saving,
+        addNote,
+        deleteNote,
+        togglePrivate,
+        toggleSigned,
+        renameNote,
+    }
+}
+
+// The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
+// than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
+// text. Only the answer of the newest text sets the line, so the next good text clears it.
+function useSearch() {
+    const [text, setText] = useState('')
+    const [refusal, setRefusal] = useState('')
+    const newest = useRef(0)
+    const { data: hits } = useLiveQuery((query) => query.from({ hit: notesSearchCollection }))
+
+    function changeSearch(next: string) {
+        setText(next)
+        newest.current += 1
+        const call = newest.current
+        // `then` turns a throw of `utils.search` (a text that the server would refuse) into a rejection too.
+        Promise.resolve(next)
+            .then((asked) => notesSearchCollection.utils.search(asked))
+            .then(
+                () => {
+                    if (call === newest.current) setRefusal('')
+                },
+                (refused: unknown) => {
+                    if (call === newest.current) setRefusal(messageOf(refused))
+                }
+            )
+    }
+
+    return { text, hits, refusal, changeSearch }
+}
+
+interface SearchRefusalProps {
+    message: string
+}
+
+function SearchRefusal({ message }: SearchRefusalProps) {
+    if (message === '') return null
+    return (
+        <Text style={styles.error} testID="search-error">
+            {message}
+        </Text>
+    )
+}
+
+interface SearchResultsProps {
+    hits: Pick<Note, 'id' | 'title'>[]
+}
+
+function SearchResults({ hits }: SearchResultsProps) {
+    const rows = hits.map((hit) => (
+        <Text key={hit.id} testID="search-hit">
+            {hit.title}
+        </Text>
+    ))
+    return <View testID="search-results">{rows}</View>
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
@@ -129,10 +313,11 @@ interface NoteRowProps {
     onDelete: (id: string) => void
     onTogglePrivate: (note: Note) => void
     onToggleSigned: (note: Note) => void
+    onRename: (note: Note) => void
 }
 
 // The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
-function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggleSigned }: NoteRowProps) {
+function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggleSigned, onRename }: NoteRowProps) {
     const isMine = note.owner === userId
     const canDelete = isMine || isAdmin
     const toggleLabel = note.private ? 'Make public' : 'Make private'
@@ -146,6 +331,7 @@ function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggle
             <View style={styles.actions}>
                 <ToggleButton isVisible={isMine && hasAuthor} id={note.id} kind="sign" label={signLabel} onPress={() => onToggleSigned(note)} />
                 <ToggleButton isVisible={isMine} id={note.id} kind="private" label={toggleLabel} onPress={() => onTogglePrivate(note)} />
+                <RenameButton isVisible={isMine} id={note.id} onPress={() => onRename(note)} />
                 <DeleteButton isVisible={canDelete} id={note.id} onPress={() => onDelete(note.id)} />
             </View>
         </View>
@@ -175,6 +361,22 @@ function ToggleButton({ isVisible, id, kind, label, onPress }: ToggleButtonProps
     return (
         <Pressable style={styles.button} onPress={onPress} testID={`note-toggle-${kind}-${id}`}>
             <Text>{label}</Text>
+        </Pressable>
+    )
+}
+
+interface RenameButtonProps {
+    isVisible: boolean
+    id: string
+    onPress: () => void
+}
+
+// Gives the note the text of the title input as its title.
+function RenameButton({ isVisible, id, onPress }: RenameButtonProps) {
+    if (!isVisible) return null
+    return (
+        <Pressable style={styles.button} onPress={onPress} testID={`note-rename-${id}`}>
+            <Text>Rename</Text>
         </Pressable>
     )
 }
@@ -291,6 +493,19 @@ function useSyncProblem(): string {
     )
 }
 
+// The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
+// its rows stay, and the line clears when the rows of another text come (or the box is empty).
+function useSearchProblem(): string {
+    return useSyncExternalStore(
+        (changed) => notesSearchCollection.on('health:change', changed),
+        () => {
+            const cause = notesSearchCollection.health.failureReason?.cause
+            if (cause === undefined) return ''
+            return cause instanceof Error ? cause.message : String(cause)
+        }
+    )
+}
+
 interface SyncProblemProps {
     message: string
 }
@@ -355,12 +570,37 @@ function PublicCount({ isVisible, total }: PublicCountProps) {
 }
 
 export default function NotesScreen() {
-    const { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, titleError, addNote, deleteNote, togglePrivate, toggleSigned } =
-        useNotes()
+    const {
+        notes,
+        isReady,
+        isAdmin,
+        author,
+        title,
+        setTitle,
+        isPrivate,
+        setIsPrivate,
+        error,
+        hasError,
+        localTitleError,
+        lastAdd,
+        saving,
+        addNote,
+        deleteNote,
+        togglePrivate,
+        toggleSigned,
+        renameNote,
+    } = useNotes()
+    const search = useSearch()
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
     const countProblem = useCountProblem()
+    const searchProblem = useSearchProblem()
+    const queue = useQueue()
+    // The server's refusal of the newest add that names the title (server code's `reject(..., { field: 'title' })`), or a
+    // rejection of the queue that names it.
+    const titleError = localTitleError || fieldErrorOf(queue.refused, 'title', lastAdd)
+    const refusedRows = queue.refused.map((write) => <RefusedRow key={write.key} write={write} onDismiss={queue.dismiss} />)
     const rows = notes.map((note) => (
         <NoteRow
             key={note.id}
@@ -370,6 +610,7 @@ export default function NotesScreen() {
             onDelete={deleteNote}
             onTogglePrivate={togglePrivate}
             onToggleSigned={toggleSigned}
+            onRename={renameNote}
         />
     ))
 
@@ -402,9 +643,26 @@ export default function NotesScreen() {
                 </Pressable>
             </View>
             <FieldError message={titleError} testID="note-title-error" />
+            <TextInput style={styles.input} value={search.text} onChangeText={search.changeSearch} placeholder="Search titles" testID="search-box" />
+            <SearchResults hits={search.hits} />
+            <SearchRefusal message={search.refusal} />
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
             <SyncProblem message={countProblem} />
+            <SyncProblem message={searchProblem} />
+            <SyncProblem message={queue.problem} />
+            <View style={styles.form}>
+                <Text>Unsent changes:</Text>
+                <Text testID="queue-entries">{queue.status.entries}</Text>
+                <Text testID="queue-mode">{queue.status.mode}</Text>
+                <Text>Saving:</Text>
+                <Text testID="queue-saving">{saving}</Text>
+                <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">
+                    <Text>Sign out</Text>
+                </Pressable>
+                <SignedOut isVisible={queue.signedOut} />
+            </View>
+            {refusedRows}
             <FirstFive notes={firstFive} />
             <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />
             <NotesCount isVisible={isReady} count={notes.length} />

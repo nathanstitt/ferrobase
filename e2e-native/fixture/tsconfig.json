@@ -6,6 +6,10 @@
     "~/*": ["./*"]
   },
   "strict": true,
+  // @ferrobase/client (a link to client/) is TypeScript source with `.ts` import paths and ES2022 code.
+  "allowImportingTsExtensions": true,
+  "noEmit": true,
+  "target": "es2022",
   "rootDir": ".",
   "module": "Preserve",
   // allows react-native style imports without path extensions, for compat with platform-specific files

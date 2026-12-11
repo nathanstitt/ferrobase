@@ -33,6 +33,7 @@ use crate::{
     diagnostic::Diagnostic,
     error::{BuildError, io},
     resolve::Tsconfig,
+    schema_bundle::Reads,
     server_npm::{NODE_BUILTINS, Package, is_node_builtin, package_root},
     sources::{Refusal, check_app_read, check_read, check_script, display, linked_package_label, node_package_root, path_from},
     web::{SERVER_MODULE, is_script, map_path_transform, split_query},
@@ -127,6 +128,8 @@ struct ServerModulePlugin {
     /// The canonical schema modules: `packages/<package>/schema.ts` and the file of `@ferrobase/client/schema`.
     schema_files: BTreeSet<PathBuf>,
     seen: Arc<Mutex<Seen>>,
+    /// What the bundle read (`schema_bundle::read_files`), for the watch of the dev session.
+    reads: Arc<Reads>,
 }
 
 /// The names that a relative import of the field module can end in: the file with no extension, or with the extension
@@ -229,8 +232,13 @@ impl Plugin for ServerModulePlugin {
                 self.seen().builtins.push((importer.to_string(), specifier.to_string()));
                 return Self::external(specifier);
             }
-            // Rolldown resolves it again and reports it: an error of the server bundle.
-            Err(_) => return Ok(None),
+            // Rolldown resolves it again and reports it: an error of the server bundle. The paths that would resolve a
+            // relative import are watched, so that the file that fixes it builds the module again.
+            Err(_) => {
+                let resolver = ctx.resolver().clone_default_resolver();
+                self.reads.missing_import(Some(importer), specifier, resolver.options());
+                return Ok(None);
+            }
         };
         let id = resolved.id.to_string();
         if resolved.external.is_external() {
@@ -268,6 +276,7 @@ impl Plugin for ServerModulePlugin {
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         if args.id != EMPTY_ENTRY_RESOLVED {
+            self.reads.load(args.id);
             return Ok(None);
         }
         Ok(Some(HookLoadOutput { code: "export {}\n".into(), ..Default::default() }))
@@ -393,15 +402,37 @@ pub async fn build_server_module(app: &Path) -> Result<ServerModule, BuildError>
 /// type` does not import it. This check comes before the errors of Rolldown, so an absent module is this error and
 /// not an unresolved import.
 pub async fn build_server_module_with(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<ServerModule, BuildError> {
+    build_server_module_with_files(app, inputs).await.0
+}
+
+/// As [`build_server_module_with`], and each file that the build read (canonical, sorted; no virtual module; see
+/// `schema_bundle::read_files`), with `server/index.ts` also when it does not exist. The list is there also when the
+/// build failed: the dev session watches the files of a failed build, so that their fix builds it again.
+pub async fn build_server_module_with_files(
+    app: &Path,
+    inputs: ServerModuleInputs<'_>,
+) -> (Result<ServerModule, BuildError>, Vec<PathBuf>) {
     let span =
         tracing::info_span!("server_module", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_in_span(app, inputs).instrument(span.clone()).await;
+    let app = match app.canonicalize() {
+        Ok(app) => app,
+        Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
+    };
+    let reads = Arc::new(Reads::default());
+    let mut watched = Vec::new();
+    let result = build_in_span(&app, inputs, &reads, &mut watched).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(module) = &result {
         span.record("warnings", module.warnings.len());
     }
-    result
+    let mut files = crate::schema_bundle::read_files(&app, &reads, &watched);
+    let index = app.join("server/index.ts");
+    if !files.contains(&index) {
+        files.push(index);
+        files.sort();
+    }
+    (result, files)
 }
 
 /// The check of `server/ferrobase-fields.ts` against the text that it must have (CRLF counts as LF:
@@ -417,9 +448,14 @@ fn check_fields_module(app: &Path, expected: &str, app_argument: &str) -> Result
     }
 }
 
-async fn build_in_span(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<ServerModule, BuildError> {
-    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let app = app.as_path();
+/// The build of `build_server_module_with_files` for the canonical `app`. The plugin records what it read in `reads`,
+/// and `watched` gets the files that Rolldown watches for the build, also when it fails.
+async fn build_in_span(
+    app: &Path,
+    inputs: ServerModuleInputs<'_>,
+    reads: &Arc<Reads>,
+    watched: &mut Vec<String>,
+) -> Result<ServerModule, BuildError> {
     let index = app.join("server/index.ts");
     let entry = if index.is_file() {
         let canonical = check_app_read(app, &index).map_err(|refusal| BuildError::FileRefused {
@@ -435,7 +471,8 @@ async fn build_in_span(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<Ser
     let seen = Arc::new(Mutex::new(Seen::default()));
     let tsconfig = Tsconfig::load(app)?;
     let tsconfig_option = tsconfig.as_ref().map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()));
-    let plugin = ServerModulePlugin { app: app.to_path_buf(), tsconfig, schema_files: schema_files(app)?, seen: seen.clone() };
+    let plugin =
+        ServerModulePlugin { app: app.to_path_buf(), tsconfig, schema_files: schema_files(app)?, seen: seen.clone(), reads: reads.clone() };
     let options = BundlerOptions {
         // Only the app's own tsconfig (as in the web build): none above the app, so that the bytes do not depend on
         // the directories around the app. Its `paths` apply to server code, as `tsc` reads them (spec 5.2).
@@ -473,6 +510,7 @@ async fn build_in_span(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<Ser
     };
     let mut bundler = Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(plugin))]).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
+    watched.extend(bundler.watch_files().iter().map(|id| id.to_string()));
     let mut seen = std::mem::take(&mut *seen.lock().unwrap_or_else(PoisonError::into_inner));
 
     seen.refused.sort_by(|a, b| a.0.cmp(&b.0));

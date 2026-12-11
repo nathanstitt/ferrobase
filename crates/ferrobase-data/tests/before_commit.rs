@@ -25,7 +25,7 @@ use timer::TestTimer;
 /// `lines` belong to an entry and go with it (`cascade`); `tags` lose their entry (`setNull`). All rules are open. The
 /// text `memo` of a line can hold bytes that are not UTF-8 when a test writes them on the raw connection.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "entries": {
             "fields": {

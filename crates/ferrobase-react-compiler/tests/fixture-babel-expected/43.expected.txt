@@ -1,0 +1,46 @@
+import { c as _c } from "react/compiler-runtime";
+// A catch in a `useMemo` callback. The compiler inlines the callback into the hook, and memoises the object of the
+// catch on the sentinel only: a later render with another error returns the first error's message.
+import { useMemo } from 'react';
+export function useParsed(text) {
+  const $ = _c(5);
+  let t0;
+  ;
+  try {
+    let t2;
+    if ($[0] !== text) {
+      t2 = JSON.parse(text);
+      $[0] = text;
+      $[1] = t2;
+    } else {
+      t2 = $[1];
+    }
+    let t3;
+    if ($[2] !== t2) {
+      t3 = {
+        ok: true,
+        value: t2
+      };
+      $[2] = t2;
+      $[3] = t3;
+    } else {
+      t3 = $[3];
+    }
+    t0 = t3;
+  } catch (t1) {
+    const e = t1;
+    let t2;
+    if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = {
+        ok: false,
+        error: e.message
+      };
+      $[4] = t2;
+    } else {
+      t2 = $[4];
+    }
+    t0 = t2;
+  }
+  const result = t0;
+  return result;
+}

@@ -3,13 +3,17 @@
     "version": "0.0.0",
     "private": true,
     "type": "module",
+    "engines": {
+        "node": ">=26"
+    },
     "exports": {
         ".": "./src/index.ts",
         "./schema": "./src/schema.ts",
         "./filter": "./src/filter.ts",
         "./server": {
             "types": "./src/server.d.ts"
-        }
+        },
+        "./sqlite-queue": "./src/sqlite-queue.ts"
     },
     "scripts": {
         "test": "vitest run",

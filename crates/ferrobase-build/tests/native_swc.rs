@@ -1,10 +1,18 @@
 //! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
 //! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
+#[path = "support/worklets.rs"]
+mod worklets;
+
 use ferrobase_build::{
-    BuildError, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
-    needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
+    BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,
+    native_module_for_tests, native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests,
+    worklet_directives_for_tests, worklets_for_tests,
 };
+use ferrobase_react_compiler::{Options, Outlining};
+
+/// The compiler's options in the native build.
+const NATIVE: Options = Options { jsx_in_js: true, outlining: Outlining::Off };
 
 /// A version of `react-native-worklets`, as its `package.json` gives it.
 const WORKLETS_VERSION: &str = "0.5.1";
@@ -311,4 +319,484 @@ fn codegen_error_names_the_file() {
         }
         other => panic!("expected NativeTransform, got {other:?}"),
     }
+}
+
+// React Compiler before the SWC passes: the transform hook of the native build on one module, with the step on.
+
+/// The compiler's output of `source` (named `name`); the test fails when the compiler changed nothing.
+fn compiled(name: &str, source: &str) -> String {
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name, source, map: false, options: NATIVE });
+    let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("not compiled: {outcome:?}") };
+    code
+}
+
+/// The output of the native transform hook for the module `file` of a new empty app (the compiler step on), and
+/// the step's report; `None` when no step changed the module.
+fn hook(file: &str, code: &str, worklets: Option<&str>) -> (Option<String>, ReactCompilerReport) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    let id = app.join(file).display().to_string();
+    native_source_transforms_for_tests(&app, &id, code, worklets).unwrap()
+}
+
+/// The files that the step read.
+fn read(report: &ReactCompilerReport) -> u64 {
+    report.compiled_files + report.unchanged_files + report.already_compiled_files + report.failed_files
+}
+
+const BOX: &str = "import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Box({ size }: { size: number }) {\n    const width = useSharedValue(size)\n    const style = useAnimatedStyle(() => {\n        'worklet'\n        return { width: width.value }\n    })\n    return <Animated.View style={style} />\n}\n";
+
+#[test]
+fn the_worklets_transform_reads_the_output_of_react_compiler() {
+    let code = compiled("app/box.tsx", BOX);
+    assert!(code.contains("'worklet'") || code.contains("\"worklet\""), "the directive is gone: {code}");
+    let out = worklets_for_tests("app/box.tsx", &code, "0.13.0").unwrap();
+    assert!(out.contains("__workletHash"), "the worklet was not transformed: {out}");
+    assert!(out.contains("_c("), "the memo cache is gone: {out}");
+}
+
+/// The worklet keeps its directive as the first statement of the function that reads the shared value, so the
+/// worklets transform makes it a worklet with the closure `[width]`, in place: the factory is the argument of
+/// `useAnimatedStyle`, as in the source (the compiler did not move the function into a `_temp` or a memo slot).
+/// The worklets transform marks the worklet's body `"use no memo"`.
+#[test]
+fn a_worklet_keeps_its_directive_and_its_closure_through_the_hook() {
+    let (out, report) = hook("app/box.tsx", BOX, Some("0.13.0"));
+    let out = out.expect("the module is transformed");
+    assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{report:?}");
+    assert!(out.contains("const $ = _c("), "the memo cache is gone: {out}");
+    assert_eq!(out.matches("__workletHash =").count(), 1, "{out}");
+    assert!(out.contains("const [width] = this.__closure;"), "the worklet lost its closure: {out}");
+    assert!(out.contains("useAnimatedStyle(function boxTsx1Factory("), "the worklet is not in its place: {out}");
+    assert!(!out.contains("_temp"), "{out}");
+    assert!(!out.contains("'worklet'") && !out.contains("\"worklet\""), "a directive stays untransformed: {out}");
+}
+
+/// A worklet that reads no value of the component, and a callback of a Reanimated hook with no directive (the
+/// worklets transform finds it by the hook): both stay worklets after the compiler.
+#[test]
+fn a_worklet_with_no_closure_and_an_auto_worklet_stay_worklets() {
+    let source = "import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Fade({ size }: { size: number }) {\n    const width = useSharedValue(size)\n    const fixed = useAnimatedStyle(() => {\n        'worklet'\n        return { opacity: 0.5 }\n    })\n    const auto = useAnimatedStyle(() => ({ width: width.value }))\n    return <Animated.View style={[fixed, auto]} />\n}\n";
+    let (out, report) = hook("app/fade.tsx", source, Some("0.13.0"));
+    let out = out.expect("the module is transformed");
+    assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{report:?}");
+    assert!(out.contains("_c("), "the memo cache is gone: {out}");
+    assert_eq!(out.matches("__workletHash").count(), 2, "{out}");
+    assert!(!out.contains("'worklet'") && !out.contains("\"worklet\""), "a directive stays untransformed: {out}");
+}
+
+/// A Flow file of the app (`@flow`) gets the Flow strip and not the compiler. In the wrong order (the strip
+/// first), the compiler would read a file with no `@flow` comment and compile it.
+#[test]
+fn a_flow_file_of_the_app_gets_the_strip_and_not_the_compiler() {
+    let source = "// @flow\nimport { Text } from 'react-native';\nexport function Legacy(props: {| label: string |}): React.Node {\n  const text = props.label + ' x';\n  return <Text>{text}</Text>;\n}\n";
+    let (out, report) = hook("app/legacy.jsx", source, None);
+    let out = out.expect("the module is stripped");
+    assert_eq!(read(&report), 0, "the compiler read a Flow file: {report:?}");
+    assert!(!out.contains("_c(") && !out.contains("{|"), "{out}");
+    let stripped = strip_flow_for_tests("app/legacy.jsx", source).unwrap();
+    assert!(!stripped.contains("@flow"), "the test needs a strip output with no @flow comment");
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input {
+        name: "app/legacy.jsx",
+        source: &stripped,
+        map: false,
+        options: NATIVE,
+    });
+    assert!(
+        matches!(outcome, ferrobase_react_compiler::Outcome::Compiled { .. }),
+        "the wrong order would compile it: {outcome:?}\n{stripped}"
+    );
+}
+
+/// A Flow spec of the app with no `@flow` comment (Babel's preset reads a `.js` spec as Flow): the native build
+/// reads it as Flow, so the compiler does not read it (its parser would refuse the Flow types, and the build would
+/// give a `react_compiler_failed` warning for a file that builds).
+#[test]
+fn an_unmarked_flow_spec_of_the_app_is_not_compiled() {
+    let code = unmarked_flow_spec();
+    let (out, report) = hook("src/specs/FooNativeComponent.js", &code, None);
+    let out = out.expect("the spec is transformed");
+    assert_eq!((read(&report), report.failed_files), (0, 0), "{report:?}");
+    assert!(out.contains("NativeComponentRegistry.get") && !out.contains("$ReadOnly"), "{out}");
+    // The step's own test lets it through (no `@flow`), and the compiler's parser refuses it: the native gate is
+    // what keeps it from the compiler.
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(app.join("src/specs")).unwrap();
+    std::fs::write(app.join("src/specs/FooNativeComponent.js"), &code).unwrap();
+    let id = app.join("src/specs/FooNativeComponent.js").display().to_string();
+    assert!(ferrobase_build::react_compiler_wants_for_tests(&app, &id).unwrap());
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input {
+        name: "src/specs/FooNativeComponent.js",
+        source: &code,
+        map: false,
+        options: NATIVE,
+    });
+    assert!(matches!(outcome, ferrobase_react_compiler::Outcome::Failed { .. }), "{outcome:?}");
+}
+
+/// A TypeScript spec of the app reaches the codegen as the app wrote it: the compiler reads it and changes nothing.
+#[test]
+fn a_typescript_spec_of_the_app_reaches_the_codegen_unchanged() {
+    let (out, report) = hook("specs/FooNativeComponent.ts", TS_SPEC, None);
+    assert_eq!((report.unchanged_files, read(&report)), (1, 1), "{report:?}");
+    let expected = native_module_for_tests("/app/specs/FooNativeComponent.ts", TS_SPEC, None).unwrap();
+    assert_eq!(out, expected);
+}
+
+/// A spec that also holds a component: the compiler, then the codegen of the compiler's output.
+#[test]
+fn a_spec_with_a_component_gets_the_compiler_then_the_codegen() {
+    let source = format!(
+        "{TS_SPEC}\nexport function Labelled({{ label }}: {{ label: string }}) {{\n    const text = `${{label}} x`\n    return <Text>{{text}}</Text>\n}}\n"
+    );
+    let id = "specs/FooNativeComponent.tsx";
+    let (out, report) = hook(id, &source, Some("0.13.0"));
+    let out = out.expect("the spec is transformed");
+    assert_eq!(report.compiled_files, 1, "{report:?}");
+    assert!(out.contains("_c(") && out.contains("NativeComponentRegistry.get"), "{out}");
+    assert!(out.contains("interface NativeProps"), "the codegen's types stay for Rolldown: {out}");
+}
+
+/// A file of `node_modules` (React Native's own, Flow with no compiler) and a file of another package never reach
+/// the compiler, also when the package's path has `.pnpm` in it.
+#[test]
+fn no_file_of_node_modules_reaches_the_compiler() {
+    let component = "export function W({ label }: { label: string }) {\n    const text = `${label} x`\n    return <Text>{text}</Text>\n}\n";
+    for file in [
+        "node_modules/widgets/index.tsx",
+        "node_modules/.pnpm/widgets@1.0.0/node_modules/widgets/index.tsx",
+        "packages/notes/node_modules/widgets/index.tsx",
+    ] {
+        let (out, report) = hook(file, component, None);
+        assert_eq!(read(&report), 0, "{file}: {report:?}");
+        assert!(out.is_none(), "{file}");
+    }
+}
+
+// The shapes in which the compiler changes the place of a worklet. Each runs through the native transform hook:
+// the compiler's output alone (no worklets version: the codegen, strip and worklets do not apply), then the whole
+// chain with the worklets transform of the e2e fixture's version.
+
+/// The version of `react-native-worklets` of the e2e fixture (`e2e-native/fixture`).
+const FIXTURE_WORKLETS: &str = "0.13.1";
+
+/// The output of the whole hook for `source` (`app/<name>`): the compiler (after the `'worklet'` directives of the
+/// native build) compiled the file and skipped no function, each `'worklet'` directive of its output is the first
+/// statement of its function, and the worklets transform made `worklets` worklets, each closure name bound where
+/// its factory is called, with no directive left over.
+fn worklet_shape(name: &str, source: &str, worklets: usize) -> String {
+    let file = format!("app/{name}");
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    let id = app.join(&file).display().to_string();
+    let (compiled, report) = native_compile_for_tests(&app, &id, source, Some(FIXTURE_WORKLETS)).unwrap();
+    let compiled = compiled.unwrap_or_else(|| panic!("{name}: the compiler changed nothing"));
+    assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{name}: {report:?}");
+    let misplaced = worklets::misplaced_directives(&compiled);
+    assert!(misplaced.is_empty(), "{name}: {misplaced:?}\n{compiled}");
+    let (out, _) = hook(&file, source, Some(FIXTURE_WORKLETS));
+    let out = out.expect("the module is transformed");
+    let found = worklets::check(&out);
+    assert!(found.problems.is_empty(), "{name}: {:?}\n{out}", found.problems);
+    assert_eq!(found.worklets, worklets, "{name}: the worklets\n{compiled}\n---\n{out}");
+    println!("{name}: {} worklets, closures {:?}", found.worklets, found.closures);
+    out
+}
+
+/// Fix round 3 of the review: a file that starts with a byte-order mark. SWC's source file drops the BOM, so an
+/// offset of the directive pass is an offset in the text with no BOM; each insertion must land where it does in a
+/// file with no BOM. Each case runs through `native::compile` and the whole hook; the worklet's code must be the
+/// body that the app wrote (the Allman case: a wrong insertion gives `() =>\n 'worklet'; {…}`, valid code with an
+/// arrow that returns the string).
+#[test]
+fn a_file_with_a_bom_gets_its_directives_in_place() {
+    let body = |line_end: &str, before: &str, allman: bool| {
+        let arrow = if allman { "() =>\n        {" } else { "() => {" };
+        format!(
+            "\u{feff}import Animated, {{ useAnimatedStyle, useSharedValue }} from 'react-native-reanimated'\n// {before}\nexport function Box({{ size }}: {{ size: number }}) {{\n    const width = useSharedValue(size)\n    const s = {arrow}\n        return {{ width: width.value }}\n    }}\n    const style = useAnimatedStyle(s)\n    return <Animated.View style={{style}} />\n}}\n"
+        )
+        .replace('\n', line_end)
+    };
+    let cases = [
+        ("BOM", body("\n", "box", false)),
+        ("BOM and CRLF", body("\r\n", "box", false)),
+        ("BOM and multi-byte text before the insertion", body("\n", "Größe 😀 der Box", false)),
+        ("BOM and Allman layout", body("\n", "box", true)),
+        ("BOM, CRLF, multi-byte text and Allman layout", body("\r\n", "Größe 😀", true)),
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter_map(|(what, source)| {
+            let run = std::panic::catch_unwind(|| {
+                let out = worklet_shape("box.tsx", source, 1);
+                assert!(out.contains("width.value"), "the worklet lost its body:\n{out}");
+                let code = out.split("code: \"").nth(1).unwrap_or_default();
+                assert!(code.contains("width.value"), "the worklet's code is not the body that the app wrote:\n{out}");
+            });
+            run.err().map(|_| (*what).to_string())
+        })
+        .collect();
+    assert!(failed.is_empty(), "{} of {} cases fail: {failed:#?}", failed.len(), cases.len());
+}
+
+/// An error place of an SWC step does not count a BOM (SWC's source file drops it), as with no BOM.
+#[test]
+fn an_swc_error_place_does_not_count_a_bom() {
+    let source = "// @flow\nconst a = 1; const = 2\n";
+    for step in [strip_flow_for_tests, |id: &str, code: &str| worklets_for_tests(id, code, FIXTURE_WORKLETS)] {
+        let plain = step("app/a.js", source).unwrap_err().to_string();
+        assert!(plain.contains("line 2, column"), "{plain}");
+        assert_eq!(step("app/a.js", &format!("\u{feff}{source}")).unwrap_err().to_string(), plain);
+    }
+    let plain = worklet_directives_for_tests("app/a.js", "const a = 1; const = 2\n").unwrap_err().to_string();
+    assert!(plain.contains("line 1, column 20"), "{plain}");
+    assert_eq!(worklet_directives_for_tests("app/a.js", "\u{feff}const a = 1; const = 2\n").unwrap_err().to_string(), plain);
+}
+
+/// The report gives the places of the text that the app wrote: the directives that the native build inserts before
+/// the compiler (here 2 on the line of the diagnostic, before it, and a BOM and a multi-byte character before them)
+/// do not move a column. The report is the report of the same file with no pass (no worklets version).
+#[test]
+fn the_report_gives_places_in_the_text_that_the_app_wrote() {
+    let source = "\u{feff}import { useRef } from 'react'\nimport Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Bad() {\n    const sv = useSharedValue(0)\n    const renders = useRef(0)\n    const a = useAnimatedStyle(() => ({ w: sv.value })); const b = useAnimatedStyle(() => { return { h: sv.value } }); const é = 'ü'; renders.current += 1\n    return <Animated.View style={[a, b]}>{renders.current}{é}</Animated.View>\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    let id = app.join("app/bad.tsx").display().to_string();
+    let (_, plain) = native_compile_for_tests(&app, &id, source, None).unwrap();
+    let (_, marked) = native_compile_for_tests(&app, &id, source, Some(FIXTURE_WORKLETS)).unwrap();
+    assert_eq!(plain.skipped_functions, 1, "the test needs a skipped function: {plain:?}");
+    let line = source.lines().nth(5).unwrap();
+    let column = u32::try_from(line[..line.find("renders.current").unwrap()].chars().count()).unwrap() + 1;
+    let diagnostic_columns: Vec<_> = plain.skipped[0].diagnostics.iter().filter(|d| d.line == 6).map(|d| d.column).collect();
+    assert!(diagnostic_columns.contains(&column), "the test reads the column of the ref write: {column}, {plain:?}");
+    assert_eq!((&marked.skipped, &marked.notes), (&plain.skipped, &plain.notes));
+    let marked_text = worklet_directives_for_tests(&id, source).unwrap().unwrap();
+    assert_eq!(marked_text.matches("'worklet';").count(), 2, "{marked_text}");
+}
+
+/// Point 1 of the review: a layout-animation callback that reads no value of the component. With function
+/// outlining, the compiler moves it to a module-level `_temp`, and the worklets transform does not follow a name in
+/// a `withCallback` argument: the callback would run on the UI thread as a plain function.
+#[test]
+fn a_layout_animation_callback_stays_a_worklet() {
+    let free = "import Animated, { FadeIn } from 'react-native-reanimated'\nexport function Enter({ label }: { label: string }) {\n    return (\n        <Animated.View entering={FadeIn.withCallback((finished) => {\n            console.log(finished)\n        })}>\n            {label}\n        </Animated.View>\n    )\n}\n";
+    let out = worklet_shape("enter.tsx", free, 1);
+    assert!(!out.contains("_temp"), "{out}");
+    assert!(out.contains("FadeIn.withCallback(function enterTsx1Factory("), "{out}");
+    let closed = "import Animated, { FadeIn } from 'react-native-reanimated'\nexport function Enter({ label, onDone }: { label: string; onDone: (f: boolean) => void }) {\n    return (\n        <Animated.View entering={FadeIn.withCallback((finished) => {\n            onDone(finished)\n        })}>\n            {label}\n        </Animated.View>\n    )\n}\n";
+    let out = worklet_shape("enter.tsx", closed, 1);
+    let closures = worklets::check(&out).closures;
+    assert!(closures.len() == 1 && closures[0].iter().any(|name| name == "onDone"), "{closures:?}\n{out}");
+}
+
+/// The copy of the transform's auto-worklet detection (`src/native/worklet_sites.rs`) against the real transform:
+/// for each input, the number of functions that the pass marks, and the transform's output on the marked text is
+/// its output on the source (the transform marks the same functions itself). A case that the pass marks wrongly
+/// gives another output: a function that the transform would not make a worklet becomes one, or the reverse.
+#[test]
+fn worklet_directives_match_the_transform() {
+    let head = "import { useAnimatedStyle, useDerivedValue, useAnimatedReaction, useAnimatedScrollHandler, withTiming, runOnUI, FadeIn } from 'react-native-reanimated'\nimport { Gesture } from 'react-native-gesture-handler'\n";
+    let cases: &[(&str, &str, usize)] = &[
+        ("hook, block", "useAnimatedStyle(() => { return { w: sv.value } })", 1),
+        ("hook, expression", "useAnimatedStyle(() => ({ w: sv.value }))", 1),
+        ("hook, function expression", "useAnimatedStyle(function () { return {} })", 1),
+        ("hook, const", "const s = () => { return {} }\nuseAnimatedStyle(s)", 1),
+        ("hook, typed const", "const s: (x?: number) => object = (x) => { return {} }\nuseAnimatedStyle(s)", 1),
+        ("hook, function declaration", "function s() { return 1 }\nuseDerivedValue(s)", 1),
+        ("hook, rebound", "let s\ns = () => { return {} }\nuseAnimatedStyle(s)", 1),
+        ("hook, rebound twice", "let s\ns = () => { return 1 }\ns = () => { return 2 }\nuseAnimatedStyle(s)", 1),
+        ("hook, hand-written worklet", "const s = () => { return {} }\ns.__workletHash = 1\nuseAnimatedStyle(s)", 0),
+        ("hook, optional chain", "api?.useAnimatedStyle(() => { return {} })", 0),
+        ("hook, member", "R.useAnimatedStyle(() => { return {} })", 1),
+        ("hook, TypeScript assertion", "useDerivedValue(() => sv.value as number)", 1),
+        ("hook, nested", "useAnimatedStyle(() => { runOnUI(() => { go() })(); return {} })", 2),
+        ("hook, directive already", "useAnimatedStyle(() => { 'worklet'; return {} })", 0),
+        ("withTiming, callback position", "withTiming(1, {}, (done) => { go(done) })", 1),
+        ("withTiming, not a callback position", "withTiming(1, (done) => { go(done) })", 0),
+        ("reaction, two positions", "useAnimatedReaction(() => sv.value, (v) => { go(v) })", 2),
+        ("object hook", "useAnimatedScrollHandler({ onScroll: (e) => { go(e) }, onBeginDrag(e) { go(e) } })", 2),
+        ("object hook, shorthand", "const onScroll = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll })", 1),
+        ("gesture", "Gesture.Pan().onUpdate((e) => { go(e) }).onEnd(function (e) { go(e) })", 2),
+        ("gesture, const", "const end = () => { go() }\nGesture.Tap().onEnd(end)", 1),
+        ("gesture, not a gesture", "Other.Pan().onUpdate((e) => { go(e) })", 0),
+        ("layout animation", "FadeIn.duration(ms).withCallback((f) => { go(f) })", 1),
+        ("layout animation, new", "new FadeIn().withCallback((f) => go(f))", 1),
+        ("layout animation, const (no follow)", "const cb = (f) => { go(f) }\nFadeIn.withCallback(cb)", 0),
+        ("layout animation, not an animation", "Other.withCallback((f) => { go(f) })", 0),
+        ("no position", "const f = () => { go() }\nf()", 0),
+        // Fix round 3: the kinds that the first table lacked.
+        ("scheduleOnUI", "scheduleOnUI(() => { go() })", 1),
+        ("runOnRuntime, index 1", "runOnRuntime(rt, () => { go() })", 1),
+        ("runOnRuntimeSync, index 1", "runOnRuntimeSync(rt, () => { go() })", 1),
+        ("runOnRuntimeAsync, index 1", "runOnRuntimeAsync(rt, () => { go() })", 1),
+        ("scheduleOnRuntime, index 1", "scheduleOnRuntime(rt, () => { go() })", 1),
+        ("runOnRuntimeSyncWithId, index 1", "runOnRuntimeSyncWithId(id, () => { go() })", 1),
+        ("scheduleOnRuntimeWithId, index 1", "scheduleOnRuntimeWithId(id, () => { go() })", 1),
+        ("runOnRuntime, index 0 is no position", "runOnRuntime(() => { go() })", 0),
+        ("withSpring", "withSpring(1, {}, (done) => { go(done) })", 1),
+        ("withDecay", "withDecay({}, (done) => { go(done) })", 1),
+        ("withRepeat", "withRepeat(a, 2, true, (done) => { go(done) })", 1),
+        ("object hook, object in a variable", "const handlers = { onScroll: (e) => { go(e) } }\nuseAnimatedScrollHandler(handlers)", 1),
+        ("object hook, a name as a value", "const h = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll: h })", 1),
+        (
+            "object hook, getter and setter (the transform's error)",
+            "useAnimatedScrollHandler({ get onScroll() { return 1 }, set onEnd(v) { go(v) } })",
+            2,
+        ),
+        ("object hook, spread (the transform's error)", "useAnimatedScrollHandler({ ...other, onScroll: (e) => { go(e) } })", 1),
+        ("async function", "useAnimatedStyle(async () => { return {} })", 1),
+        ("generator function", "runOnUI(function* () { yield 1 })", 1),
+        ("default parameter", "useAnimatedStyle((a = 1) => { return { a } })", 1),
+        ("destructured parameter", "Gesture.Pan().onUpdate(({ x, y: [z] }) => { go(x, z) })", 1),
+        ("generic arrow, TypeScript", "useDerivedValue(<T,>(x?: T) => 1)", 1),
+        ("comments around the arrow", "useAnimatedStyle(() /* a */ => /* b */ ({ w: 1 }) /* c */)", 1),
+        ("sequence body", "useDerivedValue(() => (go(), 1))", 1),
+        ("Gesture.Simultaneous", "Gesture.Simultaneous(a, b).onEnd(() => { go() })", 1),
+        ("gesture chain in a variable (no position)", "const pan = Gesture.Pan()\npan.onUpdate(() => { go() })", 0),
+        ("sequence callee", "(0, useAnimatedStyle)(() => { return {} })", 1),
+        ("file directive", "function helper() { return 1 }\nuseAnimatedStyle(() => { return {} })", 1),
+    ];
+    for (what, body, marks) in cases {
+        for name in ["app/case.tsx", "app/case.js"] {
+            // The TypeScript cases are not JavaScript.
+            if name.ends_with(".js") && (what.contains("typed") || what.contains("TypeScript")) {
+                continue;
+            }
+            let directive = if what.contains("file directive") { "'worklet'\n" } else { "" };
+            let source = format!("{directive}{head}{body}\n");
+            let marked = worklet_directives_for_tests(name, &source).unwrap();
+            let Some(marked) = marked else {
+                assert_eq!(*marks, 0, "{what} ({name}): the pass marked nothing");
+                continue;
+            };
+            assert_eq!(marked.matches("'worklet';").count(), *marks, "{what} ({name}):\n{marked}");
+            // An error of the transform (a spread in an object hook) is the same error on the marked text.
+            let transform = |code: &str| worklets_for_tests(name, code, FIXTURE_WORKLETS).map_err(|e| e.to_string());
+            let (transformed, after_marks) = (transform(&source), transform(&marked));
+            assert_eq!(after_marks, transformed, "{what} ({name}):\n{marked}");
+            assert_eq!(transformed.is_err(), what.contains("error"), "{what} ({name}): {transformed:?}");
+        }
+    }
+}
+
+/// With the directives, a callback that the compiler outlines (function outlining on, as the web build has it) is a
+/// module-level worklet with no closure. The native build keeps outlining off all the same (see the report of fix
+/// round 2): this test records what the transform makes of an outlined worklet.
+#[test]
+fn an_outlined_callback_with_its_directive_is_a_worklet() {
+    let source = layout_component(
+        "<Animated.View entering={FadeIn.withCallback((f) => {\n            console.log(f)\n        })}>\n            {label}\n        </Animated.View>",
+    );
+    let marked = worklet_directives_for_tests("app/enter.tsx", &source).unwrap().expect("the callback is marked");
+    let options = Options { outlining: Outlining::On, ..NATIVE };
+    let outcome =
+        ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name: "app/enter.tsx", source: &marked, map: false, options });
+    let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("{outcome:?}") };
+    assert!(code.contains("withCallback(_temp)"), "the compiler did not outline the callback: {code}");
+    assert!(worklets::misplaced_directives(&code).is_empty(), "{code}");
+    let out = worklets_for_tests("app/enter.tsx", &code, FIXTURE_WORKLETS).unwrap();
+    let found = worklets::check(&out);
+    assert!(found.problems.is_empty(), "{:?}\n{out}", found.problems);
+    assert_eq!(found.worklets, 1, "{out}");
+    println!("{out}");
+}
+
+/// A layout-animation component of `jsx` (the props `ms`, `wait` and `onDone`).
+fn layout_component(jsx: &str) -> String {
+    format!(
+        "import Animated, {{ FadeIn, FadeOut, LinearTransition }} from 'react-native-reanimated'\nexport function Enter({{ ms, wait, onDone, label }}: {{ ms: number; wait: number; onDone: (f: boolean) => void; label: string }}) {{\n    return (\n        {jsx}\n    )\n}}\n"
+    )
+}
+
+/// Fix round 2 of the review: the layout-animation callback where the compiler gives the callback its own memo
+/// scope (its closure is not the dependency of the call), so that it prints `t0 = (f) => …` and then
+/// `….withCallback(t0)`. The worklets transform does not follow a name in a `withCallback` argument. Each
+/// `withCallback` position: an animation name, a chain of builder calls, `new`, and `entering`, `exiting` and
+/// `layout`.
+#[test]
+fn a_layout_animation_callback_in_its_own_memo_scope_stays_a_worklet() {
+    let cases = [
+        // The review's input: the callback's dependency is `onDone`, the call's is `ms`.
+        ("entering={FadeIn.duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        // Two chained builder calls with two other props.
+        ("entering={FadeIn.duration(ms).delay(wait).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        // No closure, and the call has a dependency.
+        ("entering={FadeIn.duration(ms).withCallback((f) => {\n            console.log(f)\n        })}", vec![]),
+        ("exiting={FadeOut.duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        ("layout={LinearTransition.duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        ("entering={new FadeIn().duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        // An expression body.
+        ("entering={FadeIn.duration(ms).withCallback((f) => onDone(f))}", vec!["onDone"]),
+    ];
+    // Each case runs; the test lists every case that fails.
+    let failed: Vec<&str> = cases
+        .iter()
+        .filter(|(props, names)| {
+            let source = layout_component(&format!("<Animated.View {props}>\n            {{label}}\n        </Animated.View>"));
+            let run = std::panic::catch_unwind(|| {
+                let out = worklet_shape("enter.tsx", &source, 1);
+                let closures = worklets::check(&out).closures;
+                assert!(names.iter().all(|name| closures[0].iter().any(|c| c == name)), "{props}: {closures:?}\n{out}");
+            });
+            run.is_err()
+        })
+        .map(|(props, _)| *props)
+        .collect();
+    assert!(failed.is_empty(), "{} of {} cases fail: {failed:#?}", failed.len(), cases.len());
+}
+
+#[test]
+fn a_gesture_callback_with_no_directive_stays_a_worklet() {
+    let source = "import { Gesture, GestureDetector } from 'react-native-gesture-handler'\nimport Animated, { useSharedValue } from 'react-native-reanimated'\nexport function Pan() {\n    const sv = useSharedValue(0)\n    const pan = Gesture.Pan().onUpdate((e) => {\n        sv.value = e.x\n    })\n    return (\n        <GestureDetector gesture={pan}>\n            <Animated.View />\n        </GestureDetector>\n    )\n}\n";
+    worklet_shape("pan.tsx", source, 1);
+}
+
+#[test]
+fn a_worklet_in_a_memo_block_keeps_a_memoised_value_and_a_prop() {
+    let source = "import { useMemo } from 'react'\nimport { Gesture, GestureDetector } from 'react-native-gesture-handler'\nimport Animated, { useSharedValue } from 'react-native-reanimated'\nexport function Tap({ size }: { size: number }) {\n    const sv = useSharedValue(0)\n    const factor = useMemo(() => ({ k: size * 2 }), [size])\n    const tap = Gesture.Tap().onEnd(() => {\n        'worklet'\n        sv.value = factor.k + size\n    })\n    return (\n        <GestureDetector gesture={tap}>\n            <Animated.View />\n        </GestureDetector>\n    )\n}\n";
+    let out = worklet_shape("tap.tsx", source, 1);
+    let closures = worklets::check(&out).closures;
+    assert!(["sv", "factor", "size"].iter().all(|name| closures[0].iter().any(|c| c == name)), "{closures:?}\n{out}");
+}
+
+#[test]
+fn a_derived_value_stays_a_worklet() {
+    let source = "import Animated, { useAnimatedStyle, useDerivedValue, useSharedValue } from 'react-native-reanimated'\nexport function Double() {\n    const sv = useSharedValue(1)\n    const double = useDerivedValue(() => sv.value * 2)\n    const style = useAnimatedStyle(() => ({ width: double.value }))\n    return <Animated.View style={style} />\n}\n";
+    worklet_shape("double.tsx", source, 2);
+}
+
+#[test]
+fn run_on_ui_keeps_its_worklet() {
+    let source = "import { Pressable } from 'react-native'\nimport { runOnUI, useSharedValue } from 'react-native-reanimated'\nexport function Push({ size }: { size: number }) {\n    const sv = useSharedValue(0)\n    return (\n        <Pressable\n            onPress={() => {\n                runOnUI(() => {\n                    'worklet'\n                    sv.value = size\n                })()\n            }}\n        />\n    )\n}\n";
+    worklet_shape("push.tsx", source, 1);
+}
+
+#[test]
+fn a_scroll_handler_object_keeps_its_worklet() {
+    let source = "import Animated, { useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated'\nexport function List() {\n    const sv = useSharedValue(0)\n    const onScroll = useAnimatedScrollHandler({\n        onScroll: (e) => {\n            sv.value = e.contentOffset.y\n        },\n    })\n    return <Animated.ScrollView onScroll={onScroll} />\n}\n";
+    worklet_shape("list.tsx", source, 1);
+}
+
+#[test]
+fn a_worklet_that_reads_a_ref_and_one_that_calls_another_worklet() {
+    let source = "import Animated, { measure, useAnimatedRef, useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Measured() {\n    const ref = useAnimatedRef<Animated.View>()\n    const sv = useSharedValue(1)\n    const double = (x: number) => {\n        'worklet'\n        return x * 2\n    }\n    const style = useAnimatedStyle(() => {\n        const box = measure(ref)\n        return { width: double(sv.value) + (box === null ? 0 : box.width) }\n    })\n    return <Animated.View ref={ref} style={style} />\n}\n";
+    let out = worklet_shape("measured.tsx", source, 2);
+    let closures = worklets::check(&out).closures;
+    assert!(closures.iter().any(|c| ["ref", "double", "sv"].iter().all(|name| c.iter().any(|n| n == name))), "{closures:?}\n{out}");
+}
+
+/// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not
+/// read `sv.value` in render (a cached, stale read). Reanimated's types make `useSharedValue` give a mutable value
+/// and `useAnimatedStyle` freeze its argument and give a frozen value that does not alias it
+/// (`vendor/oxc_react_compiler/src/react_compiler_hir/globals.rs`, `get_reanimated_module_type`).
+#[test]
+fn a_shared_value_is_read_in_its_worklet_and_not_in_render() {
+    let source = "import { Gesture, GestureDetector } from 'react-native-gesture-handler'\nimport Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Counter() {\n    const sv = useSharedValue(0)\n    const tap = Gesture.Tap().onEnd(() => {\n        sv.value = sv.value + 1\n    })\n    const style = useAnimatedStyle(() => ({ opacity: sv.value / 10 }))\n    return (\n        <GestureDetector gesture={tap}>\n            <Animated.View style={style} />\n        </GestureDetector>\n    )\n}\n";
+    let (compiled, _) = hook("app/counter.tsx", source, None);
+    let compiled = compiled.expect("compiled");
+    // Each read of `sv.value` is inside one of the two callbacks, as in the source.
+    assert_eq!(compiled.matches("sv.value").count(), 3, "{compiled}");
+    assert!(compiled.contains("useAnimatedStyle(() =>"), "the style callback moved: {compiled}");
+    worklet_shape("counter.tsx", source, 2);
 }

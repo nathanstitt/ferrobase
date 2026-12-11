@@ -4,8 +4,11 @@
     "version": "0.0.0",
     "type": "module",
     "dependencies": {
+        "@ferrobase/client": "link:../../client",
+        "@op-engineering/op-sqlite": "18.2.5",
         "@react-navigation/native": "8.0.0-alpha.51",
         "@tailwindcss/vite": "^4.3.5",
+        "@tanstack/db": "1.0.0-rc.1.6",
         "lodash": "^4.17.21",
         "one": "2.24.0",
         "react": "19.3.0",
@@ -35,6 +38,11 @@
         "vite": "^8"
     },
     "ferrobase": {
-        "nativeAppName": "Fixture"
+        "nativeAppName": "Fixture",
+        "nativeFiles": {
+            "android": [
+                "e2e-network/network_security_config.xml"
+            ]
+        }
     }
 }

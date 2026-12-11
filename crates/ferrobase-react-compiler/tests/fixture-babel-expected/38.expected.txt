@@ -1,0 +1,23 @@
+import { c as _c } from "react/compiler-runtime";
+// The catch body renders its parameter, with no reassignment. Both compilers memoise the element on the sentinel only.
+export function C(t0) {
+  const $ = _c(1);
+  const {
+    run
+  } = t0;
+  ;
+  try {
+    run();
+  } catch (t1) {
+    const e = t1;
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <p>{String(e)}</p>;
+      $[0] = t2;
+    } else {
+      t2 = $[0];
+    }
+    return t2;
+  }
+  return null;
+}

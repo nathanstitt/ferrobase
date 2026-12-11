@@ -60,7 +60,7 @@ fn notes_file() -> MigrationFile {
 }
 
 fn open() -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
     conn
 }
@@ -192,6 +192,27 @@ fn a_package_with_no_files_and_no_packages_change_nothing() {
     assert!(ledger(&conn).is_empty());
 }
 
+/// A search index needs the delete trigger of an `INSERT OR REPLACE` in the data step of a migration too.
+#[test]
+fn a_migration_runs_with_recursive_triggers_on() {
+    let mut conn = open();
+    let app = PackageName::parse("app").expect("package");
+    let probe = file(
+        "0001_probe.sql",
+        r#"CREATE TABLE "app_probe" ("x" INTEGER) STRICT; INSERT INTO "app_probe" SELECT recursive_triggers FROM pragma_recursive_triggers;"#,
+        None,
+    );
+    up(&mut conn, &[package(&app, vec![probe])]).expect("up");
+    let found: Vec<i64> = conn
+        .prepare(r#"SELECT "x" FROM "app_probe""#)
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(found, [1]);
+}
+
 /// Each refusal of `up`, on a database where core and notes 0001 are applied. Nothing changes.
 fn refused(packages: &[PackageMigrations], needles: &[&str]) {
     let mut conn = open();
@@ -230,6 +251,22 @@ fn up_refuses_a_package_migration_that_changes_a_core_table() {
     assert!(matches!(error, RunError::CoreTableChanged { .. }), "{error:?}");
     assert!(ledger(&conn).is_empty());
     assert!(read_shape(&conn).expect("shape").tables.is_empty());
+}
+
+/// A search index on a core table is a change of that table (spec section 6.2): the shape reads the
+/// virtual table `_users:fts` as a search object of `users`, although its name starts with `_`.
+#[test]
+fn a_package_migration_that_adds_search_objects_to_a_core_table_fails() {
+    let second =
+        file("0002_search.sql", r#"CREATE VIRTUAL TABLE "_users:fts" USING fts5("role", content='users', content_rowid='rowid');"#, None);
+    refused(
+        &[core(vec![users_file()]), notes(vec![notes_file(), second.clone()])],
+        &["the migration packages/notes/migrations/0002_search.sql changes the core table users; a package cannot change core tables"],
+    );
+    let mut conn = open();
+    up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file()])]).expect("setup");
+    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file(), second])]).expect_err("refused");
+    assert!(matches!(&error, RunError::CoreTableChanged { table, .. } if table == "users"), "{error:?}");
 }
 
 #[test]
@@ -620,11 +657,11 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 fn sample_schema() -> Schema {
     let mut schema = Schema::from_compiled(
         &PackageName::core(),
-        &format!(r#"{{"formatVersion":4,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
+        &format!(r#"{{"formatVersion":5,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
     )
     .expect("core");
     let notes_json = format!(
-        r#"{{"formatVersion":4,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":true}},"owner":{{"type":"relation","target":"users","onDelete":"cascade","required":true}}}},"indexes":[{{"fields":["owner"],"unique":false}}],{NO_RULES}}}}}}}"#
+        r#"{{"formatVersion":5,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":true}},"owner":{{"type":"relation","target":"users","onDelete":"cascade","required":true}}}},"indexes":[{{"fields":["owner"],"unique":false}}],{NO_RULES}}}}}}}"#
     );
     schema.merge(Schema::from_compiled(&notes_package(), &notes_json).expect("notes")).expect("merge");
     schema.validate().expect("valid");
@@ -692,6 +729,64 @@ fn check_shape_refuses_a_table_without_seq_or_its_index() {
     assert!(error.to_string().lines().any(|line| line.contains("notes_notes") && line.contains("_seq")), "{error}");
 }
 
+/// `sample_schema` with a `Words` search index on `notes.title`.
+fn search_schema(analyzer: ferrobase_data::Analyzer) -> Schema {
+    let mut schema = sample_schema();
+    let notes = schema.collections.iter_mut().find(|(name, _)| name.table() == "notes_notes").expect("notes").1;
+    notes.search = Some(ferrobase_data::SearchIndex { fields: vec!["title".into()], analyzer, prefix_index: true });
+    schema
+}
+
+/// A database made by `up` of the generated first migrations of `search_schema(Words)`.
+fn searched_database() -> (Connection, Schema) {
+    let schema = search_schema(ferrobase_data::Analyzer::Words);
+    let mut conn = open();
+    let files = [core(vec![generated(&schema, &PackageName::core())]), notes(vec![generated(&schema, &notes_package())])];
+    up(&mut conn, &files).expect("up");
+    (conn, schema)
+}
+
+fn only_difference(conn: &Connection, schema: &Schema) -> ferrobase_migrate::Mismatch {
+    let error = check_shape(conn, schema).expect_err("differs");
+    let ShapeCheckError::Mismatch(mismatch) = error else { panic!("{error:?}") };
+    let [only] = <[ferrobase_migrate::Mismatch; 1]>::try_from(mismatch.differences).unwrap_or_else(|d| panic!("{d:?}"));
+    only
+}
+
+#[test]
+fn the_start_up_check_passes_for_the_canonical_objects() {
+    let (conn, schema) = searched_database();
+    let shape = read_shape(&conn).expect("read");
+    assert_eq!(shape.tables["notes_notes"].search.len(), 4, "the generated file made the index");
+    check_shape(&conn, &schema).expect("the tables and the index match");
+}
+
+#[test]
+fn the_start_up_check_refuses_a_missing_search_trigger() {
+    let (conn, schema) = searched_database();
+    conn.execute_batch(r#"DROP TRIGGER "_notes_notes:fts_ai";"#).expect("drop");
+    let only = only_difference(&conn, &schema);
+    assert_eq!(only.package, Some(notes_package()));
+    assert!(
+        matches!(&only.difference, ferrobase_migrate::Difference::SearchMissing { table, object } if table == "notes_notes" && object.name == "_notes_notes:fts_ai"),
+        "{only:?}"
+    );
+}
+
+#[test]
+fn the_start_up_check_refuses_another_tokenizer() {
+    let (conn, schema) = searched_database();
+    let english =
+        ferrobase_migrate::search_statements(&search_schema(ferrobase_data::Analyzer::English), "notes_notes").expect("statements");
+    conn.execute_batch(&format!(r#"DROP TABLE "_notes_notes:fts"; {}"#, english[0])).expect("another tokenizer");
+    let only = only_difference(&conn, &schema);
+    assert_eq!(only.package, Some(notes_package()));
+    assert!(
+        matches!(&only.difference, ferrobase_migrate::Difference::SearchChanged { table, name, .. } if table == "notes_notes" && name == "_notes_notes:fts"),
+        "{only:?}"
+    );
+}
+
 #[test]
 fn check_shape_reports_a_missing_table() {
     let schema = sample_schema();
@@ -743,7 +838,7 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
 #[test]
 fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     use ferrobase_data::{Database, Op, Options, User, Value};
-    let schema_json = r#"{"formatVersion":4,"collections":{
+    let schema_json = r#"{"formatVersion":5,"collections":{
         "parents":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "kids":{"fields":{"parent":{"type":"relation","target":"parents","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&notes_package(), schema_json).expect("schema");

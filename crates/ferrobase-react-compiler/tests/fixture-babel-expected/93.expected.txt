@@ -1,0 +1,316 @@
+import { c as _c } from "react/compiler-runtime";
+// Spike S4, part 2 (docs/plans/2026-12-07-sync-2c-offline.md, Task 19): the offline write queue of @ferrobase/client
+// on a device, stored by `sqliteQueue(open)` on op-sqlite. The step queue-write taps two writes with no server; the
+// step queue-read starts the app again with a server, which applies the stored writes. The rows come only from the
+// server (a plain subscription, no TanStack DB collection): `rows=2` with both titles proves that the server stored
+// each write one time.
+import { type Connection, connect, newId, type QueueStorage, type QueueStore, type Row } from '@ferrobase/client';
+import { sqliteQueue } from '@ferrobase/client/sqlite-queue';
+import { open } from '@op-engineering/op-sqlite';
+import { useEffect, useRef, useState } from 'react';
+import { Pressable, Text, View } from 'react-native';
+import { log } from '../lib/app-log';
+
+// e2e-native/run.sh gives each build the address of the server that it starts (a public env value, inlined).
+const SERVER = String(process.env.FERROBASE_PUBLIC_E2E_SERVER);
+// Alice of the example app (`--dev-user` of the runner's server).
+const USER_ID = '0616C696365000000000000000';
+
+/**
+ * `storage` with a count of the entries that its stores took: an entry counts when `add` resolved, so it is on the
+ * device. The status counts an entry when the write is made, before it is stored; the flow waits for this count
+ * before the app is stopped.
+ */
+function countingStored(storage: QueueStorage, onStored: () => void): QueueStorage {
+  return {
+    async open(scope, owner) {
+      const store = await storage.open(scope, owner);
+      const counted: QueueStore = {
+        mode: store.mode,
+        notices: store.notices,
+        durable: () => store.durable(),
+        load: () => store.load(),
+        async add(entry) {
+          const n = await store.add(entry);
+          onStored();
+          return n;
+        },
+        markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),
+        markHeld: (n, heldFor) => store.markHeld(n, heldFor),
+        clearOlder: (n, adopted) => store.clearOlder(n, adopted),
+        settle: (n, refused) => store.settle(n, refused),
+        dismiss: key => store.dismiss(key),
+        setLimits: limits => store.setLimits(limits),
+        onAdopted: listener => store.onAdopted(listener),
+        destroy: () => store.destroy(),
+        close: () => store.close()
+      };
+      return counted;
+    },
+    close: () => storage.close?.() ?? Promise.resolve()
+  };
+}
+function titleOf(row: Row): string {
+  return String(row.title);
+}
+interface Shown {
+  status: string;
+  stored: number;
+  rows: number;
+}
+function useQueuePage() {
+  const $ = _c(6);
+  const connection = useRef(null);
+  const added = useRef(0);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
+      status: "entries:- mode:-",
+      stored: 0,
+      rows: 0
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const [shown, setShown] = useState(t0);
+  let t1;
+  let t2;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = () => {
+      if (!SERVER.startsWith("ws")) {
+        log(`queue error no server address (${SERVER})`);
+        return;
+      }
+      let stored = 0;
+      const storage = countingStored(sqliteQueue(open), () => {
+        stored = stored + 1;
+        stored;
+        log(`queue stored=${stored}`);
+        setShown(before => ({
+          ...before,
+          stored
+        }));
+      });
+      const made = connect({
+        url: SERVER,
+        userId: USER_ID,
+        queue: storage,
+        onProtocolError: _temp,
+        webSocketFactory: _temp3
+      });
+      connection.current = made;
+      const queue = made.queue;
+      if (queue === undefined) {
+        log("queue error connect made no queue");
+        return () => made.close();
+      }
+      let loaded = false;
+      let lastLine = "";
+      const showStatus = () => {
+        if (!loaded) {
+          return;
+        }
+        const status = queue.status();
+        const line = `queue entries=${status.entries} mode=${status.mode} socket=${made.status()}`;
+        if (line !== lastLine) {
+          lastLine = line;
+          log(line);
+        }
+        setShown(before_0 => ({
+          ...before_0,
+          status: `entries:${status.entries} mode:${status.mode}`
+        }));
+      };
+      const stopStatus = queue.subscribe(showStatus);
+      queue.refused().then(() => {
+        loaded = true;
+        showStatus();
+      }, _temp4);
+      const titles = new Map();
+      const showRows = () => {
+        log(`queue rows=${titles.size}`);
+        log(`queue titles=${[...titles.values()].sort().join(",")}`);
+        setShown(before_1 => ({
+          ...before_1,
+          rows: titles.size
+        }));
+      };
+      const put = row => titles.set(String(row.id), titleOf(row));
+      const stopRows = made.subscribe("notes/notes", {
+        where: null
+      }, {
+        onSnapshot(rows) {
+          titles.clear();
+          for (const row_0 of rows) {
+            put(row_0);
+          }
+          showRows();
+        },
+        onDelta(rows_0, deletes) {
+          for (const row_1 of rows_0) {
+            put(row_1);
+          }
+          for (const id of deletes) {
+            titles.delete(id);
+          }
+          showRows();
+        },
+        onInsert(row_2) {
+          put(row_2);
+          showRows();
+        },
+        onUpdate(row_3) {
+          put(row_3);
+          showRows();
+        },
+        onDelete(id_0) {
+          titles.delete(id_0);
+          showRows();
+        },
+        onError: _temp5
+      });
+      return () => {
+        stopRows();
+        stopStatus();
+        connection.current = null;
+        made.close();
+      };
+    };
+    t2 = [];
+    $[1] = t1;
+    $[2] = t2;
+  } else {
+    t1 = $[1];
+    t2 = $[2];
+  }
+  useEffect(t1, t2);
+  let t3;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = () => {
+      const made_0 = connection.current;
+      if (made_0 === null) {
+        return;
+      }
+      added.current = added.current + 1;
+      made_0.write([{
+        op: "insert",
+        collection: "notes/notes",
+        row: {
+          id: newId(),
+          title: `native ${added.current}`,
+          private: false,
+          owner: USER_ID
+        }
+      }]).catch(_temp6);
+    };
+    $[3] = t3;
+  } else {
+    t3 = $[3];
+  }
+  const add = t3;
+  let t4;
+  if ($[4] !== shown) {
+    t4 = {
+      shown,
+      add
+    };
+    $[4] = shown;
+    $[5] = t4;
+  } else {
+    t4 = $[5];
+  }
+  return t4;
+}
+function _temp6(error_2) {
+  return log(`queue error write ${String(error_2)}`);
+}
+function _temp5(error_1) {
+  return log(`queue error subscription ${error_1.code} ${error_1.message}`);
+}
+function _temp4(error_0) {
+  return log(`queue error load ${String(error_0)}`);
+}
+function _temp3(url) {
+  const socket = new WebSocket(url);
+  socket.addEventListener("close", _temp2);
+  return socket;
+}
+function _temp2(event) {
+  return log(`queue socket closed ${event.code} ${event.reason}`);
+}
+function _temp(error) {
+  return log(`queue error ${error.code} ${error.message}`);
+}
+export default function QueueScreen() {
+  const $ = _c(15);
+  const {
+    shown,
+    add
+  } = useQueuePage();
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 12
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  let t1;
+  if ($[1] !== shown.status) {
+    t1 = <Text testID="queue-status">{shown.status}</Text>;
+    $[1] = shown.status;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  const t2 = `stored:${shown.stored}`;
+  let t3;
+  if ($[3] !== t2) {
+    t3 = <Text testID="queue-stored">{t2}</Text>;
+    $[3] = t2;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  const t4 = `rows:${shown.rows}`;
+  let t5;
+  if ($[5] !== t4) {
+    t5 = <Text testID="queue-rows">{t4}</Text>;
+    $[5] = t4;
+    $[6] = t5;
+  } else {
+    t5 = $[6];
+  }
+  let t6;
+  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
+    t6 = <Text>Add a note</Text>;
+    $[7] = t6;
+  } else {
+    t6 = $[7];
+  }
+  let t7;
+  if ($[8] !== add) {
+    t7 = <Pressable testID="queue-add" role="button" onPress={add}>{t6}</Pressable>;
+    $[8] = add;
+    $[9] = t7;
+  } else {
+    t7 = $[9];
+  }
+  let t8;
+  if ($[10] !== t1 || $[11] !== t3 || $[12] !== t5 || $[13] !== t7) {
+    t8 = <View style={t0}>{t1}{t3}{t5}{t7}</View>;
+    $[10] = t1;
+    $[11] = t3;
+    $[12] = t5;
+    $[13] = t7;
+    $[14] = t8;
+  } else {
+    t8 = $[14];
+  }
+  return t8;
+}

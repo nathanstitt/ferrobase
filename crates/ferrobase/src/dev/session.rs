@@ -1,0 +1,2086 @@
+//! The dev session (spec 6): one loop from a change batch to the events and the frames of the pages.
+//!
+//! The loop takes the batches of the change source, the events of the dev sockets and the requests of the lazy path,
+//! one at a time: a batch, a client event and a lazy compile never run at the same time. For one merged batch it runs
+//! the web task (a new engine for a config change, a full build for a route change, else the changed files), reads
+//! `public/` again, runs the styles step, and then sends one frame to each page by the table of spec 10, and one event.
+//! The router of the session reads the site, the current backend and the sockets; it sends each lazy request to the
+//! loop, which owns the engine.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, PoisonError, RwLock},
+    time::Instant,
+};
+
+use anyhow::Context;
+use axum::{
+    Router,
+    extract::{Query, Request, WebSocketUpgrade},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{any, get},
+};
+use ferrobase_build::{
+    Diagnostic, ReactCompilerReport,
+    dev::{
+        ClientUpdate, DevOptions, DevOutput, DevStyles, DevStylesheet, DevWeb, ExternalIds, LazyError, PageChange, StyleStep, Task,
+        payload_url,
+    },
+    process_environment,
+};
+use ferrobase_sync::server::{Hub, upgrade_on};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
+use super::classify::{Classes, Layout, app_path, classify};
+use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
+use super::events::{BackendState, BuildState, CompilerCounts, Event};
+use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
+use super::guard;
+use super::rules::{Action, Decision, Facts, PageUpdate, decide};
+use super::site::DevSite;
+use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
+use crate::{
+    Settings,
+    build_command::{printable, printable_lines},
+    dev_users::DevUser,
+    lock_data_dir,
+};
+
+/// What a dev session is made from.
+pub struct SessionOptions {
+    /// The app directory.
+    pub app: PathBuf,
+    /// The data directory: the database, and the React Compiler cache in `cache`.
+    pub data: PathBuf,
+    /// The users that `--dev-user` adds.
+    pub dev_users: Vec<DevUser>,
+    /// Whether the build prepares React Fast Refresh (`--no-fast-refresh` turns it off).
+    pub fast_refresh: bool,
+    /// The settings of the backend.
+    pub settings: Settings,
+    /// The port of the listener, which the caller bound before the start: the request checks need it
+    /// (`guard::check`).
+    pub port: u16,
+    /// The threads of the backend that a stop cancelled. A caller that cancels [`DevSession::start`] waits for them with
+    /// [`BackendThreads::end`]; [`DevSession::run_until`] waits for them itself.
+    pub threads: BackendThreads,
+}
+
+/// The threads of the backend of one session (rulings after Task 29): a start or a stop of a backend whose future a stop
+/// of the session dropped goes on, on its own thread. [`BackendThreads::end`] waits for each of them; until then each
+/// keeps the lock of the data directory, so a migration commits or rolls back, and a database stops, before the process
+/// can exit. A clone shares them.
+#[derive(Clone, Default)]
+pub struct BackendThreads {
+    cancelled: Arc<std::sync::Mutex<std::collections::VecDeque<Cancelled>>>,
+    /// The databases that the starts opened, as weak references: the last close of a second signal reaches a start that
+    /// still runs (review 29).
+    starting: Arc<std::sync::Mutex<Vec<std::sync::Weak<ferrobase_data::Database>>>>,
+    #[cfg(feature = "test-support")]
+    hooks: ThreadHooks,
+}
+
+/// A thread of the backend whose future was dropped, with the lock of the data directory.
+struct Cancelled {
+    thread: BackendThread,
+    _lock: Arc<std::fs::File>,
+}
+
+/// The handle of a thread of the backend.
+enum BackendThread {
+    Start(tokio::task::JoinHandle<Result<Backend, StartFailure>>),
+    Stop(tokio::task::JoinHandle<Result<(), StopError>>),
+}
+
+/// The test hooks of the starts of a backend: they exist before the first start.
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+struct ThreadHooks {
+    /// What the next starts of a backend do in place of a start.
+    starts: Arc<std::sync::Mutex<std::collections::VecDeque<StartHook>>>,
+    /// The number of the starts that a hook took, for their messages.
+    hooked_starts: Arc<std::sync::atomic::AtomicU64>,
+    /// The number of cancelled threads that an end waited for.
+    awaited: tokio::sync::watch::Sender<u64>,
+    /// A hold of the session before its first web build: the test is told, and the start waits for the release.
+    first_build: Arc<std::sync::Mutex<Option<FirstBuildHold>>>,
+}
+
+/// The hold of [`BackendThreads::hold_first_build`]: the sender that tells the test, the receiver of the release.
+#[cfg(feature = "test-support")]
+type FirstBuildHold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(feature = "test-support")]
+impl Default for ThreadHooks {
+    fn default() -> ThreadHooks {
+        ThreadHooks {
+            starts: Arc::default(),
+            hooked_starts: Arc::default(),
+            awaited: tokio::sync::watch::Sender::new(0),
+            first_build: Arc::default(),
+        }
+    }
+}
+
+impl BackendThreads {
+    /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
+    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// holds it no more).
+    ///
+    /// # Errors
+    ///
+    /// A cancelled stop failed, or a backend of a cancelled start did not stop.
+    pub async fn end(&self) -> anyhow::Result<()> {
+        self.end_until(&Limit::default()).await.context("a backend that the stop cancelled did not stop")
+    }
+
+    /// [`BackendThreads::end`] with the limit `limit` for each stop. The first error of a stop is the result.
+    async fn end_until(&self, limit: &Limit) -> Result<(), StopError> {
+        let mut result = Ok(());
+        loop {
+            let next = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+            let Some(Cancelled { thread, _lock: lock }) = next else { return result };
+            #[cfg(feature = "test-support")]
+            self.hooks.awaited.send_modify(|awaited| *awaited += 1);
+            let ended = match thread {
+                BackendThread::Start(handle) => {
+                    tracing::info!("stopping: waiting for a start of the backend that the stop cancelled");
+                    match handle.await {
+                        Ok(Ok(backend)) => backend.stop_until(Stop::Final, limit.start()).await,
+                        Ok(Err(failure)) => {
+                            let text = format!("{:#}", failure.into_error());
+                            tracing::warn!(error = %printable(&text), "a cancelled start of the backend failed");
+                            Ok(())
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %printable(&start_panic_text(error)), "a cancelled start of the backend did not end");
+                            Ok(())
+                        }
+                    }
+                }
+                BackendThread::Stop(handle) => {
+                    tracing::info!("stopping: waiting for a stop of the backend that the stop cancelled");
+                    handle.await.unwrap_or(Err(StopError::Panicked))
+                }
+            };
+            if let Err(error) = ended
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
+            drop(lock);
+        }
+    }
+
+    /// The thread of the next start of a backend fails before its migrations (after the starts that hooks hold already).
+    #[cfg(feature = "test-support")]
+    pub fn fail_start(&self) {
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Fail);
+    }
+
+    /// The thread of the next start of a backend panics (after the starts that hooks hold already).
+    #[cfg(feature = "test-support")]
+    pub fn panic_start(&self) {
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Panic);
+    }
+
+    /// The thread of the next start of a backend (after the starts that hooks hold already) waits before
+    /// `start_backend`. The receiver ends when the thread waits; the start goes on when the test drops the sender.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_start(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, entered, release) = Held::new();
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Hold(held));
+        (entered, release)
+    }
+
+    /// As [`BackendThreads::hold_start`], after the database of the start opened, before its migrations.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_start_after_open(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, entered, release) = Held::new();
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::HoldAfterOpen(held));
+        (entered, release)
+    }
+
+    /// The last close of a second signal for the starts of a backend that run: the writer thread of each database that a
+    /// start opened and that is still alive stops, and its readers close (`Database::shutdown`), each on a thread of its
+    /// own; this waits for them at most `limit`. The number of the databases that closed within the limit.
+    pub async fn close_starting_within(&self, limit: std::time::Duration) -> usize {
+        let databases: Vec<_> =
+            self.starting.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(std::sync::Weak::upgrade).collect();
+        let closes: Vec<_> = databases
+            .into_iter()
+            .map(|database| {
+                let (closed, on_closed) = oneshot::channel();
+                std::thread::spawn(move || {
+                    // The writer thread can have panicked: the process exits all the same.
+                    let _ = database.shutdown();
+                    let _ = closed.send(());
+                });
+                on_closed
+            })
+            .collect();
+        let mut closed = 0;
+        // The closes run at the same time, each on its thread; at the limit they go on, with no one to wait for them.
+        let _ = tokio::time::timeout(limit, async {
+            for close in closes {
+                if close.await.is_ok() {
+                    closed += 1;
+                }
+            }
+        })
+        .await;
+        closed
+    }
+
+    /// The start of the session waits before its first web build, after the backend started. The receiver ends when it
+    /// waits; it goes on when the test drops the sender.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_first_build(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, on_entered) = oneshot::channel();
+        let (release, on_release) = oneshot::channel();
+        *self.hooks.first_build.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered, on_release));
+        (on_entered, release)
+    }
+
+    /// The hold of [`BackendThreads::hold_first_build`], when the test asked for one.
+    #[cfg(feature = "test-support")]
+    async fn before_first_build(&self) {
+        let hold = self.hooks.first_build.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((entered, release)) = hold {
+            // A test that is gone has no one to tell, and a dropped sender releases the start.
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    /// Ends when an end waits for a thread of the backend that a stop cancelled.
+    #[cfg(feature = "test-support")]
+    pub async fn until_cancelled_awaited(&self) {
+        // The sender lives as long as the threads.
+        let _ = self.hooks.awaited.subscribe().wait_for(|awaited| *awaited > 0).await;
+    }
+
+    /// What the next start does: `Ok` for a real start.
+    #[cfg(feature = "test-support")]
+    fn next_start(&self) -> Result<(), StartHookRun> {
+        let hook = self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+        match hook {
+            None => Ok(()),
+            Some(StartHook::Fail) => {
+                let number = self.hooks.hooked_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                Err(StartHookRun::Fail(number))
+            }
+            Some(StartHook::Panic) => Err(StartHookRun::Panic),
+            Some(StartHook::Hold(held)) => Err(StartHookRun::Hold(held)),
+            Some(StartHook::HoldAfterOpen(held)) => Err(StartHookRun::HoldAfterOpen(held)),
+        }
+    }
+}
+
+/// A thread of the backend that runs on when its future is dropped: the handle then goes to the cancelled threads, with
+/// the lock of the data directory.
+struct OnItsThread<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+    threads: BackendThreads,
+    lock: Arc<std::fs::File>,
+    kind: fn(tokio::task::JoinHandle<T>) -> BackendThread,
+}
+
+impl<T> OnItsThread<T> {
+    /// The end of the thread; `None` never happens (the handle is taken only here and in the drop).
+    async fn join(mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let joined = match self.handle.as_mut() {
+            Some(handle) => Some(handle.await),
+            None => None,
+        };
+        // The thread ended: nothing is left to wait for.
+        drop(self.handle.take());
+        joined
+    }
+}
+
+impl<T> Drop for OnItsThread<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let cancelled = Cancelled { thread: (self.kind)(handle), _lock: self.lock.clone() };
+            self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
+        }
+    }
+}
+
+/// The limit of a stop of a backend: [`STOP_LIMIT`] from the call of [`Limit::start`], or the test hook of the session.
+#[derive(Clone)]
+struct Limit {
+    #[cfg(feature = "test-support")]
+    hook: tokio::sync::watch::Sender<StopLimit>,
+}
+
+impl Default for Limit {
+    fn default() -> Limit {
+        Limit {
+            #[cfg(feature = "test-support")]
+            hook: tokio::sync::watch::Sender::new(StopLimit::Time),
+        }
+    }
+}
+
+impl Limit {
+    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// borrow (see `start_with`).
+    #[cfg(feature = "test-support")]
+    fn start(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut limit = self.hook.subscribe();
+        async move {
+            let timed = *limit.borrow() == StopLimit::Time;
+            let fired = async move {
+                // A sender that is gone (the session was dropped, and its stop runs on) fires nothing.
+                if limit.wait_for(|limit| *limit == StopLimit::Fired).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(STOP_LIMIT), if timed => {}
+                () = fired => {}
+            }
+        }
+    }
+
+    /// The end of [`STOP_LIMIT`] from now.
+    #[cfg(not(feature = "test-support"))]
+    fn start(&self) -> impl Future<Output = ()> + Send + 'static {
+        tokio::time::sleep(STOP_LIMIT)
+    }
+}
+
+/// The capacity of the event channel: a receiver that falls behind by more loses the oldest events.
+const EVENTS: usize = 1024;
+
+/// The reason of the reload of a page that joined while the task ran: the engine gave it no update.
+const JOINED_DURING_A_BUILD: &str = "joined during a build";
+
+/// The reason of the reload of a page that comes back after a build in which the engine dropped its state.
+const AWAY_DURING_A_BUILD: &str = "a build happened while the page was away";
+
+/// The reason of the reload of a page whose route did not open, after the next good build.
+const ROUTE_FAILED: &str = "a route of the page did not open";
+
+/// What one turn of the loop did. The test hook `DevSession::turns` (feature `test-support`) records them: the order of
+/// the turns shows that a batch that waits is not held off by client events and lazy requests (review of Task 23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// A change batch.
+    Batch,
+    /// An event of a dev socket.
+    Client,
+    /// A lazy request that the loop compiled.
+    Lazy,
+    /// A lazy request whose connection had closed: the loop dropped it.
+    LazyDropped,
+}
+
+/// One entry of the turn log (`DevSession::turns`, a test hook): the turn, and whether a batch of the change source
+/// waited when the loop recorded it. A turn records at its end, before the loop takes its next work: the entries from
+/// the first one that saw a batch wait are the turns that ended after the batch came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnRecord {
+    /// What the turn did.
+    pub turn: Turn,
+    /// A batch waited at the record.
+    pub batch_waits: bool,
+}
+
+/// The test hooks of the backend procedure (feature `test-support`): the running database, the limit of a stop, and
+/// the layout of the classes after each batch.
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+pub struct BackendHooks {
+    database: Arc<std::sync::Mutex<Option<Arc<ferrobase_data::Database>>>>,
+    stop_limit: tokio::sync::watch::Sender<StopLimit>,
+    layout: Arc<std::sync::Mutex<Layout>>,
+    /// The threads of the backend: the start hooks, and the waits for cancelled threads.
+    threads: BackendThreads,
+    /// The number of checks of the tables (step 3) that started.
+    checks: tokio::sync::watch::Sender<u64>,
+    /// The number of stops of a running backend for a restart (step 4) that started.
+    stops: tokio::sync::watch::Sender<u64>,
+}
+
+/// What a start of a backend does under the test hooks.
+#[cfg(feature = "test-support")]
+enum StartHook {
+    /// It fails before the migrations (`StartFailure::Unchanged`), with the message `test hook: start <n> failed`.
+    Fail,
+    /// Its thread panics with the message `test hook: the start panicked`.
+    Panic,
+    /// Its thread tells the test that it runs, waits until the test releases it, then starts the backend (review 27).
+    Hold(Held),
+    /// As `Hold`, after the database of the start opened (review 29).
+    HoldAfterOpen(Held),
+}
+
+/// A start that a test holds: the thread tells the test, and waits until the test releases it.
+#[cfg(feature = "test-support")]
+struct Held {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Held {
+    fn new() -> (Held, oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, on_entered) = oneshot::channel();
+        let (release, on_release) = std::sync::mpsc::channel();
+        (Held { entered, release: on_release }, on_entered, release)
+    }
+
+    fn wait(self) {
+        // A test that is gone has no one to tell, and a dropped sender releases the start.
+        let _ = self.entered.send(());
+        let _ = self.release.recv();
+    }
+}
+
+/// A start hook that the next start runs on its thread.
+#[cfg(feature = "test-support")]
+enum StartHookRun {
+    /// Fail as start number `n` of the hooks.
+    Fail(u64),
+    Panic,
+    Hold(Held),
+    HoldAfterOpen(Held),
+}
+
+#[cfg(feature = "test-support")]
+impl StartHookRun {
+    /// Runs on the thread of the start, before `start_backend`: `Err` is the failure of the start in place of
+    /// `start_backend`; `Ok` goes on to `start_backend`, with the hold to run after the database opened.
+    fn run(self) -> Result<Option<Held>, StartFailure> {
+        match self {
+            StartHookRun::Fail(number) => Err(StartFailure::Unchanged(anyhow::anyhow!("test hook: start {number} failed"))),
+            StartHookRun::Panic => std::panic::panic_any("test hook: the start panicked"),
+            StartHookRun::Hold(held) => {
+                held.wait();
+                Ok(None)
+            }
+            StartHookRun::HoldAfterOpen(held) => Ok(Some(held)),
+        }
+    }
+}
+
+/// The limit of a stop under the test hooks.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopLimit {
+    /// The product's limit: [`STOP_LIMIT`].
+    Time,
+    /// The test took the limit: a stop waits until the test fires it, with no time limit.
+    Taken,
+    /// The test fired the limit: each stop that cannot end fails at once.
+    Fired,
+}
+
+#[cfg(feature = "test-support")]
+impl BackendHooks {
+    fn new(layout: Layout, threads: BackendThreads, limit: &Limit) -> BackendHooks {
+        BackendHooks {
+            database: Arc::default(),
+            stop_limit: limit.hook.clone(),
+            layout: Arc::new(std::sync::Mutex::new(layout)),
+            threads,
+            checks: tokio::sync::watch::Sender::new(0),
+            stops: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    /// The next start of a backend fails before its migrations (after the starts that hooks hold already).
+    pub fn fail_start(&self) {
+        self.threads.fail_start();
+    }
+
+    /// The thread of the next start of a backend panics (after the starts that hooks hold already).
+    pub fn panic_start(&self) {
+        self.threads.panic_start();
+    }
+
+    /// The thread of the next start of a backend (after the starts that hooks hold already) waits before
+    /// `start_backend`. The receiver ends when the thread waits; the start goes on when the test drops the sender.
+    #[must_use]
+    pub fn hold_start(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        self.threads.hold_start()
+    }
+
+    /// Ends when the end of the loop waits for a start or a stop of a backend that the stop cancelled (review 27).
+    pub async fn until_cancelled_awaited(&self) {
+        self.threads.until_cancelled_awaited().await;
+    }
+
+    /// Ends when a check of the tables (step 3 of the backend procedure) has started.
+    pub async fn until_check_started(&self) {
+        // The sender lives as long as the hooks.
+        let _ = self.checks.subscribe().wait_for(|checks| *checks > 0).await;
+    }
+
+    /// Ends when a stop of the running backend for a restart (step 4 of the backend procedure) has started.
+    pub async fn until_stop_started(&self) {
+        // The sender lives as long as the hooks.
+        let _ = self.stops.subscribe().wait_for(|stops| *stops > 0).await;
+    }
+
+    /// Holds a write of the running database: the writer runs a job that ends when the returned sender is dropped.
+    /// Returns when the writer has taken the job.
+    ///
+    /// # Panics
+    ///
+    /// When no backend runs, or the writer does not take the job.
+    #[must_use]
+    pub fn hold_write(&self) -> std::sync::mpsc::Sender<()> {
+        let database = self.database.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("a backend runs");
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            database.with_writer(move |_| {
+                let _ = entered.send(());
+                // The job ends when the test drops the sender.
+                let _ = on_release.recv();
+            })
+        });
+        on_entered.recv().expect("the writer took the held job");
+        release
+    }
+
+    /// Takes the limit of each stop of a backend from the clock: a stop that cannot end waits until
+    /// [`BackendHooks::fire_stop_limit`], with no time limit.
+    pub fn take_stop_limit(&self) {
+        self.stop_limit.send_if_modified(|limit| {
+            let take = *limit == StopLimit::Time;
+            if take {
+                *limit = StopLimit::Taken;
+            }
+            take
+        });
+    }
+
+    /// Fires the limit of each stop of a backend, now and later: a stop that cannot end fails at once.
+    pub fn fire_stop_limit(&self) {
+        self.stop_limit.send_replace(StopLimit::Fired);
+    }
+
+    /// The layout of the classes after the last batch.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        self.layout.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// What the loop takes next.
+enum Work {
+    Client(ClientEvent),
+    Lazy(LazyRequest),
+    Batch(Option<Waiting>),
+}
+
+/// The most lazy requests that wait for the loop; a request after them waits for a place (review of Task 23).
+const LAZY_QUEUE: usize = 64;
+
+/// The answer of the loop to a lazy request.
+enum LazyAnswer {
+    /// The code of the chunk.
+    Code(String),
+    /// No such route, or no such page.
+    NotFound,
+    /// The compile failed: the page got an `error` frame.
+    Failed,
+}
+
+/// A request of `/__ferrobase/dev/lazy`, for the loop.
+struct LazyRequest {
+    id: String,
+    client: String,
+    answer: oneshot::Sender<LazyAnswer>,
+}
+
+/// The query of `/__ferrobase/dev/lazy`.
+#[derive(serde::Deserialize)]
+struct LazyQuery {
+    id: String,
+    client: String,
+}
+
+/// What the router shares with the loop.
+#[derive(Clone)]
+struct Shared {
+    port: u16,
+    clients: Arc<Clients>,
+    site: Arc<RwLock<DevSite>>,
+    /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
+    hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
+    lazy: mpsc::Sender<LazyRequest>,
+}
+
+/// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
+#[derive(Debug, Clone, Default)]
+pub struct RunningDatabase(Arc<std::sync::Mutex<std::sync::Weak<ferrobase_data::Database>>>);
+
+impl RunningDatabase {
+    fn set(&self, database: Option<&Arc<ferrobase_data::Database>>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = database.map_or_else(std::sync::Weak::new, Arc::downgrade);
+    }
+
+    /// Stops the writer thread of the running database and closes its readers (`Database::shutdown`), on a thread of its
+    /// own, and waits for it at most `limit`: a last close when the process must exit at once. A database that is gone
+    /// has nothing to close. At the limit the thread goes on, with no one to wait for it.
+    pub async fn close_within(&self, limit: std::time::Duration) {
+        let Some(database) = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade() else { return };
+        let (closed, on_closed) = oneshot::channel();
+        std::thread::spawn(move || {
+            // The writer thread can have panicked: the process exits all the same.
+            let _ = database.shutdown();
+            let _ = closed.send(());
+        });
+        let _ = tokio::time::timeout(limit, on_closed).await;
+    }
+}
+
+/// One dev session: the parts of spec 6.
+pub struct DevSession {
+    app: PathBuf,
+    fast_refresh: bool,
+    data: PathBuf,
+    source: Box<dyn ChangeSource>,
+    /// The lock of the data directory, held until the session ends; each thread of the backend that a stop cancelled
+    /// holds it too, until the end waited for it.
+    lock: Arc<std::fs::File>,
+    /// The starts and the stops of a backend that a stop cancelled (review 27, rulings after Task 29).
+    threads: BackendThreads,
+    /// The limit of each stop of a backend.
+    stop_limit: Limit,
+    /// The database of the backend that runs, for a last close at a second signal.
+    running_database: RunningDatabase,
+    events: broadcast::Sender<Event>,
+    shared: Shared,
+    client_events: mpsc::Receiver<ClientEvent>,
+    lazy_requests: mpsc::Receiver<LazyRequest>,
+    /// The backend that runs; `None` after a start that failed (spec 15 step 6) or a stop that failed.
+    backend: Option<Backend>,
+    /// The inputs of the last backend that started (the backend procedure compares a new load with them, and starts
+    /// them again when a new start fails before its migrations).
+    inputs: Arc<BackendInputs>,
+    /// The schema version of the last backend that started (it stays when no backend runs after a failure): a new
+    /// backend with another version is rule 3 of spec 10 (review of Task 24).
+    last_version: String,
+    /// The users and the settings of each start of a backend.
+    dev_users: Vec<DevUser>,
+    settings: Settings,
+    /// The error of the backend procedure that the pages show (the kind `backend` or `schema`), until a procedure
+    /// clears it.
+    backend_error: Option<ErrorBody>,
+    /// The failure of a stop, or of a start that panicked: the old database can still be open and commit, so the session
+    /// opens no backend on the data directory again; each later Server batch gives this failure.
+    stop_failed: Option<String>,
+    /// The `backend` event of the procedure of the batch that runs; it goes out after the batch's `built` or `failed`.
+    backend_event: Option<Event>,
+    /// The `seq` of the database at the start.
+    seq: u64,
+    web: Option<DevWeb>,
+    /// The state of React Compiler in the engine (`on`, `off (…)`), from its first task: a `built` event with no task
+    /// gives it.
+    compiler_state: String,
+    /// The number of the engine: each `DevWeb::start` adds 1.
+    engine: u64,
+    external: ExternalIds,
+    /// The errors of the last start of an engine that failed; the batches give them again until a config change.
+    start_errors: Vec<Diagnostic>,
+    styles: DevStyles,
+    sheet: Option<DevStylesheet>,
+    /// The output of the last web task that built (also when the styles step of its batch failed).
+    output: Option<DevOutput>,
+    css_files: Vec<PathBuf>,
+    layout: Layout,
+    build: u64,
+    /// The errors of the last batch, when it failed.
+    error: Option<Vec<Diagnostic>>,
+    /// The state of the first build.
+    first: BuildState,
+    /// The clients that the engine has, and whether their socket is open (spec D34: a page that connects again keeps
+    /// its state until the next build).
+    pages: BTreeMap<String, bool>,
+    /// The clients that the engine dropped while their socket was closed: a page that comes back with such an id
+    /// reloads.
+    stale: BTreeSet<String>,
+    /// The pages whose route did not open, with the error of the route: they reload after the next good build. The entry
+    /// stays when the socket of the page closes, so a page that connects again shows the error again (D34, review 26).
+    lazy_failed: BTreeMap<String, ErrorBody>,
+    /// Each turn of the loop, in order (a test hook).
+    #[cfg(feature = "test-support")]
+    turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
+    /// The count of `pages` after the last turn (a test hook).
+    #[cfg(feature = "test-support")]
+    kept_pages: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the engine kept when the session sent its last event (a test hook).
+    #[cfg(feature = "test-support")]
+    kept_engine: Arc<std::sync::Mutex<Option<ferrobase_build::dev::Kept>>>,
+    /// The test hooks of the backend procedure.
+    #[cfg(feature = "test-support")]
+    hooks: BackendHooks,
+}
+
+/// What a session keeps for its pages, counted (a test hook, final review, item 1).
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+pub struct KeptCounts {
+    site: Arc<RwLock<DevSite>>,
+    pages: Arc<std::sync::atomic::AtomicUsize>,
+    engine: Arc<std::sync::Mutex<Option<ferrobase_build::dev::Kept>>>,
+}
+
+#[cfg(feature = "test-support")]
+impl KeptCounts {
+    /// The lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunks(&self) -> usize {
+        read_site(&self.site).lazy_chunk_count()
+    }
+
+    /// The bytes of the code and the maps of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_bytes(&self) -> usize {
+        read_site(&self.site).lazy_chunk_bytes()
+    }
+
+    /// What the engine kept when the session sent its last event; `None` with no engine.
+    #[must_use]
+    pub fn engine(&self) -> Option<ferrobase_build::dev::Kept> {
+        *self.engine.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The clients that the engine has (open pages, and pages away that can come back), after the last turn.
+    #[must_use]
+    pub fn pages(&self) -> usize {
+        self.pages.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for DevSession {
+    /// A session that is dropped with a backend (a stop during the first web build of `DevSession::start`, which `dev`
+    /// cancels at the first signal) gives the backend its orderly stop on a task of its own; `BackendThreads::end` waits
+    /// for it with the lock of the data directory held. `run_until` stops the backend itself, so then there is none.
+    fn drop(&mut self) {
+        let Some(backend) = self.backend.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // No runtime to stop it on: the drop of the database shuts it down.
+            return;
+        };
+        let stop = runtime.spawn(backend.stop_until(Stop::Final, self.stop_limit.start()));
+        let cancelled = Cancelled { thread: BackendThread::Stop(stop), _lock: self.lock.clone() };
+        self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
+    }
+}
+
+fn write_site(site: &RwLock<DevSite>) -> std::sync::RwLockWriteGuard<'_, DevSite> {
+    site.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_site(site: &RwLock<DevSite>) -> std::sync::RwLockReadGuard<'_, DevSite> {
+    site.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A random session id: 16 bytes as hex.
+fn session_id() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot make a session id: {e}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// `start_backend` with `inputs` on a blocking thread (it opens the database, runs the migrations and waits for the
+/// writer). When the future is dropped before the start ended, the thread goes on, and `threads` waits for it with
+/// `lock` held. A blocking task that did not end (a panic) is `Panicked`, with the text of the panic.
+fn spawn_start(
+    inputs: Arc<BackendInputs>,
+    data: &Path,
+    dev_users: &[DevUser],
+    settings: &Settings,
+    threads: &BackendThreads,
+    lock: &Arc<std::fs::File>,
+) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
+    #[cfg(feature = "test-support")]
+    let hook = threads.next_start();
+    let (data, dev_users, settings) = (data.to_path_buf(), dev_users.to_vec(), settings.clone());
+    let starting = threads.starting.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "test-support")]
+        let after_open = match hook {
+            Ok(()) => None,
+            Err(hook) => hook.run()?,
+        };
+        start_backend_with(&inputs, &data, &dev_users, &settings, |database| {
+            let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+            starting.retain(|known| known.strong_count() > 0);
+            starting.push(Arc::downgrade(database));
+            drop(starting);
+            #[cfg(feature = "test-support")]
+            if let Some(held) = after_open {
+                held.wait();
+            }
+        })
+    });
+    let thread = OnItsThread { handle: Some(started), threads: threads.clone(), lock: lock.clone(), kind: BackendThread::Start };
+    async move {
+        // A thread that panicked can have committed migrations, or left the database open and in any state: it is not
+        // `Unchanged` (whose answer starts the last inputs again) (review of Task 24), and the data directory does not
+        // open again in the process (ruling, Task 26).
+        match thread.join().await {
+            Some(Ok(started)) => started,
+            Some(Err(error)) => Err(StartFailure::Panicked(anyhow::anyhow!("{}", start_panic_text(error)))),
+            None => Err(StartFailure::Panicked(anyhow::anyhow!("the start of the backend has no thread"))),
+        }
+    }
+}
+
+/// The message of a start of a backend whose blocking task did not end: the text of its panic, when it has one.
+fn start_panic_text(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return format!("the start of the backend did not end: {error}");
+    }
+    let payload = error.into_panic();
+    let text = payload
+        .downcast_ref::<&str>()
+        .map(ToString::to_string)
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no text".to_string());
+    format!("the start of the backend panicked: {text}")
+}
+
+/// One `warning:` line on stderr for each warning of a build (spec 14: a warning is in the log), with its code.
+/// One `error:` line on stderr for each error (README, "Develop").
+fn log_errors(errors: &[Diagnostic]) {
+    for error in errors {
+        tracing::error!(code = %printable(&error.code), "error: {}", printable(&error.to_string()));
+    }
+}
+
+fn log_warnings(warnings: &[Diagnostic]) {
+    for warning in warnings {
+        tracing::warn!(code = %printable(&warning.code), "warning: {}", printable(&warning.to_string()));
+    }
+}
+
+/// The layout of `app` for the classes: its linked packages, and the files of the last loads.
+fn layout_of(app: &Path) -> anyhow::Result<Layout> {
+    let mut layout = Layout { app: app.to_path_buf(), ..Layout::default() };
+    for package in crate::app::packages(app)? {
+        let is_link = std::fs::symlink_metadata(&package.dir).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_link {
+            continue;
+        }
+        let real = package.dir.canonicalize().with_context(|| format!("the linked package {}", package.dir.display()))?;
+        if real.starts_with(app) {
+            layout.inside.push((real, package.name.to_string()));
+        } else {
+            layout.linked.push((real, package.name.to_string()));
+        }
+    }
+    Ok(layout)
+}
+
+impl DevSession {
+    /// Locks the data directory, starts the backend and the first web build, and reads `public/`. `Err` is a failure
+    /// that is no build error of the app. A web build error is a session with `BuildState::Failed`.
+    ///
+    /// # Errors
+    ///
+    /// The app directory or the data directory cannot be used, the data directory is locked, the backend does not
+    /// load or start, or no session id can be made.
+    pub async fn start(options: SessionOptions, source: Box<dyn ChangeSource>) -> anyhow::Result<DevSession> {
+        let SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads } = options;
+        let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
+        let lock = Arc::new(lock_data_dir(&data)?);
+        tracing::info!(data = %data.display(), "data directory locked");
+        let inputs = Arc::new(BackendInputs::load(&app).await?);
+        // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
+        // (review 30).
+        let session = session_id()?;
+        let mut layout = layout_of(&app)?;
+        layout.server_read.clone_from(&inputs.read);
+        // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
+        // Task 29): the thread keeps the lock.
+        let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
+        let stop_limit = Limit::default();
+        let (clients, client_events) = Clients::new(session.clone(), port);
+        let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
+        let shared = Shared {
+            port,
+            clients,
+            site: Arc::new(RwLock::new(DevSite::new(&session))),
+            hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
+            lazy,
+        };
+        let mut dev = DevSession {
+            app,
+            fast_refresh,
+            data,
+            source,
+            lock,
+            #[cfg(feature = "test-support")]
+            hooks: BackendHooks::new(Layout::default(), threads.clone(), &stop_limit),
+            threads,
+            stop_limit,
+            running_database: RunningDatabase::default(),
+            events: broadcast::channel(EVENTS).0,
+            shared,
+            client_events,
+            lazy_requests,
+            seq: backend.seq,
+            last_version: backend.schema_version.clone(),
+            backend: Some(backend),
+            inputs,
+            dev_users,
+            settings,
+            backend_error: None,
+            stop_failed: None,
+            backend_event: None,
+            web: None,
+            compiler_state: String::new(),
+            engine: 0,
+            external: ExternalIds::default(),
+            start_errors: Vec::new(),
+            styles: DevStyles::default(),
+            sheet: None,
+            output: None,
+            css_files: Vec::new(),
+            layout,
+            build: 1,
+            error: None,
+            first: BuildState::Ok,
+            pages: BTreeMap::new(),
+            stale: BTreeSet::new(),
+            lazy_failed: BTreeMap::new(),
+            #[cfg(feature = "test-support")]
+            turns: Arc::default(),
+            #[cfg(feature = "test-support")]
+            kept_pages: Arc::default(),
+            #[cfg(feature = "test-support")]
+            kept_engine: Arc::default(),
+        };
+        dev.hooks_after_batch();
+        #[cfg(feature = "test-support")]
+        dev.threads.clone().before_first_build().await;
+        match dev.first_build().await {
+            Ok(()) => dev.publish(),
+            Err(errors) => {
+                dev.first = BuildState::Failed;
+                dev.build = 0;
+                dev.fail(Vec::new(), errors);
+            }
+        }
+        Ok(dev)
+    }
+
+    /// The events of the session (spec 5), from now on.
+    #[must_use]
+    pub fn events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    /// The dev sockets of the session (their test hooks).
+    #[must_use]
+    pub fn clients(&self) -> Arc<Clients> {
+        self.shared.clients.clone()
+    }
+
+    /// The turns of the loop, in order. A test hook.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn turns(&self) -> Arc<std::sync::Mutex<Vec<TurnRecord>>> {
+        self.turns.clone()
+    }
+
+    /// The counts of what the session keeps for its pages. A test hook.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn kept(&self) -> KeptCounts {
+        KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone(), engine: self.kept_engine.clone() }
+    }
+
+    /// The test hooks of the backend procedure.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn backend_hooks(&self) -> BackendHooks {
+        self.hooks.clone()
+    }
+
+    /// The database of the backend that runs, for a last close when the process exits at once (a second signal).
+    #[must_use]
+    pub fn running_database(&self) -> RunningDatabase {
+        self.running_database.clone()
+    }
+
+    /// Gives the running database to [`RunningDatabase`], and the running database and the layout to the test hooks.
+    fn hooks_after_batch(&self) {
+        self.running_database.set(self.backend.as_ref().map(|backend| &backend.database));
+        #[cfg(feature = "test-support")]
+        {
+            *self.hooks.database.lock().unwrap_or_else(PoisonError::into_inner) =
+                self.backend.as_ref().map(|backend| backend.database.clone());
+            self.hooks.layout.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&self.layout);
+        }
+    }
+
+    /// Records one turn of the loop (a test hook; nothing in the product).
+    fn record(&self, turn: Turn) {
+        #[cfg(feature = "test-support")]
+        {
+            self.kept_pages.store(self.pages.len(), std::sync::atomic::Ordering::SeqCst);
+            let batch_waits = self.source.waiting();
+            self.turns.lock().unwrap_or_else(PoisonError::into_inner).push(TurnRecord { turn, batch_waits });
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = turn;
+    }
+
+    /// The router: the guard for each request (`guard::check`, and `guard::protect` on each answer), `/ws` on the
+    /// current backend, the dev paths of spec 13, then the site.
+    pub fn router(&self) -> Router {
+        let shared = self.shared.clone();
+        let port = shared.port;
+        Router::new()
+            .route(
+                "/ws",
+                any({
+                    let hub = shared.hub.clone();
+                    move |request: Request| {
+                        let hub = hub.clone();
+                        async move { sync_socket(&hub, request).await }
+                    }
+                }),
+            )
+            .route(
+                "/__ferrobase/dev/ws",
+                get({
+                    let clients = shared.clients.clone();
+                    move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+                        let clients = clients.clone();
+                        async move { clients.upgrade(headers, upgrade).await }
+                    }
+                }),
+            )
+            .route("/__ferrobase/dev/client.js", get(shell))
+            .route(
+                "/__ferrobase/dev/lazy",
+                get({
+                    let lazy = shared.lazy.clone();
+                    move |Query(query): Query<LazyQuery>| {
+                        let lazy = lazy.clone();
+                        async move { lazy_chunk(&lazy, query).await }
+                    }
+                }),
+            )
+            .fallback({
+                let site = shared.site.clone();
+                move |method: Method, uri: Uri, headers: HeaderMap| {
+                    let site = site.clone();
+                    async move { read_site(&site).respond(&method, &uri, &headers) }
+                }
+            })
+            .layer(middleware::from_fn(move |request: Request, next: Next| async move {
+                let mut response = match guard::check(request.headers(), port) {
+                    Ok(()) => next.run(request).await,
+                    Err(status) => status.into_response(),
+                };
+                guard::protect(response.headers_mut());
+                response
+            }))
+    }
+
+    /// The `ready` event for the address `url`.
+    #[must_use]
+    pub fn ready(&self, url: &str) -> Event {
+        Event::Ready {
+            url: url.to_string(),
+            seq: self.seq,
+            mode: "dev",
+            session: self.shared.clients.session().to_string(),
+            build: self.build,
+            state: self.first,
+        }
+    }
+
+    /// The loop. Ends with `Ok` when the change source ended; then it closes the engine and stops the backend.
+    ///
+    /// # Errors
+    ///
+    /// The backend did not stop.
+    pub async fn run(self) -> anyhow::Result<()> {
+        self.run_until(std::future::pending(), async {}).await
+    }
+
+    /// The loop, until the change source ends or `stop` ends. `stop` cancels the turn that runs (a batch, a lazy
+    /// compile or an event of a socket, review 26): a build that does not end cannot hold the stop. Then
+    /// `close_listener` runs (the caller stops taking new connections, so no client gets in after the sockets closed),
+    /// the dev sockets close, the engine closes, and the backend stops.
+    ///
+    /// A cancelled batch can leave a step half done; the stop that follows does not need it. A build of the engine that
+    /// the cancel left running ends before the engine closes. A start or a stop of a backend that the stop cancelled goes
+    /// on, on its thread: the loop waits for it, with the lock of the data directory held, so a migration commits or
+    /// rolls back and a database stops before this returns; a backend that such a start gave stops as the final stop
+    /// (review 27, ruling 2 after Task 29). This wait has no time limit: a second signal of `ferrobase dev` exits at once.
+    ///
+    /// # Errors
+    ///
+    /// The backend did not stop, or a backend of a cancelled start did not stop.
+    pub async fn run_until(mut self, stop: impl Future<Output = ()>, close_listener: impl Future<Output = ()>) -> anyhow::Result<()> {
+        tokio::pin!(stop);
+        if let Some(errors) = self.error.clone() {
+            // The `failed` event of the first build, after `ready`.
+            self.emit(Event::failed(Vec::new(), errors));
+        }
+        // A batch that waits goes next after each turn that was no batch (review of Task 23): the events of the sockets
+        // and the lazy requests go first otherwise, but they cannot hold off the batches.
+        let mut batch_first = false;
+        loop {
+            let next = if batch_first {
+                tokio::select! {
+                    biased;
+                    () = &mut stop => break,
+                    waiting = self.source.next() => Work::Batch(waiting),
+                    Some(event) = self.client_events.recv() => Work::Client(event),
+                    Some(request) = self.lazy_requests.recv() => Work::Lazy(request),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = &mut stop => break,
+                    Some(event) = self.client_events.recv() => Work::Client(event),
+                    Some(request) = self.lazy_requests.recv() => Work::Lazy(request),
+                    waiting = self.source.next() => Work::Batch(waiting),
+                }
+            };
+            batch_first = !matches!(next, Work::Batch(_));
+            if matches!(next, Work::Batch(None)) {
+                break;
+            }
+            let cancelled = tokio::select! {
+                biased;
+                () = &mut stop => true,
+                () = self.turn(next) => false,
+            };
+            if cancelled {
+                tracing::info!("the stop cancelled the running turn");
+                break;
+            }
+        }
+        close_listener.await;
+        self.shared.clients.close_all();
+        if let Some(web) = self.web.take()
+            && let Err(error) = web.close().await
+        {
+            tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
+        }
+        // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
+        *self.shared.hub.write().await = None;
+        let stopped = match self.backend.take() {
+            Some(backend) => self.stop_backend(backend, Stop::Final).await,
+            None => Ok(()),
+        };
+        // Also after a stop that failed: the lock stays held until the cancelled threads ended. Clones: the future must
+        // be `Send`, and the session is not `Sync`.
+        let (threads, limit) = (self.threads.clone(), self.stop_limit.clone());
+        let cancelled = threads.end_until(&limit).await;
+        stopped.with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
+        cancelled.with_context(|| format!("a backend that the stop cancelled on {} did not stop", self.data.display()))?;
+        Ok(())
+    }
+
+    /// One turn of the loop for `work` (never the end of the change source).
+    async fn turn(&mut self, work: Work) {
+        match work {
+            Work::Client(event) => self.client_turn(event).await,
+            Work::Lazy(request) => self.lazy_turn(request).await,
+            Work::Batch(Some(waiting)) => {
+                // Recorded when the turn starts: the batch's events go out before it ends, and a test that reads the
+                // log at its `built` event must find the batch there.
+                self.record(Turn::Batch);
+                self.batch(waiting).await;
+            }
+            Work::Batch(None) => {}
+        }
+    }
+
+    /// One turn for an event of a dev socket.
+    async fn client_turn(&mut self, event: ClientEvent) {
+        self.client_event(event).await;
+        self.record(Turn::Client);
+    }
+
+    /// One turn for a lazy request.
+    async fn lazy_turn(&mut self, request: LazyRequest) {
+        // The page went away before the loop took its request: nothing to compile.
+        if request.answer.is_closed() {
+            self.record(Turn::LazyDropped);
+            return;
+        }
+        let answer = self.lazy(&request.id, &request.client).await;
+        // A request whose connection closed has no one to answer.
+        let _ = request.answer.send(answer);
+        self.record(Turn::Lazy);
+    }
+
+    fn emit(&self, event: Event) {
+        // A test that got the event reads what the engine kept then.
+        #[cfg(feature = "test-support")]
+        {
+            *self.kept_engine.lock().unwrap_or_else(PoisonError::into_inner) = self.web.as_ref().map(DevWeb::kept);
+        }
+        // No receiver is no error: the command or a test subscribes when it wants the events.
+        let _ = self.events.send(event);
+    }
+
+    /// The options of a new engine.
+    fn dev_options(&self) -> DevOptions {
+        DevOptions {
+            env: process_environment(),
+            fast_refresh: self.fast_refresh,
+            cache: Some(self.data.join("cache")),
+            engine: self.engine,
+            external_ids: self.external.clone(),
+            ..DevOptions::default()
+        }
+    }
+
+    /// Closes the engine and starts a new one (spec 8, "A new engine"). Each page that is open is a client of the new
+    /// engine; a page whose socket is closed comes back to a reload.
+    async fn new_engine(&mut self) -> Result<Task, Vec<Diagnostic>> {
+        if let Some(web) = self.web.take()
+            && let Err(error) = web.close().await
+        {
+            tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
+        }
+        self.engine += 1;
+        write_site(&self.shared.site).set_engine(self.engine);
+        let pages = std::mem::take(&mut self.pages);
+        match DevWeb::start(&self.app, self.dev_options()).await {
+            Ok((web, task)) => {
+                // The page of the next good build runs the refresh script of this engine before its entry (spec 22).
+                write_site(&self.shared.site).set_refresh_script(web.refresh_script().as_deref());
+                // The stale ids are those of the last engine only (review of Task 23): a config batch always gives a new
+                // build number, so a page of an older engine comes back with an older build, which the sockets refuse.
+                self.stale.clear();
+                for (client, connected) in pages {
+                    if connected {
+                        web.register_client(&client).await;
+                        self.pages.insert(client, true);
+                    } else {
+                        self.lazy_failed.remove(&client);
+                        self.stale.insert(client);
+                    }
+                }
+                self.web = Some(web);
+                self.start_errors.clear();
+                self.compiler_state.clone_from(&task.react_compiler.state);
+                Ok(task)
+            }
+            Err(error) => {
+                // No engine runs. A page that is connected stays a page: the engine of the fix registers it, and it
+                // gets that batch's frame. Only a page that is away when the engine goes cannot come back to its
+                // state (review of Task 23).
+                for (client, connected) in pages {
+                    if connected {
+                        self.pages.insert(client, true);
+                    } else {
+                        self.lazy_failed.remove(&client);
+                        self.stale.insert(client);
+                    }
+                }
+                self.start_errors = error.diagnostics();
+                Err(self.start_errors.clone())
+            }
+        }
+    }
+
+    /// Reads `public/` again.
+    fn read_public(&mut self) -> Result<(), Vec<Diagnostic>> {
+        write_site(&self.shared.site).read_public(&self.app).map_err(|error| error.diagnostics())
+    }
+
+    /// The first engine, its build, `public/` and the stylesheet.
+    async fn first_build(&mut self) -> Result<(), Vec<Diagnostic>> {
+        let task = self.new_engine().await?;
+        // The first build has no `built` event: the log is the only place of its warnings (as `ferrobase build` prints
+        // them).
+        log_warnings(&task.warnings);
+        let output = task.build?;
+        self.css_files.clone_from(&output.css_files);
+        self.output = Some(output);
+        self.read_public()?;
+        self.run_styles().await.map(|_| ())
+    }
+
+    /// The styles step for the CSS files of the last output: `true` when the stylesheet changed.
+    async fn run_styles(&mut self) -> Result<bool, Vec<Diagnostic>> {
+        let css_files = self.css_files.clone();
+        let step = self.styles.run(&self.app, &css_files).await;
+        self.styles_result(step)
+    }
+
+    fn styles_result(&mut self, step: Result<StyleStep, ferrobase_build::BuildError>) -> Result<bool, Vec<Diagnostic>> {
+        match step {
+            Ok(StyleStep::Unchanged) => Ok(false),
+            Ok(StyleStep::Changed(sheet)) => {
+                self.layout.style_read = sheet.iter().flat_map(|sheet| sheet.read.iter().cloned()).collect();
+                self.layout.scan_dirs = sheet.iter().flat_map(|sheet| sheet.scan_dirs.iter().cloned()).collect();
+                self.sheet = sheet;
+                Ok(true)
+            }
+            Err(error) => Err(error.diagnostics()),
+        }
+    }
+
+    /// The site, the sockets and the page agree on the build (review of Task 22): the page of the site has `build`, and
+    /// a page that loads it says `hello` with the build of the sockets.
+    fn publish(&mut self) {
+        let mut site = write_site(&self.shared.site);
+        match &self.output {
+            Some(output) => site.set_build(output, self.sheet.as_ref(), self.build),
+            None => site.set_stylesheet(self.sheet.as_ref(), self.build),
+        }
+        // A build error covers the page first; else the error of the backend procedure shows.
+        let error = self
+            .error
+            .as_ref()
+            .map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) })
+            .or_else(|| self.backend_error.clone());
+        self.shared.clients.set_state(PageState { build: site.build(), error, route_errors: self.lazy_failed.clone() });
+    }
+
+    /// A failed batch (rule 1 of spec 10): the site keeps its files, each page gets the error, and the `failed` event.
+    fn fail(&mut self, changed: Vec<String>, errors: Vec<Diagnostic>) {
+        log_errors(&errors);
+        self.error = Some(errors.clone());
+        self.publish();
+        let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
+        for client in self.shared.clients.ids() {
+            self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
+        }
+        self.emit(Event::failed(changed, errors));
+    }
+
+    /// The paths that the session knows, for the merge: the modules of the engine and the files of the classes.
+    fn known(&self) -> BTreeSet<PathBuf> {
+        let mut known = self.web.as_ref().map(DevWeb::module_files).unwrap_or_default();
+        known.extend(self.layout.server_read.iter().cloned());
+        known.extend(self.layout.style_read.iter().cloned());
+        known
+    }
+
+    /// One merged batch: steps 1 to 9 of the loop.
+    async fn batch(&mut self, waiting: Waiting) {
+        let started = Instant::now();
+        let changes = merge(waiting, &self.known());
+        let classified: Vec<(FileChange, Classes)> = changes
+            .into_iter()
+            .map(|change| {
+                let classes = classify(&self.layout, &change);
+                (change, classes)
+            })
+            .filter(|(_, classes)| !classes.is_empty())
+            .collect();
+        if classified.is_empty() {
+            return;
+        }
+        let classes = classified.iter().fold(Classes::default(), |all, (_, classes)| all.union(*classes));
+        let changed: Vec<String> = classified.iter().filter_map(|(change, _)| app_path(&self.layout, &change.path)).collect();
+        // Step 9, the backend procedure (spec 15). Its steps 1 to 3 go first: the check of step 3 waits for the writer,
+        // and while it waits the loop serves the dev sockets and the lazy requests, before the web task of the batch
+        // (review of Task 24). Its steps 4 to 7 run after the web task and before the frames of the pages: a new schema
+        // version is rule 3 of spec 10.
+        let restart = if classes.server { self.backend_procedure().await } else { None };
+        let web = self.work(&classified, classes).await;
+        let schema_changed = match restart {
+            Some(new) => self.restart(new).await,
+            None => false,
+        };
+        match web {
+            Ok((task, css_changed)) => self.good(changed, classes, task.as_ref(), css_changed, schema_changed, started).await,
+            Err(errors) => self.fail(changed, errors),
+        }
+        // The event of the web task first, then that of the backend procedure (the order of the steps of spec 15).
+        if let Some(event) = self.backend_event.take() {
+            self.emit(event);
+        }
+        self.hooks_after_batch();
+    }
+
+    /// Steps 1 to 3 of the backend procedure of spec 15 for a batch with a Server path: the new inputs when the backend
+    /// must start again with them (steps 4 to 7, [`DevSession::restart`]), else `None`, with the `backend` event and the
+    /// frames `error` and `clear` of the kinds `backend` and `schema` made.
+    async fn backend_procedure(&mut self) -> Option<Arc<BackendInputs>> {
+        if let Some(message) = self.stop_failed.clone() {
+            self.backend_failed_with(message);
+            return None;
+        }
+        // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
+        let mut read = BTreeSet::new();
+        let loaded = BackendInputs::load_reading(&self.app, &mut read).await;
+        let new = match loaded {
+            Ok(new) => new,
+            Err(error) => {
+                // The files of the failed load are added: the load stops at the first package that fails, so the
+                // files of the last good load stay for the packages after it (and for the fix of a missing import).
+                self.layout.server_read.extend(read);
+                self.layout.backend_failed = true;
+                self.backend_failed_with(format!("{error:#}"));
+                return None;
+            }
+        };
+        self.layout.server_read.clone_from(&new.read);
+        self.layout.backend_failed = false;
+        let new = Arc::new(new);
+        let Some(running) = &self.backend else {
+            // Steps 2 and 3 are skipped when no backend runs.
+            return Some(new);
+        };
+        // Step 2.
+        if new.same_as(&self.inputs) {
+            let schema_version = running.schema_version.clone();
+            self.clear_backend_error();
+            self.backend_event = Some(Event::Backend { state: BackendState::Unchanged, schema_version, message: None });
+            return None;
+        }
+        // Step 3: no new migration file, and tables that do not match the new schemas.
+        if new.same_migration_names(&self.inputs) {
+            let database = running.database.clone();
+            match self.check_tables(new.clone(), database).await {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    self.backend_pending(text);
+                    return None;
+                }
+                Err(message) => {
+                    self.backend_failed_with(message);
+                    return None;
+                }
+            }
+        }
+        Some(new)
+    }
+
+    /// The check of step 3: a read of the running database on a blocking thread, which waits for the writer, at most until
+    /// the limit of a stop. It does not hold the loop (review of Task 24): while it waits, the loop takes the events of
+    /// the dev sockets and the lazy requests (the batch waits). At the limit the loop gives the check up: its thread
+    /// ends alone, and no one reads its answer. `Ok(Some(text))` is a schema with no migration file; `Err` a failure.
+    async fn check_tables(
+        &mut self,
+        inputs: Arc<BackendInputs>,
+        database: Arc<ferrobase_data::Database>,
+    ) -> Result<Option<String>, String> {
+        /// What the wait for the check takes next.
+        enum Next {
+            Checked(Result<anyhow::Result<Option<String>>, tokio::task::JoinError>),
+            Limit,
+            Client(ClientEvent),
+            Lazy(LazyRequest),
+        }
+        let mut checked = tokio::task::spawn_blocking(move || schema_pending(&inputs, &database));
+        #[cfg(feature = "test-support")]
+        self.hooks.checks.send_modify(|checks| *checks += 1);
+        let limit = self.limit();
+        tokio::pin!(limit);
+        loop {
+            let next = tokio::select! {
+                biased;
+                checked = &mut checked => Next::Checked(checked),
+                () = &mut limit => Next::Limit,
+                Some(event) = self.client_events.recv() => Next::Client(event),
+                Some(request) = self.lazy_requests.recv() => Next::Lazy(request),
+            };
+            match next {
+                Next::Checked(Ok(Ok(pending))) => return Ok(pending),
+                Next::Checked(Ok(Err(error))) => return Err(format!("{error:#}")),
+                Next::Checked(Err(error)) => return Err(format!("the check of the tables did not end: {error}")),
+                Next::Limit => {
+                    return Err(format!("the check of the tables did not end in {} s: a write still runs", STOP_LIMIT.as_secs()));
+                }
+                Next::Client(event) => self.client_turn(event).await,
+                Next::Lazy(request) => self.lazy_turn(request).await,
+            }
+        }
+    }
+
+    /// Steps 4 to 7: stop the running backend, start one with `new`. `true` when it started with another schema
+    /// version.
+    async fn restart(&mut self, new: Arc<BackendInputs>) -> bool {
+        if let Some(running) = self.backend.take() {
+            // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
+            // end of the statement, so the stop does not wait with the lock held.
+            *self.shared.hub.write().await = None;
+            self.hooks_after_batch();
+            // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
+            // the end of the loop waits for it, with the lock held (ruling 2 after Task 29).
+            let stopping = OnItsThread {
+                handle: Some(tokio::spawn(self.stop_backend(running, Stop::Restart))),
+                threads: self.threads.clone(),
+                lock: self.lock.clone(),
+                kind: BackendThread::Stop,
+            };
+            #[cfg(feature = "test-support")]
+            self.hooks.stops.send_modify(|stops| *stops += 1);
+            let stopped = match stopping.join().await {
+                Some(Ok(stopped)) => stopped,
+                Some(Err(_)) | None => Err(StopError::Panicked),
+            };
+            if let Err(stop) = stopped {
+                let message = format!("the backend did not stop: {stop}");
+                self.stop_failed = Some(message.clone());
+                self.backend_failed_with(message);
+                return false;
+            }
+        }
+        let failure = match self.start_with(new.clone()).await {
+            Ok(backend) => {
+                // Compared with the last backend that ran, also when none runs now (after a failure of step 6).
+                let schema_changed = backend.schema_version != self.last_version;
+                let schema_version = backend.schema_version.clone();
+                self.run_backend(new, backend).await;
+                self.clear_backend_error();
+                self.backend_event = Some(Event::Backend { state: BackendState::Restarted, schema_version, message: None });
+                return schema_changed;
+            }
+            Err(failure) => failure,
+        };
+        match failure {
+            // Step 5: the database is as it was; the last backend starts again (when this fails too, the slot stays
+            // `None`).
+            StartFailure::Unchanged(error) => {
+                let message = format!("{error:#}");
+                match self.start_with(self.inputs.clone()).await {
+                    Ok(backend) => {
+                        self.run_backend(self.inputs.clone(), backend).await;
+                        self.backend_failed_with(message);
+                    }
+                    // The slot stays `None` (no backend runs); the message has both errors (review of Task 24).
+                    Err(again) => {
+                        // A database that opened and did not stop, or a start that panicked, must not open again in the
+                        // process.
+                        let not_stopped = matches!(again, StartFailure::NotStopped(..) | StartFailure::Panicked(..));
+                        let both = format!("{message}; the last backend did not start again: {:#}", again.into_error());
+                        if not_stopped {
+                            self.stop_failed = Some(both.clone());
+                        }
+                        self.backend_failed_with(both);
+                    }
+                }
+            }
+            // A database that opened did not stop: it must not open again in the process.
+            StartFailure::NotStopped(failure, stop) => {
+                let message = format!("{:#}", failure.into_error().context(stop.to_string()));
+                self.stop_failed = Some(message.clone());
+                self.backend_failed_with(message);
+            }
+            // A start that panicked can leave its database open (ruling, Task 26): the same rule as a stop that failed.
+            StartFailure::Panicked(error) => {
+                let message = format!("{error:#}");
+                self.stop_failed = Some(message.clone());
+                self.backend_failed_with(message);
+            }
+            // Step 6: the migrations were committed, and no backend can start. The next Server batch runs the
+            // procedure again with no running backend.
+            StartFailure::Shape(text) => self.backend_failed_with(text),
+            StartFailure::After(error) => self.backend_failed_with(format!("{error:#}")),
+        }
+        false
+    }
+
+    /// `start_backend` with `inputs` on a blocking thread; a blocking task that did not end (a panic) is `Panicked`, with
+    /// the text of the panic.
+    fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
+        // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
+        spawn_start(inputs, &self.data, &self.dev_users, &self.settings, &self.threads, &self.lock)
+    }
+
+    /// Puts `backend` (started with `inputs`) into the slot of the router.
+    async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
+        *self.shared.hub.write().await = Some(backend.hub.clone());
+        self.inputs = inputs;
+        self.last_version.clone_from(&backend.schema_version);
+        self.running_database.set(Some(&backend.database));
+        self.backend = Some(backend);
+    }
+
+    /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
+    /// [`BackendHooks::fire_stop_limit`]).
+    fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
+        backend.stop_until(stop, self.limit())
+    }
+
+    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// borrow of the session (see `start_with`).
+    fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.stop_limit.start()
+    }
+
+    /// `backend failed` with `message`: the event, an `error` of the kind `backend` to each page and in `ready`.
+    fn backend_failed_with(&mut self, message: String) {
+        let message = self.printable_message(&message);
+        tracing::error!("error: the backend: {message}");
+        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        self.show_backend_error(ErrorKind::Backend, "backend_failed", &message);
+        self.backend_event = Some(Event::Backend { state: BackendState::Failed, schema_version, message: Some(message) });
+    }
+
+    /// `backend pending` with `text` (the differences and the command): the event, an `error` of the kind `schema`.
+    fn backend_pending(&mut self, text: String) {
+        let message = self.printable_message(&text);
+        tracing::warn!("the schemas have a change with no migration file: {message}");
+        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        self.show_backend_error(ErrorKind::Schema, "schema_pending", &message);
+        self.backend_event = Some(Event::Backend { state: BackendState::Pending, schema_version, message: Some(message) });
+    }
+
+    /// Sends the error of the kind `kind` to each page, and keeps it for the `ready` of a page that connects later.
+    fn show_backend_error(&mut self, kind: ErrorKind, code: &str, message: &str) {
+        let body = ErrorBody { kind, errors: page_errors(&self.app, &[Diagnostic::new(code, message)]) };
+        if let Some(shown) = self.backend_error.take()
+            && shown.kind != kind
+        {
+            // The overlay of the old kind goes: one error of the backend shows at a time.
+            for client in self.shared.clients.ids() {
+                self.shared.clients.send(&client, ServerFrame::Clear { kind: shown.kind });
+            }
+        }
+        for client in self.shared.clients.ids() {
+            self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
+        }
+        self.backend_error = Some(body);
+        self.publish();
+    }
+
+    /// Clears the error of the backend procedure that the pages show, when one shows.
+    fn clear_backend_error(&mut self) {
+        if let Some(shown) = self.backend_error.take() {
+            for client in self.shared.clients.ids() {
+                self.shared.clients.send(&client, ServerFrame::Clear { kind: shown.kind });
+            }
+            self.publish();
+        }
+    }
+
+    /// `text` with no absolute path of the machine: the app directory is left out (a file is named relative to it),
+    /// and the data directory is `<data>`. Control characters are escaped.
+    fn printable_message(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        // The data directory first: it can be inside the app.
+        let data = self.data.canonicalize().unwrap_or_else(|_| self.data.clone());
+        for path in [data, self.data.clone()] {
+            text = text.replace(path.to_string_lossy().as_ref(), "<data>");
+        }
+        let app = self.app.to_string_lossy().into_owned();
+        text = text.replace(&format!("{app}/"), "").replace(&app, ".");
+        printable_lines(&text)
+    }
+
+    /// Steps 2 to 5: the web task, `public/` and the styles step. The task, and whether the stylesheet changed.
+    async fn work(&mut self, classified: &[(FileChange, Classes)], classes: Classes) -> Result<(Option<Task>, bool), Vec<Diagnostic>> {
+        let mut full = false;
+        let task = if classes.config {
+            full = true;
+            Some(self.new_engine().await?)
+        } else {
+            let Some(web) = &self.web else {
+                return Err(self.start_errors.clone());
+            };
+            if classes.routes {
+                full = true;
+                Some(web.full_build().await.map_err(|error| error.diagnostics())?)
+            } else {
+                // A `Delete` of a path that is no module of the engine (a directory with no known file below it, a
+                // file that no build read) is nothing for the engine: its build would scan the path as an entry and
+                // fail with "Cannot resolve entry module" (the correction after Task 15). So is a file of a native
+                // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
+                // web build, which the production web build never does (`DevWeb::native_only`).
+                let modules = web.module_files();
+                let changes: Vec<FileChange> = classified
+                    .iter()
+                    .filter(|(change, c)| {
+                        c.web
+                            && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
+                    })
+                    .map(|(change, _)| change.clone())
+                    .collect();
+                if changes.is_empty() { None } else { Some(web.change(&changes).await) }
+            }
+        };
+        let mut css_files_changed = false;
+        let mut built = None;
+        if let Some(task) = &task {
+            match &task.build {
+                Ok(output) => {
+                    css_files_changed = output.css_files != self.css_files;
+                    built = Some(output.clone());
+                }
+                Err(errors) => return Err(errors.clone()),
+            }
+        }
+        // The site and the CSS file list get the new output only when `public/` and the styles step succeed too: a
+        // failed batch keeps the files of the last good batch, and the next batch runs the styles step again (review
+        // of Task 23).
+        let previous_css = match &built {
+            Some(output) => std::mem::replace(&mut self.css_files, output.css_files.clone()),
+            None => self.css_files.clone(),
+        };
+        let rest = async {
+            if classes.public {
+                self.read_public()?;
+            }
+            if classes.style || css_files_changed || full {
+                return self.run_styles().await;
+            }
+            Ok(false)
+        }
+        .await;
+        match rest {
+            Ok(css_changed) => {
+                if built.is_some() {
+                    self.output = built;
+                }
+                Ok((task, css_changed))
+            }
+            Err(errors) => {
+                self.css_files = previous_css;
+                Err(errors)
+            }
+        }
+    }
+
+    /// Steps 7 and 8: a good batch.
+    async fn good(
+        &mut self,
+        changed: Vec<String>,
+        classes: Classes,
+        task: Option<&Task>,
+        css_changed: bool,
+        schema_changed: bool,
+        started: Instant,
+    ) {
+        let was_error = self.error.take().is_some();
+        let facts = Facts {
+            failed: false,
+            reload_class: classes.config || classes.routes || classes.public,
+            schema_changed,
+            fast_refresh: self.web.as_ref().is_some_and(DevWeb::fast_refresh),
+            css_changed,
+        };
+        let page_change = task.map_or(PageChange::None, |task| task.page_change.clone());
+        let ids = self.shared.clients.ids();
+        let decisions: Vec<(String, Decision, Option<&ClientUpdate>)> = ids
+            .into_iter()
+            .map(|client| {
+                let update = task.and_then(|task| task.updates.iter().find(|update| update.client() == client));
+                let decision = match update {
+                    Some(update) => decide(facts, page_update(update)),
+                    None if page_change == PageChange::Code && !facts.reload_class => Decision::Reload(JOINED_DURING_A_BUILD),
+                    None => decide(facts, PageUpdate::Noop),
+                };
+                // A page whose route did not open reloads after a good build. Its reload is part of the action, so
+                // that it carries a new build number (review of Task 23).
+                let decision = if self.lazy_failed.contains_key(&client) && !matches!(decision, Decision::Reload(_)) {
+                    Decision::Reload(ROUTE_FAILED)
+                } else {
+                    decision
+                };
+                (client, decision, update)
+            })
+            .collect();
+        let action = if decisions.is_empty() {
+            let page = match page_change {
+                PageChange::Code => PageUpdate::Patch,
+                PageChange::Reload(_) => PageUpdate::FullReload,
+                PageChange::None => PageUpdate::Noop,
+            };
+            decide(facts, page).action().unwrap_or(Action::None)
+        } else {
+            decisions.iter().filter_map(|(_, decision, _)| decision.action()).max().unwrap_or(Action::None)
+        };
+        let bumped = action != Action::None;
+        if bumped {
+            self.build += 1;
+        }
+        // Each open page whose route did not open gets its reload now; the error of its route is gone before `ready`
+        // of a later socket can carry it.
+        let route_failed: BTreeSet<String> =
+            decisions.iter().filter(|(client, ..)| self.lazy_failed.remove(client).is_some()).map(|(client, ..)| client.clone()).collect();
+        self.drop_away_pages(task, bumped).await;
+        self.publish();
+        let engine = self.engine;
+        if let Some(task) = task {
+            let mut site = write_site(&self.shared.site);
+            for update in &task.updates {
+                if let ClientUpdate::Patch { patch, .. } = update {
+                    site.add_patch(&patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
+                }
+            }
+        }
+        let href = read_site(&self.shared.site).stylesheet().map(str::to_string);
+        for (client, decision, update) in &decisions {
+            let mut frames = Vec::new();
+            if was_error {
+                frames.push(ServerFrame::Clear { kind: ErrorKind::Build });
+            }
+            if route_failed.contains(client) && !was_error {
+                // The page shows the error of its route.
+                frames.push(ServerFrame::Clear { kind: ErrorKind::Build });
+            }
+            match *decision {
+                Decision::Reload(reason) => frames.push(ServerFrame::Reload { build: self.build, reason: reason.to_string() }),
+                Decision::Update { js, css } => {
+                    let js = match update {
+                        Some(ClientUpdate::Patch { patch, .. }) if js => {
+                            Some(JsUpdate { url: payload_url(engine, &patch.file), seq: patch.seq, changed_ids: patch.changed_ids.clone() })
+                        }
+                        _ => None,
+                    };
+                    let css = if css { href.clone().map(|href| CssUpdate { href }) } else { None };
+                    if css.is_none() && js.is_none() {
+                        // The stylesheet went (no CSS file is left): a page cannot swap to no link.
+                        frames.push(ServerFrame::Reload { build: self.build, reason: "the stylesheet changed".to_string() });
+                    } else {
+                        frames.push(ServerFrame::Update { build: self.build, js, css });
+                    }
+                }
+                Decision::Nothing | Decision::Error => {}
+            }
+            for frame in frames {
+                self.shared.clients.send(client, frame);
+            }
+        }
+        let mut warnings = task.map(|task| task.warnings.clone()).unwrap_or_default();
+        warnings.extend(self.sheet.iter().filter(|_| css_changed).flat_map(|sheet| sheet.warnings.clone()));
+        log_warnings(&warnings);
+        // A build with no task of the engine (a stylesheet only) compiled nothing: the state of the engine, and no counts
+        // (review 26).
+        let report = task.map_or_else(
+            || ReactCompilerReport { state: self.compiler_state.clone(), ..ReactCompilerReport::default() },
+            |task| task.react_compiler.clone(),
+        );
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.emit(Event::Built {
+            build: self.build,
+            changed,
+            action,
+            duration_ms,
+            warnings,
+            react_compiler: CompilerCounts::from(&report),
+        });
+    }
+
+    /// After a build (spec D34, review of Task 22): the engine drops each client whose socket is closed, when the build
+    /// number grew, the engine gave the client an update, or a route of the page did not open (the good build can be
+    /// the fix of that route, review 26); the page reloads when it comes back.
+    async fn drop_away_pages(&mut self, task: Option<&Task>, bumped: bool) {
+        let away: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|(client, connected)| {
+                !**connected
+                    && (bumped
+                        || self.lazy_failed.contains_key(client.as_str())
+                        || task.is_some_and(|task| {
+                            task.updates
+                                .iter()
+                                .any(|update| update.client() == client.as_str() && !matches!(update, ClientUpdate::Noop { .. }))
+                        }))
+            })
+            .map(|(client, _)| client.clone())
+            .collect();
+        for client in away {
+            self.release(&client).await;
+            self.stale.insert(client);
+        }
+    }
+
+    /// The engine drops the client `client`, and the site stops serving each lazy chunk that no page holds then.
+    async fn release(&mut self, client: &str) {
+        self.pages.remove(client);
+        self.lazy_failed.remove(client);
+        let Some(web) = &self.web else { return };
+        let released = web.remove_client(client).await;
+        let mut site = write_site(&self.shared.site);
+        for file in released {
+            site.remove_lazy_chunk(&file);
+        }
+    }
+
+    /// Step 10: an event of a dev socket.
+    async fn client_event(&mut self, event: ClientEvent) {
+        match event {
+            ClientEvent::Joined { client } => {
+                if self.stale.remove(&client) {
+                    self.shared.clients.send(&client, ServerFrame::Reload { build: self.build, reason: AWAY_DURING_A_BUILD.to_string() });
+                    return;
+                }
+                if let Some(connected) = self.pages.get_mut(&client) {
+                    *connected = true;
+                    return;
+                }
+                if let Some(web) = &self.web {
+                    web.register_client(&client).await;
+                }
+                self.pages.insert(client, true);
+            }
+            ClientEvent::Gone { client, left } => {
+                // A page that the browser unloaded (a reload is a new page) never comes back with its id: the engine
+                // drops its state, and its chunks go when no other page holds them (final review, item 1). A page
+                // restored from the back-forward cache reloads (the shell).
+                if left {
+                    self.release(&client).await;
+                    return;
+                }
+                if let Some(connected) = self.pages.get_mut(&client) {
+                    *connected = false;
+                }
+                // The error of a route that did not open stays with the page until the next good build (D34, review
+                // 26): the page can connect again with its id, and `ready` then carries the error.
+            }
+            ClientEvent::Delivered { client, file } => {
+                if let Some(web) = &self.web {
+                    web.delivered_by(&client, &file).await;
+                }
+            }
+            ClientEvent::Applied { client, build, result } => self.emit(Event::Applied { client, build, result }),
+        }
+    }
+
+    /// A lazy request: the chunk of the route `id` for the page `client`.
+    async fn lazy(&mut self, id: &str, client: &str) -> LazyAnswer {
+        if !self.pages.get(client).copied().unwrap_or(false) || !self.shared.clients.ids().iter().any(|open| open == client) {
+            return LazyAnswer::NotFound;
+        }
+        let Some(web) = &self.web else { return LazyAnswer::NotFound };
+        let chunk = match web.lazy(id, client).await {
+            Ok(chunk) => chunk,
+            Err(LazyError::Unknown) => return LazyAnswer::NotFound,
+            Err(LazyError::Failed(errors)) => {
+                let errors = blocked_by_another_route(id, &web.lazy_ids(), errors);
+                let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
+                self.shared.clients.send(client, ServerFrame::Error(body.clone()));
+                self.lazy_failed.insert(client.to_string(), body);
+                self.shared.clients.set_route_errors(self.lazy_failed.clone());
+                // A build error for the tools too (review 26): the `error:` lines and the `failed` event. The page gets
+                // the module that waits; the session's own state stays good, as the rest of the app builds.
+                log_errors(&errors);
+                self.emit(Event::failed(Vec::new(), errors));
+                return LazyAnswer::Failed;
+            }
+        };
+        write_site(&self.shared.site).add_lazy_chunk(&chunk.file, &chunk.code, chunk.map_file.as_deref().zip(chunk.map.as_deref()));
+        if self.error.is_none() {
+            // The compile added the route to the build: its assets and its CSS files are in the output now.
+            let css_files_changed = chunk.output.css_files != self.css_files;
+            self.css_files.clone_from(&chunk.output.css_files);
+            self.output = Some(chunk.output.clone());
+            if css_files_changed {
+                let started = Instant::now();
+                let css_files = self.css_files.clone();
+                let step = self.styles.run(&self.app, &css_files).await;
+                match self.styles_result(step) {
+                    Ok(css_changed) => self.good(Vec::new(), Classes::default(), None, css_changed, false, started).await,
+                    Err(errors) => self.fail(Vec::new(), errors),
+                }
+            } else {
+                self.publish();
+            }
+        }
+        LazyAnswer::Code(chunk.code)
+    }
+}
+
+/// The update of the engine for one page, as the table of spec 10 names it.
+fn page_update(update: &ClientUpdate) -> PageUpdate {
+    match update {
+        ClientUpdate::Patch { .. } => PageUpdate::Patch,
+        ClientUpdate::FullReload { .. } => PageUpdate::FullReload,
+        ClientUpdate::Noop { .. } => PageUpdate::Noop,
+    }
+}
+
+/// The errors of a failed lazy compile of the route `id`: when an error is in another route (a route that a page holds
+/// and that is broken, review of Task 2), the first error says that the asked route cannot open while that file has an
+/// error.
+fn blocked_by_another_route(id: &str, lazy_ids: &[String], mut errors: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    let route = id.strip_suffix("?rolldown-lazy=1").unwrap_or(id);
+    let other = errors.iter().find_map(|error| {
+        let file = error.file.as_deref()?;
+        (file != route && lazy_ids.iter().any(|known| known.strip_suffix("?rolldown-lazy=1") == Some(file))).then(|| file.to_string())
+    });
+    if let Some(file) = other {
+        let mut first = Diagnostic::new(
+            "route_blocked",
+            format!("The route {route} cannot open while {file} has an error: {file} is another route, which a page holds"),
+        );
+        first.file = Some(file);
+        errors.insert(0, first);
+    }
+    errors
+}
+
+/// `/ws`: the sync socket of the backend that runs; 503 while none runs.
+async fn sync_socket(hub: &tokio::sync::RwLock<Option<Arc<Hub>>>, request: Request) -> Response {
+    // The guard of the read lock is dropped before the upgrade: the backend procedure takes the write lock to change
+    // the hub.
+    let current = hub.read().await.clone();
+    match current {
+        Some(hub) => upgrade_on(hub, request).await,
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// `GET /__ferrobase/dev/client.js`: the shell.
+async fn shell() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        DEV_SHELL,
+    )
+        .into_response()
+}
+
+/// The answer of the lazy path for a route that did not compile (Task 26). The page has the `error` frame (the overlay
+/// covers it) and reloads after the fix. A failed status or a module that throws would give console errors (the failed
+/// load, and the router's "Error loading route"), and a page could reload before the frame came; so the import waits for
+/// ever, and the router shows no error of its own.
+const FAILED_ROUTE: &str = "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
+
+/// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
+async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
+    if !is_client_id(&query.client) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (answer, answered) = oneshot::channel();
+    // A full queue makes the request wait for a place; a connection that closes meanwhile drops this future.
+    if lazy.send(LazyRequest { id: query.id, client: query.client, answer }).await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let module = |code: String| {
+        (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            code,
+        )
+            .into_response()
+    };
+    match answered.await {
+        Ok(LazyAnswer::Code(code)) => module(code),
+        Ok(LazyAnswer::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Ok(LazyAnswer::Failed) => module(FAILED_ROUTE.to_string()),
+        // The loop ended.
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}

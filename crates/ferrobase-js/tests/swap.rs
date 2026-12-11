@@ -289,7 +289,7 @@ fn the_runtime_of_an_old_lease_is_dropped_on_a_helper_thread() {
 }
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {

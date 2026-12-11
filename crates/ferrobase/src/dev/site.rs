@@ -1,0 +1,814 @@
+//! The site of a dev session in memory (spec 9 and 13): the files of the last good build, the stylesheet, the files of
+//! `public/`, the last patches and lazy chunks, and the page.
+//!
+//! A request path is looked up by the key of [`lookup_key`] and is never joined to a directory. Each response has
+//! `Cache-Control: no-store` (a dev file name is not a hash of its bytes) and the headers of [`protect`]
+//! (`Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`), and no response has an
+//! `Access-Control-Allow-Origin` header (spec 17).
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::Arc,
+};
+
+use axum::{
+    body::{Body, Bytes},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+};
+use ferrobase_build::{
+    BuildError,
+    dev::{DevOutput, DevStylesheet, PAYLOAD_PATH, REFRESH_PATH, dev_index_html, dev_shell_html, payload_url},
+    one_artifact_stub, public_files,
+};
+
+use super::{frames::KEPT_PATCHES, guard::protect};
+use crate::static_files::{content_type, is_page_request, lookup_key, not_found, stub_response};
+
+/// The paths of the dev server itself: one of them that is no kept file is 404, never the page.
+const DEV_PATHS: &str = "__ferrobase";
+
+/// The build number of the shell page of a start, before the first good build.
+const FIRST_BUILD: u64 = 1;
+
+const HTML: &str = "text/html; charset=utf-8";
+
+/// The bytes of a file and its content type.
+type File = (Bytes, &'static str);
+
+/// A patch or a lazy chunk, and its map.
+struct Payload {
+    file: String,
+    code: Bytes,
+    map: Option<(String, Bytes)>,
+}
+
+/// The site of one dev session.
+pub struct DevSite {
+    session: String,
+    /// The files of the last good build, by `assets/<name>`.
+    files: HashMap<String, File>,
+    /// The stylesheet, its map and its `url()` assets, by `assets/<name>`.
+    style: HashMap<String, File>,
+    /// The files of `public/` as the last good read found them, by their path in the output.
+    public: HashMap<String, File>,
+    /// The number of the current engine: the payload URLs of another engine are 404.
+    engine: Option<u64>,
+    /// The last [`KEPT_PATCHES`] patches of the engine, the oldest first.
+    patches: VecDeque<Payload>,
+    /// The lazy chunks of the engine that a page holds (final review, item 1: the engine says when no page holds one).
+    lazy_chunks: Vec<Payload>,
+    /// The refresh script of the engine (Fast Refresh), at [`REFRESH_PATH`]; the page runs it before the entry.
+    refresh: Option<Bytes>,
+    /// The entry of the last good build; `None` before the first.
+    entry: Option<String>,
+    /// The `href` of the stylesheet, `/assets/<name>`.
+    stylesheet: Option<String>,
+    /// The page: the index of the last good build, or the shell page before the first.
+    html: Bytes,
+    /// The build number that the page holds.
+    build: u64,
+}
+
+impl DevSite {
+    /// The site of a start: the shell page (with build number 1) for each page path until `set_build`.
+    #[must_use]
+    pub fn new(session: &str) -> DevSite {
+        DevSite {
+            session: session.to_string(),
+            files: HashMap::new(),
+            style: HashMap::new(),
+            public: HashMap::new(),
+            engine: None,
+            patches: VecDeque::new(),
+            lazy_chunks: Vec::new(),
+            refresh: None,
+            entry: None,
+            stylesheet: None,
+            html: Bytes::from(dev_shell_html(session, FIRST_BUILD)),
+            build: FIRST_BUILD,
+        }
+    }
+
+    /// The build number that the page holds: the session gives the same number to the sockets, so a page that loads
+    /// says `hello` with the build of the sockets and does not reload again (review of Task 22).
+    #[must_use]
+    pub fn build(&self) -> u64 {
+        self.build
+    }
+
+    /// The `href` of the stylesheet (`/assets/<name>`), if the site has one.
+    #[must_use]
+    pub fn stylesheet(&self) -> Option<&str> {
+        self.stylesheet.as_deref()
+    }
+
+    /// The files of a good build replace those of the build before; the page gets the entry, the stylesheet, the
+    /// session and `build`. The kept payloads stay: a page of the build before can still ask for its patch.
+    pub fn set_build(&mut self, output: &DevOutput, stylesheet: Option<&DevStylesheet>, build: u64) {
+        // The site holds the output's own bytes (a count of their holders goes up), not a copy.
+        self.files =
+            output.files.iter().map(|(path, bytes)| (path.clone(), (Bytes::from_owner(Arc::clone(bytes)), content_type(path)))).collect();
+        self.entry = Some(output.entry.clone());
+        self.set_stylesheet(stylesheet, build);
+    }
+
+    /// The refresh script of the engine (`DevWeb::refresh_script`), or `None` with no Fast Refresh. The page gets it at
+    /// its next `set_build` or `set_stylesheet` (spec 22, the blocker fix of Task 30).
+    pub fn set_refresh_script(&mut self, script: Option<&str>) {
+        self.refresh = script.map(|script| Bytes::copy_from_slice(script.as_bytes()));
+    }
+
+    /// Only the stylesheet and the page change.
+    pub fn set_stylesheet(&mut self, stylesheet: Option<&DevStylesheet>, build: u64) {
+        self.style.clear();
+        self.stylesheet = None;
+        if let Some(sheet) = stylesheet {
+            let path = format!("assets/{}", sheet.name);
+            self.style.insert(path.clone(), file(&path, &sheet.code));
+            if let Some((name, map)) = &sheet.map {
+                let path = format!("assets/{name}");
+                self.style.insert(path.clone(), file(&path, map));
+            }
+            for (path, bytes) in &sheet.assets {
+                self.style.insert(path.clone(), file(path, bytes));
+            }
+            self.stylesheet = Some(format!("/{path}"));
+        }
+        let html = match &self.entry {
+            Some(entry) => dev_index_html(entry, self.stylesheet.as_deref(), &self.session, build, self.refresh.is_some()),
+            None => dev_shell_html(&self.session, build),
+        };
+        self.html = Bytes::from(html);
+        self.build = build;
+    }
+
+    /// Reads `<app>/public` again, with the rules of the web build. A read that fails keeps the files of the last good
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`public_files`], and a file that cannot be read (`BuildError::Public`).
+    pub fn read_public(&mut self, app: &Path) -> Result<(), BuildError> {
+        let mut public = HashMap::new();
+        for (path, source) in public_files(app)? {
+            let bytes = std::fs::read(&source)
+                .map_err(|e| BuildError::Public { path: path.clone(), reason: format!("cannot read the file: {e}") })?;
+            let content_type = content_type(&path);
+            public.insert(path, (Bytes::from(bytes), content_type));
+        }
+        self.public = public;
+        Ok(())
+    }
+
+    /// A new engine (`DevOptions::engine`): the payloads of the old one go, and only the URLs of `engine`
+    /// ([`payload_url`]) are served. A page of the old engine that asks for a patch gets 404 and reloads.
+    pub fn set_engine(&mut self, engine: u64) {
+        // The engine that runs is no new engine: its payloads stay (review of Task 22).
+        if self.engine == Some(engine) {
+            return;
+        }
+        self.engine = Some(engine);
+        self.patches.clear();
+        self.lazy_chunks.clear();
+    }
+
+    /// Keeps a patch (and its map: the file name and the text) for its [`payload_url`]. A name that is kept already is
+    /// replaced. The oldest goes when there are more than [`KEPT_PATCHES`]; a page that asks for it reloads.
+    pub fn add_patch(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
+        self.patches.retain(|patch| patch.file != file);
+        self.patches.push_back(payload(file, code, map));
+        while self.patches.len() > KEPT_PATCHES {
+            self.patches.pop_front();
+        }
+    }
+
+    /// Keeps a lazy chunk (and its map) for its [`payload_url`] until `remove_lazy_chunk` or the next engine. A name that
+    /// is kept already is replaced (a page that gets a shared chunk, `DevWeb::lazy`).
+    pub fn add_lazy_chunk(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
+        self.lazy_chunks.retain(|chunk| chunk.file != file);
+        self.lazy_chunks.push(payload(file, code, map));
+    }
+
+    /// Stops serving the lazy chunk `file` and its map: no page holds it (`DevWeb::remove_client`).
+    pub fn remove_lazy_chunk(&mut self, file: &str) {
+        self.lazy_chunks.retain(|chunk| chunk.file != file);
+    }
+
+    /// The count of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_count(&self) -> usize {
+        self.lazy_chunks.len()
+    }
+
+    /// The bytes of the code and the maps of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_bytes(&self) -> usize {
+        self.lazy_chunks.iter().map(|chunk| chunk.code.len() + chunk.map.as_ref().map_or(0, |(_, map)| map.len())).sum()
+    }
+
+    /// GET and HEAD of `uri` (its query is not part of the path). Each response has `Cache-Control: no-store`,
+    /// `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and none has an
+    /// `Access-Control-Allow-Origin` header.
+    pub fn respond(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> Response {
+        let mut response = self.answer(method, uri.path(), headers);
+        let out = response.headers_mut();
+        out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        protect(out);
+        response
+    }
+
+    fn answer(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response {
+        if method != Method::GET && method != Method::HEAD {
+            return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD")]).into_response();
+        }
+        let head = method == Method::HEAD;
+        // A payload that is not kept is 404, never the page: the page then reloads (spec 16).
+        if path.starts_with(PAYLOAD_PATH) {
+            return self.payload(path).map_or_else(not_found, |found| send(&found, head));
+        }
+        if path == REFRESH_PATH {
+            return self.refresh.as_ref().map_or_else(not_found, |code| send(&(code.clone(), content_type(path)), head));
+        }
+        let Some(key) = lookup_key(path) else {
+            return not_found();
+        };
+        if key == "index.html" {
+            return send(&(self.html.clone(), HTML), head);
+        }
+        if let Some(found) = self.files.get(&key).or_else(|| self.style.get(&key)).or_else(|| self.public.get(&key)) {
+            return send(found, head);
+        }
+        // The dev build defines `NODE_ENV` as `development`, and One's client then asks for each loader under
+        // `/_one/assets/` (`getLoaderPath` of One's `utils/cleanUrl`), not under `/assets/` as in production.
+        if let Some(stub) = one_artifact_stub(path.strip_prefix("/_one").filter(|rest| rest.starts_with("/assets/")).unwrap_or(path)) {
+            return stub_response(stub, head);
+        }
+        let dev_path = key == DEV_PATHS || key.starts_with(&format!("{DEV_PATHS}/"));
+        if !dev_path && is_page_request(&key, headers) {
+            return send(&(self.html.clone(), HTML), head);
+        }
+        not_found()
+    }
+
+    /// The kept payload or map whose URL is `path`: the [`payload_url`] of the current engine, with a name of one part
+    /// (percent-encoded as in a URL).
+    fn payload(&self, path: &str) -> Option<File> {
+        let name = path.strip_prefix(&payload_url(self.engine?, ""))?;
+        if name.is_empty() || name.ends_with('/') {
+            return None;
+        }
+        let name = lookup_key(&format!("/{name}")).filter(|name| !name.contains('/'))?;
+        self.patches.iter().chain(&self.lazy_chunks).find_map(|payload| {
+            if payload.file == name {
+                return Some((payload.code.clone(), content_type(&name)));
+            }
+            payload.map.as_ref().filter(|(map, _)| *map == name).map(|(_, text)| (text.clone(), content_type(&name)))
+        })
+    }
+}
+
+/// A patch or a lazy chunk, with its map (the file name and the text).
+fn payload(file: &str, code: &str, map: Option<(&str, &str)>) -> Payload {
+    Payload {
+        file: file.to_string(),
+        code: Bytes::copy_from_slice(code.as_bytes()),
+        map: map.map(|(name, text)| (name.to_string(), Bytes::copy_from_slice(text.as_bytes()))),
+    }
+}
+
+/// A file of the site, with the content type of its path.
+fn file(path: &str, bytes: &[u8]) -> File {
+    (Bytes::copy_from_slice(bytes), content_type(path))
+}
+
+/// A 200 with the bytes of `file`, or with no body for a HEAD. The content type is one of the fixed texts of
+/// `static_files::content_type` or [`HTML`], which are valid header values.
+fn send((bytes, content_type): &File, head: bool) -> Response {
+    let headers =
+        [(header::CONTENT_TYPE, HeaderValue::from_static(content_type)), (header::CONTENT_LENGTH, HeaderValue::from(bytes.len()))];
+    let body = if head { Body::empty() } else { Body::from(bytes.clone()) };
+    (headers, body).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use axum::{
+        http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+        response::Response,
+    };
+    use ferrobase_build::dev::{DevOutput, DevStylesheet};
+
+    use super::*;
+    use crate::dev::frames::KEPT_PATCHES;
+
+    fn output(files: &[(&str, &str)]) -> DevOutput {
+        DevOutput {
+            files: files.iter().map(|(path, text)| ((*path).to_string(), std::sync::Arc::from(text.as_bytes()))).collect(),
+            entry: "assets/entry.js".into(),
+            css_files: Vec::new(),
+        }
+    }
+
+    /// Task 21 follow-up: the site holds the bytes of the build's output, not a copy, so a build is in memory once.
+    #[test]
+    fn the_site_shares_the_bytes_of_the_build() {
+        let output = output(&[("assets/entry.js", "entry code"), ("assets/entry.js.map", "{}")]);
+        let mut site = DevSite::new("s1");
+        site.set_build(&output, None, 2);
+        for (path, bytes) in &output.files {
+            let (held, _) = &site.files[path];
+            assert_eq!(held.as_ptr(), bytes.as_ptr(), "{path} is a copy");
+            assert_eq!(held.len(), bytes.len(), "{path}");
+        }
+    }
+
+    fn stylesheet(name: &str, rule: &str) -> DevStylesheet {
+        DevStylesheet {
+            name: name.into(),
+            code: rule.as_bytes().to_vec(),
+            map: Some((format!("{name}.map"), b"{\"version\":3}".to_vec())),
+            assets: BTreeMap::from([("assets/logo-1.png".to_string(), b"png".to_vec())]),
+            read: Vec::new(),
+            scan_dirs: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn html_accept() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_static("text/html,application/xhtml+xml"));
+        headers
+    }
+
+    fn uri(path: &str) -> Uri {
+        path.parse().unwrap()
+    }
+
+    fn get(site: &DevSite, path: &str) -> Response {
+        site.respond(&Method::GET, &uri(path), &html_accept())
+    }
+
+    /// The URL of a payload of the engine `engine`.
+    fn at(engine: u64, file: &str) -> String {
+        payload_url(engine, file)
+    }
+
+    async fn text(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn ok_text(site: &DevSite, path: &str) -> String {
+        let response = get(site, path);
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        text(response).await
+    }
+
+    fn status(site: &DevSite, path: &str) -> StatusCode {
+        get(site, path).status()
+    }
+
+    fn content_type(response: &Response) -> &str {
+        response.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("")
+    }
+
+    fn built() -> DevSite {
+        let mut site = DevSite::new("s1");
+        site.set_build(
+            &output(&[
+                ("assets/entry.js", "entry code"),
+                ("assets/entry.js.map", "{\"version\":3,\"sources\":[\"app/index.tsx\"]}"),
+                ("assets/chunk-rolldown-runtime.js", "runtime code"),
+            ]),
+            Some(&stylesheet("app-0123456789abcdef.css", ".a{color:red}")),
+            2,
+        );
+        site
+    }
+
+    #[tokio::test]
+    async fn before_a_build_each_page_path_is_the_shell_page() {
+        let site = DevSite::new("s1");
+        for path in ["/", "/notes/7", "/index.html"] {
+            let response = get(&site, path);
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(content_type(&response), "text/html; charset=utf-8", "{path}");
+            assert_eq!(text(response).await, ferrobase_build::dev::dev_shell_html("s1", 1), "{path}");
+        }
+        assert_eq!(status(&site, "/assets/x.js"), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, "/assets/entry.js"), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_build_serves_its_files_and_the_index_for_a_page_path() {
+        let site = built();
+        let entry = get(&site, "/assets/entry.js");
+        assert_eq!(content_type(&entry), "text/javascript; charset=utf-8");
+        assert_eq!(text(entry).await, "entry code");
+        let map = get(&site, "/assets/entry.js.map");
+        assert_eq!(content_type(&map), "application/json; charset=utf-8");
+        assert!(text(map).await.contains("app/index.tsx"));
+        assert_eq!(ok_text(&site, "/assets/chunk-rolldown-runtime.js").await, "runtime code");
+        let sheet = get(&site, "/assets/app-0123456789abcdef.css");
+        assert_eq!(content_type(&sheet), "text/css; charset=utf-8");
+        assert_eq!(text(sheet).await, ".a{color:red}");
+        assert_eq!(ok_text(&site, "/assets/app-0123456789abcdef.css.map").await, "{\"version\":3}");
+        assert_eq!(ok_text(&site, "/assets/logo-1.png").await, "png");
+
+        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2, false);
+        assert!(index.contains(r#"src="/assets/entry.js""#), "{index}");
+        for path in ["/", "/notes/7", "/notes/7/", "/index.html"] {
+            assert_eq!(ok_text(&site, path).await, index, "{path}");
+        }
+        // A page path with no `Accept` header is a page too (`*/*`).
+        assert_eq!(text(site.respond(&Method::GET, &uri("/notes"), &HeaderMap::new())).await, index);
+
+        assert_eq!(status(&site, "/assets/nope.js"), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, "/assets/notes"), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, "/missing.png"), StatusCode::NOT_FOUND);
+
+        for path in ["/assets/notes__x_7_42_preload.js", "/assets/notes_42_preload_css.js", "/assets/notes_7_42_vxrn_loader.js"] {
+            let stub = get(&site, path);
+            assert_eq!(content_type(&stub), "text/javascript; charset=utf-8", "{path}");
+            assert_eq!(text(stub).await, ferrobase_build::one_artifact_stub(path).unwrap(), "{path}");
+        }
+        // One's client asks for a loader under `/_one/assets/` when `NODE_ENV` is `development` (`getLoaderPath` of
+        // `one/dist/esm/utils/cleanUrl.mjs`), which the dev build defines (Task 26: each client navigation gave a 404).
+        let loader = get(&site, "/_one/assets/about_2363962_vxrn_loader.js");
+        assert_eq!(content_type(&loader), "text/javascript; charset=utf-8");
+        assert_eq!(text(loader).await, ferrobase_build::one_artifact_stub("/assets/about_2363962_vxrn_loader.js").unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_head_has_the_length_and_no_body() {
+        let site = built();
+        let response = site.respond(&Method::HEAD, &uri("/assets/entry.js"), &HeaderMap::new());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_LENGTH).map(HeaderValue::as_bytes), Some(&b"10"[..]));
+        assert_eq!(text(response).await, "");
+        let page = site.respond(&Method::HEAD, &uri("/notes/7"), &html_accept());
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(text(page).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_new_build_removes_the_files_of_the_old_one() {
+        let mut site = DevSite::new("s1");
+        site.set_build(&output(&[("assets/entry.js", "one"), ("assets/old.js", "old")]), Some(&stylesheet("app-1.css", ".a{}")), 2);
+        assert_eq!(ok_text(&site, "/assets/old.js").await, "old");
+        site.set_build(&output(&[("assets/entry.js", "two")]), None, 3);
+        assert_eq!(ok_text(&site, "/assets/entry.js").await, "two");
+        for path in ["/assets/old.js", "/assets/app-1.css", "/assets/app-1.css.map", "/assets/logo-1.png"] {
+            assert_eq!(status(&site, path), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 3, false));
+    }
+
+    /// The blocker fix of Task 30 (spec 22): the site serves the refresh script of the engine, and the page runs it
+    /// before the entry; with none, the path is 404 and the page has no such script.
+    #[tokio::test]
+    async fn the_refresh_script_is_served_and_the_page_runs_it() {
+        let mut site = built();
+        assert_eq!(status(&site, "/__ferrobase/dev/refresh.js"), StatusCode::NOT_FOUND);
+        site.set_refresh_script(Some("REFRESH CODE"));
+        site.set_stylesheet(None, 3);
+        let script = get(&site, "/__ferrobase/dev/refresh.js");
+        assert_eq!(content_type(&script), "text/javascript; charset=utf-8");
+        assert_eq!(text(script).await, "REFRESH CODE");
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 3, true));
+        site.set_refresh_script(None);
+        site.set_stylesheet(None, 4);
+        assert_eq!(status(&site, "/__ferrobase/dev/refresh.js"), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4, false));
+    }
+
+    #[tokio::test]
+    async fn a_new_stylesheet_replaces_the_old_one_and_keeps_the_build() {
+        let mut site = built();
+        site.set_stylesheet(Some(&stylesheet("app-2.css", ".a{color:blue}")), 3);
+        assert_eq!(ok_text(&site, "/assets/app-2.css").await, ".a{color:blue}");
+        assert_eq!(status(&site, "/assets/app-0123456789abcdef.css"), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, "/assets/entry.js").await, "entry code");
+        assert_eq!(
+            ok_text(&site, "/").await,
+            ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-2.css"), "s1", 3, false)
+        );
+        site.set_stylesheet(None, 4);
+        assert_eq!(status(&site, "/assets/app-2.css"), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4, false));
+    }
+
+    #[tokio::test]
+    async fn a_public_file_is_served_with_its_bytes_from_disk_at_the_time_of_the_read() {
+        let app = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(app.path().join("public/.well-known")).unwrap();
+        std::fs::write(app.path().join("public/logo.png"), "one").unwrap();
+        std::fs::write(app.path().join("public/.well-known/x"), "known").unwrap();
+        let mut site = DevSite::new("s1");
+        site.read_public(app.path()).unwrap();
+        // Before a build too.
+        let logo = get(&site, "/logo.png");
+        assert_eq!(content_type(&logo), "image/png");
+        assert_eq!(text(logo).await, "one");
+        site.set_build(&output(&[("assets/entry.js", "e")]), None, 2);
+        assert_eq!(ok_text(&site, "/.well-known/x").await, "known");
+
+        std::fs::write(app.path().join("public/logo.png"), "two").unwrap();
+        assert_eq!(ok_text(&site, "/logo.png").await, "one");
+        site.read_public(app.path()).unwrap();
+        assert_eq!(ok_text(&site, "/logo.png").await, "two");
+
+        std::fs::remove_file(app.path().join("public/logo.png")).unwrap();
+        site.read_public(app.path()).unwrap();
+        assert_eq!(status(&site, "/logo.png"), StatusCode::NOT_FOUND);
+
+        // A read that fails keeps the files of the last good read.
+        std::fs::write(app.path().join("public/index.html"), "x").unwrap();
+        assert!(matches!(site.read_public(app.path()), Err(ferrobase_build::BuildError::Public { .. })));
+        assert_eq!(ok_text(&site, "/.well-known/x").await, "known");
+    }
+
+    #[tokio::test]
+    async fn a_payload_and_its_map_are_served_by_name() {
+        let mut site = built();
+        site.set_engine(3);
+        site.add_patch("hmr_patch_1.js", "patch code", Some(("hmr_patch_1.js.map", "{\"version\":3}")));
+        site.add_lazy_chunk("lazy_compile_1.js", "lazy code", None);
+        assert_eq!(at(3, "hmr_patch_1.js"), "/__ferrobase/dev/payload/3/hmr_patch_1.js");
+        let patch = get(&site, &at(3, "hmr_patch_1.js"));
+        assert_eq!(content_type(&patch), "text/javascript; charset=utf-8");
+        assert_eq!(text(patch).await, "patch code");
+        let map = get(&site, &at(3, "hmr_patch_1.js.map"));
+        assert_eq!(content_type(&map), "application/json; charset=utf-8");
+        assert_eq!(text(map).await, "{\"version\":3}");
+        assert_eq!(ok_text(&site, &at(3, "lazy_compile_1.js")).await, "lazy code");
+        assert_eq!(status(&site, &at(3, "lazy_compile_1.js.map")), StatusCode::NOT_FOUND);
+        // A payload is not a file of the build, and a file of the build is not a payload.
+        assert_eq!(status(&site, "/assets/hmr_patch_1.js"), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(3, "entry.js")), StatusCode::NOT_FOUND);
+        // A name that the server does not keep, or another engine's, is 404, never the page.
+        assert_eq!(status(&site, &at(3, "hmr_patch_9")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(2, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, "/__ferrobase/dev/payload/hmr_patch_1.js"), StatusCode::NOT_FOUND);
+        // A new build keeps the payloads: a page of the build before can still ask for its patch.
+        site.set_build(&output(&[("assets/entry.js", "e")]), None, 3);
+        assert_eq!(ok_text(&site, &at(3, "hmr_patch_1.js")).await, "patch code");
+    }
+
+    /// Review of Task 21 (item 7, ruling): the patches keep their ring of 64; the lazy chunks (and their maps) are kept
+    /// for the engine's life, apart from the ring.
+    #[tokio::test]
+    async fn the_65th_patch_drops_the_first() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_lazy_chunk("lazy_compile_0.js", "lazy", Some(("lazy_compile_0.js.map", "{}")));
+        for n in 1..=KEPT_PATCHES + 1 {
+            let name = format!("hmr_patch_{n}.js");
+            site.add_patch(&name, &format!("patch {n}"), Some((&format!("{name}.map"), "{}")));
+        }
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js")).await, "patch 2");
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js.map")).await, "{}");
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_65.js")).await, "patch 65");
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_0.js")).await, "lazy");
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_0.js.map")).await, "{}");
+    }
+
+    #[tokio::test]
+    async fn a_payload_added_again_by_its_name_replaces_the_old_one() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "old", Some(("hmr_patch_1.js.map", "{}")));
+        for n in 2..=KEPT_PATCHES {
+            site.add_patch(&format!("hmr_patch_{n}.js"), "x", None);
+        }
+        site.add_patch("hmr_patch_1.js", "new", None);
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "new");
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
+        // The name is one payload, so 64 names are kept.
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js")).await, "x");
+    }
+
+    /// Review of Task 21 (item 7, ruling): a new engine clears the payloads of the old one, and the old engine's URLs
+    /// never answer: a new engine's `hmr_patch_1.js` has another URL than the old engine's.
+    #[tokio::test]
+    async fn a_new_engine_clears_the_payloads_of_the_old_one() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "old engine", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "old lazy", None);
+        site.set_engine(2);
+        for url in [at(1, "hmr_patch_1.js"), at(2, "hmr_patch_1.js"), at(1, "lazy_compile_0.js"), at(2, "lazy_compile_0.js")] {
+            assert_eq!(status(&site, &url), StatusCode::NOT_FOUND, "{url}");
+        }
+        site.add_patch("hmr_patch_1.js", "new engine", None);
+        assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "new engine");
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+    }
+
+    /// Review of Task 22 (item 6): the build number of the page is the one that the session gives the sockets
+    /// (`DevSite::build`), so a page that loads says `hello` with the build of the sockets.
+    #[test]
+    fn the_site_gives_the_build_number_of_its_page() {
+        let mut site = DevSite::new("s1");
+        assert_eq!(site.build(), 1);
+        site.set_stylesheet(None, 0);
+        assert_eq!(site.build(), 0);
+        site.set_build(&output(&[("assets/entry.js", "e")]), None, 4);
+        assert_eq!(site.build(), 4);
+    }
+
+    /// Review of Task 22 (item 7): the number of the engine that runs is no new engine: its payloads stay.
+    #[tokio::test]
+    async fn the_same_engine_number_keeps_the_payloads() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(2);
+        site.add_patch("hmr_patch_1.js", "kept", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "kept lazy", None);
+        site.set_engine(2);
+        assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "kept");
+        assert_eq!(ok_text(&site, &at(2, "lazy_compile_0.js")).await, "kept lazy");
+    }
+
+    /// Final review, item 1: a lazy chunk that no page holds is no longer served, nor its map; the others stay.
+    #[tokio::test]
+    async fn a_removed_lazy_chunk_is_404() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_lazy_chunk("lazy_compile_0.js", "zero", Some(("lazy_compile_0.js.map", "{}")));
+        site.add_lazy_chunk("lazy_compile_1.js", "one", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "zero", Some(("lazy_compile_0.js.map", "{}")));
+        assert_eq!(site.lazy_chunk_count(), 2, "a chunk added again by its name is one chunk");
+        site.remove_lazy_chunk("lazy_compile_0.js");
+        assert_eq!(status(&site, &at(1, "lazy_compile_0.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(1, "lazy_compile_0.js.map")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_1.js")).await, "one");
+        assert_eq!(site.lazy_chunk_count(), 1);
+    }
+
+    /// Review of Task 21 (item 5): a dev path that names no kept file is 404, never the page.
+    #[test]
+    fn a_dev_path_that_is_no_file_is_404_never_the_page() {
+        let mut site = built();
+        site.set_engine(3);
+        site.add_patch("hmr_patch_1.js", "p", None);
+        for path in [
+            "/__ferrobase/dev/payload",
+            "/__ferrobase/dev/payload?x",
+            "/__ferrobase/dev/payload/",
+            "/__ferrobase/dev/payload/3",
+            "/__ferrobase/dev/payload/3/",
+            "/__ferrobase/dev/",
+            "/__ferrobase/dev",
+            "/__ferrobase",
+            "/__ferrobase/x",
+            "/__ferrobase/dev/payload/03/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/x/hmr_patch_1.js",
+        ] {
+            assert_eq!(status(&site, path), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// Review of Task 21 (item 6): the query of a URL is not part of the path.
+    #[tokio::test]
+    async fn a_query_is_not_part_of_the_path() {
+        let mut site = built();
+        site.set_engine(3);
+        site.add_patch("hmr_patch_1.js", "patch code", None);
+        assert_eq!(ok_text(&site, "/assets/entry.js?v=1").await, "entry code");
+        assert_eq!(ok_text(&site, &format!("{}?t=2", at(3, "hmr_patch_1.js"))).await, "patch code");
+        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2, false);
+        assert_eq!(ok_text(&site, "/notes/7?tab=a").await, index);
+        assert_eq!(ok_text(&site, "/?v=1").await, index);
+        assert_eq!(status(&site, "/assets/nope.js?v=1"), StatusCode::NOT_FOUND);
+    }
+
+    /// Review of Task 21 (item 1): a lazy chunk loads from `/__ferrobase/dev/lazy?id=…`, so the comment of its map
+    /// must name the map by an absolute URL. The test makes a real lazy chunk, resolves its map comment against the URL
+    /// that the chunk loads from (as a browser does), and gets the map from the site.
+    #[tokio::test]
+    async fn the_map_of_a_lazy_chunk_is_found_from_the_url_that_the_chunk_loads_from() {
+        let app = routes_app();
+        let root = app.path().canonicalize().unwrap();
+        let options = ferrobase_build::dev::DevOptions { engine: 4, ..Default::default() };
+        let (dev, _) = ferrobase_build::dev::DevWeb::start(&root, options).await.unwrap();
+        let client = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+        dev.register_client(client).await;
+        let id = "app/index.tsx?rolldown-lazy=1";
+        let chunk = dev.lazy(id, client).await.unwrap();
+        let comment = chunk.code.lines().last().unwrap();
+        let reference = comment.strip_prefix("//# sourceMappingURL=").unwrap_or_else(|| panic!("no map comment: {comment}"));
+        let loaded_from = format!("/__ferrobase/dev/lazy?id={}&client={client}", id.replace('/', "%2F"));
+        let resolved = resolve(&loaded_from, reference);
+        let mut site = DevSite::new("s1");
+        site.set_engine(4);
+        let map = (chunk.map_file.as_deref().unwrap(), chunk.map.as_deref().unwrap());
+        site.add_lazy_chunk(&chunk.file, &chunk.code, Some(map));
+        let response = get(&site, &resolved);
+        assert_eq!(response.status(), StatusCode::OK, "{resolved}, from the comment {comment}");
+        assert!(text(response).await.contains("\"sources\""));
+    }
+
+    /// The path that a browser gets for the reference `reference` on a page or script at the path `base` (RFC 3986:
+    /// an absolute path stays; a relative path replaces the last part of the base's path; the base's query goes).
+    fn resolve(base: &str, reference: &str) -> String {
+        assert!(!reference.contains("://") && !reference.starts_with("//"), "the map has another origin: {reference}");
+        if reference.starts_with('/') {
+            return reference.to_string();
+        }
+        let path = base.split('?').next().unwrap();
+        format!("{}{reference}", &path[..=path.rfind('/').unwrap()])
+    }
+
+    /// A copy of `ferrobase-build`'s `tests/fixture-routes`, with a link to the example app's `node_modules`.
+    fn routes_app() -> tempfile::TempDir {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap();
+        let fixture = crates.join("ferrobase-build/tests/fixture-routes");
+        let dir = tempfile::tempdir().unwrap();
+        for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_map(Result::ok) {
+            let relative = entry.path().strip_prefix(&fixture).unwrap();
+            if relative.components().any(|c| c.as_os_str() == "node_modules") {
+                continue;
+            }
+            let target = dir.path().join(relative);
+            if entry.file_type().is_dir() {
+                std::fs::create_dir_all(&target).unwrap();
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(crates.join("../example/node_modules"), dir.path().join("node_modules")).unwrap();
+        dir
+    }
+
+    fn assert_dev_headers(response: &Response, what: &str) {
+        let headers = response.headers();
+        assert_eq!(headers.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]), "{what}");
+        assert_eq!(headers.get_all(header::CACHE_CONTROL).iter().count(), 1, "{what}");
+        assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).map(HeaderValue::as_bytes), Some(&b"nosniff"[..]), "{what}");
+        // Review of Task 20 (item 1): no page of another origin can take the bytes.
+        assert_eq!(headers.get("cross-origin-resource-policy").map(HeaderValue::as_bytes), Some(&b"same-origin"[..]), "{what}");
+        assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{what}");
+        assert!(headers.get(header::ETAG).is_none(), "{what}");
+    }
+
+    #[test]
+    fn each_response_has_no_store_and_nosniff_and_no_cors_header() {
+        let mut site = built();
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "p", Some(("hmr_patch_1.js.map", "{}")));
+        let mut origin = html_accept();
+        origin.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:4320"));
+        for (method, path) in [
+            (Method::GET, "/assets/entry.js"),
+            (Method::GET, "/assets/nope.js"),
+            (Method::GET, "/"),
+            (Method::GET, "/notes/7"),
+            (Method::GET, "/assets/notes_42_preload_css.js"),
+            (Method::GET, "/__ferrobase/dev/payload/1/hmr_patch_1.js"),
+            (Method::GET, "/__ferrobase/dev/payload/1/hmr_patch_1.js.map"),
+            (Method::HEAD, "/assets/entry.js"),
+            (Method::POST, "/"),
+        ] {
+            let response = site.respond(&method, &uri(path), &origin);
+            assert_dev_headers(&response, &format!("{method} {path}"));
+        }
+        assert_dev_headers(&get(&DevSite::new("s1"), "/"), "the shell page");
+    }
+
+    #[test]
+    fn a_post_is_405() {
+        let site = built();
+        for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
+            let response = site.respond(&method, &uri("/"), &html_accept());
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(response.headers().get(header::ALLOW).map(HeaderValue::as_bytes), Some(&b"GET, HEAD"[..]), "{method}");
+        }
+        assert_eq!(site.respond(&Method::POST, &uri("/assets/entry.js"), &HeaderMap::new()).status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn a_path_with_dot_dot_or_a_nul_is_404() {
+        let mut site = built();
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "p", None);
+        for path in [
+            "/assets/..%2f..%2fx",
+            "/assets/../assets/entry.js",
+            "/__ferrobase/dev/payload/1/..%2fentry.js",
+            "/__ferrobase/dev/payload/1/../1/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/1/%2e%2e",
+            "/__ferrobase/dev/payload/1/x/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/..%2f1/hmr_patch_1.js",
+            "/a%00",
+            "/notes/%00",
+            "/..",
+        ] {
+            assert_eq!(status(&site, path), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+}

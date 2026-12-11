@@ -17,7 +17,7 @@ mod support;
 /// `docs` has rules with `_exists`: a member of the doc's project reads it; an editor of the project creates
 /// and updates it. `members` and `projects` have no rule for users: the tests write them with full authority.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {

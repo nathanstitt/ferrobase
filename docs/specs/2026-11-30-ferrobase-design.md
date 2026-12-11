@@ -168,9 +168,12 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 ### FTS
 
-- SQLite FTS5, in the same database and the same transaction as the data. The access rule and the text match are in one SQL query.
-- FTS is behind an engine interface (index, remove, query with a rule filter), so a Tantivy engine can be added later.
-- Collections mark fields for FTS in the schema. The migration generator makes the FTS table and its triggers, and their down steps.
+Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
+
+- SQLite FTS5, in the same database and the same transaction as the data. The access rule, the filter and the text match are in one SQL query. Triggers keep the index equal to the rows for every write, also raw SQL.
+- FTS is behind the engine interface `SearchEngine` (`ferrobase_data::search`): `objects` (the SQL objects of an index), `names` (the names and the fill, check and drop statements), `index` (for an engine that does not use triggers; FTS5 does nothing there), `condition` (the match for all rows or for given ids) and `snippet`. Only the file of the FTS5 engine knows the words of FTS5, so a Tantivy engine can be added later.
+- A collection declares `search` in its schema: its text fields (no field with a read rule), the analyzer (`words`, `english` or `trigram`) and a prefix index. The migration generator makes the FTS table, the system column `_doc` and the triggers, fills the index in the migration, and writes the down steps. `ferrobase data reindex` checks and repairs an index.
+- No relevance rank: `bm25` reads counts over rows that the user cannot read. A search is ordered by fields, and each answer has a budget of 5 000 000 operations (`too_many_rows` with the limit `search`).
 
 ### Other services
 
@@ -190,7 +193,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
 - Auth: the client sends its access token in the first message, with its bundle id and schema version.
-- The first message also carries the protocol version. A server serves one version (now 4) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
+- The first message also carries the protocol version. A server serves one version (now 6) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
 
@@ -198,7 +201,8 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
 - Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
-- The protocol version is 4: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec).
+- The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search.
+- Full-text search is built (part 1d): a `sub` can have `search` (a text, and optional `prefix`, `fields` and `snippets`) beside its `where`, `orderBy` and `limit`; the answer has the matching rows that the user may read, live, with no rank and no count.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
@@ -370,7 +374,7 @@ The Ferrobase client shell, the client code of the installed packages, and the d
 1. Generate the route tree and the package registry from the manifests.
 2. Bundle with Rolldown (Rust crate), with Oxc for TS/JSX transforms and minify.
 3. Resolve platform files (`.web`, `.native`, `.ios`, `.android`).
-4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). It runs first, as a separate parse and print step with its own Oxc version (spike Q4). Not built: parts 5a and 5b do not have it. It is a small part of its own after 5b, for web and native in one change (decision of 2026-12-06).
+4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). Built for web and native in one change (decision of 2026-12-06). The crate `ferrobase-react-compiler` holds the compiler, with a text-in, text-out interface. The step runs first in the `transform` hook, before Rolldown removes TypeScript and JSX (web) and before the view-config codegen, the Flow strip and the worklets transform (native). It reads each `.ts`, `.tsx`, `.js` and `.jsx` file of app code or of a linked package, and no file of `node_modules` or with a `@flow` pragma. It is on by default; `--no-react-compiler` or `"ferrobase": { "reactCompiler": false }` turns it off. `--cache <dir>` (and `<data>/cache` for `serve`) keeps the result of each file. A reference test compares the output with the Babel plugin on a corpus, by class. The compiler is vendored in `vendor/oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, with two recorded local changes (`vendor/oxc_react_compiler/VENDORED.md`): three functions that read the compiler's process-wide counters, and `rename_variables` walks each inner function once (it walked a function nested N deep 2^(N-1) times; the output does not change). Thus the build links one Oxc version, that of Rolldown, until Oxc publishes the crate again.
 5. Run the React Native transforms with Rust crates (spike Q2). Part 5b built them:
    - Flow strip of `react-native` and `@react-native` with SWC's Flow parser. It removes imports as Babel does: on 451 files of React Native's `Libraries/`, the import lists equal Babel's (`crates/ferrobase-build/tests/flow_strip.rs`).
    - Worklets (Reanimated) with a worklets crate. TypeScript is stripped before it. The step runs only when `react-native-worklets` is installed, with its version.
@@ -403,8 +407,8 @@ The production build has no module cache: a build of 300 modules takes about 15 
 ### Dev mode
 
 - `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
-- Web: proved with the `rolldown_dev` crate, which has the file watch and the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7).
-- React Fast Refresh: the dev engine gives HMR patches when it is driven from Rust (spike Q7). A Ferrobase client runtime and a WebSocket transport are still necessary.
+- Web: proved with the `rolldown_dev` crate, which has the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7). Built in part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md`): full reload, stylesheet update, the error overlay and the backend restart (stage 1), and React Fast Refresh (stage 2). The file watcher is Ferrobase's own change source (one watcher for the modules, the styles, the config files and the server code, and a seam for tests), not the watcher of `rolldown_dev`, which is off. Routes are lazy compiles in dev mode: a route compiles when a page first opens it.
+- React Fast Refresh on web: built in part 5d, stage 2. The dev engine gives HMR patches when it is driven from Rust (spike Q7). The Ferrobase dev client (a shell and a runtime, two plain JavaScript files in the binary) gets them on its own WebSocket, the dev socket, and the runtime applies them with the rules of Fast Refresh: a component change keeps the state of the page, with React Compiler on. The page runs the app's `react-refresh` from a refresh script before the entry. `--no-fast-refresh` gives a full reload for each JavaScript change.
 - Native dev mode is not proved at all. It needs debug binaries and the React Native dev-server protocol, and gets its own spike before a plan.
 
 ### Build resources
@@ -554,7 +558,7 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 - The test server serves the native bundle for the test binary's fingerprint.
 - The control endpoints work the same as for web tests.
 - The app project builds a debug binary one time with its own tools. `ferrobase test native` only installs and starts it. Ferrobase does not call Xcode or Gradle.
-- Built in part 5b: a local runner, `e2e-native/run.sh`. It is not `ferrobase test native` and not a CI job, and it has no test server. It builds the bundle with `build-native` and no Node on `PATH`. It puts the bundle into a copy of the release binary of the fixture app (`e2e-native/fixture`; `e2e-native/build-binaries.sh` builds the binary one time with Xcode or Gradle). Then it runs Maestro flows on the iOS simulator and the Android emulator, and reads the app's log. It stops when the binary is stale (its runtime version is not the current fingerprint). It proves that a bundle of `build-native` starts and runs in a release binary: codegen components, gesture-handler, uniwind styles, assets, One's dependency patches and deep links. A whole run is 21 steps and 180 checks; two runs passed on each platform. Not proved: a real phone, the stale check with a real stale binary, the Android path that finds an app that died by a crash (only an app that `am force-stop` stopped was tried), and a crash during a flow that a restart hides (the app can crash and start again before the step's mark line, and then the step can pass).
+- Built in part 5b: a local runner, `e2e-native/run.sh`. It is not `ferrobase test native` and not a CI job, and it has no test server. It builds the bundle with `build-native` and no Node on `PATH`. It puts the bundle into a copy of the release binary of the fixture app (`e2e-native/fixture`; `e2e-native/build-binaries.sh` builds the binary one time with Xcode or Gradle). Then it runs Maestro flows on the iOS simulator and the Android emulator, and reads the app's log. It stops when the binary is stale (its runtime version is not the current fingerprint). It proves that a bundle of `build-native` starts and runs in a release binary: codegen components, gesture-handler, uniwind styles, assets, One's dependency patches and deep links. With React Compiler (the flows `memo` and `worklet`), a whole run is 24 steps and 210 checks; one run passed on each platform. The earlier run of 21 steps and 180 checks, before React Compiler, passed two times on each platform. Not proved: a real phone, the stale check with a real stale binary, the Android path that finds an app that died by a crash (only an app that `am force-stop` stopped was tried), and a crash during a flow that a restart hides (the app can crash and start again before the step's mark line, and then the step can pass).
 
 ### Dev TLS
 
@@ -593,7 +597,7 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 | 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
 | 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
 
-Part 5b did not build: React Compiler (a small part of its own after 5b, for web and native, through `oxc_react_compiler`), One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
+Part 5b did not build: One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
 
 Sub-project 2 is built in four parts (2b is built in two plans). Each part has its own spec, plan and build.
 
@@ -611,7 +615,7 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1a | Schema file, field types, relations, indexes, migration generator, migration runner, core `users` table | thin slice | built |
 | 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moves to 1c) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
-| 1d | FTS5 behind the engine interface | 1a | |
+| 1d | FTS5 behind the engine interface | 1a | built |
 | 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b) | 1a, 1c | |
 
 Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
@@ -637,6 +641,8 @@ The spike built a small One app with a Rust tool and no Node, and ran it on web,
 | 7 | Fast Refresh from Rust | Full reload on web works; the rest is open |
 | 8 | Native e2e tool | Maestro |
 | 9 | Binary size and start time | 17 MB with a size profile; start below 10 ms |
+
+For question 4: a test proves the source maps through the React Compiler step. A full run of a large app with the output of the compiler is still not proved.
 
 ### Not proved by the spike
 

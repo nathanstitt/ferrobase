@@ -1,0 +1,24 @@
+import { c as _c } from "react/compiler-runtime";
+// A compound assignment of the catch parameter, then a render of it.
+export function C(t0) {
+  const $ = _c(1);
+  const {
+    run
+  } = t0;
+  ;
+  try {
+    run();
+  } catch (t1) {
+    let e = t1;
+    e = e + "!";
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <p>{e}</p>;
+      $[0] = t2;
+    } else {
+      t2 = $[0];
+    }
+    return t2;
+  }
+  return null;
+}

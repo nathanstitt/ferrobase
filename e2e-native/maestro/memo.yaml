@@ -1,0 +1,44 @@
+# React Compiler in the native bundle (the lab page app/memo.tsx): a compiled parent does not render a child with
+# equal props again; a parent with "use no memo" and a parent that breaks a rule of React render as plain React does.
+# The runner gives the numbers of the compiled parent: ${FIXED_FIRST}, ${CHANGING_FIRST} (after 3 ticks) and
+# ${FIXED_SECOND}, ${CHANGING_SECOND} (after 1 more tick). Compiler on: 1 4, 1 5. Compiler off: 4 4, 6 6.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-memo"
+- repeat:
+    times: 3
+    commands:
+      - tapOn:
+          id: "compiled-tick"
+- assertVisible: "compiled tick 3"
+- tapOn:
+    id: "compiled-report"
+- assertVisible: "compiled fixed=${FIXED_FIRST} changing=${CHANGING_FIRST}"
+- tapOn:
+    id: "compiled-tick"
+- assertVisible: "compiled tick 4"
+- tapOn:
+    id: "compiled-report"
+- assertVisible: "compiled fixed=${FIXED_SECOND} changing=${CHANGING_SECOND}"
+- repeat:
+    times: 3
+    commands:
+      - tapOn:
+          id: "opted-out-tick"
+- assertVisible: "opted-out tick 3"
+- tapOn:
+    id: "opted-out-report"
+- assertVisible: "opted-out fixed=4 changing=4"
+- repeat:
+    times: 3
+    commands:
+      - tapOn:
+          id: "violator-tick"
+- assertVisible: "violator tick 3"
+- tapOn:
+    id: "violator-report"
+- assertVisible: "violator fixed=4 changing=4"
+- runFlow: mark.yaml

@@ -79,10 +79,11 @@ jobs:
               if: matrix.part != 'sync'
               with:
                   version: 12
+            # Node 26 or later, as in the job client: this job installs the client (`engines` in client/package.json).
             - uses: actions/setup-node@v4
               if: matrix.part != 'sync'
               with:
-                  node-version: 22
+                  node-version: 26
             # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
             # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). Only the native
             # bundle test of crates/ferrobase-build/tests/native.rs reads the native e2e fixture (CI builds no native
@@ -119,6 +120,14 @@ jobs:
                       *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
                   esac
                   cargo test $packages 2>&1 | tee cargo-test.log
+            # The patched watcher copy of third-party/ is no member of the workspace (`--workspace` leaves it out); the
+            # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
+            - run: cargo test -p rolldown_fs_watcher --lib
+              if: matrix.part == 'rest'
+            # The copy of rolldown-notify has dev-dependencies, so `-p` cannot test it from the workspace: its own
+            # manifest and lock file. Its FSEvents patch is macOS code (third-party/rolldown-notify/PATCHED.md).
+            - run: cargo test --manifest-path third-party/rolldown-notify/Cargo.toml --locked --lib
+              if: matrix.part == 'rest' && runner.os == 'macOS'
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |
@@ -240,24 +249,36 @@ jobs:
                   set -o pipefail
                   cargo test --release -p ferrobase --test build_numbers -- --ignored --nocapture | tee numbers.txt
                   grep '^buildId: ' numbers.txt | cut -d' ' -f2 > build-id.txt
-                  test -s build-id.txt
-            # The build id of the same generated app, from each target: the next job fails when they differ.
+                  grep '^reactCompilerFiles: ' numbers.txt >> build-id.txt
+                  # -eq: the wc of macOS writes spaces before the number.
+                  test "$(wc -l < build-id.txt)" -eq 2
+            # The build id of the same generated app (a build with React Compiler on) and the number of files that the
+            # compiler changed, from each target: the next job fails when they differ.
             - uses: actions/upload-artifact@v4
               with:
                   name: build-id-${{ matrix.os }}
                   path: build-id.txt
-            # The native build (Hermes bytecode) of the same generated app for iOS and Android: prints the two
-            # bundle ids, the SHA-256 of each bundle.hbc and the times; fails on an error, never on a number.
+            # The native build (Hermes bytecode) of the same generated app for iOS and Android, with React Compiler on:
+            # prints the two bundle ids, the SHA-256 of each bundle.hbc, the number of files that the compiler changed
+            # and the times; fails on an error, never on a number.
             - name: native-build-numbers
               run: |
                   set -o pipefail
                   cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture | tee native-numbers.txt
-                  grep -E '^(nativeBundleId|bundleHbcSha256) ' native-numbers.txt > native-ids.txt
+                  grep -E '^(nativeBundleId|bundleHbcSha256|nativeReactCompilerFiles) ' native-numbers.txt > native-ids.txt
                   test "$(grep -c '^nativeBundleId ' native-ids.txt)" = 2
+                  test "$(grep -c '^nativeReactCompilerFiles ' native-ids.txt)" = 2
             - uses: actions/upload-artifact@v4
               with:
                   name: native-ids-${{ matrix.os }}
                   path: native-ids.txt
+            # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size
+            # and the time of a patch, and the resident size after many changes. They print; they fail on an error, never
+            # on a number.
+            - name: dev-build-numbers
+              run: cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture
+            - name: dev-session-numbers
+              run: cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture
     client:
         needs: release
         strategy:
@@ -284,13 +305,19 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later (`engines` in client/package.json): node:sqlite (the tests of the SQL queue adapter) prints
+            # no ExperimentalWarning from Node 25 (spec decision 32), and the undici 8 of Node 26 does not throw
+            # `setTypeOfService EINVAL` for a socket that the peer reset. A warning is removed at its source, not hidden.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # The TypeScript of `e2e` checks the two files of the dev client (`tools/dev-client`).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
@@ -305,15 +332,18 @@ jobs:
             # The two generated files of the example app are current: `ferrobase types` writes nothing that changes them.
             - run: ./target/release/ferrobase types --app example
             - run: git diff --exit-code example/server
+            - run: pnpm exec tsc --noEmit -p ../tools/dev-client
+              working-directory: e2e
             - run: pnpm exec vitest run
               working-directory: client
-            # The frame log of each failing seed of the keys property, and the junit results.
+            # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
             - uses: actions/upload-artifact@v4
               if: failure()
               with:
                   name: client-vitest-${{ matrix.os }}
                   path: |
                       client/.vitest/keys-property-*.txt
+                      client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
     # The client suite again with the globals of React Native (client/tests/react-native-globals.ts). It shows that the
@@ -338,9 +368,10 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later, as in the job client.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
@@ -353,6 +384,7 @@ jobs:
                   name: client-vitest-react-native
                   path: |
                       client/.vitest/keys-property-*.txt
+                      client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
     e2e:
@@ -379,18 +411,22 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later, as in the job client: the e2e tests load the client (the undici of Node 25 throws on macOS
+            # for a socket that the peer reset).
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
-            # uniwind and Tailwind for the browser test of the uniwind adapter.
+            # uniwind and Tailwind for the browser test of the uniwind adapter, and Tailwind for e2e/dev.spec.ts (its
+            # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
-            - run: pnpm exec playwright install --with-deps chromium
+            # Firefox and WebKit for the storage tests (playwright.storage.config.ts).
+            - run: pnpm exec playwright install --with-deps chromium firefox webkit
               working-directory: e2e
               timeout-minutes: 10
             # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
@@ -399,6 +435,9 @@ jobs:
             # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).
             - run: pnpm exec playwright test -c playwright.prebuilt.config.ts
               working-directory: e2e
+            # IndexedDB in Chromium, Firefox and WebKit (no Ferrobase server).
+            - run: pnpm exec playwright test -c playwright.storage.config.ts
+              working-directory: e2e
             - uses: actions/upload-artifact@v4
               if: failure()
               with:
@@ -406,7 +445,8 @@ jobs:
                   path: e2e/test-results
                   if-no-files-found: ignore
     build-id-agree:
-        # The output is deterministic: the same app gives the same build id on every target.
+        # The output is deterministic: the same app, built with React Compiler on, gives the same build id and the same
+        # number of compiled files on every target.
         needs: build-numbers
         runs-on: ubuntu-24.04
         steps:
@@ -418,10 +458,12 @@ jobs:
               run: |
                   for f in ids/*/build-id.txt; do echo "$f: $(cat "$f")"; done
                   test "$(ls ids/*/build-id.txt | wc -l)" = 3
-                  test "$(cat ids/*/build-id.txt | sort -u | wc -l)" = 1
+                  test "$(grep -h '^reactCompilerFiles: ' ids/*/build-id.txt | wc -l)" = 3
+                  test "$(cat ids/*/build-id.txt | sort -u | wc -l)" = 2
     native-id-agree:
-        # The native bundle id of the same app is equal on every target. The bytecode can differ between hosts
-        # (the id does not hash it): this job prints whether it is byte-equal, and does not fail on it.
+        # The native bundle id of the same app, built with React Compiler on, and the number of compiled files are
+        # equal on every target. The bytecode can differ between hosts (the id does not hash it): this job prints
+        # whether it is byte-equal, and does not fail on it.
         needs: build-numbers
         runs-on: ubuntu-24.04
         steps:
@@ -434,6 +476,7 @@ jobs:
                   for f in ids/*/native-ids.txt; do echo "$f:"; cat "$f"; done
                   test "$(ls ids/*/native-ids.txt | wc -l)" = 3
                   test "$(grep -h '^nativeBundleId ' ids/*/native-ids.txt | sort -u | wc -l)" = 2
+                  test "$(grep -h '^nativeReactCompilerFiles ' ids/*/native-ids.txt | sort -u | wc -l)" = 2
                   echo "the native bundle ids are equal on the three targets"
                   if [ "$(grep -h '^bundleHbcSha256 ' ids/*/native-ids.txt | sort -u | wc -l)" = 2 ]; then
                       echo "the bytecode (bundle.hbc) is byte-equal on the three targets"

@@ -14,7 +14,7 @@ use ferrobase_data::{
 mod before;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {
@@ -111,7 +111,7 @@ fn a_filter_cannot_use_a_user_value_or_an_unknown_field() {
 fn a_schema_with_a_bad_name_or_a_rule_on_an_unknown_field_is_refused() {
     let compiled = |name: &str, read: &str| {
         format!(
-            r#"{{"formatVersion":4,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":5,"collections":{{"{name}":{{"fields":{{}},"indexes":[],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
         )
     };
     let package = PackageName::parse("notes").unwrap();
@@ -125,7 +125,7 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     // Seeded through a second connection: Task 4 adds the write path.
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     for (id, title, private, owner) in [("1", "mine", 1, "alice"), ("2", "hers", 1, "bob"), ("3", "open", 0, "bob")] {
         conn.execute(
             "INSERT INTO notes_notes (id, title, private, owner) VALUES (?1, ?2, ?3, ?4)",
@@ -148,7 +148,7 @@ fn hand_built(collection: &str, field: &str) -> Schema {
     let fields = BTreeMap::from([("id".to_string(), text.clone()), (field.to_string(), text)]);
     let name = CollectionName::parse(collection).unwrap();
     let mut schema = Schema::default();
-    schema.collections.insert(name, Collection { fields, indexes: Vec::new(), rules: Rules::default() });
+    schema.collections.insert(name, Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None });
     schema
 }
 
@@ -159,7 +159,7 @@ fn open_refuses_a_data_directory_whose_tombstone_table_has_the_old_shape() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let conn = rusqlite::Connection::open(data.join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("data.sqlite")).unwrap();
     conn.execute_batch(
         "CREATE TABLE _tombstones (
              collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
@@ -212,7 +212,7 @@ fn merge_refuses_an_invalid_collection() {
 #[test]
 fn a_collection_with_no_read_rule_gives_no_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let compiled = r#"{"formatVersion":4,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let compiled = r#"{"formatVersion":5,"collections":{"secrets":{"fields":{"body":{"type":"text","required":true}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&PackageName::parse("secrets").unwrap(), compiled).unwrap();
     let secrets = CollectionName::parse("secrets/secrets").unwrap();
     let db = Database::open(&dir.path().join("data"), schema, Options::default()).unwrap();
@@ -220,7 +220,7 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
         &db,
         "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);",
     );
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute("INSERT INTO secrets_secrets (id, body) VALUES (?1, 'x')", [test_id("1")]).unwrap();
     assert!(db.query(&alice(), &secrets, None).unwrap().rows.is_empty());
     let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(test_id("1")))));
@@ -718,7 +718,7 @@ mod support;
 
 /// Every rule is true: these tests are about values, not access.
 const TYPES: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "people": {
             "fields": { "name": { "type": "text", "required": true } },
@@ -975,7 +975,7 @@ fn a_json_field_takes_any_json_value_and_reads_back_equal() {
         assert_eq!(change["data"], Value::Json(json.clone()), "the change of {id}");
     }
     // Stored as compact JSON text.
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     let text: String = conn.query_row("SELECT data FROM app_items WHERE id = ?1", [test_id("j2")], |r| r.get(0)).unwrap();
     assert_eq!(text, r#"[1,[2,[3]],"four"]"#);
     let null: Option<String> = conn.query_row("SELECT data FROM app_items WHERE id = ?1", [test_id("j8")], |r| r.get(0)).unwrap();
@@ -1284,7 +1284,7 @@ fn relations_json() -> String {
         ("ys", collection(vec![("x", relation("xs", "cascade"))], &all)),
     ];
     let collections: Vec<String> = collections.iter().map(|(name, spec)| format!(r#""{name}": {spec}"#)).collect();
-    format!(r#"{{ "formatVersion": 4, "collections": {{ {} }} }}"#, collections.join(", "))
+    format!(r#"{{ "formatVersion": 5, "collections": {{ {} }} }}"#, collections.join(", "))
 }
 
 fn relations_schema() -> Schema {
@@ -1686,7 +1686,7 @@ fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
 /// with the row's id, and the writer keeps working.
 #[test]
 fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
-    const SCHEMA: &str = r#"{"formatVersion":4,"collections":{
+    const SCHEMA: &str = r#"{"formatVersion":5,"collections":{
         "owners":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "notes":{"fields":{"owner":{"type":"relation","target":"owners","onDelete":"cascade","required":true},"body":{"type":"text","required":false}},
             "indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
@@ -1701,7 +1701,7 @@ fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
     db.write(&alice(), vec![Op::Insert { collection: owners.clone(), row: values(&[("id", Value::Text(test_id("o1")))]) }]).unwrap();
     let note = values(&[("id", Value::Text(test_id("n1"))), ("owner", Value::Text(test_id("o1"))), ("body", Value::Text("x".into()))]);
     db.write(&alice(), vec![Op::Insert { collection: notes.clone(), row: note }]).unwrap();
-    let raw = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let raw = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     raw.execute("UPDATE app_notes SET body = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]).unwrap();
     drop(raw);
 
@@ -1801,7 +1801,7 @@ fn with_exists(exists_in: [bool; 4]) -> Schema {
     let all = r#"{}"#;
     let [read, create, update, delete] = exists_in.map(|with| if with { exists } else { all });
     let json = format!(
-        r#"{{"formatVersion":4,"collections":{{
+        r#"{{"formatVersion":5,"collections":{{
             "members":{{"fields":{{"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"update":null,"delete":null}}}},
             "notes":{{"fields":{{"title":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}}}}}"#
     );
@@ -1859,7 +1859,7 @@ fn team_schema() -> Schema {
     let member = r#"{"_exists":{"_collection":"members","_on":{"project":{"_field":"project"},"user":{"_user":"id"}}}}"#;
     let project = r#"{"type":"relation","target":"projects","onDelete":"cascade","required":true}"#;
     let json = format!(
-        r#"{{"formatVersion":4,"collections":{{
+        r#"{{"formatVersion":5,"collections":{{
             "projects":{{"fields":{{"name":{{"type":"text","required":false}}}},"indexes":[],"rules":{{"read":{all},"create":{all},"delete":{all}}}}},
             "members":{{"fields":{{"project":{project},"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{all},"create":{admin},"delete":{admin}}}}},
             "notes":{{"fields":{{"project":{project},"title":{{"type":"text","required":true}}}},"indexes":[],
@@ -1946,7 +1946,7 @@ fn a_create_rule_with_exists_allows_a_member_and_denies_another_user_or_another_
 fn a_create_rule_with_exists_that_is_unknown_for_the_row_is_denied_with_the_rule_error() {
     let member = r#"{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"}}}}"#;
     let json = format!(
-        r#"{{"formatVersion":4,"collections":{{
+        r#"{{"formatVersion":5,"collections":{{
             "members":{{"fields":{{"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{{}},"create":{{}}}}}},
             "notes":{{"fields":{{"state":{{"type":"text","required":false}}}},"indexes":[],
                 "rules":{{"read":{{}},"create":{{"_and":[{member},{{"state":{{"_neq":"done"}}}}]}}}}}}}}}}"#
@@ -2082,7 +2082,7 @@ fn a_rule_with_exists_runs_one_select_for_each_check_and_a_pure_rule_none() {
 fn slots_schema() -> Schema {
     let free = r#"{"_not":{"_exists":{"_collection":"slots","_on":{"hour":{"_field":"hour"},"room":{"_field":"room"}}}}}"#;
     let json = format!(
-        r#"{{"formatVersion":4,"collections":{{
+        r#"{{"formatVersion":5,"collections":{{
             "slots":{{"fields":{{"room":{{"type":"text","required":true}},"hour":{{"type":"int","required":true}},"label":{{"type":"text","required":false}}}},
                 "indexes":[],"rules":{{"read":{{}},"create":{free},"update":{free},"delete":{free}}}}}}}}}"#
     );
@@ -2186,7 +2186,7 @@ fn an_insert_with_an_id_that_is_no_ulid_is_refused() {
 fn an_update_of_a_row_is_not_checked_again() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute("INSERT INTO notes_notes (id, title, private, owner) VALUES ('legacy', 'Old', 0, ?1)", [test_id("alice")]).unwrap();
     let set: Row = [("title".to_string(), Value::Text("New".into()))].into();
     db.write(&alice(), vec![Op::Update { collection: notes(), id: "legacy".into(), set }]).unwrap();

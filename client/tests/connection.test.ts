@@ -506,6 +506,30 @@ describe('reconnect by sequence number on a fake socket', () => {
     // A row named `name`: its id is `testId(name)`.
     const row = (name: string) => ({ id: testId(name), title: name, private: false, owner: testId('alice'), _version: 1 })
 
+    // Ferrobase part 5d: the dev runtime reloads the page when an update opens a second connection.
+    it('the dev signal is called once for each socket', () => {
+        const dev = globalThis as { __ferrobase_dev_connection__?: () => void }
+        let calls = 0
+        dev.__ferrobase_dev_connection__ = () => {
+            calls += 1
+        }
+        try {
+            const { socket } = openFake()
+            expect(calls).toBe(1)
+            reconnect(socket, 0)
+            expect(calls).toBe(2)
+        } finally {
+            delete dev.__ferrobase_dev_connection__
+        }
+    })
+
+    it('no dev signal is no error', () => {
+        expect(typeof (globalThis as { __ferrobase_dev_connection__?: () => void }).__ferrobase_dev_connection__).toBe('undefined')
+        const { socket } = openFake()
+        const second = reconnect(socket, 0)
+        expect(second.frames().filter((frame) => frame.t === 'hello')).toHaveLength(1)
+    })
+
     it('appliedSeq follows the snapshot, then a delta, then each commit: the sub after a resumed ready sends it as since', () => {
         const { connection, socket } = openFake()
         const { sub } = plainSub(connection, socket(0))
@@ -940,6 +964,24 @@ describe('aggregate on a fake socket', () => {
         socket(1).receive({ t: 'aggSnapshot', agg: sent[0]?.id, seq: 3, groups: [group('alice', 1)] })
         expect(seen.snapshots).toEqual([[group('alice', 1)]])
         expect(reports).toEqual([])
+    })
+
+    it('close() ends a subscription, an aggregate and a key subscription that wait for their answer with closed (the app ended them), not offline', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        const subErrors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error) => subErrors.push(error) })
+        const keyErrors: FerrobaseError[] = []
+        const keyed = connection.subscribeKeys('notes/notes', { field: 'id' }, { onRows: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onSent: () => {}, onKeysError: () => {}, onReset: () => [], onError: (error) => keyErrors.push(error) })
+        keyed.change({ add: [testId('n1')], remove: [] })
+        await Promise.resolve()
+        connection.close()
+        await Promise.resolve()
+        const closed = ['closed', 'The connection was closed before the server answered']
+        expect([seen.errors, subErrors, keyErrors].map((errors) => errors.map((error) => [error.code, error.message]))).toEqual([[closed], [closed], [closed]])
     })
 
     it('aggregate and subscribe after close() fail with offline, as a write does, and send nothing; the handler runs after the call returns', async () => {

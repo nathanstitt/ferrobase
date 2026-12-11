@@ -4,3 +4,12 @@
 # The files that `ferrobase types` writes have LF line ends.
 example/server/ferrobase-* text eol=lf
 client/tests/fixtures/server/server/ferrobase-* text eol=lf
+# vendor/ is hashed over its exact bytes (vendor/oxc_react_compiler/VENDORED.md): no conversion on checkout.
+vendor/** -text
+# The version tests of the React Compiler cache hash these files over their exact bytes
+# (crates/ferrobase-react-compiler/tests/wrapper_version.rs, crates/ferrobase-build/tests/react_compiler_cache.rs).
+crates/ferrobase-react-compiler/src/** -text
+crates/ferrobase-react-compiler/Cargo.toml -text
+crates/ferrobase-build/src/react_compiler.rs -text
+crates/ferrobase-build/src/react_compiler/cache.rs -text
+crates/ferrobase-build/src/native/worklet_sites.rs -text

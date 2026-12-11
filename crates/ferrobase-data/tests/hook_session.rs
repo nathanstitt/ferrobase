@@ -27,7 +27,7 @@ use timer::TestTimer;
 /// `notes`: the create rule refuses the title `frozen`; `secret` is written only by an admin; `count` has no
 /// rule; `author` points to `authors`. `authors`: open rules.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": true } },
@@ -900,7 +900,7 @@ fn an_old_writes_table_is_refused_at_open() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let conn = rusqlite::Connection::open(data.join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("data.sqlite")).unwrap();
     conn.execute_batch(
         "CREATE TABLE _writes (
              user TEXT NOT NULL, key TEXT NOT NULL, hash BLOB NOT NULL,

@@ -1,0 +1,35 @@
+import { c as _c } from "react/compiler-runtime";
+// A function declared inside the component (not a component or a hook): the compiler compiles it as a part of the
+// component.
+export function Panel(t0) {
+  const $ = _c(4);
+  const {
+    load
+  } = t0;
+  let t1;
+  if ($[0] !== load) {
+    const attempt = function attempt() {
+      ;
+      try {
+        return load();
+      } catch (t2) {
+        const failure = t2;
+        return String(failure);
+      }
+    };
+    t1 = attempt();
+    $[0] = load;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] !== t1) {
+    t2 = <p>{t1}</p>;
+    $[2] = t1;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}

@@ -7,7 +7,7 @@ use ferrobase_data::{CollectionName, Operation, PackageName, Schema};
 use ferrobase_js::{Bundle, LoadError, Registrations, RuntimeSettings, RuntimeThread};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },

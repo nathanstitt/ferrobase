@@ -15,7 +15,7 @@ mod support;
 /// `notes`: each rule is "the row's owner is the user"; `pinned` is writable by an admin only. `tags`
 /// has a relation to `notes`, for the relation check.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {

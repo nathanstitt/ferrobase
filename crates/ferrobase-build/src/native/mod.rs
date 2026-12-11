@@ -1,6 +1,8 @@
 //! The React Native bundle of a One app for iOS or Android: a second Rolldown build, with Metro's
 //! resolve rules, One's native entry and prelude, one IIFE chunk and no code splitting.
 //!
+//! React Compiler runs first in the `transform` hook, on app and package source as the app wrote it
+//! (`crate::react_compiler`; not on a module that the build reads as Flow), as in the web build. Then
 //! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
 //! run-time path for most core components), then strips Flow types from React Native's source, or
@@ -31,9 +33,12 @@ use rolldown_error::BuildDiagnostic;
 use crate::assets::extension;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
-use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
-use crate::error::BuildError;
-use crate::output::Cancel;
+use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::error::{BuildError, Collected};
+use crate::output::{Cancel, ReactCompiler};
+use crate::react_compiler::{
+    Build, CompileWatch, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version,
+};
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -49,11 +54,14 @@ pub(crate) mod hermes;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
+mod worklet_sites;
 
 use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
-pub use output::{Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, read_native_manifest};
+pub use output::{
+    Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report, read_native_manifest,
+};
 
 /// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -113,21 +121,29 @@ pub struct NativeOptions {
     pub env: BuildEnv,
     /// Stops the build (see [`Cancel`]).
     pub cancel: Cancel,
+    /// Whether the build runs React Compiler (see [`crate::BuildOptions::react_compiler`]).
+    pub react_compiler: ReactCompiler,
+    /// The directory of the React Compiler cache, or none (see [`crate::BuildOptions::cache`]). A native build does
+    /// not read the entries of a web build; iOS and Android share them.
+    pub cache: Option<PathBuf>,
+    /// The React Compiler compiles that run now (see [`crate::BuildOptions::watch`]).
+    pub watch: CompileWatch,
 }
 
 /// The result of a native bundle.
 #[derive(Debug)]
 pub(crate) struct NativeBundle {
-    /// The code of the one chunk: the prelude, then the modules, with block scoping lowered.
+    /// The code of the one chunk: the prelude, then the modules, with block scoping lowered. (The warnings are in
+    /// the `Collected` of the call.)
     pub code: String,
-    /// The warnings that do not stop the build, with a stable code each.
-    pub warnings: Vec<Diagnostic>,
     /// The assets that code imports, sorted, each once.
     pub assets: Vec<NativeAsset>,
     /// uniwind's native style module of the app's CSS entry, when the app lists uniwind.
     pub styles: Option<String>,
     /// The requests that uniwind's resolver rules changed and kept (empty when the app does not list uniwind).
     pub uniwind_resolutions: UniwindResolutions,
+    /// What React Compiler did in the bundle run whose output the build keeps.
+    pub react_compiler: ReactCompilerReport,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -168,6 +184,8 @@ struct NativePlugin {
     styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     /// The requests that uniwind's resolver rules changed and kept.
     resolutions: Arc<Mutex<ResolutionLog>>,
+    /// The React Compiler step, when the setting is on.
+    react_compiler: Option<Arc<Step>>,
 }
 
 impl NativePlugin {
@@ -426,7 +444,8 @@ impl Plugin for NativePlugin {
     }
 
     /// One's dependency patches (`crate::depfix`), then the env checks of app code (as on the web), then
-    /// the view-config codegen of a spec, then the Flow strip or else the worklets transform.
+    /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
+    /// the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         let patched = match depfix::apply(depfix::Target::Native, args.id, args.code) {
             Ok(patched) => patched,
@@ -444,7 +463,7 @@ impl Plugin for NativePlugin {
         if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
             return Err(self.fail(file(), worklets_missing(&self.app, file())));
         }
-        match module_transforms(args.id, code, self.worklets_version.as_deref(), file) {
+        match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
             Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
             Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
             Err(error) => Err(self.fail(file(), error)),
@@ -507,11 +526,84 @@ struct NativeInputs<'a> {
     css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     resolutions: &'a Arc<Mutex<ResolutionLog>>,
+    react_compiler: Setting,
+    /// The React Compiler cache of the build, for both bundle runs.
+    cache: Option<&'a Arc<Cache>>,
 }
 
-/// The SWC transforms that the native build runs on the module `id` (after One's patches), or `None`
-/// when none applies: the view-config codegen of a spec, the Flow strip, the worklets transform when
-/// `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
+/// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
+/// or `None` when none changed it: React Compiler (`step`, when the setting is on; see [`compile`] for the
+/// `'worklet'` directives that it reads), then [`module_transforms`] on the compiler's output.
+///
+/// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
+/// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
+/// build reads as Flow ([`is_flow_module`]: the Flow strip's test, `@flow` anywhere in a `.js` file, or a spec that is
+/// not TypeScript), because the compiler's parser refuses Flow; the report counts such a module of app or package
+/// source as a Flow file. A spec in TypeScript is read; the compiler keeps the props interface and
+/// the `codegenNativeComponent` call, which are outside each function, so the codegen reads them after it. One's
+/// patches and uniwind's edits are for files of `node_modules`, which the compiler never reads.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the SWC step that failed, or the error of [`Step::run`].
+pub(crate) fn source_transforms(
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<String>, BuildError> {
+    let file = std::cell::LazyCell::new(file);
+    let compiled = compile(step, id, code, worklets_version, || file.clone())?;
+    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    match module_transforms(id, code, worklets_version, || file.clone())? {
+        Some(code) => Ok(Some(code)),
+        None => Ok(compiled.map(|module| module.code)),
+    }
+}
+
+/// The compiler stage of [`source_transforms`]: the compiler's output of the module `id`, or `None` when the step is
+/// off, does not read the module, or changed nothing.
+///
+/// When the worklets transform runs on the module after the compiler, the compiler reads the module with a
+/// `'worklet'` directive in each function of an auto-worklet position (`swc::worklet_directives`). The compiler
+/// can move such a function (into a memo temporary, or out of the component), and the transform does not follow
+/// the move in every position (not in a layout animation's `withCallback`); with the directive, the function is a
+/// worklet wherever it goes. The directive changes nothing else: when the compiler changes nothing, the module
+/// goes on as the app wrote it, and the worklets transform adds the same directives itself.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the directive step, or the error of [`Step::run`].
+pub(crate) fn compile(
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<crate::react_compiler::Module>, BuildError> {
+    let Some(step) = step else { return Ok(None) };
+    if is_flow_module(id, code) {
+        step.flow(id);
+        return Ok(None);
+    }
+    let marks = step.build().worklet_directives() && worklets_version.is_some() && swc::needs_worklets(id, code) && step.wants(id, code);
+    let marked = if marks { swc::worklet_directives(&file(), id, code)? } else { None };
+    match marked {
+        Some((marked, insertions)) => step.run_marked(id, &marked, &insertions),
+        None => step.run(id, code),
+    }
+}
+
+/// Whether the native build reads the module `id` as Flow: the Flow strip's test, or a spec that is not
+/// TypeScript (the codegen parses it as Flow, also with no `@flow` comment).
+fn is_flow_module(id: &str, code: &str) -> bool {
+    swc::needs_flow_strip(id, code) || (swc::is_codegen_spec(id, code) && swc::is_flow_spec(id))
+}
+
+/// The SWC transforms that the native build runs on the module `id` (after One's patches and React
+/// Compiler), or `None` when none applies: the view-config codegen of a spec, the Flow strip, the worklets
+/// transform when `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
 ///
 /// # Errors
 ///
@@ -525,7 +617,7 @@ pub(crate) fn module_transforms(
     let is_spec = swc::is_codegen_spec(id, code);
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
-    let flow = swc::needs_flow_strip(id, code) || (is_spec && swc::is_flow_spec(id));
+    let flow = is_flow_module(id, code);
     let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
     if !is_spec && !flow && worklets.is_none() {
         return Ok(None);
@@ -608,17 +700,10 @@ const WORKLETS: &str = "react-native-worklets";
 /// A [`BuildError::NativeTransform`] (step `worklets`) when the package file is not JSON or has no
 /// `version` text, and a [`BuildError::Io`] when it cannot be read.
 fn worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
-    let root =
-        crate::sources::node_package_root(app, WORKLETS).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
-    let Some(root) = root else { return Ok(None) };
-    let path = root.join("package.json");
-    let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
-    let failed = |reason: String| BuildError::NativeTransform { step: "worklets", file: display(app, &path), reason };
-    let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| failed(format!("is not JSON: {e}")))?;
-    match package.get("version").and_then(serde_json::Value::as_str) {
-        Some(version) => Ok(Some(version.to_string())),
-        None => Err(failed("has no version; reinstall react-native-worklets".into())),
-    }
+    package_version(app, WORKLETS).map_err(|error| match error {
+        VersionError::Read { path, source } => BuildError::Io { action: "read", path, source },
+        VersionError::Invalid { path, reason } => BuildError::NativeTransform { step: "worklets", file: display(app, &path), reason },
+    })
 }
 
 /// Whether the module `id` is a script of `react-native-reanimated` or `react-native-worklets`: their
@@ -660,8 +745,8 @@ fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
         minify: Some(RawMinifyOptions::Bool(options.minify)),
         keep_names: Some(!options.minify),
         define: Some(defines.iter().cloned().collect()),
-        // React Native and many packages ship JSX in `.js` files.
-        module_types: Some([(".js".to_string(), ModuleType::Jsx)].into_iter().collect()),
+        // React Native and many packages ship JSX in `.js` files (`crate::syntax`).
+        module_types: Some(crate::syntax::module_types()),
         resolve: Some(resolve::native_resolve_options(options.platform)),
         // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
         tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
@@ -678,10 +763,26 @@ struct Bundled {
     output: rolldown::BundleOutput,
     env_warnings: Vec<Diagnostic>,
     assets: Vec<NativeAsset>,
+    /// What React Compiler did in this run (its warnings are in `Collected::pending`).
+    react_compiler: ReactCompilerReport,
 }
 
-async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+/// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
+/// build keeps (as in the web build). When Rolldown has ended, the run gives the report and the warnings of React
+/// Compiler to `collected` (also when the run fails after that), in place of those of an earlier run.
+async fn run(
+    inputs: &NativeInputs<'_>,
+    shim: bool,
+    collected: &mut Collected,
+) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     let app = inputs.app;
+    // The step, or the state of the report when the setting is off. A native bundle has no source map.
+    let step = match inputs.react_compiler {
+        // The bundle reads `.js` with JSX (`module_types` in the bundler options), as React Native apps write it,
+        // and the compiler does not outline functions (each worklet stays where the worklets transform finds it).
+        Setting::On => Ok(Arc::new(Step::new(app, false, Build::Native, inputs.cache.cloned())?.watched(&inputs.options.watch))),
+        Setting::Off(state) => Err(state),
+    };
     let errors = Arc::new(Mutex::new(Vec::new()));
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
@@ -705,12 +806,19 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         css_entries: inputs.css_entries.clone(),
         styles: inputs.styles.clone(),
         resolutions: inputs.resolutions.clone(),
+        react_compiler: step.as_ref().ok().cloned(),
     });
     let plugins = vec![Arc::new(plugin)];
     #[cfg(feature = "test-support")]
     let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
     let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
+    // The compiler is done with each module that Rolldown read: its report holds also when the run fails below.
+    let (report, react_compiler_warnings) = match &step {
+        Ok(step) => step.finish(),
+        Err(state) => (off_report(state), Vec::new()),
+    };
+    collected.bundle_run(report.clone(), react_compiler_warnings);
     let mut refused = take(&refused);
     refused.sort();
     if let Some((importer, import)) = refused.into_iter().next() {
@@ -735,7 +843,12 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
     assets.dedup();
     Ok(match result {
-        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)), assets }),
+        Ok(output) => Ok(Bundled {
+            output,
+            env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)),
+            assets,
+            react_compiler: report,
+        }),
         Err(errors) => Err(errors.into_vec()),
     })
 }
@@ -757,26 +870,38 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 /// A missing app directory, a route error, app code that imports server code, a file that the read
 /// rule refuses, an SWC error (`BuildError::NativeTransform`), Rolldown errors (`BuildError::Native`),
 /// or a cancelled build (`BuildError::Cancelled`).
-pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result<NativeBundle, BuildError> {
+///
+/// The React Compiler cache is `options.cache`, checked against `outputs`, the directories that the caller replaces
+/// ([`Cache::open`]: with React Compiler off it is not touched); a refused cache is an error before any other work.
+/// The warnings go to `collected`, with the React Compiler report of the last bundle run, so that the caller has them
+/// also after an error.
+pub(crate) async fn bundle_native(
+    app: &Path,
+    options: &NativeOptions,
+    outputs: &[&Path],
+    collected: &mut Collected,
+) -> Result<NativeBundle, BuildError> {
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
+    let react_compiler = crate::react_compiler::setting(app, options.react_compiler)?;
+    let cache = Cache::open(react_compiler, options.cache.as_deref(), outputs, app)?;
     let target = ClientTarget::Native(options.platform);
     let scan = scan_routes_for(app, target)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, &options.env)?;
+    let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
     let (native_name, name_warning) = native_app_name(app)?;
-    let defines = client_defines(target, &native_name, &public);
+    let defines = client_defines(target, &native_name, &public, EnvMode::Production);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
     let styles = Arc::default();
     let resolutions = Arc::default();
-    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
-    warnings.extend(name_warning);
+    collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+    collected.warnings.extend(name_warning);
     let inputs = NativeInputs {
         app,
         options,
@@ -788,12 +913,14 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         css_entries: &css_entries,
         styles: &styles,
         resolutions: &resolutions,
+        react_compiler,
+        cache: cache.as_ref(),
     };
-    let bundled = match run(&inputs, false).await? {
+    let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            run(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
+            collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            run(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -803,20 +930,21 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
             // A directive has no effect in one chunk; each shim is a MISSING_EXPORT warning already.
             "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+            _ => collected.warnings.push(Diagnostic::from_rolldown(&warning, app)),
         }
     }
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    warnings.extend(bundled.env_warnings);
+    collected.warnings.extend(bundled.env_warnings);
+    collected.keep_pending();
     // uniwind's CSS entry, by the rule of the web build.
     let entries: Vec<PathBuf> = take(&css_entries).into_iter().collect();
     let entry = uniwind_entry(app, uniwind.is_some(), &entries)?;
     let mut styles = take(&styles);
     let styles = entry.and_then(|entry| styles.remove(entry));
     if let Some(styles) = &styles {
-        warnings.extend(styles.warnings.iter().map(|w| Diagnostic::new("style_warning", w.clone())));
+        collected.warnings.extend(styles.warnings.iter().map(|w| Diagnostic::new("style_warning", w.clone())));
     }
     let mut chunks = bundled.output.assets.into_iter().filter_map(|o| match o {
         Output::Chunk(chunk) => Some(chunk),
@@ -828,10 +956,10 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     }
     Ok(NativeBundle {
         code,
-        warnings,
         assets: bundled.assets,
         styles: styles.map(|styles| styles.module),
         uniwind_resolutions: take(&resolutions).finish(),
+        react_compiler: bundled.react_compiler,
     })
 }
 

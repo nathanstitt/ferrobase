@@ -35,6 +35,9 @@ fn options(platform: Platform) -> NativeOptions {
         fingerprint: None,
         env: ferrobase_build::BuildEnv::new(),
         cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
     }
 }
 
@@ -455,6 +458,25 @@ async fn web_only_condition_is_not_used() {
     assert!(!code.contains("MARKER_COND_WEB"));
 }
 
+/// The example's offline queue is on SQLite on native (`sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on
+/// op-sqlite): IndexedDB, the queue of the web build, is not there, and the queue would run in memory mode
+/// (`queue_unavailable`). `resolve.rs` checks that the web build has none of it.
+#[tokio::test]
+async fn the_example_queue_is_on_sqlite_on_native() {
+    let app = repo_root().join("example");
+    assert!(
+        app.join("node_modules/@op-engineering/op-sqlite/package.json").is_file(),
+        "the example has no op-sqlite in node_modules; run `pnpm install --frozen-lockfile` in example/"
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        let name = platform.as_str();
+        // A message of client/src/sqlite-queue.ts, and one of op-sqlite's own JavaScript (src/functions.ts).
+        assert!(code.contains("op-sqlite gave a value of type"), "{name}: the bundle has no sqliteQueue");
+        assert!(code.contains("Base module not found"), "{name}: the bundle has no op-sqlite");
+    }
+}
+
 /// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install.
 fn fixture() -> PathBuf {
     let app = repo_root().join("e2e-native/fixture");
@@ -482,6 +504,43 @@ fn the_spec_call_check_finds_each_form() {
     assert!(has_spec_call("(0, codegenNativeComponent_default)( 'RNSScreen', {})"));
     assert!(!has_spec_call("init_codegenNativeComponent();"));
     assert!(!has_spec_call("function codegenNativeComponent(componentName, options) {"));
+}
+
+/// The hard case of a layout animation callback in compiled code: the result of the worklet factory `factory` is
+/// assigned to a temporary (`t2 = function <factory>(…`), the temporary is stored in a cache slot (`$[4] = t2;`),
+/// and `.withCallback(` takes the temporary by name (`.withCallback(t2)`). Gives the temporary, or what is missing.
+fn callback_in_memo_temporary(code: &str, factory: &str) -> Result<String, String> {
+    let at = code.find(&format!(" = function {factory}(")).ok_or("no assignment of the factory's result")?;
+    let line = &code[code[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+    let temporary = line.trim_start().trim_start_matches("var ").trim_start_matches("let ");
+    if temporary.is_empty() || !temporary.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        return Err(format!("the factory's result is assigned to `{temporary}`, not to a name"));
+    }
+    let stored = code.match_indices(&format!("] = {temporary};")).any(|(i, _)| {
+        let slot = &code[..i];
+        slot.rfind("$[").is_some_and(|open| slot[open + 2..].chars().all(|c| c.is_ascii_digit()) && open + 2 < slot.len())
+    });
+    if !stored {
+        return Err(format!("`{temporary}` is not stored in a cache slot"));
+    }
+    if !code.contains(&format!(".withCallback({temporary})")) {
+        return Err(format!("withCallback does not take `{temporary}`"));
+    }
+    Ok(temporary.to_owned())
+}
+
+/// The shape check of `fixture_bundle_builds_for_each_platform` refuses an output that keeps the factory inline,
+/// a temporary that no cache slot holds, and a withCallback that does not take the temporary.
+#[test]
+fn the_memo_temporary_check_refuses_other_shapes() {
+    let memoised = "var t2;\nif ($[3] !== onDone) {\n    t2 = function workletTsx2Factory([a, b]) {\n    }([a, b]);\n    $[3] = onDone;\n    $[4] = t2;\n} else t2 = $[4];\nt1 = FadeIn.duration(ms).withCallback(t2);\n";
+    assert_eq!(callback_in_memo_temporary(memoised, "workletTsx2Factory"), Ok("t2".to_owned()));
+    let inline = "if ($[0] !== ms) {\n    t1 = FadeIn.duration(ms).withCallback(function workletTsx2Factory([a, b]) {\n    }([a, b]));\n    $[2] = t1;\n}\n";
+    assert!(callback_in_memo_temporary(inline, "workletTsx2Factory").is_err());
+    let not_stored = memoised.replace("    $[4] = t2;\n", "");
+    assert!(callback_in_memo_temporary(&not_stored, "workletTsx2Factory").is_err());
+    let other_argument = memoised.replace(".withCallback(t2)", ".withCallback(t3)");
+    assert!(callback_in_memo_temporary(&other_argument, "workletTsx2Factory").is_err());
 }
 
 #[tokio::test]
@@ -513,8 +572,50 @@ async fn fixture_bundle_builds_for_each_platform() {
         let output = build_native(&app, &hbc, &hermes).await.unwrap();
         assert_eq!(output.manifest.bytecode_version, Some(BYTECODE_VERSION), "{name}");
         assert_eq!(bytecode_version(&hbc.join("bundle.hbc")).unwrap(), BYTECODE_VERSION, "{name}");
+        // Hermes compiled the output of React Compiler. The compiler read each script of the fixture that the
+        // bundle has (all of app/ and lib/ but the web file), and so no file of node_modules.
+        let report = &output.react_compiler;
+        assert_eq!(report.state, "on", "{name}");
+        assert!(report.compiled_files > 0 && report.failed_files == 0, "{name}: {report:?}");
+        assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{name}: {:?}", output.warnings);
+        let own = ["app", "lib"]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(app.join(dir)).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|f| (f.ends_with(".ts") || f.ends_with(".tsx")) && !f.contains(".web."))
+            .count();
+        let read = report.compiled_files + report.unchanged_files + report.already_compiled_files + report.failed_files;
+        assert_eq!(read, u64::try_from(own).unwrap(), "{name}: {report:?}");
 
         let code = bundle(&app, &options(platform)).await.unwrap();
+        // The worklet of app/second.tsx: the compiled component (a memo cache) passes the worklet's factory to
+        // useAnimatedStyle in place, with its closure.
+        let second = code.split("function Second() {").nth(1).expect("the component Second");
+        let second = &second[..second.find("secondTsx1.__workletHash").expect("the worklet of Second")];
+        assert!(second.contains("import_compiler_runtime") && second.contains(".c)("), "{name}: Second is not compiled: {second}");
+        assert!(second.contains("useAnimatedStyle(function secondTsx1Factory("), "{name}: {second}");
+        assert!(code.contains("(function secondTsx1() {\\n    const [width] = this.__closure;"), "{name}: the worklet lost its closure");
+        // The two worklets of app/worklet.tsx (e2e-native/maestro/worklet.yaml), which have no hand-written
+        // directive: the useAnimatedStyle callback of Box reads a shared value and a prop; the compiler moves the
+        // withCallback callback of Entering into a memo temporary, and it stays a worklet with its closure.
+        let worklet_screen = code.split("function Box(").nth(1).expect("the component Box");
+        let worklet_screen = &worklet_screen[..worklet_screen.find("function WorkletScreen(").expect("the component WorkletScreen")];
+        let (boxed, entering) = worklet_screen.split_once("function Entering(").expect("the component Entering");
+        for (component, text) in [("Box", boxed), ("Entering", entering)] {
+            assert!(text.contains("import_compiler_runtime") && text.contains(".c)("), "{name}: {component} is not compiled: {text}");
+        }
+        assert!(boxed.contains("useAnimatedStyle(function workletTsx1Factory("), "{name}: {boxed}");
+        if let Err(problem) = callback_in_memo_temporary(entering, "workletTsx2Factory") {
+            panic!("{name}: the withCallback worklet of Entering is not in a memo temporary ({problem}): {entering}");
+        }
+        // A negative control on the same output: Box passes its factory inline, so the check refuses it.
+        assert!(callback_in_memo_temporary(boxed, "workletTsx1Factory").is_err(), "{name}: the shape check accepts an inline factory");
+        for closure in [
+            "(function workletTsx1() {\\n    const [size, scale] = this.__closure;",
+            "(function workletTsx2(finished) {\\n    const [runOnJS, onDone] = this.__closure;",
+        ] {
+            assert!(code.contains(closure), "{name}: a worklet of app/worklet.tsx lost its closure: {closure}");
+        }
         // The codegen ran on the specs of React Native, react-native-screens and gesture-handler, and no spec
         // kept its call. gesture-handler's root view is a native component on Android only.
         let gesture_spec = if platform == Platform::Ios { "RNGestureHandlerDetector" } else { "RNGestureHandlerRootView" };

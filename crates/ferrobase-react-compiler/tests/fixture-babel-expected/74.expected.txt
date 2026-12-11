@@ -1,0 +1,12 @@
+import { useState } from 'react';
+export function useFixed(id, live) {
+  const [fixed, setFixed] = useState(null);
+  if (fixed?.id === id) {
+    return fixed.way;
+  }
+  setFixed({
+    id,
+    way: live
+  });
+  return live;
+}

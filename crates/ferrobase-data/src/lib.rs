@@ -8,6 +8,7 @@
 pub mod aggregate;
 mod authority;
 mod capture;
+pub mod connection;
 pub mod database;
 pub mod expand;
 pub mod expr;
@@ -20,6 +21,7 @@ pub mod rule;
 mod rule_sql;
 pub mod scalar;
 pub mod schema;
+pub mod search;
 mod server_read;
 mod session;
 mod stamp;
@@ -37,7 +39,7 @@ pub use database::{
     Change, Clock, Commit, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION,
     Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options,
     QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteClaim, WriteError,
-    WriterEnd, WriterError, WriterWatch, replace_database_id, timer_is_held,
+    WriterEnd, WriterError, WriterPanicked, WriterWatch, replace_database_id, timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -59,6 +61,11 @@ pub use raw_sql::{ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BY
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};
+pub use search::{
+    Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,
+    MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,
+    SearchSpec, SearchSql, SnippetSpec, Term, engine, index_is_intact, indexed_tables, read_text, rebuild_index,
+};
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,

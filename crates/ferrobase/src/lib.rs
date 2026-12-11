@@ -1,13 +1,15 @@
 //! The logic of the `ferrobase` command: [`build_command`] builds an app, [`build_native_command`] builds
 //! its React Native bundle, [`fingerprint_command`] prints the runtime fingerprint of its native binary,
 //! `serve` builds, migrates and serves it, and [`migrate`] holds the commands that write, check, list and
-//! reverse migrations and print schemas.
+//! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+mod backend;
 pub mod build_command;
 pub mod build_native_command;
 pub mod core_package;
 pub mod data_command;
+pub mod dev;
 pub mod dev_users;
 pub mod fingerprint_command;
 pub mod hermesc;
@@ -20,25 +22,27 @@ mod schema;
 pub mod schema_version;
 mod server_code_settings;
 mod static_files;
+#[cfg(feature = "test-support")]
+mod test_hooks;
 pub mod types_command;
 
 use std::{
     future::Future,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use anyhow::{Context, bail};
 use app::App;
+use backend::{BackendInputs, StartFailure};
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer};
-use ferrobase_js::{Bundle, Jobs, Pool, PoolSettings};
-use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
+use ferrobase_data::{Database, HookTimer, SystemTimer};
+use ferrobase_js::{Bundle, Jobs, Pool};
 use ferrobase_sync::{
-    limits::{AllowedOrigin, HubConfig, Limits},
+    limits::{AllowedOrigin, Limits},
     server::Hub,
 };
 pub use schema::load_schema;
@@ -66,14 +70,16 @@ impl Default for Retention {
 }
 
 /// What `serve` takes for the sync server: the connection limits and the allowed origins
-/// (`--max-connections`, `--max-connections-per-user`, `--allow-origin`), and the three times that only a test
-/// changes.
+/// (`--max-connections`, `--max-connections-per-user`, `--max-closing-sockets`, `--allow-origin`), and the
+/// three times that only a test changes.
 #[derive(Debug, Clone)]
 pub struct SyncSettings {
     /// The most connections in all; an upgrade beyond it gets HTTP 503.
     pub max_connections: usize,
     /// The most connections of one user; a `hello` beyond it gets `too_many_connections` and close 1013.
     pub max_connections_per_user: usize,
+    /// The most sockets that the server closes at once (close frame or drain); one past it is dropped at once.
+    pub max_closing_sockets: usize,
     /// The origins that may open a socket, in addition to the local ones.
     pub allowed_origins: Vec<AllowedOrigin>,
     /// The time between the WebSocket pings of the server. A test setting (`--ping-interval-ms`).
@@ -90,6 +96,7 @@ impl Default for SyncSettings {
         SyncSettings {
             max_connections: limits.max_connections,
             max_connections_per_user: limits.max_connections_per_user,
+            max_closing_sockets: limits.max_closing_sockets,
             allowed_origins: Vec::new(),
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
@@ -167,22 +174,57 @@ impl std::fmt::Debug for TestSeams {
     }
 }
 
-/// Web build warnings go to stderr, one line each, and do not stop anything.
-async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
-    let options = BuildOptions {
+/// The web build of `serve` of the app in `app` (the web app and the server module, into `out`), with the React
+/// Compiler cache in `cache`. `server_fields_module` is the text that `server/ferrobase-fields.ts` must have when server
+/// code imports it (`None`: no check). Each warning of the build is one log line at `warn` and does not stop anything;
+/// React Compiler gives at most one warning `react_compiler_restart` for a build, whose text tells the operator to
+/// restart the server. A cache that the build refuses (`cache_dir_invalid`: a file at its place, or a place inside the
+/// app's sources) does not stop the server: it is one log line at `warn` with the code and the reason, and the build
+/// runs with no cache. The build refuses it before it writes anything. What React Compiler did is one log line at
+/// `info`.
+async fn build_web(
+    app: &Path,
+    server_fields_module: Option<String>,
+    out: &Path,
+    minify: bool,
+    source_maps: SourceMaps,
+    cache: PathBuf,
+) -> anyhow::Result<()> {
+    let mut options = BuildOptions {
         minify,
         source_maps,
         env: ferrobase_build::process_environment(),
-        server_fields_module: Some(types_command::generated_types(app)?.fields),
-        app_argument: app.dir.to_string_lossy().into_owned(),
+        server_fields_module,
+        app_argument: app.to_string_lossy().into_owned(),
+        cache: Some(cache),
         ..Default::default()
     };
-    let output = ferrobase_build::build_web(&app.dir, out, &options)
-        .await
-        .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
-    for warning in output.warnings {
-        tracing::warn!(diagnostic = %warning.to_string().replace('\n', " "), code = %warning.code, "web build warning");
+    let output = match ferrobase_build::build_web(app, out, &options).await {
+        Err(error @ ferrobase_build::BuildError::CacheDir { .. }) => {
+            tracing::warn!(
+                code = %error.code(),
+                reason = %build_command::printable(&error.to_string()),
+                "the React Compiler cache is not used: the build runs with no cache"
+            );
+            options.cache = None;
+            ferrobase_build::build_web(app, out, &options).await
+        }
+        result => result,
     }
+    .with_context(|| format!("the web build of {} failed", app.display()))?;
+    for warning in output.warnings {
+        tracing::warn!(diagnostic = %build_command::printable(&warning.to_string()), code = %warning.code, "web build warning");
+    }
+    let report = &output.react_compiler;
+    tracing::info!(
+        state = %report.state,
+        compiled_files = report.compiled_files,
+        skipped_functions = report.skipped_functions,
+        failed_files = report.failed_files,
+        cache_hits = report.cache_hits,
+        cache_misses = report.cache_misses,
+        "react compiler"
+    );
     Ok(())
 }
 
@@ -218,55 +260,6 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
         }
         Err(std::fs::TryLockError::Error(error)) => Err(anyhow::Error::new(error).context(format!("cannot lock {}", path.display()))),
     }
-}
-
-/// Starts the pool of the server code `bundle` with `settings`, on the blocking pool: each runtime loads the module
-/// and the table is checked against `schema`. A load that fails, two loads that differ, or a registration for a
-/// collection that the schema does not have stop the caller here.
-pub(crate) async fn start_pool(bundle: Bundle, schema: Schema, settings: PoolSettings) -> anyhow::Result<Arc<Pool>> {
-    start_pool_with_timer(bundle, schema, settings, Arc::new(SystemTimer)).await
-}
-
-/// `start_pool` with the timer of the limits of the pool (the writer of the server gets the same one).
-async fn start_pool_with_timer(
-    bundle: Bundle,
-    schema: Schema,
-    settings: PoolSettings,
-    timer: Arc<dyn HookTimer>,
-) -> anyhow::Result<Arc<Pool>> {
-    tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, Arc::new(schema), settings, timer))
-        .await
-        .context("the load of the server code did not end")?
-        .context("the server code failed to load")
-}
-
-/// The migrations of core and of each package of the app.
-fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
-    let mut all = vec![core_package::migrations()];
-    for package in &app.packages {
-        all.push(
-            PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))
-                .with_context(|| format!("cannot read the migrations of package \"{}\"", package.name))?,
-        );
-    }
-    Ok(all)
-}
-
-/// The message of a start-up shape check that failed: each difference on its own line, then for each
-/// package with a difference the command that writes its migration. A difference in a core table
-/// means that the binary and the data directory do not match: core migrations are embedded.
-fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
-    let mut text = format!("the database in {}: {mismatch}", db_dir.display());
-    for package in mismatch.packages() {
-        if package.is_core() {
-            text.push_str(
-                "\nthe core tables do not match this ferrobase binary: the data directory was made or changed by another version of ferrobase, or by hand",
-            );
-        } else {
-            text.push_str(&format!("\nrun: ferrobase migrate generate --package {package} --name <name>"));
-        }
-    }
-    text
 }
 
 /// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
@@ -315,13 +308,6 @@ async fn load_build(dir: &Path) -> anyhow::Result<LoadedBuild> {
     .context("the build was not loaded")?
 }
 
-/// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
-fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
-    conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect()
-}
-
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
 /// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`. SIGTERM and SIGINT, from the first step of
@@ -331,8 +317,9 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// verified against its `build.json` (see `ferrobase_build::read_manifest`), its web files are served as they
 /// are, its server bundle is read, and the server writes nothing there. The schema still comes from
 /// `app_dir`. Without it, the web app and the server bundle are built into `<data>/build` and loaded from
-/// there. The pool of the server code (`ferrobase_js::Pool`) loads the server bundle before the database opens; a
-/// client batch runs its guards and hooks on it.
+/// there, and the React Compiler cache is `<data>/cache` (the next start reads it; a cache that the build refuses is
+/// one warning, and the build runs with no cache). The pool of the server code (`ferrobase_js::Pool`) loads the server
+/// bundle before the database opens; a client batch runs its guards and hooks on it.
 ///
 /// When the engine keeps more runtimes aside than its bound (`ferrobase_js::kept_runtimes_full`, spec section 7.4),
 /// `serve` makes the same orderly stop and returns an error, so that the process ends with a failure status and its
@@ -372,7 +359,7 @@ pub async fn serve(
     let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
     let serve = Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings };
     let ready = |line: &serde_json::Value| -> anyhow::Result<()> {
-        println!("{line}");
+        print!("{}", build_command::json_line(line));
         std::io::stdout().flush()?;
         Ok(())
     };
@@ -612,13 +599,9 @@ async fn start(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<Started> {
-    #[cfg(feature = "test-support")]
-    let Settings { retention, sync, storage, server_code, test } = settings;
-    #[cfg(not(feature = "test-support"))]
-    let Settings { retention, sync, storage, server_code } = settings;
     // The timer of the limits of the pool and of the writer: one frozen timer for `--test-held-limits`.
     #[cfg(feature = "test-support")]
-    let timer: Arc<dyn HookTimer> = match (&test.timer, test.held_limits) {
+    let timer: Arc<dyn HookTimer> = match (&settings.test.timer, settings.test.held_limits) {
         (Some(timer), _) => timer.clone(),
         (None, true) => Arc::new(ferrobase_data::FrozenTimer::new()),
         (None, false) => Arc::new(SystemTimer),
@@ -636,13 +619,15 @@ async fn start(
     let app = App::load(app_dir).await?;
     // Before the build: the server code that it bundles imports the field references (spec 6.9).
     let types = prebuilt.is_none().then(|| types_command::write_types_for_serve(&app));
-    let migrations = migrations_of(&app)?;
     let (loaded, source) = match (prebuilt_build, prebuilt) {
         (Some(loaded), Some(dir)) => (loaded, format!("prebuilt {}", dir.display())),
         _ => {
-            // The build output is inside the data directory, which the lock holds.
+            // The build output and the React Compiler cache are inside the data directory, which the lock holds. Only
+            // the web build reads and writes `cache`: the database is in `db`.
             let build = data.join("build");
-            let built = build_web(&app, &build, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await;
+            let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
+            let fields = types_command::generated_types(&app)?.fields;
+            let built = build_web(&app.dir, Some(fields), &build, false, maps, data.join("cache")).await;
             if let Some(types_command::ServeTypes::NotWritten(error)) = &types {
                 let command = types_command::types_command_line(&app.dir);
                 if let Err(build_error) = built {
@@ -662,91 +647,33 @@ async fn start(
         }
     };
     let LoadedBuild { site, build_id, server } = loaded;
-    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
+    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory.
+    tracing::info!(
+        build_id = %build_command::printable(&build_id),
+        files = site.len(),
+        source = %build_command::printable(&source),
+        "web files ready"
+    );
     let code_bytes = server.code.len();
+    let inputs = BackendInputs::of_build(app, server)?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
-    let (pool_settings, hook_limits, job_settings) = (server_code.pool(), server_code.hooks(), server_code.jobs());
-    log_server_code_settings(&server_code);
-    let pool = start_pool_with_timer(server, app.schema.clone(), pool_settings, timer.clone())
+    log_server_code_settings(&settings.server_code);
+    let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), settings.server_code.pool(), timer.clone())
         .await
-        .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
-    tracing::info!(%build_id, code_bytes, "server code loaded");
+        .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
+    tracing::info!(build_id = %build_command::printable(&build_id), code_bytes, "server code loaded");
 
-    let limits = Limits {
-        max_connections: sync.max_connections,
-        max_connections_per_user: sync.max_connections_per_user,
-        ping_interval: sync.ping_interval,
-        idle_timeout: sync.idle_timeout,
-        aggregate_interval: sync.aggregate_interval,
-        ..Limits::default()
-    };
-    let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
-    // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4).
-    let (to_hub, after) = (hub.on_commit(), pool.after_listener());
-    let options = Options {
-        on_commit: Box::new(move |commit: Arc<Commit>| {
-            to_hub(commit.clone());
-            after(commit);
-        }),
-        tombstone_retention: retention.tombstones,
-        write_key_retention: retention.write_keys,
-        failed_job_retention: job_settings.failed_retention,
-        durability: Durability::Normal,
-        wal_ceiling: storage.wal_ceiling,
-        hook_limits,
-        hook_timer: timer,
-        ..Options::default()
-    };
-    let db_dir = data.join("db");
-    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
-    let database = Database::open(&db_dir, app.schema.clone(), options)
-        .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
-    tracing::info!(db = %db_dir.display(), "database open");
+    // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps.
+    let opened = backend::open_backend(&inputs, data, &settings, pool, timer).map_err(StartFailure::into_error)?;
     #[cfg(feature = "test-support")]
-    if test.hold_start {
+    if settings.test.hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");
         let mut line = String::new();
         // A failed read or the end of stdin also ends the wait.
         let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
     }
-
-    // No client is connected yet: `with_writer` runs these with change capture off.
-    database
-        .with_writer(move |conn| up(conn, &migrations))
-        .context("the migrations did not run")?
-        .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))?;
-    let schema = app.schema.clone();
-    match database.with_writer(move |conn| check_shape(conn, &schema)).context("the tables were not checked")? {
-        Ok(()) => tracing::info!(collections = app.schema.collections.len(), "tables match the schema"),
-        Err(ShapeCheckError::Mismatch(mismatch)) => bail!("{}", mismatch_message(&mismatch, &db_dir)),
-        Err(error) => {
-            return Err(anyhow::Error::new(error).context(format!("cannot check the tables of the database in {}", db_dir.display())));
-        }
-    }
-    if !dev_users.is_empty() {
-        let users = dev_users.to_vec();
-        let applied = database
-            .with_writer(move |conn| dev_users::apply(conn, &users))
-            .context("the dev users were not added")?
-            .context("cannot add the dev users")?;
-        // Counts only: an id or a role is a value of a row.
-        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
-        // These rows have no `_seq` (the writes bypass the write batch): `with_writer` raised the horizon itself.
-    }
-
-    // After the migrations and the dev users: the version covers the ledger as it is when clients connect.
-    let ledger =
-        database.with_writer(read_ledger).context("the migration ledger was not read")?.context("cannot read the migration ledger")?;
-    let version = schema_version::schema_version(&app.compiled, &ledger);
-    tracing::info!(schema_version = %version, "schema version");
-    let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
-    let database = Arc::new(database);
-    hub.attach(database.clone(), version.clone());
-    pool.attach(database.clone());
-    hub.attach_server_code(pool.clone());
-    // After the migrations: the recovery of the runs that a stop cut (spec 11.5), then the runner.
-    let jobs = Jobs::start(pool.clone(), database.clone(), job_settings)
-        .map_err(|error| anyhow::anyhow!("the job runner did not start: {error}"))?;
+    let backend::Backend { hub, database, pool, jobs, schema_version: version, ledger, seq } =
+        backend::finish_backend(opened, &inputs, dev_users).map_err(StartFailure::into_error)?;
 
     let site = Arc::new(static_files::Site::new(site));
     let source = Arc::new(reload::ServeSource {
@@ -834,7 +761,7 @@ mod tests {
     /// The native parts (SQLite with the preupdate hook, QuickJS, Rolldown) must build and run on each target.
     #[test]
     fn native_dependencies_work() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let db = ferrobase_data::connection::open_in_memory().unwrap();
         let options: Vec<String> =
             db.prepare("PRAGMA compile_options").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
         assert!(options.iter().any(|o| o == "ENABLE_PREUPDATE_HOOK"), "SQLite has no preupdate hook: {options:?}");
@@ -846,5 +773,60 @@ mod tests {
 
         // Rolldown: the type must link; a build runs in Task 8.
         let _ = rolldown::BundlerOptions::default();
+    }
+
+    /// The log text of the subscriber of [`capture`].
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A build of `serve` that crosses a bound of React Compiler (the bounds of this thread at zero, so that no file
+    /// compiles) gives the log of `serve` exactly one warning, `react_compiler_restart`, which tells the operator to
+    /// restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_build_past_a_bound_of_react_compiler_logs_one_restart_warning() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let app = tempfile::tempdir().unwrap();
+        copy_dir(&manifest.join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
+        std::os::unix::fs::symlink(manifest.join("../../example/node_modules").canonicalize().unwrap(), app.path().join("node_modules"))
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
+        super::build_web(app.path(), None, &data.path().join("build"), false, super::SourceMaps::None, data.path().join("cache"))
+            .await
+            .unwrap();
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(warnings[0].contains("code=react_compiler_restart") && warnings[0].contains("Restart the process"), "{text}");
+        let compiler = text.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {text}"));
+        assert!(compiler.contains("compiled_files=0") && compiler.contains("failed_files=4"), "{compiler}");
     }
 }

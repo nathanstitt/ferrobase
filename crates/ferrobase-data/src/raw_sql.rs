@@ -258,13 +258,22 @@ struct Seen {
     actions: usize,
     /// The first refused action, as the message of `forbidden_sql`.
     denied: Option<String>,
+    /// The statement of server code was prepared and checked: an action that comes now is of a statement that SQLite or
+    /// a module (FTS5) prepares while the statement runs, not of the text of server code.
+    prepared: bool,
 }
 
 /// Whether raw SQL may write the table `table` of the database `database`: a table of `main` whose name does not
-/// start with `_` (the server's tables) or `sqlite_` (SQLite's own tables).
-fn writable(table: &str, database: Option<&str>) -> Result<(), String> {
+/// start with `_` (the server's tables) or `sqlite_` (SQLite's own tables). The server tables that a raw write of a
+/// collection reaches are those of its search index (part 1d): the index, only from a trigger of that index
+/// (`accessor`, see [`index_trigger_write`]), and the shadow tables of the index, only from the statements that FTS5
+/// prepares while the statement runs (`prepared`, see [`index_shadow_write`]).
+fn writable(table: &str, database: Option<&str>, accessor: Option<&str>, prepared: bool) -> Result<(), String> {
     if database != Some("main") {
         return Err(format!("raw SQL cannot write the table \"{table}\": it is not in the main database"));
+    }
+    if index_trigger_write(table, accessor) || (prepared && index_shadow_write(table)) {
+        return Ok(());
     }
     if table.starts_with('_') {
         return Err(format!("raw SQL cannot write the server table \"{table}\""));
@@ -275,9 +284,29 @@ fn writable(table: &str, database: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// True when `table` is the search index of a collection (part 1d) and `accessor` is one of the triggers of that index:
+/// a raw write of the collection runs the triggers that keep the index equal to its rows. The migrations make the
+/// triggers, and raw SQL cannot make one (`CreateTrigger` is refused), so a statement of server code cannot reach the
+/// index in another way. The names come from the search engine: the collection's table is the name of the index with
+/// its first `_` and its last `:` part taken off, and the engine must give that index and that trigger for it.
+fn index_trigger_write(table: &str, accessor: Option<&str>) -> bool {
+    let Some(trigger) = accessor else { return false };
+    let Some((collection, _)) = table.strip_prefix('_').and_then(|rest| rest.rsplit_once(':')) else { return false };
+    let names = crate::search::engine().names(collection);
+    names.index == table && names.triggers.iter().any(|name| name == trigger)
+}
+
+/// True when `table` is a shadow table of the search index of a collection. Only FTS5 writes one: the writer connection
+/// has `SQLITE_DBCONFIG_DEFENSIVE` on, so a statement of server code that names a shadow table cannot write it, and the
+/// authorizer lets the write through only after the statement of server code was prepared and checked.
+fn index_shadow_write(table: &str) -> bool {
+    let Some((collection, _)) = table.strip_prefix('_').and_then(|rest| rest.rsplit_once(':')) else { return false };
+    crate::search::engine().names(collection).shadow_tables.iter().any(|name| name == table)
+}
+
 /// The allow-list of the authorizer. The message of a refusal names the action and its table, column or function,
-/// and never a value of the statement (a `PRAGMA` value, a file name).
-fn judge(context: &AuthContext<'_>) -> Result<(), String> {
+/// and never a value of the statement (a `PRAGMA` value, a file name). `prepared`: see `Seen::prepared`.
+fn judge(context: &AuthContext<'_>, prepared: bool) -> Result<(), String> {
     match context.action {
         AuthAction::Select | AuthAction::Recursive => Ok(()),
         AuthAction::Read { table_name, .. } => {
@@ -295,14 +324,20 @@ fn judge(context: &AuthContext<'_>) -> Result<(), String> {
                 Err(format!("raw SQL cannot call the function \"{function_name}\""))
             }
         }
-        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => writable(table_name, context.database_name),
+        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
+            writable(table_name, context.database_name, context.accessor, prepared)
+        }
         AuthAction::Update { table_name, column_name } => {
-            writable(table_name, context.database_name)?;
+            writable(table_name, context.database_name, context.accessor, prepared)?;
             if ["_seq", "_version"].iter().any(|system| system.eq_ignore_ascii_case(column_name)) {
                 return Err(format!("raw SQL cannot update the column \"{column_name}\" of \"{table_name}\""));
             }
             Ok(())
         }
+        // FTS5 reads `data_version` (a counter of the file, read only) in a statement of its own while a write of a
+        // collection with a search index runs (part 1d). The text of server code may not run it (`prepared` is false
+        // then).
+        AuthAction::Pragma { pragma_name, pragma_value: None } if prepared && pragma_name.eq_ignore_ascii_case("data_version") => Ok(()),
         AuthAction::Pragma { pragma_name, .. } => Err(format!("raw SQL cannot run PRAGMA \"{pragma_name}\"")),
         AuthAction::Attach { .. } => Err("raw SQL cannot attach a database".into()),
         AuthAction::Detach { database_name } => Err(format!("raw SQL cannot detach the database \"{database_name}\"")),
@@ -389,7 +424,7 @@ impl<'c> Fence<'c> {
         conn.authorizer(Some(move |context: AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
-            match judge(&context) {
+            match judge(&context, seen.prepared) {
                 Ok(()) => Authorization::Allow,
                 Err(message) => {
                     seen.denied.get_or_insert(message);
@@ -410,6 +445,11 @@ impl<'c> Fence<'c> {
     fn seen(&self) -> (usize, Option<String>) {
         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         (seen.actions, seen.denied.clone())
+    }
+
+    /// The statement of server code was prepared and checked (`Seen::prepared`).
+    fn mark_prepared(&self) {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).prepared = true;
     }
 }
 
@@ -521,6 +561,7 @@ pub(crate) fn prepare_raw<'c>(
             .raw_bind_parameter(index + 1, value)
             .map_err(|error| refused("storage", format!("a value cannot be bound: {error}"), None))?;
     }
+    fence.mark_prepared();
     Ok(Prepared { statement, limit: end.limit, stopped: stopped.cloned(), _fence: fence })
 }
 
@@ -760,7 +801,7 @@ mod tests {
     }
 
     fn connection() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, title TEXT)").unwrap();
         conn
     }

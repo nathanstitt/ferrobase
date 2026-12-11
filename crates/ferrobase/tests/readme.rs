@@ -152,7 +152,7 @@ fn schema_with_read_rule(read: &str) -> String {
     let member_fields = [text("project"), text("user"), text("role")].join(",");
     let rules = |read: &str| format!(r#"{{"read":{read},"create":null,"update":null,"delete":null}}"#);
     format!(
-        r#"{{"formatVersion":4,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
+        r#"{{"formatVersion":5,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
         rules("null"),
         rules(read)
     )
@@ -177,6 +177,70 @@ fn each_json_condition_of_the_readme_is_read_by_the_server() {
             expr.check(&tasks.fields, false).unwrap_or_else(|error| panic!("the filter {condition} is refused: {error}"));
         }
     }
+}
+
+/// The README names each code, flag, key and directive of React Compiler that a user reads in a message or writes.
+#[test]
+fn the_readme_names_each_react_compiler_code_and_option() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    for text in [
+        "`react_compiler_config`",
+        "`react_compiler_react_version`",
+        "`react_compiler_other_react`",
+        "`cache_dir_invalid`",
+        "`react_compiler_failed`",
+        "`react_compiler_cache`",
+        "`react_compiler_restart`",
+        "`--no-react-compiler`",
+        "`--cache <dir>`",
+        "\"reactCompiler\": false",
+        "\"use no memo\"",
+        "### React Compiler\n",
+        "React Compiler: still compiling",
+    ] {
+        assert!(readme.contains(text), "the README does not name {text}");
+    }
+    assert!(readme.contains("oxc_react_compiler"), "the README does not name the compiler crate");
+}
+
+/// The README's catch-parameter limit is the rule of `catch_capture.rs` (a use at any depth declines the function),
+/// with the way out that its test proves (`a_catch_in_a_module_level_function_keeps_the_component_compiled`), and
+/// not the copy into a `const`, which does not keep the function compiled
+/// (`a_copy_of_the_catch_parameter_does_not_keep_the_function_compiled`). A column of the report counts UTF-16 code
+/// units (`tests/columns.rs`).
+#[test]
+fn the_readme_states_the_catch_rule_and_the_column_unit() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    for text in [
+        "A component or hook in which a `catch` parameter is used, at any depth",
+        "move the `try`/`catch` into a function declared at module level (outside each component and hook) and call that function",
+        "That function must not have a component name (capitalised, and it gives JSX) or a hook name (`use…`)",
+        "In the report, a column counts UTF-16 code units, as editors and source maps do: an emoji counts two.",
+    ] {
+        assert!(readme.contains(text), "the README does not say: {text}");
+    }
+    for text in [
+        "copy the parameter into a `const`",
+        "A `catch` in a callback (an event handler, an effect) is optimised",
+        "A column counts characters.",
+    ] {
+        assert!(!readme.contains(text), "the README still says: {text}");
+    }
+}
+
+/// What the README says of `"use memo"`: in mode `infer`, an opt-in directive makes a function a compile candidate
+/// whatever its name (`is_candidate` in `crates/ferrobase-react-compiler/src/candidates.rs`, and the row
+/// `function x() { 'use memo'; … }` of its table test).
+#[test]
+fn the_readme_says_what_use_memo_does() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    assert!(!readme.contains("`\"use memo\"` has no effect"), "the README says that \"use memo\" has no effect");
+    assert!(
+        readme.contains("In a function body, `\"use memo\"` (or `\"use forget\"`) as the first statement makes the compiler compile that function, also when its name is not a component or hook name."),
+        "the README does not say what \"use memo\" does"
+    );
+    let candidates = std::fs::read_to_string(format!("{ROOT}/crates/ferrobase-react-compiler/src/candidates.rs")).unwrap();
+    assert!(candidates.contains("const OPT_IN_DIRECTIVES: &[&str] = &[\"use forget\", \"use memo\"];"));
 }
 
 /// The heading of the README part with the table of rules and null.

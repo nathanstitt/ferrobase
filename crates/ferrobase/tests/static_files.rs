@@ -10,7 +10,7 @@ use std::{
     sync::OnceLock,
 };
 
-use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app};
+use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
 use ferrobase_sync::test_support::{Client, test_id};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -37,8 +37,10 @@ fn prebuilt() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let app = example_copy();
+        // The example has a `public/` of its own (its favicon): the fixture's files go into it, and replace a file of
+        // the same name.
         let public = app.path().join("public");
-        std::fs::create_dir(&public).unwrap();
+        std::fs::create_dir_all(&public).unwrap();
         for (name, bytes, _) in PUBLIC {
             std::fs::write(public.join(name), bytes).unwrap();
         }
@@ -176,6 +178,32 @@ fn prebuilt_serves_with_a_web_source_that_does_not_build() {
 fn the_ready_line_has_the_build_id() {
     let started = start_prebuilt(prebuilt());
     assert_eq!(started.ready["buildId"], manifest_of(prebuilt()).build_id);
+}
+
+/// The build id of a prebuilt directory is text of `build.json`, which the check of the directory does not compute
+/// again. The ready line and the log escape the characters that move the cursor or hide text: the ready line as JSON
+/// escapes (a parser reads the same value), the log line as Rust writes them.
+#[test]
+fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log() {
+    let dir = prebuilt_copy();
+    let hostile = "id\u{1b}[31m\u{202e}\u{9b}";
+    rewrite_manifest(dir.path(), |m| m["buildId"] = serde_json::json!(hostile));
+    let data = tempfile::tempdir().unwrap();
+    let mut child =
+        serve_prebuilt_command(Path::new(EXAMPLE), dir.path(), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    child.kill().unwrap();
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    child.wait().unwrap();
+    for raw in ['\u{1b}', '\u{202e}', '\u{9b}'] {
+        assert!(!line.contains(raw), "the ready line holds U+{:04X}: {line:?}", u32::from(raw));
+        assert!(!stderr.contains(raw), "the log holds U+{:04X}: {stderr}", u32::from(raw));
+    }
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+    assert_eq!(ready["buildId"], hostile);
+    assert!(stderr.contains(r"build_id=id\u{1b}[31m\u{202e}\u{9b}"), "{stderr}");
 }
 
 #[test]
@@ -357,7 +385,7 @@ fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
 /// `serve --prebuilt dir` must stop with exit code 1, print nothing on stdout, and say each needle.
 fn refused(dir: &Path, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
-    let output = serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path()).output().unwrap();
+    let output = exit_output(&mut serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
@@ -452,7 +480,7 @@ fn the_server_writes_nothing_into_a_prebuilt_directory() {
 #[test]
 fn source_maps_with_prebuilt_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();
-    let output = serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path()).arg("--source-maps").output().unwrap();
+    let output = exit_output(serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path()).arg("--source-maps"));
     assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stdout.is_empty());
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use ferrobase_data::{Authority, Database, Op, Options, PackageName, Row, Schema, Value, WriterEnd, test_id};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": { "fields": { "title": { "type": "text", "required": true } }, "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} } }

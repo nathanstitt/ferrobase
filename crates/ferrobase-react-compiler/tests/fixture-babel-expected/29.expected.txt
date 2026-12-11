@@ -1,0 +1,42 @@
+import { c as _c } from "react/compiler-runtime";
+// A catch in an IIFE: the compiler inlines it into the component.
+export function A(t0) {
+  const $ = _c(5);
+  const {
+    text
+  } = t0;
+  let t1;
+  ;
+  try {
+    let t3;
+    if ($[0] !== text) {
+      t3 = JSON.parse(text);
+      $[0] = text;
+      $[1] = t3;
+    } else {
+      t3 = $[1];
+    }
+    t1 = t3.a;
+  } catch (t2) {
+    const e = t2;
+    let t3;
+    if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+      t3 = <b>{e.message}</b>;
+      $[2] = t3;
+    } else {
+      t3 = $[2];
+    }
+    const m = t3;
+    t1 = m;
+  }
+  const view = t1;
+  let t3;
+  if ($[3] !== view) {
+    t3 = <div>{view}</div>;
+    $[3] = view;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  return t3;
+}

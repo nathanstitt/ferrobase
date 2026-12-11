@@ -3,12 +3,15 @@ use ferrobase_data::{Database, Options, PackageName, Schema, User, UserId};
 use ferrobase_sync::{
     protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, WireLimits},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, session_fingerprint},
-    test_support::{CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestServer, start, start_with_schema_version, test_id},
+    test_support::{
+        CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestClock, TestServer, start, start_with_clock, start_with_schema_version, test_id,
+    },
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -41,17 +44,17 @@ fn the_constants_are_version_6_with_a_minimum_of_6() {
 fn hello_parses_from_the_json_of_the_spec() {
     let alice = test_id("alice");
     let text = format!(
-        r#"{{"t":"hello","protocol":5,"userId":"{alice}","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
+        r#"{{"t":"hello","protocol":6,"userId":"{alice}","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
     );
     let ClientMessage::Hello { protocol, user_id, bundle_id, schema_version, resume } = serde_json::from_str(&text).unwrap() else {
         panic!("not a hello")
     };
-    assert_eq!(protocol, 5);
+    assert_eq!(protocol, 6);
     assert_eq!(user_id, alice.as_str());
     assert_eq!((bundle_id, schema_version), (None, None));
     assert_eq!(resume.as_deref(), Some("9f2c41d07a6be3184c55e0a2d7f1b936"));
 
-    let full = format!(r#"{{"t":"hello","protocol":5,"userId":"{alice}","bundleId":"b1","schemaVersion":"s1"}}"#);
+    let full = format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}","bundleId":"b1","schemaVersion":"s1"}}"#);
     let ClientMessage::Hello { bundle_id, schema_version, resume, .. } = serde_json::from_str(&full).unwrap() else {
         panic!("not a hello")
     };
@@ -69,7 +72,7 @@ fn a_hello_without_protocol_counts_as_version_0() {
 fn hello_refuses_an_unknown_key_and_a_protocol_that_is_not_an_unsigned_integer() {
     let alice = test_id("alice");
     for text in [
-        format!(r#"{{"t":"hello","protocol":5,"userId":"{alice}","token":"x"}}"#),
+        format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}","token":"x"}}"#),
         format!(r#"{{"t":"hello","protocol":"1","userId":"{alice}"}}"#),
         format!(r#"{{"t":"hello","protocol":-1,"userId":"{alice}"}}"#),
         format!(r#"{{"t":"hello","protocol":1.5,"userId":"{alice}"}}"#),
@@ -86,6 +89,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         schema_version: "4be1c0d9a2f37e6b18d5c4a09e7f2b61".into(),
         session: "9f2c41d07a6be3184c55e0a2d7f1b936".into(),
         resumed: true,
+        time: 1_765_065_600_000,
         limits: WireLimits {
             max_frame_bytes: 1_048_576,
             max_limit: 1000,
@@ -101,7 +105,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
+        r#"{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -135,9 +139,13 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     };
     assert_eq!(serde_json::to_string(&keys).unwrap(), r#"{"t":"error","code":"invalid_keys","message":"m","id":"k","n":3}"#);
     // `limit` names the limit that refused the frame: the client can cure only some of them.
-    for (limit, text) in
-        [(Limit::Answer, "answer"), (Limit::Subscription, "subscription"), (Limit::Connection, "connection"), (Limit::Set, "set")]
-    {
+    for (limit, text) in [
+        (Limit::Answer, "answer"),
+        (Limit::Subscription, "subscription"),
+        (Limit::Connection, "connection"),
+        (Limit::Set, "set"),
+        (Limit::Search, "search"),
+    ] {
         let limited = ServerMessage::Error {
             code: "too_many_rows".into(),
             message: "m".into(),
@@ -171,7 +179,31 @@ async fn protocol_6_gets_ready_with_every_field() {
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t"]);
+    assert_eq!(keys, ["limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t", "time"]);
+}
+
+#[tokio::test]
+async fn ready_carries_the_time_of_the_writers_clock() {
+    let clock = TestClock::at(1_765_065_600_000);
+    let server = start_with_clock(SCHEMA, clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
+    let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
+    let first = ready_of(&server, hello.clone()).await;
+    assert_eq!((first["t"].as_str(), first["time"].as_i64()), (Some("ready"), Some(1_765_065_600_000)), "{first}");
+    clock.advance(Duration::from_secs(90));
+    let second = ready_of(&server, hello).await;
+    assert_eq!((second["t"].as_str(), second["time"].as_i64()), (Some("ready"), Some(1_765_065_690_000)), "{second}");
+}
+
+#[tokio::test]
+async fn protocol_5_gets_unsupported_protocol() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    let error = client.next().await;
+    assert_eq!(error["t"], "error", "{error}");
+    assert_eq!(error["code"], "unsupported_protocol", "{error}");
+    assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
+    assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
 
 #[tokio::test]

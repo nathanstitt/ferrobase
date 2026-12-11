@@ -40,5 +40,7 @@ export default defineSchema({
             // An admin can delete any note.
             delete: (note) => or(eq(note.owner, user.id), eq(user.role, 'admin')),
         },
+        // The search box of the page searches the titles.
+        search: { fields: ['title'] },
     }),
 })

@@ -13,7 +13,7 @@
 //!   file system. Case is compared with `output::fold_case`, which also folds non-ASCII forms (`ſ` is `s`).
 use std::{
     collections::BTreeMap,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::{
@@ -43,19 +43,39 @@ fn refuse(path: &str, reason: impl Into<String>) -> BuildError {
 /// A symlink, a path that collides with a file of the build or with another public path by case, a
 /// name that is not valid UTF-8, or a failed read or write.
 pub(crate) fn copy_public(app: &Path, out: &Path) -> Result<Vec<String>, BuildError> {
+    let mut written = Vec::new();
+    for (rel, source) in public_files(app)? {
+        let target = out.join(&rel);
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(io("create", dir))?;
+        }
+        std::fs::copy(&source, &target).map_err(io("write", &target))?;
+        written.push(rel);
+    }
+    Ok(written)
+}
+
+/// The files of `<app>/public` by their path in the output (relative, with `/`), with the rules of the copy above:
+/// no symlink, no reserved name, no two paths that differ only by case, and no dot name but `.well-known` in the root.
+/// An app with no `public/` has none.
+///
+/// # Errors
+///
+/// As [`copy_public`], with no write.
+pub fn public_files(app: &Path) -> Result<BTreeMap<String, PathBuf>, BuildError> {
     let root = app.join("public");
     let meta = match std::fs::symlink_metadata(&root) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(io("read", &root)(e)),
     };
     if meta.file_type().is_symlink() {
         return Err(refuse("", "public is a symlink; the build does not follow symlinks"));
     }
     if !meta.is_dir() {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     }
-    let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
     for entry in walkdir::WalkDir::new(&root).follow_links(false).sort_by_file_name().min_depth(1).into_iter().filter_entry(|e| {
         let name = e.file_name().to_string_lossy();
         // A dot name is skipped; `.well-known` in the root is not.
@@ -93,14 +113,41 @@ pub(crate) fn copy_public(app: &Path, out: &Path) -> Result<Vec<String>, BuildEr
             ));
         }
     }
-    let mut written = Vec::new();
-    for (rel, source) in found {
-        let target = out.join(&rel);
-        if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir).map_err(io("create", dir))?;
-        }
-        std::fs::copy(&source, &target).map_err(io("write", &target))?;
-        written.push(rel);
+    Ok(found.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(root: &Path, relative: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, relative).unwrap();
     }
-    Ok(written)
+
+    /// The list of `public_files` is what `copy_public` copies, with the same refusals (the dev site serves the files
+    /// of the list).
+    #[test]
+    fn the_list_has_the_rules_of_the_copy() {
+        let app = tempfile::tempdir().unwrap();
+        let root = app.path();
+        assert!(public_files(root).unwrap().is_empty(), "no public/ gives no file");
+        for file in ["public/a.txt", "public/sub/b.txt", "public/.DS_Store", "public/.well-known/x", "public/sub/.hidden"] {
+            write(root, file);
+        }
+        let files = public_files(root).unwrap();
+        let expected: BTreeMap<String, std::path::PathBuf> =
+            [".well-known/x", "a.txt", "sub/b.txt"].map(|rel| (rel.to_string(), root.join("public").join(rel))).into();
+        assert_eq!(files, expected);
+        // The copy writes the same list.
+        let out = tempfile::tempdir().unwrap();
+        assert_eq!(copy_public(root, out.path()).unwrap(), files.keys().cloned().collect::<Vec<_>>());
+
+        write(root, "public/index.html");
+        assert!(matches!(public_files(root), Err(BuildError::Public { path, .. }) if path == "index.html"));
+        std::fs::remove_file(root.join("public/index.html")).unwrap();
+        std::os::unix::fs::symlink(root.join("public/a.txt"), root.join("public/link.txt")).unwrap();
+        assert!(matches!(public_files(root), Err(BuildError::Public { path, .. }) if path == "link.txt"));
+    }
 }

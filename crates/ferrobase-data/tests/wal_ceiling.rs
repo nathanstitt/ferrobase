@@ -16,7 +16,7 @@ mod events;
 mod support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "body": { "type": "text", "required": true } },

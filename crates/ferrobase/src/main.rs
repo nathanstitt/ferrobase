@@ -1,6 +1,7 @@
 //! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
-//! builds, migrates and serves it; `migrate` writes, checks, lists and reverses migrations; `schema print`
+//! builds, migrates and serves it; `dev` serves it for development and builds it again when a file
+//! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
 //! prints a compiled schema; `types` writes the generated type files of the server code.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
@@ -27,11 +28,13 @@ enum Command {
     /// check the schemas and the server code.
     ///
     /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
-    /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`). Progress, warnings and errors in
-    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
-    /// file?, line?, column?}}` and, when there are more errors, `errors` (at most 20) and `omittedErrors`.
-    /// Exit 2: a usage error. The directory --out is replaced only when the build succeeds, and only when it
-    /// is empty, absent or an earlier build. The build never reads vite.config.ts.
+    /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`, `reactCompiler`). Progress, warnings,
+    /// the React Compiler lines and errors in text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout
+    /// holds `{"error": {code, message, file?, line?, column?}}` and, when there are more errors, `errors` (at most
+    /// 20) and `omittedErrors`, then `warnings` (when there are some) and, when React Compiler ran,
+    /// `reactCompiler`. A file that React Compiler cannot compile is a warning, not a failure. Exit 2: a usage
+    /// error. The directory --out is replaced only when the build succeeds, and only when it is empty, absent or
+    /// an earlier build. The build never reads vite.config.ts.
     Build {
         /// The app directory.
         #[arg(long)]
@@ -60,16 +63,27 @@ enum Command {
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
+        /// Do not run React Compiler. The key "ferrobase": { "reactCompiler": false } of package.json does the
+        /// same for each command.
+        #[arg(long)]
+        no_react_compiler: bool,
+        /// Keep the output of React Compiler for each file in this directory, and read it in the next build. The
+        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source. A
+        /// relative path starts at the current directory, not at --app.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<PathBuf>,
     },
     /// Build the React Native bundle of the app for iOS or Android into a directory.
     ///
     /// The directory gets `bundle.hbc` (Hermes bytecode from the compiler that this binary embeds) or, with
     /// --plain-js, `bundle.js`; the assets; and `native.json`. Stdout holds only the result: the output path,
-    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files, warnings}`. Warnings and errors in
-    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
-    /// file?, line?, column?}}` and, when there are more errors, `errors` and `omittedErrors`. Exit 2: a
-    /// usage error, or bytecode asked of a binary with no Hermes compiler. The directory --out is replaced
-    /// only when the build succeeds, and only when it is empty, absent or an earlier native build.
+    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files, warnings, reactCompiler}`.
+    /// Warnings, the React Compiler lines and errors in text go to stderr. Exit 0: built. Exit 1: failed; with
+    /// --json stdout holds `{"error": {code, message, file?, line?, column?}}` and, when there are more errors,
+    /// `errors` and `omittedErrors`, then `warnings` (when there are some) and, when React Compiler ran,
+    /// `reactCompiler`. Exit 2: a usage error, or bytecode asked of a binary with no Hermes compiler. The
+    /// directory --out is replaced only when the build succeeds, and only when it is empty, absent or an earlier
+    /// native build.
     BuildNative {
         /// The app directory.
         #[arg(long)]
@@ -99,6 +113,15 @@ enum Command {
         /// A test setting: run this Hermes compiler, not the embedded one.
         #[arg(long, value_name = "PATH", hide = true, conflicts_with = "plain_js")]
         hermesc: Option<PathBuf>,
+        /// Do not run React Compiler. The key "ferrobase": { "reactCompiler": false } of package.json does the
+        /// same for each command.
+        #[arg(long)]
+        no_react_compiler: bool,
+        /// Keep the output of React Compiler for each file in this directory, and read it in the next build. The
+        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source. A
+        /// relative path starts at the current directory, not at --app.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<PathBuf>,
     },
     /// Print the runtime fingerprint of the app's native binary for iOS or Android.
     ///
@@ -169,6 +192,11 @@ enum Command {
         /// socket closes with code 1013.
         #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS_PER_USER as u32, value_parser = clap::value_parser!(u32).range(1..))]
         max_connections_per_user: u32,
+        /// The most sync sockets that the server closes at once: each sends its close frame (at most 500 ms) or reads
+        /// and drops the rest of a frame over the limit (at most 2 s) after it stopped counting in the connection
+        /// limits. One past it is dropped at once, and its client can see a reset with no close code.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CLOSING_SOCKETS as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_closing_sockets: u32,
         /// A test setting: the time between the WebSocket pings of the server, in ms.
         #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         ping_interval_ms: Option<u64>,
@@ -213,6 +241,42 @@ enum Command {
         #[arg(long, hide = true)]
         test_panic_at_stop: bool,
     },
+    /// Serve the app for development, and build it again when a file changes.
+    ///
+    /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
+    /// output in memory (nothing goes into the app directory or into <data>/web), and sends the change to each open
+    /// page: a component change is a hot update with React Fast Refresh (the state of the page stays), a style change
+    /// swaps the stylesheet, and other changes reload the page. A change of server code or of a schema starts the
+    /// backend again in the process. It is for development only: it serves the source text of the app and accepts an
+    /// unverified user id. Stdout has one JSON line for each event (ready, built, failed, backend, applied); the log
+    /// goes to stderr. A build error of the app does not stop the server. SIGINT and SIGTERM stop it in order (the
+    /// sockets close and the database stops): exit 130 or 143. A second signal exits at once with the same code.
+    /// Exit 1: a failure at start that is no build error of the app (a locked data directory, a port in use), or a
+    /// stop that failed. Exit 2: a usage error.
+    Dev {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The data directory: the database and the React Compiler cache.
+        #[arg(long)]
+        data: PathBuf,
+        /// The port on 127.0.0.1 (0 is a free port).
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Accept an unverified user id from each client (required).
+        #[arg(long)]
+        insecure_dev_auth: bool,
+        /// Add this user to `users` at start when it is missing, as for `serve`. Only with --insecure-dev-auth.
+        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
+        dev_user: Vec<DevUser>,
+        /// No React Fast Refresh: a JavaScript change gives a full reload of the page. A style change still gives a
+        /// stylesheet update.
+        #[arg(long)]
+        no_fast_refresh: bool,
+        /// Read the file system at an interval, for a file system that gives no change events.
+        #[arg(long)]
+        watch_poll: bool,
+    },
     /// Write, check, list and reverse migrations.
     Migrate {
         #[command(subcommand)]
@@ -251,6 +315,27 @@ enum DataCommand {
     NewId {
         #[arg(long)]
         data: PathBuf,
+        /// Print one JSON document.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check or make again the search indexes, for an operator who changed the database with another tool. Without
+    /// --check: makes every object of each index again from the schema of the app (the index, its tables and its
+    /// triggers), fills it from the rows, and prints `reindexed <table>`. With --check: writes nothing, compares each
+    /// index with the schema and with its rows, and prints `ok <table>` or `differs <table>: <reasons>`. An index that
+    /// cannot be checked or made again prints `error <table>: <message>`, and the others go on. Exits with 1 when an
+    /// index differs or has an error. Refused while a server holds the data directory.
+    Reindex {
+        #[arg(long)]
+        app: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        /// Only the index of this collection (for example `notes/notes`).
+        #[arg(long)]
+        collection: Option<String>,
+        /// Compare each index with the schema and with its rows, and change nothing.
+        #[arg(long)]
+        check: bool,
         /// Print one JSON document.
         #[arg(long)]
         json: bool,
@@ -356,16 +441,26 @@ impl Command {
                 | MigrateCommand::Status { json, .. }
                 | MigrateCommand::Down { json, .. } => *json,
             },
-            Command::Data { command: DataCommand::NewId { json, .. } } => *json,
+            Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
             _ => false,
         }
     }
 
-    /// The default log filter: `serve` and `build` log their start-up at `info`; the other commands
+    /// The `--insecure-dev-auth` flag and the `--dev-user` values of `serve` and `dev`.
+    fn dev_auth(&self) -> Option<(bool, &[DevUser])> {
+        match self {
+            Command::Serve { insecure_dev_auth, dev_user, .. } | Command::Dev { insecure_dev_auth, dev_user, .. } => {
+                Some((*insecure_dev_auth, dev_user))
+            }
+            _ => None,
+        }
+    }
+
+    /// The default log filter: `serve`, `dev` and `build` log their start-up at `info`; the other commands
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
         match self {
-            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
+            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
             Command::Migrate { .. }
             | Command::Schema { .. }
             | Command::Data { .. }
@@ -433,6 +528,9 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
 fn is_span(meta: &tracing::Metadata<'_>) -> bool {
     meta.is_span() && meta.target().starts_with("ferrobase")
 }
+
+/// Why `serve` and `dev` refuse to start with no `--insecure-dev-auth`.
+const NO_AUTHENTICATION: &str = "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development.";
 
 /// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
 const MIN_KEEPALIVE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -504,7 +602,7 @@ fn main() -> ExitCode {
     #[cfg(feature = "test-support")]
     hold_at_the_first_step();
     let cli = Cli::parse();
-    if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
+    if let Some((false, dev_user)) = cli.command.dev_auth()
         && !dev_user.is_empty()
     {
         // An argument error: clap prints it with the usage and exits with code 2.
@@ -515,7 +613,7 @@ fn main() -> ExitCode {
             )
             .exit();
     }
-    if let Command::Serve { dev_user, .. } = &cli.command
+    if let Some((_, dev_user)) = cli.command.dev_auth()
         && let Some(message) = conflicting_roles(dev_user)
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
@@ -547,9 +645,11 @@ fn main() -> ExitCode {
             ExitCode::from(outcome.code)
         }
         Err(error) => {
-            eprintln!("error: {error:#}");
+            // The message can hold a file name or a text of the app: escaped line by line, as each other line of the
+            // commands.
+            eprintln!("error: {}", ferrobase::build_command::printable_lines(&format!("{error:#}")));
             if json {
-                println!("{}", serde_json::json!({"status": "error", "message": format!("{error:#}")}));
+                print!("{}", ferrobase::build_command::json_line(&serde_json::json!({"status": "error", "message": format!("{error:#}")})));
             }
             ExitCode::FAILURE
         }
@@ -559,7 +659,7 @@ fn main() -> ExitCode {
 async fn run(command: Command) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json } => {
+        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,
@@ -568,10 +668,24 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 max_memory_mb: max_memory,
                 time_limit_seconds: Some(time_limit),
                 json,
+                react_compiler: !no_react_compiler,
+                cache,
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
-        Command::BuildNative { app, platform, out, no_minify, plain_js, fingerprint, time_limit, json, hermesc } => {
+        Command::BuildNative {
+            app,
+            platform,
+            out,
+            no_minify,
+            plain_js,
+            fingerprint,
+            time_limit,
+            json,
+            hermesc,
+            no_react_compiler,
+            cache,
+        } => {
             let args = ferrobase::build_native_command::BuildNativeArgs {
                 app,
                 out,
@@ -582,6 +696,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 json,
                 time_limit_seconds: Some(time_limit),
                 hermesc,
+                react_compiler: !no_react_compiler,
+                cache,
             };
             Ok(ferrobase::build_native_command::run(&args).await)
         }
@@ -601,6 +717,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             allow_origin,
             max_connections,
             max_connections_per_user,
+            max_closing_sockets,
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
@@ -619,9 +736,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             test_panic_at_stop,
         } => {
             if !insecure_dev_auth {
-                bail!(
-                    "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
-                );
+                bail!(NO_AUTHENTICATION);
             }
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
@@ -632,6 +747,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             let sync = ferrobase::SyncSettings {
                 max_connections: usize::try_from(max_connections)?,
                 max_connections_per_user: usize::try_from(max_connections_per_user)?,
+                max_closing_sockets: usize::try_from(max_closing_sockets)?,
                 allowed_origins: allow_origin,
                 ping_interval,
                 idle_timeout,
@@ -654,6 +770,26 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
+        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
+            if !insecure_dev_auth {
+                bail!(NO_AUTHENTICATION);
+            }
+            let args = ferrobase::dev::DevArgs {
+                app,
+                data,
+                port,
+                dev_users: dev_user,
+                fast_refresh: !no_fast_refresh,
+                watch_poll,
+                settings: ferrobase::Settings::default(),
+            };
+            // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
+            ferrobase::dev::dev(args).await.map(|stopped| Outcome {
+                code: stopped.exit_code(),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
                 let flags = DecisionFlags { rename, allow_drop, backfill, allow_cast, allow_lossy };
@@ -664,6 +800,9 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
+        Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {
+            ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
+        }
         Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,

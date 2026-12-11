@@ -219,7 +219,7 @@ mod tests {
     use crate::{names::PackageName, schema::Schema};
 
     fn schema() -> Schema {
-        let json = r#"{"formatVersion":4,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+        let json = r#"{"formatVersion":5,"collections":{"items":{"fields":{"name":{"type":"text","required":false}},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
         Schema::from_compiled(&PackageName::parse("app").unwrap(), json).unwrap()
     }
 
@@ -227,7 +227,7 @@ mod tests {
     /// error, not a row that silently gets no number.
     #[test]
     fn a_captured_change_of_a_table_without_known_columns_is_an_error() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE app_items (id TEXT PRIMARY KEY, name TEXT, _seq INTEGER NOT NULL DEFAULT 0)").unwrap();
         let capture = Capture::default();
         capture.install(&conn);
