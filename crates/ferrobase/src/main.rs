@@ -240,6 +240,11 @@ enum Command {
         /// Read the file system at an interval, for a file system that gives no change events.
         #[arg(long)]
         watch_poll: bool,
+        /// Experimental: serve a native bundle of this platform (ios or android) to a React Native debug binary, beside
+        /// the web page. Give it once for each platform. A stock binary asks on port 8081: start with `--port 8081`,
+        /// or run `ferrobase dev device` for the running devices.
+        #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
+        native: Vec<ferrobase_build::Platform>,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -408,6 +413,12 @@ impl Command {
         }
     }
 
+    /// The first platform that `--native` names more than once.
+    fn repeated_native(&self) -> Option<ferrobase_build::Platform> {
+        let Command::Dev { native, .. } = self else { return None };
+        native.iter().enumerate().find(|(index, platform)| native[..*index].contains(platform)).map(|(_, platform)| *platform)
+    }
+
     /// The default log filter: `serve`, `dev` and `build` log their start-up at `info`; the other commands
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
@@ -478,6 +489,10 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(platform) = cli.command.repeated_native() {
+        // An argument error: clap prints it with the usage and exits with code 2.
+        Cli::command().error(ErrorKind::ArgumentConflict, format!("--native {platform} is given more than once")).exit();
+    }
     if let Some((false, dev_user)) = cli.command.dev_auth()
         && !dev_user.is_empty()
     {
@@ -610,7 +625,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             let settings = ferrobase::Settings { retention, sync };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
+        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native } => {
             if !insecure_dev_auth {
                 bail!(NO_AUTHENTICATION);
             }
@@ -621,6 +636,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 dev_users: dev_user,
                 fast_refresh: !no_fast_refresh,
                 watch_poll,
+                native,
                 settings: ferrobase::Settings::default(),
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).

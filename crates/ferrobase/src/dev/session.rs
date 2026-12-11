@@ -45,7 +45,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, Layout, app_path, classify};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
-use super::events::{BackendState, BuildState, CompilerCounts, Event, NativeState};
+use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
 use super::native_sockets::{MessageQuery, StockSockets};
@@ -738,6 +738,8 @@ pub struct DevSession {
     lazy_failed: BTreeMap<String, ErrorBody>,
     /// The native engines of the `--native` platforms (5e), in their worker.
     natives: NativeSide,
+    /// The port of the listener, for the addresses of the `ready` event.
+    port: u16,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
@@ -1027,6 +1029,7 @@ impl DevSession {
             stale: BTreeSet::new(),
             lazy_failed: BTreeMap::new(),
             natives: NativeSide::default(),
+            port,
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -1237,11 +1240,29 @@ impl DevSession {
             build: self.build,
             state: self.first,
             native: self.native_ready(),
-            addresses: Vec::new(),
+            addresses: self.addresses(),
             lan_url: None,
             tls_url: None,
             ca_url: None,
         }
+    }
+
+    /// The address of the server for each kind of device that a native engine serves (spec 12 of 5e). The emulator
+    /// and the USB phone are two targets of Android: the first needs no `adb reverse` when the binary has the port.
+    fn addresses(&self) -> Vec<Address> {
+        let port = self.port;
+        let mut addresses = Vec::new();
+        for ready in self.native_ready() {
+            match ready.platform {
+                ClientPlatform::Ios => addresses.push(Address { target: "ios-simulator", url: format!("http://localhost:{port}") }),
+                ClientPlatform::Android => {
+                    addresses.push(Address { target: "android-emulator", url: format!("http://10.0.2.2:{port}") });
+                    addresses.push(Address { target: "android-usb", url: format!("http://localhost:{port}") });
+                }
+                ClientPlatform::Web => {}
+            }
+        }
+        addresses
     }
 
     /// The loop. Ends with `Ok` when the change source ended; then it closes the engine and stops the backend.

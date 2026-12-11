@@ -53,6 +53,8 @@ pub struct DevArgs {
     pub fast_refresh: bool,
     /// The watcher reads the file system at an interval (`--watch-poll`).
     pub watch_poll: bool,
+    /// The platforms that get a native engine (`--native`), each one time.
+    pub native: Vec<ferrobase_build::Platform>,
     /// The settings of the backend.
     pub settings: Settings,
 }
@@ -151,6 +153,21 @@ async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<
     std::process::exit(i32::from(stopped.exit_code()));
 }
 
+/// The port that a stock React Native debug binary asks for.
+const STOCK_PORT: u16 = 8081;
+
+/// The log lines of a native session: `ferrobase dev device` sets up the running devices, and a stock binary asks on
+/// 8081, so another port needs one of the three ways of spec 12 of 5e.
+fn log_native_help(port: u16) {
+    tracing::info!("run `ferrobase dev device --port {port}` to set up the running simulators and Android devices");
+    if port != STOCK_PORT {
+        tracing::info!(
+            "a stock debug binary asks for port {STOCK_PORT}: start with `--port {STOCK_PORT}`, build the binary for port {port}, \
+             or on iOS let `ferrobase dev device` write `RCT_jsLocation`"
+        );
+    }
+}
+
 /// Writes `line` to stdout and flushes it.
 fn print_line(line: &str) -> std::io::Result<()> {
     let mut stdout = std::io::stdout().lock();
@@ -196,7 +213,7 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, settings } = args;
+    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, native, settings } = args;
     tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
@@ -211,7 +228,8 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone(), native: Vec::new() };
+    let started_native = !native.is_empty();
+    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone(), native };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {
@@ -232,6 +250,9 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let events = session.events();
     print_line(&session.ready(&url).line()).context("cannot write the ready line to stdout")?;
     tracing::info!(%url, "listening");
+    if started_native {
+        log_native_help(port);
+    }
     tokio::spawn(print_events(events));
     let router = session.router();
     let (stop_listener, stop) = watch::channel(false);

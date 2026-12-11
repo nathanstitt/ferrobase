@@ -3,6 +3,9 @@
 //! a frame of a dev socket; `HANG_GUARD` is a failure, not a wait.
 #[expect(dead_code, reason = "the helpers of `serve` are shared with the other tests of the binary")]
 mod common;
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness of the dev session is shared; this file uses only the app copy")]
+mod dev;
 #[path = "common/dev_server.rs"]
 mod dev_server;
 
@@ -543,4 +546,135 @@ fn a_stop_that_cannot_end_does_not_hold_the_exit() {
     assert_eq!(status.code(), Some(1), "{status:?}");
     let stderr = server.stop();
     assert!(stderr.iter().any(|line| line.contains("did not stop")), "{}", stderr.join("\n"));
+}
+
+/// `ferrobase dev` of the native fixture with the arguments `more`.
+fn native_command(app: &Path, data: &Path, more: &[&str]) -> Command {
+    let mut command = dev_command(app, data);
+    command.args(more);
+    command
+}
+
+/// Writes the home page of the native fixture with another marker, and waits for a `built` line of each of `count`
+/// engines; the lines must name the changed file.
+fn change_native_home(server: &mut DevServer, app: &Path, count: usize) -> Vec<String> {
+    let index = std::fs::read_to_string(app.join("app/index.tsx")).unwrap();
+    std::fs::write(app.join("app/index.tsx"), index.replace("MARKER_HOME", "MARKER_CHANGED")).unwrap();
+    let mut platforms = Vec::new();
+    while platforms.len() < count {
+        let event = server.next_event();
+        if event["event"] == "built" || event["event"] == "failed" {
+            assert_eq!(event["event"], "built", "{event}");
+            assert_eq!(event["changed"], json!(["app/index.tsx"]), "{event}");
+            platforms.push(event["platform"].as_str().unwrap().to_string());
+        }
+    }
+    platforms.sort();
+    platforms
+}
+
+#[test]
+fn native_ios_gives_a_ready_line_with_the_engine_and_the_addresses() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let server = start_dev_command(native_command(&app, &data, &["--native", "ios"]));
+    let ready = &server.ready;
+    let port = server.port();
+    assert_eq!(ready["native"].as_array().map(Vec::len), Some(1), "{ready}");
+    assert_eq!(ready["native"][0]["platform"], "ios", "{ready}");
+    assert_eq!(ready["native"][0]["state"], "ok", "{ready}");
+    assert_eq!(ready["native"][0]["build"], 1, "{ready}");
+    assert_eq!(ready["addresses"], json!([{"target": "ios-simulator", "url": format!("http://localhost:{port}")}]), "{ready}");
+}
+
+#[test]
+fn native_android_gives_the_emulator_and_usb_addresses() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let server = start_dev_command(native_command(&app, &data, &["--native", "android"]));
+    let port = server.port();
+    assert_eq!(
+        server.ready["addresses"],
+        json!([
+            {"target": "android-emulator", "url": format!("http://10.0.2.2:{port}")},
+            {"target": "android-usb", "url": format!("http://localhost:{port}")}
+        ]),
+        "{}",
+        server.ready
+    );
+}
+
+#[test]
+fn without_native_the_ready_line_has_no_engine_and_no_address() {
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    assert_eq!(server.ready["native"], json!([]), "{}", server.ready);
+    assert_eq!(server.ready["addresses"], json!([]), "{}", server.ready);
+}
+
+#[test]
+fn status_answers_on_the_binary() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let server = start_dev_command(native_command(&app, &data, &["--native", "ios"]));
+    let (status, body) = raw(server.port(), &get_head(server.port(), "/status"));
+    assert_eq!((status, body.as_str()), (200, "packager-status:running"));
+}
+
+#[test]
+fn a_file_write_gives_a_built_line_for_each_engine() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let mut server = start_dev_command(native_command(&app, &data, &["--native", "ios"]));
+    assert_eq!(change_native_home(&mut server, &app, 2), ["ios", "web"]);
+}
+
+#[test]
+fn native_two_times_the_same_platform_is_a_usage_error() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let output = finished(native_command(&app, &data, &["--native", "ios", "--native", "ios"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--native ios is given more than once"), "{stderr}");
+}
+
+#[test]
+fn native_with_an_unknown_platform_is_a_usage_error() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let output = finished(native_command(&app, &data, &["--native", "windows"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn the_help_of_native_starts_with_experimental() {
+    let output = finished(ferrobase(&["dev", "--help"]));
+    let help = String::from_utf8_lossy(&output.stdout).to_string();
+    let line = help.lines().skip_while(|line| !line.contains("--native")).nth(1).unwrap_or_default();
+    assert!(line.trim_start().starts_with("Experimental:"), "{help}");
+}
+
+#[test]
+fn dev_starts_no_program() {
+    let programs = tempfile::tempdir().unwrap();
+    let mark = programs.path().join("started");
+    let bin = programs.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for name in ["adb", "xcrun", "security", "open", "node"] {
+        let script = bin.join(name);
+        std::fs::write(&script, format!("#!/bin/sh\necho {name} >> {}\nexit 1\n", mark.display())).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let mut command = native_command(&app, &data, &["--native", "ios", "--native", "android"]);
+    command.env("PATH", &bin);
+    let mut server = start_dev_command(command);
+    assert_eq!(change_native_home(&mut server, &app, 3), ["android", "ios", "web"]);
+    assert!(!mark.exists(), "a program started: {}", std::fs::read_to_string(&mark).unwrap_or_default());
+}
+
+#[test]
+fn a_host_of_the_emulator_passes_only_with_native_android() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let android = start_dev_command(native_command(&app, &data, &["--native", "android"]));
+    let head = |port: u16| format!("GET /status HTTP/1.1\r\nHost: 10.0.2.2:{port}");
+    assert_eq!(raw(android.port(), &head(android.port())).0, 200);
+    let (_dir2, app2, data2) = dev::copy_native_app(&[]);
+    let ios = start_dev_command(native_command(&app2, &data2, &["--native", "ios"]));
+    assert_eq!(raw(ios.port(), &head(ios.port())).0, 403);
 }

@@ -57,6 +57,25 @@ Then open http://127.0.0.1:8080/. The dev server watches the files of the app an
 | `--dev-user <ID[:ROLE]>` | As for `serve`. Give it once for each user. |
 | `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
 | `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+| `--native <ios\|android>` | Experimental. One native engine for the platform. Give it once for each platform; the same platform two times is a usage error. See "Native dev mode". |
+
+### Native dev mode (experimental)
+
+`--native` makes the dev server serve a React Native debug binary beside the web page. The binary loads its bundle from the dev server, and a file change shows on the device with no manual step. A stock debug binary asks for the server on port 8081, so start with `--port 8081`.
+
+```bash
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --port 8081 --native ios --native android
+```
+
+The `ready` line has an `addresses` list. Each device uses the address of its kind:
+
+| Target | Address | Platform flag |
+|---|---|---|
+| `ios-simulator` | `http://localhost:<port>` | `--native ios` |
+| `android-emulator` | `http://10.0.2.2:<port>` | `--native android` |
+| `android-usb` | `http://localhost:<port>`, after `adb reverse` | `--native android` |
+
+`ferrobase dev` starts no program. When the port is not 8081, use one of three ways: start with `--port 8081`; build the binary for the port; or, on iOS, run `ferrobase dev device`, which writes `RCT_jsLocation` for each running simulator. The log at start names `ferrobase dev device`.
 
 There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
 
