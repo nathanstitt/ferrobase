@@ -145,7 +145,10 @@ async fn user_id_needs_dev_auth() {
     let (_client, ready) = Client::connect_with_token(strict.port, &TestAuthenticator::token(&alice)).await;
     assert_eq!(ready["user"]["id"], alice.as_str());
     let dev = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
-    let client = Client::connect(dev.port, &alice).await;
+    let mut client = Client::connect_raw(dev.port).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
+    let ready = client.next().await;
+    assert_eq!((ready["t"].as_str(), ready["user"]["id"].as_str()), (Some("ready"), Some(alice.as_str())), "{ready}");
     drop(client);
     let (_client, ready) = Client::connect_with_token(dev.port, &TestAuthenticator::token(&alice)).await;
     assert_eq!(ready["t"], "ready");
@@ -207,8 +210,11 @@ async fn token_frame() {
         still_open(&mut client).await;
     }
     assert_eq!(authenticator(&server).issued().len(), 2, "no token for a refused frame");
-    // A connection of the old path has no session to give a token for.
-    let mut dev = Client::connect(server.port, &alice).await;
+    // A connection of the old path (a hub with `dev_auth`) has no session to give a token for.
+    let dev_server = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
+    let mut dev = Client::connect_raw(dev_server.port).await;
+    dev.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
+    assert_eq!(dev.next().await["t"], "ready");
     dev.send(json!({"t": "token", "id": "t4"})).await;
     assert_eq!(dev.next().await["code"], "not_allowed");
 }
@@ -238,7 +244,7 @@ async fn connection_outlives_the_token() {
 /// and kinds, and the old path. The 33rd is `too_many_connections`.
 #[tokio::test]
 async fn per_user_limit_counts_identities() {
-    let server = serve().await;
+    let server = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
     let alice = test_id("alice");
     let kinds = [SessionKind::User, SessionKind::ApiToken, SessionKind::Impersonation];
     let mut held = Vec::new();
@@ -246,7 +252,10 @@ async fn per_user_limit_counts_identities() {
         let token = TestAuthenticator::token_with(&alice, kinds[n % 3], n % 2 == 0, &format!("p{n}"));
         held.push(Client::connect_with_token(server.port, &token).await.0);
     }
-    held.push(Client::connect(server.port, &alice).await);
+    let mut old_path = Client::connect_raw(server.port).await;
+    old_path.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
+    assert_eq!(old_path.next().await["t"], "ready");
+    held.push(old_path);
     assert_eq!(server.hub.user_connections(&alice.clone().into()), 32);
     let (mut refused, answer) =
         Client::hello_with_token(server.port, &TestAuthenticator::token_with(&alice, SessionKind::User, false, "p32")).await;
@@ -256,4 +265,29 @@ async fn per_user_limit_counts_identities() {
     assert_eq!(ready["t"], "ready", "another user is not counted");
     let answer: Value = ready;
     assert_eq!(answer["user"]["id"], test_id("bob").as_str());
+}
+
+/// The files of `dir` and of its directories, in order.
+fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    entries.sort();
+    entries.into_iter().flat_map(|path| if path.is_dir() { files_below(&path) } else { vec![path] }).collect()
+}
+
+/// Plan Task 14: each test of the sync crate connects with a token. Only this file sends the key `userId`: the
+/// refusals of `hello_needs_one_of_token_and_user_id`, and the dev path on a hub with `dev_auth` in
+/// `user_id_needs_dev_auth`, `token_frame` and `per_user_limit_counts_identities`.
+#[test]
+fn no_test_sends_user_id() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut read = files_below(&root.join("tests"));
+    read.push(root.join("src/test_support.rs"));
+    assert!(read.len() > 1, "the test read no file: {read:?}");
+    let key = ["\"", "userId", "\""].concat();
+    let with_key: Vec<String> = read
+        .iter()
+        .filter(|path| String::from_utf8_lossy(&std::fs::read(path).unwrap()).contains(&key))
+        .map(|path| path.strip_prefix(root).unwrap_or(path).display().to_string())
+        .collect();
+    assert_eq!(with_key, vec!["tests/auth.rs".to_string()], "the files that send {key}");
 }

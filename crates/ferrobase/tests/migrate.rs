@@ -2,11 +2,13 @@
 //! on copies of the example app. Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change
 //! that needs a decision.
 mod common;
+mod dev_socket;
 
 use std::path::Path;
 
 use common::{EXAMPLE, example_copy, exit_output, ferrobase, start_app};
-use ferrobase_sync::test_support::{Client, test_id};
+use dev_socket::dev_connect;
+use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
 /// The result of one run of the binary.
@@ -84,7 +86,7 @@ fn migration_files(app: &Path) -> Vec<String> {
 
 /// A note of alice through the WebSocket, with the test id of `id`.
 async fn write_note(port: u16, id: &str, title: &str) {
-    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(port, &test_id("alice"), None).await;
     let row = json!({"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")});
     let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
     assert_eq!(ok["ok"], true, "{ok}");
@@ -92,7 +94,7 @@ async fn write_note(port: u16, id: &str, title: &str) {
 
 /// The rows of `notes/notes` that bob reads through the WebSocket.
 async fn read_notes(port: u16) -> Vec<Value> {
-    let mut bob = Client::connect(port, &test_id("bob")).await;
+    let (mut bob, _) = dev_connect(port, &test_id("bob"), None).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     loop {
         let message = bob.next().await;
@@ -725,7 +727,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     generate(app.path(), &["--name", "add_n"]).assert_code(0);
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     for (id, n) in [("n1", 1_000_000_000_000_000_i64), ("n2", 9_000_000_000_000_000)] {
         let row = json!({"id": test_id(id), "title": id, "private": false, "owner": test_id("alice"), "n": n});
         let ok = alice.write(id, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;

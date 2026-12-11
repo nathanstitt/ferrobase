@@ -1,10 +1,12 @@
 //! `ferrobase data new-id --data <dir>`: a new random database id, so that no client resumes (spec section 8).
 mod common;
+mod dev_socket;
 
 use std::path::Path;
 
 use common::{example_copy, exit_output, ferrobase, start_app};
-use ferrobase_sync::test_support::{Client, test_id};
+use dev_socket::dev_connect;
+use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
 fn text(path: &Path) -> &str {
@@ -21,7 +23,7 @@ fn stored_id(data: &Path) -> String {
 
 /// Connects as `alice`, resuming `resume`, and returns the `session` and `resumed` of `ready`.
 async fn session_of(port: u16, resume: Option<&str>) -> (String, bool) {
-    let (_client, ready) = Client::connect_resuming(port, &test_id("alice"), resume).await;
+    let (_client, ready) = dev_connect(port, &test_id("alice"), resume).await;
     (ready["session"].as_str().unwrap().to_string(), ready["resumed"].as_bool().unwrap())
 }
 

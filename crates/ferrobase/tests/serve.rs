@@ -1,5 +1,6 @@
 //! Starts the real binary on the example app and talks to it.
 mod common;
+mod dev_socket;
 
 use std::{
     io::{BufRead, BufReader},
@@ -12,6 +13,7 @@ use common::{
     EXAMPLE, PUBLIC_URL, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, serve_command_public, start_app,
     start_app_with, start_command,
 };
+use dev_socket::dev_connect;
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -292,7 +294,7 @@ fn dev_user_without_the_insecure_flag_is_an_argument_error() {
 async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     let note = |id: &str, owner: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": "x", "private": false, "owner": test_id(owner)}}]);
     let ok = alice.write("w1", note("n1", "alice")).await;
     assert_eq!(ok["ok"], true, "{ok}");
@@ -304,7 +306,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
     let again = start_on(data.path());
-    let mut bob = Client::connect(again.port(), &test_id("bob")).await;
+    let (mut bob, _) = dev_connect(again.port(), &test_id("bob"), None).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
     drop((bob, again));
@@ -346,7 +348,7 @@ fn start_and_stop(data: &Path, more: &[&str]) {
 async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a_role() {
     let data = tempfile::tempdir().unwrap();
     let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--dev-user", &with_role("carol", "admin")]);
-    let mut carol = Client::connect(server.port(), &test_id("carol")).await;
+    let (mut carol, _) = dev_connect(server.port(), &test_id("carol"), None).await;
     let own = json!({"id": {"_eq": test_id("carol")}});
     carol.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": own})).await;
     let snapshot = carol.next().await;
@@ -489,7 +491,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
     drop(conn);
 
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     let written = alice.write("w1", note("new1", "alice")).await;
     assert_eq!((written["ok"].clone(), written["seq"].clone()), (json!(true), json!(6)), "{written}");
     drop((alice, server));
@@ -511,7 +513,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
 async fn dev_users_that_add_or_change_a_row_raise_the_horizon_and_others_do_not() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     assert_eq!(alice.write("w1", note("n1", "alice")).await["seq"], 1);
     drop((alice, server));
     assert_eq!(meta(data.path(), "horizon"), Some(0));
@@ -520,7 +522,7 @@ async fn dev_users_that_add_or_change_a_row_raise_the_horizon_and_others_do_not(
     start_and_stop(data.path(), &["--dev-user", &test_id("carol")]);
     assert_eq!(meta(data.path(), "horizon"), Some(1), "a new user");
     let server = start_on(data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     assert_eq!(alice.write("w2", note("n2", "alice")).await["seq"], 2);
     drop((alice, server));
     start_and_stop(data.path(), &["--dev-user", &with_role("alice", "admin")]);
@@ -557,7 +559,7 @@ fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
 /// writes a note, and returns the client after the write's `commit` frame.
 async fn live_count_after_a_write(data: &Path, interval: &str) -> (Server, Client) {
     let server = start_app_with(Path::new(EXAMPLE), data, &["--aggregate-interval-ms", interval]);
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     alice.send(json!({"t": "agg", "id": "a1", "collection": "notes/notes", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
     let snapshot = alice.next().await;
     assert_eq!(snapshot["groups"], json!([{"key": [], "values": {"n": 0}}]), "{snapshot}");
@@ -742,7 +744,7 @@ fn the_index_page_is_no_cache_and_a_hashed_asset_is_immutable() {
 #[tokio::test]
 async fn a_write_through_the_websocket_runs_the_typescript_hook() {
     let (server, _data) = start();
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
 
     let note = |id: &str, title: &str| json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")}}]);
 
@@ -776,7 +778,7 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     }
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
     for collection in ["notes/notes", "journal/notes"] {
         let row = json!({"id": test_id("n1"), "title": "  padded  ", "private": false, "owner": test_id("alice")});
         let ok = alice.write(collection, json!([{"op": "insert", "collection": collection, "row": row}])).await;
@@ -808,7 +810,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     assert!(index.contains("<script type=\"module\""));
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
     assert!(ureq::get(&format!("{}{script}", first.url)).call().is_ok(), "the first server's assets are still there");
-    let mut alice = Client::connect(first.port(), &test_id("alice")).await;
+    let (mut alice, _) = dev_connect(first.port(), &test_id("alice"), None).await;
     let ok = alice
         .write(
             "w1",
@@ -821,7 +823,7 @@ async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     drop(alice);
     drop(first);
     let third = start_on(data.path());
-    let mut bob = Client::connect(third.port(), &test_id("bob")).await;
+    let (mut bob, _) = dev_connect(third.port(), &test_id("bob"), None).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
 }
@@ -1310,16 +1312,16 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
         &["--max-connections", "3", "--max-connections-per-user", "2", "--max-closing-sockets", "4"],
     );
     let port = server.port();
-    let (_a1, ready) = Client::connect_resuming(port, &test_id("alice"), None).await;
+    let (_a1, ready) = dev_connect(port, &test_id("alice"), None).await;
     assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
-    let _a2 = Client::connect(port, &test_id("alice")).await;
+    let _a2 = dev_connect(port, &test_id("alice"), None).await;
     let mut a3 = Client::connect_raw(port).await;
     a3.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
     drop(a3);
     // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
-    let _b1 = Client::connect(port, &test_id("bob")).await;
+    let _b1 = dev_connect(port, &test_id("bob"), None).await;
     assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
 }

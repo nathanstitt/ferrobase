@@ -51,7 +51,6 @@ pub fn ferrobase(args: &[&str]) -> Command {
 pub fn dev_users() -> [String; 4] {
     ["--dev-user".into(), test_id("alice"), "--dev-user".into(), test_id("bob")]
 }
-
 /// The public URL of the test servers: the port is 0, so the URL has none. A local origin, which the sync server
 /// lets in anyway.
 pub const PUBLIC_URL: &str = "http://localhost";

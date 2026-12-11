@@ -5,7 +5,8 @@ use ferrobase_sync::{
     protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, WireLimits},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, session_fingerprint},
     test_support::{
-        CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestClock, TestServer, start, start_with_clock, start_with_schema_version, test_id,
+        CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestAuthenticator, TestClock, TestServer, start, start_with_clock,
+        start_with_schema_version, test_id,
     },
 };
 use serde_json::{Value, json};
@@ -30,6 +31,11 @@ async fn serve() -> TestServer {
     start(SCHEMA, no_hooks()).await
 }
 
+/// The token of the test user `name` ([`TestAuthenticator::token`]).
+fn token(name: &str) -> String {
+    TestAuthenticator::token(&test_id(name))
+}
+
 fn is_hex32(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -47,19 +53,19 @@ fn the_constants_are_version_6_with_a_minimum_of_6() {
 
 #[test]
 fn hello_parses_from_the_json_of_the_spec() {
-    let alice = test_id("alice");
+    let alice = token("alice");
     let text = format!(
-        r#"{{"t":"hello","protocol":6,"userId":"{alice}","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
+        r#"{{"t":"hello","protocol":6,"token":"{alice}","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
     );
     let ClientMessage::Hello { protocol, token, user_id, bundle_id, schema_version, resume } = serde_json::from_str(&text).unwrap() else {
         panic!("not a hello")
     };
     assert_eq!(protocol, 6);
-    assert_eq!((token, user_id), (None, Some(UserId::from(alice.clone()))));
+    assert_eq!((token.as_deref(), user_id), (Some(alice.as_str()), None));
     assert_eq!((bundle_id, schema_version), (None, None));
     assert_eq!(resume.as_deref(), Some("9f2c41d07a6be3184c55e0a2d7f1b936"));
 
-    let full = format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}","bundleId":"b1","schemaVersion":"s1"}}"#);
+    let full = format!(r#"{{"t":"hello","protocol":6,"token":"{alice}","bundleId":"b1","schemaVersion":"s1"}}"#);
     let ClientMessage::Hello { bundle_id, schema_version, resume, .. } = serde_json::from_str(&full).unwrap() else {
         panic!("not a hello")
     };
@@ -68,22 +74,22 @@ fn hello_parses_from_the_json_of_the_spec() {
 
 #[test]
 fn a_hello_without_protocol_counts_as_version_0() {
-    let text = format!(r#"{{"t":"hello","userId":"{}"}}"#, test_id("alice"));
+    let text = format!(r#"{{"t":"hello","token":"{}"}}"#, token("alice"));
     let ClientMessage::Hello { protocol, .. } = serde_json::from_str(&text).unwrap() else { panic!("not a hello") };
     assert_eq!(protocol, 0);
 }
 
 #[test]
 fn hello_refuses_an_unknown_key_and_a_protocol_that_is_not_an_unsigned_integer() {
-    let alice = test_id("alice");
+    let alice = token("alice");
     for text in [
-        format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}","other":"x"}}"#),
+        format!(r#"{{"t":"hello","protocol":6,"token":"{alice}","other":"x"}}"#),
         // A key that is there must have its type: null is no token (1c Task 13).
         r#"{"t":"hello","protocol":6,"token":null}"#.to_string(),
         r#"{"t":"hello","protocol":6,"token":5}"#.to_string(),
-        format!(r#"{{"t":"hello","protocol":"1","userId":"{alice}"}}"#),
-        format!(r#"{{"t":"hello","protocol":-1,"userId":"{alice}"}}"#),
-        format!(r#"{{"t":"hello","protocol":1.5,"userId":"{alice}"}}"#),
+        format!(r#"{{"t":"hello","protocol":"1","token":"{alice}"}}"#),
+        format!(r#"{{"t":"hello","protocol":-1,"token":"{alice}"}}"#),
+        format!(r#"{{"t":"hello","protocol":1.5,"token":"{alice}"}}"#),
     ] {
         assert!(serde_json::from_str::<ClientMessage>(&text).is_err(), "{text}");
     }
@@ -172,7 +178,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
 #[tokio::test]
 async fn protocol_6_gets_ready_with_every_field() {
     let server = serve().await;
-    let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(ready["protocol"], 6);
     assert_eq!(ready["seq"], 0);
@@ -198,7 +204,7 @@ async fn protocol_6_gets_ready_with_every_field() {
 async fn ready_carries_the_time_of_the_writers_clock() {
     let clock = TestClock::at(1_765_065_600_000);
     let server = start_with_clock(SCHEMA, no_hooks(), clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
-    let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
+    let hello = json!({"t": "hello", "protocol": 6, "token": token("alice")});
     let first = ready_of(&server, hello.clone()).await;
     assert_eq!((first["t"].as_str(), first["time"].as_i64()), (Some("ready"), Some(1_765_065_600_000)), "{first}");
     clock.advance(Duration::from_secs(90));
@@ -210,7 +216,7 @@ async fn ready_carries_the_time_of_the_writers_clock() {
 async fn protocol_5_gets_unsupported_protocol() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 5, "token": token("alice")})).await;
     let error = client.next().await;
     assert_eq!(error["t"], "error", "{error}");
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
@@ -222,7 +228,7 @@ async fn protocol_5_gets_unsupported_protocol() {
 async fn ready_names_the_version_of_the_hello_for_each_served_version() {
     let server = serve().await;
     for protocol in MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION {
-        let ready = ready_of(&server, json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;
+        let ready = ready_of(&server, json!({"t": "hello", "protocol": protocol, "token": token("alice")})).await;
         assert_eq!((ready["t"].as_str(), ready["protocol"].as_u64()), (Some("ready"), Some(u64::from(protocol))), "{ready}");
     }
 }
@@ -230,10 +236,10 @@ async fn ready_names_the_version_of_the_hello_for_each_served_version() {
 #[tokio::test]
 async fn bundle_id_and_schema_version_in_hello_are_accepted_and_change_nothing() {
     let server = serve().await;
-    let plain = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    let plain = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     let with = ready_of(
         &server,
-        json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "bundleId": "b1", "schemaVersion": "something else"}),
+        json!({"t": "hello", "protocol": 6, "token": token("alice"), "bundleId": "b1", "schemaVersion": "something else"}),
     )
     .await;
     assert_eq!(with["t"], "ready", "{with}");
@@ -244,22 +250,22 @@ async fn bundle_id_and_schema_version_in_hello_are_accepted_and_change_nothing()
 async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_and_nothing_else() {
     let server = serve().await;
     for hello in [
-        json!({"t": "hello", "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 5, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 4, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 3, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 7, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 2, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 1, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 0, "userId": test_id("alice")}),
+        json!({"t": "hello", "token": token("alice")}),
+        json!({"t": "hello", "protocol": 5, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 4, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 3, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 7, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 2, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 1, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 0, "token": token("alice")}),
         // A newer client may send a field that this version does not know: the version decides first.
-        json!({"t": "hello", "protocol": 7, "userId": test_id("alice"), "token": "x"}),
-        json!({"t": "hello", "protocol": "2", "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": "1", "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": -1, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 1.5, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": 4_294_967_296_u64, "userId": test_id("alice")}),
-        json!({"t": "hello", "protocol": null, "userId": test_id("alice")}),
+        json!({"t": "hello", "protocol": 7, "token": token("alice"), "other": "x"}),
+        json!({"t": "hello", "protocol": "2", "token": token("alice")}),
+        json!({"t": "hello", "protocol": "1", "token": token("alice")}),
+        json!({"t": "hello", "protocol": -1, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 1.5, "token": token("alice")}),
+        json!({"t": "hello", "protocol": 4_294_967_296_u64, "token": token("alice")}),
+        json!({"t": "hello", "protocol": null, "token": token("alice")}),
     ] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(hello.clone()).await;
@@ -278,7 +284,7 @@ async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_a
 async fn the_protocol_is_checked_before_the_user() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("nobody")})).await;
+    client.send(json!({"t": "hello", "protocol": 4, "token": token("nobody")})).await;
     assert_eq!(client.next().await["code"], "unsupported_protocol");
     assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
@@ -287,27 +293,29 @@ async fn the_protocol_is_checked_before_the_user() {
 async fn a_hello_of_a_supported_protocol_with_an_unknown_key_gets_invalid_message() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice"), "other": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_message")), "{error}");
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
+    assert_eq!(client.next().await["t"], "ready", "the positive control on the same socket");
 }
 
 #[tokio::test]
 async fn the_session_is_32_hex_characters_and_equal_for_two_connections_of_one_user() {
     let server = serve().await;
-    let first = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
-    let second = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    let first = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
+    let second = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     let session = first["session"].as_str().unwrap();
     assert!(is_hex32(session), "{first}");
     assert_eq!(first["session"], second["session"]);
-    let bob = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("bob")})).await;
+    let bob = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("bob")})).await;
     assert_ne!(bob["session"], first["session"]);
 }
 
 #[tokio::test]
 async fn the_session_is_the_fingerprint_of_the_database_id_the_schema_version_and_the_user() {
     let server = start_with_schema_version(SCHEMA, no_hooks(), "a-schema-version").await;
-    let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(ready["schemaVersion"], "a-schema-version");
     let user = User { id: UserId::from(test_id("alice")), role: "member".into() };
     let expected = session_fingerprint(server.database.database_id().unwrap(), "a-schema-version", &user, SessionKind::User, false);
@@ -317,28 +325,28 @@ async fn the_session_is_the_fingerprint_of_the_database_id_the_schema_version_an
 #[tokio::test]
 async fn resume_equal_to_the_session_gives_resumed_true_and_any_other_value_or_none_gives_false() {
     let server = serve().await;
-    let first = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    let first = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     let session = first["session"].as_str().unwrap().to_string();
     assert_eq!(first["resumed"], false);
-    let resumed = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "resume": session})).await;
+    let resumed = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice"), "resume": session})).await;
     assert_eq!((resumed["resumed"].clone(), resumed["session"].clone()), (json!(true), first["session"].clone()));
     for other in [json!("0123456789abcdef0123456789abcdef"), json!(""), Value::Null] {
-        let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "resume": other})).await;
+        let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice"), "resume": other})).await;
         assert_eq!(ready["resumed"], false, "{other}");
     }
     // The session of another user does not resume.
-    let bob = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("bob")})).await;
-    let cross = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "resume": bob["session"]})).await;
+    let bob = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("bob")})).await;
+    let cross = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice"), "resume": bob["session"]})).await;
     assert_eq!(cross["resumed"], false);
 }
 
 #[tokio::test]
 async fn the_session_differs_when_the_role_of_the_user_changes_between_two_connections() {
     let server = serve().await;
-    let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
+    let hello = json!({"t": "hello", "protocol": 6, "token": token("alice")});
     let before = ready_of(&server, hello.clone()).await;
     server.database.with_writer(|conn| conn.execute("UPDATE users SET role = 'admin' WHERE id = ?1", [test_id("alice")]).unwrap()).unwrap();
-    let after = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "resume": before["session"]})).await;
+    let after = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice"), "resume": before["session"]})).await;
     assert_ne!(after["session"], before["session"]);
     assert_eq!(after["resumed"], false);
 }
@@ -374,14 +382,14 @@ fn a_zero_byte_in_a_field_cannot_move_bytes_between_the_user_id_and_the_role() {
 async fn two_hubs_on_one_database_with_other_schema_versions_give_other_sessions_and_do_not_resume() {
     let server = start_with_schema_version(SCHEMA, no_hooks(), "schema-one").await;
     let other = server.serve_again("schema-two").await;
-    let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
+    let hello = json!({"t": "hello", "protocol": 6, "token": token("alice")});
     let one = ready_of(&server, hello.clone()).await;
     let two = ready_of(&other, hello).await;
     assert_eq!((one["schemaVersion"].as_str(), two["schemaVersion"].as_str()), (Some("schema-one"), Some("schema-two")));
     assert_ne!(one["session"], two["session"]);
-    let resumed = ready_of(&other, json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "resume": one["session"]})).await;
+    let resumed = ready_of(&other, json!({"t": "hello", "protocol": 6, "token": token("alice"), "resume": one["session"]})).await;
     assert_eq!(resumed["resumed"], false, "{resumed}");
-    let back = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "resume": one["session"]})).await;
+    let back = ready_of(&server, json!({"t": "hello", "protocol": 6, "token": token("alice"), "resume": one["session"]})).await;
     assert_eq!(back["resumed"], true, "{back}");
 }
 
@@ -390,7 +398,7 @@ async fn the_session_differs_between_two_databases() {
     let one = serve().await;
     let two = serve().await;
     assert_ne!(one.database.database_id().unwrap(), two.database.database_id().unwrap());
-    let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
+    let hello = json!({"t": "hello", "protocol": 6, "token": token("alice")});
     let (a, b) = (ready_of(&one, hello.clone()).await, ready_of(&two, hello).await);
     assert_ne!(a["session"], b["session"]);
     assert_eq!(a["schemaVersion"], b["schemaVersion"]);

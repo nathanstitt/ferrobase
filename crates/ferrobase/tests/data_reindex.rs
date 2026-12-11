@@ -3,13 +3,14 @@
 //! virtual table, its shadow tables and its triggers) and then with its rows; the repair makes every object again
 //! from the schema and fills the index.
 mod common;
+mod dev_socket;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use common::{example_copy, exit_output, ferrobase, start_app};
+use dev_socket::dev_connect;
 use ferrobase_data::{connection, engine, test_id};
-use ferrobase_sync::test_support::Client;
 use serde_json::{Value as Json, json};
 
 const NOTES: &str = "notes_notes";
@@ -354,7 +355,7 @@ async fn the_command_is_refused_while_a_server_holds_the_directory() {
         assert_eq!(refused.stdout, "");
     }
     // The server still serves: a client connects.
-    drop(Client::connect(server.port(), &test_id("alice")).await);
+    drop(dev_connect(server.port(), &test_id("alice"), None).await);
     drop(server);
     fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
 }

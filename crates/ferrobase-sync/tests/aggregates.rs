@@ -13,7 +13,9 @@ use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{ClientMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, MAX_AGGREGATES, MAX_SUBSCRIPTIONS},
-    test_support::{Client, Held, PROJECTS_SCHEMA, TestServer, start_with_aggregate_interval, start_with_config, test_id},
+    test_support::{
+        Client, Held, PROJECTS_SCHEMA, TestAuthenticator, TestServer, start_with_aggregate_interval, start_with_config, test_id,
+    },
 };
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -221,7 +223,7 @@ async fn a_null_group_by_or_null_measures_on_the_wire_is_invalid_message_with_th
 async fn protocol_2_is_unsupported_with_the_range_6_to_6() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 2, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 2, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
     assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
@@ -233,7 +235,7 @@ async fn a_version_1_client_is_refused_before_it_can_send_agg_and_the_server_goe
     let server = serve().await;
     server.write_as(&alice(), json!([item(&test_id("i1"), &test_id("alice"), 5)])).unwrap();
     let mut old = Client::connect_raw(server.port).await;
-    old.send(json!({"t": "hello", "protocol": 1, "userId": test_id("alice")})).await;
+    old.send(json!({"t": "hello", "protocol": 1, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let answer = old.next().await;
     assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("unsupported_protocol")), "{answer}");
     assert_eq!(answer["supported"], json!({"min": 6, "max": 6}), "{answer}");
@@ -336,7 +338,7 @@ async fn the_aggregate_runs_for_the_session_user_not_a_claim() {
     assert_eq!(a.next().await["groups"], json!([{"key": [], "values": {"n": 2}}]));
     assert_eq!(b.next().await["groups"], json!([{"key": [], "values": {"n": 1}}]));
     // A field of the message that names a user is not a field of the message.
-    a.send(json!({"t": "agg", "id": "a2", "userId": test_id("bob"), "collection": "notes/drafts", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
+    a.send(json!({"t": "agg", "id": "a2", "user": test_id("bob"), "collection": "notes/drafts", "where": null, "measures": [{"fn": "count", "as": "n"}]})).await;
     assert_eq!(a.next().await["code"], "invalid_message");
 }
 

@@ -1085,7 +1085,8 @@ pub const USERS: [&str; 2] = ["alice", "bob"];
 /// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
 /// of `ferrobase-migrate`, and `users` holds [`USERS`].
 pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION).await
+    let hub = Hub::with_config(HubConfig { dev_auth: false, ..HubConfig::default() });
+    start_with_hub(schema_json, hooks, hub, TEST_SCHEMA_VERSION).await
 }
 
 /// The schema version that `start` gives the hub. The real server computes it (a hash); a test server needs a fixed one.
@@ -1286,7 +1287,7 @@ impl TestServer {
             }
             std::fs::copy(backup, data.join("data.sqlite")).unwrap();
         }
-        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), dev_auth: false, ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
@@ -1409,7 +1410,8 @@ impl Client {
         (client, answer)
     }
 
-    /// Opens the socket, sends `hello` and waits for `ready`.
+    /// Opens the socket, sends `hello` with the token of `user` ([`TestAuthenticator::token`]: a session of kind
+    /// `user` with no MFA), and waits for `ready`.
     pub async fn connect(port: u16, user: &str) -> Client {
         Client::connect_resuming(port, user, None).await.0
     }
@@ -1428,7 +1430,7 @@ impl Client {
 
     async fn connect_hello(port: u16, user: &str, resume: Option<&str>, protocol: u32) -> (Client, Value) {
         let mut client = Client::connect_raw(port).await;
-        let mut hello = json!({"t": "hello", "protocol": protocol, "userId": user});
+        let mut hello = json!({"t": "hello", "protocol": protocol, "token": TestAuthenticator::token(user)});
         if let Some(resume) = resume {
             hello["resume"] = json!(resume);
         }
