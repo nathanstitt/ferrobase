@@ -44,6 +44,9 @@ ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
+# The binary of these tests is built with the test helpers of auth and without its test routes, as the binary
+# `ferrobase-test` is (`static_files.rs`, `the_binary_has_no_test_route`).
+ferrobase-auth = { path = "../ferrobase-auth", features = ["test-support"] }
 
 [lints]
 workspace = true

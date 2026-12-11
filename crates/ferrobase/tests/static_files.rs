@@ -103,13 +103,23 @@ impl Reply {
 
 /// A raw HTTP request, because a client library cleans up `..` before it sends the path.
 fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
+    request_with_body(server, method, path, headers, b"")
+}
+
+/// [`request`] with a body; a body that is not empty gets its `Content-Length`.
+fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (name, value) in headers {
         text.push_str(&format!("{name}: {value}\r\n"));
     }
+    if !body.is_empty() {
+        text.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     text.push_str("\r\n");
-    stream.write_all(text.as_bytes()).unwrap();
+    let mut bytes = text.into_bytes();
+    bytes.extend_from_slice(body);
+    stream.write_all(&bytes).unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
@@ -667,6 +677,22 @@ fn api_paths_are_json_404() {
     }
     // The positive control: a client route still gets the page.
     assert_eq!(navigate(&started.server, "/apix").status, 200);
+}
+
+/// The binary never serves the test route of the auth crate. The tests of this crate build the binary with the
+/// feature `test-support` of `ferrobase-auth` and without `test-routes`, as the binary `ferrobase-test` is built; in a
+/// build of the whole workspace both features are on, and the route must still be absent.
+#[test]
+fn the_binary_has_no_test_route() {
+    let started = start_prebuilt(prebuilt());
+    for path in ["/api/auth/_test/echo", "/api/auth/_test/echo/01J0000000000000000000000A"] {
+        let reply =
+            request_with_body(&started.server, "POST", path, &[("Content-Type", "application/json")], br#"{"name":"alice@example.test"}"#);
+        assert_eq!(reply.status, 404, "{path}: {}", reply.text());
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        // `not_found` also shows that the request passed the guard (a refused request has another code).
+        assert_eq!(body["error"]["code"], "not_found", "{path}");
+    }
 }
 
 #[test]

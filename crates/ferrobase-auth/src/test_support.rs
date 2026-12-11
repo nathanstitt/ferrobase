@@ -7,25 +7,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use axum::Json;
 use ferrobase_data::{Database, Options, PackageName, Schema, UserChange};
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig},
     server::Hub,
     test_support::{CORE_SCHEMA, TestClock},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    AuthResult,
-    http::{
-        HttpState,
-        address::stored,
-        api,
-        guard::{Bearer, ClientInfo, JsonBody, UlidId, limit_text},
-    },
+    http::{HttpState, api_with},
     secrets::EnvValues,
     settings::{AuthSettings, Sources},
     throttle::Throttle,
@@ -71,12 +63,26 @@ pub struct TestAuth {
 
 impl TestAuth {
     /// Starts the database (core `users`, the auth tables and the guard) in a temporary directory, the hub, and the
-    /// router of [`api`] on a free port of 127.0.0.1, with a [`TestClock`] at a fixed time.
+    /// router of [`api`](crate::http::api) on a free port of 127.0.0.1, with a [`TestClock`] at a fixed time. With the feature
+    /// `test-routes`, the router also has the test route `POST /api/auth/_test/echo`.
     ///
     /// # Panics
     ///
     /// When a part does not start: this is a test helper.
     pub async fn start(patch: SettingsPatch) -> TestAuth {
+        TestAuth::start_with(patch, test_routes()).await
+    }
+
+    /// As [`TestAuth::start`], with the router of [`api`](crate::http::api) alone, as the binary serves it: never the test route.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::start`].
+    pub async fn start_without_test_routes(patch: SettingsPatch) -> TestAuth {
+        TestAuth::start_with(patch, axum::Router::new()).await
+    }
+
+    async fn start_with(patch: SettingsPatch, extra: axum::Router<HttpState>) -> TestAuth {
         let settings = patch.settings();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let clock = TestClock::at(1_700_000_000_000);
@@ -88,7 +94,7 @@ impl TestAuth {
         let state = HttpState { throttle: Arc::new(Throttle::new(&settings, timer.clone())), settings: Arc::new(settings), timer, hub };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
         let address = listener.local_addr().expect("the address");
-        let service = api(state).into_make_service_with_connect_info::<SocketAddr>();
+        let service = api_with(state, extra).into_make_service_with_connect_info::<SocketAddr>();
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, service).await;
         });
@@ -303,45 +309,79 @@ fn dechunk(mut rest: &[u8]) -> Vec<u8> {
     body
 }
 
-/// The body of the test route.
-#[derive(Deserialize)]
-pub(crate) struct EchoBody {
-    name: String,
-    password: Option<String>,
-    /// Any text, to make a body of a given size.
-    #[serde(default)]
-    note: Option<String>,
+/// The test routes, with the feature `test-routes`.
+#[cfg(feature = "test-routes")]
+fn test_routes() -> axum::Router<HttpState> {
+    echo::routes()
 }
 
-/// `POST /api/auth/_test/echo`: it stands for the routes of later tasks. It takes a bearer, the client, and a JSON
-/// body with `name` (at most 1024 bytes) and `password` (at most 256 bytes), and answers what it read.
-pub(crate) async fn echo(bearer: Bearer, client: ClientInfo, JsonBody(body): JsonBody<EchoBody>) -> AuthResult<Json<Value>> {
-    answer(None, &bearer, &client, &body)
+/// No test route: the feature `test-routes` is off.
+#[cfg(not(feature = "test-routes"))]
+fn test_routes() -> axum::Router<HttpState> {
+    axum::Router::new()
 }
 
-/// `POST /api/auth/_test/echo/{id}`: as [`echo`], with a ULID in the path.
-pub(crate) async fn echo_id(
-    UlidId(id): UlidId,
-    bearer: Bearer,
-    client: ClientInfo,
-    JsonBody(body): JsonBody<EchoBody>,
-) -> AuthResult<Json<Value>> {
-    answer(Some(id), &bearer, &client, &body)
-}
+/// The test route `POST /api/auth/_test/echo` (feature `test-routes`).
+#[cfg(feature = "test-routes")]
+mod echo {
+    use axum::{Json, Router, routing::post};
+    use serde::Deserialize;
+    use serde_json::{Value, json};
 
-fn answer(id: Option<String>, bearer: &Bearer, client: &ClientInfo, body: &EchoBody) -> AuthResult<Json<Value>> {
-    limit_text("name", &body.name, 1024)?;
-    if let Some(password) = &body.password {
-        limit_text("password", password, 256)?;
+    use crate::{
+        AuthResult,
+        http::{
+            HttpState,
+            address::stored,
+            guard::{Bearer, ClientInfo, JsonBody, UlidId, limit_text},
+        },
+    };
+
+    /// The two paths of the test route.
+    pub(super) fn routes() -> Router<HttpState> {
+        Router::new().route("/_test/echo", post(echo)).route("/_test/echo/{id}", post(echo_id))
     }
-    Ok(Json(json!({
-        "name": body.name,
-        "id": id,
-        "clientAddress": client.ip.to_string(),
-        "storedAddress": stored(client.ip),
-        "userAgent": client.user_agent,
-        "browser": client.browser,
-        "bearer": bearer.0.is_some(),
-        "noteBytes": body.note.as_ref().map_or(0, String::len),
-    })))
+
+    /// The body of the test route.
+    #[derive(Deserialize)]
+    struct EchoBody {
+        name: String,
+        password: Option<String>,
+        /// Any text, to make a body of a given size.
+        #[serde(default)]
+        note: Option<String>,
+    }
+
+    /// `POST /api/auth/_test/echo`: it stands for the routes of later tasks. It takes a bearer, the client, and a JSON
+    /// body with `name` (at most 1024 bytes) and `password` (at most 256 bytes), and answers what it read.
+    async fn echo(bearer: Bearer, client: ClientInfo, JsonBody(body): JsonBody<EchoBody>) -> AuthResult<Json<Value>> {
+        answer(None, &bearer, &client, &body)
+    }
+
+    /// `POST /api/auth/_test/echo/{id}`: as [`echo`], with a ULID in the path.
+    async fn echo_id(
+        UlidId(id): UlidId,
+        bearer: Bearer,
+        client: ClientInfo,
+        JsonBody(body): JsonBody<EchoBody>,
+    ) -> AuthResult<Json<Value>> {
+        answer(Some(id), &bearer, &client, &body)
+    }
+
+    fn answer(id: Option<String>, bearer: &Bearer, client: &ClientInfo, body: &EchoBody) -> AuthResult<Json<Value>> {
+        limit_text("name", &body.name, 1024)?;
+        if let Some(password) = &body.password {
+            limit_text("password", password, 256)?;
+        }
+        Ok(Json(json!({
+            "name": body.name,
+            "id": id,
+            "clientAddress": client.ip.to_string(),
+            "storedAddress": stored(client.ip),
+            "userAgent": client.user_agent,
+            "browser": client.browser,
+            "bearer": bearer.0.is_some(),
+            "noteBytes": body.note.as_ref().map_or(0, String::len),
+        })))
+    }
 }

@@ -60,7 +60,7 @@ pub struct RouteInfo {
     pub api_token: ApiTokenUse,
 }
 
-/// The routes of spec 12 that the server has. Each route task adds its rows; the test route of `test-support` is not
+/// The routes of spec 12 that the server has. Each route task adds its rows; the test route of `test-routes` is not
 /// one of them.
 pub static ROUTES: &[RouteInfo] = &[];
 
@@ -80,19 +80,25 @@ pub struct HttpState {
 /// The router of `/api/auth`, for [`api`] to nest. Each route runs behind [`guard::guard`]; a path that no route
 /// takes is 404 `not_found`, as JSON.
 pub fn router(state: HttpState) -> Router {
-    let routes = Router::new();
-    #[cfg(feature = "test-support")]
-    let routes = routes
-        .route("/_test/echo", axum::routing::post(crate::test_support::echo))
-        .route("/_test/echo/{id}", axum::routing::post(crate::test_support::echo_id));
-    routes.fallback(not_found).layer(middleware::from_fn_with_state(state.clone(), guard::guard)).with_state(state)
+    router_with(state, Router::new())
+}
+
+/// [`router`] with more routes behind the same guard. Only the test helpers give more routes (the test route of the
+/// feature `test-routes`), so that the router of the binary never has them, whatever the features of the build.
+pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router {
+    extra.fallback(not_found).layer(middleware::from_fn_with_state(state.clone(), guard::guard)).with_state(state)
 }
 
 /// `/api/auth` and each other path below `/api/`, which answers 404 `not_found` as JSON and not the page of the web app
 /// (spec 11). Serve it with `into_make_service_with_connect_info::<SocketAddr>()`: the guard reads the peer address.
 pub fn api(state: HttpState) -> Router {
+    api_with(state, Router::new())
+}
+
+/// [`api`] with the more routes of [`router_with`].
+pub(crate) fn api_with(state: HttpState, extra: Router<HttpState>) -> Router {
     Router::new()
-        .nest("/api/auth", router(state))
+        .nest("/api/auth", router_with(state, extra))
         .route("/api", any(not_found))
         .route("/api/", any(not_found))
         .route("/api/{*rest}", any(not_found))

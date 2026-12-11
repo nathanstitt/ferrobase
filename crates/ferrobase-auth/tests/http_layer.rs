@@ -125,6 +125,23 @@ async fn unknown_api_path_is_json_404() {
     assert_eq!(auth.http().post(ECHO, &echo_body()).await.status, 200);
 }
 
+/// The test route is served only with the feature `test-routes`. The router that the binary serves (`http::api`)
+/// never has it, also in a build with `test-support` (the binary `ferrobase-test` of Task 16 is such a build).
+#[tokio::test]
+async fn the_test_route_needs_its_feature() {
+    let plain = TestAuth::start_without_test_routes(SettingsPatch::default()).await;
+    for path in [ECHO.to_string(), format!("{ECHO}/01J0000000000000000000000A")] {
+        let reply = plain.http().post(&path, &echo_body()).await;
+        assert_eq!(reply.status, 404, "{path}: {reply:?}");
+        assert_eq!(error_of(&reply).0, "not_found", "{path}");
+    }
+    // The positive control: the same requests to a server with the test routes.
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for path in [ECHO.to_string(), format!("{ECHO}/01J0000000000000000000000A")] {
+        assert_eq!(auth.http().post(&path, &echo_body()).await.status, 200, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn guards() {
     let auth = TestAuth::start(SettingsPatch::default().set("http.publicUrl", "https://app.example.test")).await;

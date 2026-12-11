@@ -7,9 +7,13 @@ license.workspace = true
 publish = false
 
 [features]
-# The test helpers of the auth crate (a test server with a clock that the test moves, and the test route of the HTTP
-# layer), for its tests and the tests of the crates that serve it. Later tasks add to it.
+# The test helpers of the auth crate (a test server with a clock that the test moves), for its tests and the tests of
+# the crates that serve it. Later tasks add to it.
 test-support = ["dep:tempfile", "dep:ferrobase-migrate", "ferrobase-sync/test-support", "ferrobase-data/test-support"]
+# The test route `POST /api/auth/_test/echo` of the test server (`TestAuth`), for the tests of the HTTP layer. Only the
+# tests of this crate turn it on. The router of the binary never has the route, and the binary `ferrobase-test` is
+# never built with this feature.
+test-routes = ["test-support"]
 
 [dependencies]
 ferrobase-data = { path = "../ferrobase-data" }
@@ -41,7 +45,7 @@ nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"]
 
 [dev-dependencies]
 # The tests of this crate use its test helpers.
-ferrobase-auth = { path = ".", features = ["test-support"] }
+ferrobase-auth = { path = ".", features = ["test-support", "test-routes"] }
 # The example `hash_cost` measures one Argon2id hash with the parameters of the spec (fact B4).
 argon2.workspace = true
 # `TestClock`: a clock that only the test moves.
