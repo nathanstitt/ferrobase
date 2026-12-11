@@ -1,7 +1,7 @@
 # Build pipeline, part 5e: native dev mode: design
 
 Date: 2026-12-10
-Status: design. No code exists.
+Status: stages 1 and 2 are built (Tasks 1 to 25); stages 3 to 5 are not built. Stage 2: Fast Refresh and the hot style module run on the simulator and the emulator (`e2e-native/run-dev.sh`, flows 1 to 8 of section 21 with the stage 2 forms).
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8 ("Dev mode", "OTA"), section 11 ("Dev TLS") and section 12 (row 5e). Builds on part 5b (native bundles, on `main`) and on part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md` on the branch `web-dev-5d`; "5d spec N" below is its section N).
 Decisions: `.superpowers/sdd/5e-decisions/decisions.md` (the owner accepted each one on 2026-12-10). Research with the options and the evidence: `docs/plans/2026-12-10-native-dev-5e-decisions-research.md` ("research X" below is its decision X).
 
@@ -223,7 +223,7 @@ The socket is `GET /__ferrobase/dev/ws` of 5d spec 13. The frames of part 5d do 
 On native, the stylesheet is a JavaScript module: uniwind's native style module (part 5b). A phone has no `link`.
 
 - **Stage 1.** A batch with a Style path (5d spec 7) makes the native style module again in each native engine. The engine then gives its change as a normal module change, and in stage 1 each JavaScript change is `reload`. A new Tailwind class in a component reloads the app.
-- **Stage 2.** The style module is a module that accepts itself (`import.meta.hot.accept()` in its generated text). Its new text runs, uniwind's store gets the new styles, and one refresh draws them. An `update` that has the style module and a component runs the style module first. The state of the app stays.
+- **Stage 2.** The style module is a module that accepts itself (`import.meta.hot.accept()` in its generated text). Its new text runs, uniwind's store gets the new styles, and one refresh draws them. An `update` that has the style module and a component runs the style module first: the walk of the dev runtime takes the last of `changedIds` first, so the session puts the style module (a CSS module id) last. The state of the app stays. Built and proved (Task 24): uniwind's `__reinit` takes a second registration (facts file); the hot module is `StyleMode::Dev { hot: true }`.
 - The stage 2 path depends on one fact: uniwind's native runtime takes a second registration. The task of stage 2 proves it against uniwind's own Metro dev mode. If it is false, styles stay a reload, and the README says so.
 - The check for each uniwind release (main design, section 8) gets a dev case: the dev style module of the fixture is equal to the output of uniwind's Metro transform in dev mode.
 - A style error is a build error (5d spec 12).
@@ -413,12 +413,12 @@ Decision G1. No test asserts an upper bound of a time, polls with a deadline, or
 The device flows:
 
 1. The app starts from the dev server (the start line has the nonce of this run, and the `bundle` event names the platform).
-2. A text change shows, and a counter keeps its value (stage 2; in stage 1 the flow asserts the reload).
-3. A second `useState` resets the counter with no reload (stage 2).
-4. A helper change shows; the last step logs a caught error, and its stack has the source file and line (stages 2 and 3).
-5. A syntax error shows in LogBox, and the fix clears it.
+2. A text change shows, and a counter keeps its value (stage 2; in stage 1 the flow asserted the reload). Built as `refresh`: the counter at 3, the `applied` event `refresh`, no start line, no mount line.
+3. A second `useState` resets the counter with no reload (stage 2). Built as `hooks`.
+4. A helper change shows; the last step logs a caught error, and its stack has the source file and line (stages 2 and 3). Stage 2 built as `helper`: the new value shows and the counter keeps its value; the caught error step waits for stage 3.
+5. A syntax error shows in LogBox, and the fix clears it. Stage 2: the counter is at 2 before the error and after the fix, and the fix is a Fast Refresh (no reload).
 6. A new route file reloads the app, and a link opens the route.
-7. A new Tailwind class shows (stage 1 with a reload; stage 2 with the state kept).
+7. A new Tailwind class shows (stage 1 with a reload; stage 2 with the state kept). Stage 2 built as `class`: the counter at 2, the class `pt-[37px]`, the `applied` event `refresh`, the line `[fixture] dev-pad 37`, the counter still 2, no start line.
 8. A `server.ts` change: the next note has the new prefix, and the list is still live.
 
 **The device lock.** One device run at a time on a machine. `e2e-native/run.sh`, `e2e-native/run-dev.sh` and `e2e-native/build-binaries.sh` take one lock before their first device or build step: the file `${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}/device.lock`, held as a `flock` lock on a descriptor that the runner's own shell opens, so that each child of the run inherits it (review 3: a lock that only a `lockf` process holds ends with that process, and the children of a killed runner then run with no lock). The lock is free only when the last process that holds the descriptor ended. The runner runs as the leader of its own process group, and a guard process stops the whole group with `kill -9` when the runner ends, also after a `kill -9` of the runner. A daemon that leaves the group (the `adb` server) starts with the descriptor closed. A run that finds the lock held stops at once with the exit code 75 and a message that names the lock file; it does not wait. Only that refusal gives the message. The file is outside the repository, so each worktree uses the same lock.

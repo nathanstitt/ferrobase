@@ -1,9 +1,9 @@
 // The dev lab of the native dev runner (e2e-native/run-dev.sh). The runner changes the files of its copy of this app
 // while the app runs, and checks the log lines below and the text on the screen:
-//  - DEV_LAB_TEXT_A, the count of the counter and the line `dev-lab mounted <n>`: a hot update keeps the count and
-//    makes no new mount; a reload makes a new mount;
+//  - the text of `dev-text`, the count of the counter and the line `dev-lab mounted <n>`: a hot update keeps the count;
+//    a reload starts the app again (a new start line);
 //  - the helper value (lib/dev-helper.ts), which a component that imports it shows;
-//  - the padding box: its class changes the size that onLayout reports (`dev-pad w=<n>`);
+//  - the padding box: its class changes the place of its child, which onLayout reports (`dev-pad <y>`: the top padding);
 //  - the routes of the app, from the sitemap (the flow route adds one);
 //  - the notes of the dev server (package notes), and a button that adds one.
 import { newId } from '@ferrobase/client'
@@ -34,13 +34,13 @@ function mounted() {
 }
 
 function logPad(event: LayoutChangeEvent) {
-    log(`dev-pad w=${Math.round(event.nativeEvent.layout.width)}`)
+    log(`dev-pad ${Math.round(event.nativeEvent.layout.y)}`)
 }
 
 function Pad() {
     return (
-        <View testID="dev-pad" className="p-4 bg-amber-300" onLayout={logPad}>
-            <View style={{ width: 40, height: 8 }} />
+        <View testID="dev-pad" className="p-4 bg-amber-300">
+            <View style={{ width: 40, height: 8 }} onLayout={logPad} />
         </View>
     )
 }

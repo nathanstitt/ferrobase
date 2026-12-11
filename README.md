@@ -63,7 +63,22 @@ Then open http://127.0.0.1:8080/. The dev server watches the files of the app an
 
 `--native` makes the dev server serve a React Native debug binary beside the web page. The binary loads its bundle from the dev server, and a file change shows on the device with no manual step. A stock debug binary asks for the server on port 8081, so start with `--port 8081`.
 
-Each change of the app's files reloads the app on the device (there is no Fast Refresh on native yet: the state of the app starts again). A build error shows on the device as a red screen with the message and the place of the error, and the next good build loads the app again. A change of a schema or of server code starts the backend again, and the app loads again. With uniwind, the style module of the CSS entry accepts itself: a new class (or a change of the CSS entry) gives the store of uniwind its new styles and one refresh draws them, with no reload, and the state of the app stays. The style module runs before the components of the same update. With `--no-fast-refresh` a style change reloads the app. A client that the app makes with `connect` takes its server from the dev server that the bundle came from: `devServerUrl()` of `@ferrobase/client` gives `{ http, ws }` in a debug bundle, and `null` in a production bundle.
+A change of the app's code is a hot update on the device, with React Fast Refresh as on the web (see "React Fast Refresh"): the app keeps its state. A build error shows on the device as a red screen (LogBox) with the message and the place of the error; the app stays as it was, and the next good build is a hot update that removes the red screen. A change of a schema or of server code starts the backend again, and the app loads again. With uniwind, the style module of the CSS entry accepts itself: a new class (or a change of the CSS entry) gives the store of uniwind its new styles and one refresh draws them, with no reload, and the state of the app stays. The style module runs before the components of the same update. With `--no-fast-refresh` a style change reloads the app. A client that the app makes with `connect` takes its server from the dev server that the bundle came from: `devServerUrl()` of `@ferrobase/client` gives `{ http, ws }` in a debug bundle, and `null` in a production bundle.
+
+What the developer sees on the device (the rules of "What goes to the page" and "React Fast Refresh" apply to the app on a phone, with each platform as its own engine):
+
+| Change | Result on the device |
+|---|---|
+| The body of a component, in a file that exports only components | The component renders again; its state stays (`applied` has `refresh`) |
+| The hooks of a component | That component mounts again with a new state; no reload |
+| A module that is no component (a helper, a constant) | Each component file that imports it runs again; state stays |
+| A new class (the style module changes, with the component) | The style module runs first, uniwind's store gets the new styles, one refresh draws them; state stays |
+| A route file added or removed, a config file, a schema or server code | Reload (the app loads its bundle again) |
+| A module that throws when it runs again | A LogBox entry; the app stays, and the next update runs the module again |
+| A syntax error, then its fix | The red screen, then a hot update that removes it |
+| `--no-fast-refresh` | Each JavaScript change reloads the app |
+
+Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
 ```bash
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --port 8081 --native ios --native android
@@ -326,7 +341,7 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
 - For React Compiler: an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5), and Fast Refresh on native (native dev mode reloads the app). For native bundles, see "Build a native bundle".
+- OTA updates (part 5c of sub-project 5). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -579,7 +594,7 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the scripts give the tools, the environment variables and each step.
-- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `reload` (a changed module reloads the app), `error` (a syntax error shows on the screen, and the fix loads the app), `route` (a new route file), `class` (a changed class) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
+- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `refresh` (a changed text is a Fast Refresh: the counter keeps its value and the app does not start again), `hooks` (a new hook starts the state of that component again), `helper` (a changed module that is no component), `error` (a syntax error shows on the screen, and the fix is a Fast Refresh that keeps the counter), `route` (a new route file reloads the app), `class` (a new class is a refresh of the style module and the component) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
 - The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for that local `ws://` server. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 

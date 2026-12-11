@@ -1,0 +1,25 @@
+# The flow hooks of e2e-native/run-dev.sh, in two parts: a new hook in a component is a Fast Refresh that starts the
+# state of that component again, and does not reload the app.
+# before: open the dev lab, tap the counter two times.
+# after: the counter has a second hook (no reload): its count is 0 again; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - repeat:
+          times: 2
+          commands:
+            - tapOn:
+                id: "dev-count"
+      - assertVisible: "count:2"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - assertVisible: "count:0"
+      - runFlow: mark.yaml

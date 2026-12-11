@@ -584,6 +584,24 @@ async fn the_style_module_accepts_itself() {
     dev.close().await.unwrap();
 }
 
+/// A route file is a module that the entry loads with `import()`, and the phone ran it when the user opened the route
+/// (the dev lab of the device flows). A change of its text is a patch for a client that the engine knows from the
+/// bundle request, the same as a change of a module that the entry imports at its top level.
+#[tokio::test]
+async fn a_change_of_a_route_component_gives_a_client_a_patch() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let lab = app.write("app/dev.tsx", app.read("app/dev.tsx").replace("DEV_LAB_TEXT_A", "DEV_LAB_TEXT_B"));
+    let task = dev.change(&[update(lab)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!(task.page_change, PageChange::Code, "{:?}", task.updates);
+    let patch = patch_of(&task, "c1");
+    assert!(patch.changed_ids.iter().any(|id| id.ends_with("app/dev.tsx")), "{:?}", patch.changed_ids);
+    assert!(patch.code.contains("DEV_LAB_TEXT_B"));
+    dev.close().await.unwrap();
+}
+
 /// A new class gives a client a patch, and the page change is code (a refresh), not a reload: no update is a reload.
 #[tokio::test]
 async fn a_new_class_is_refresh_not_reload() {

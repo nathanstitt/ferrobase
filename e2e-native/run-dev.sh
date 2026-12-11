@@ -10,11 +10,16 @@
 # Flows (each has its own dev server, its own copy of the fixture app and its own data directory, and starts the app):
 #   start    the binary loads its bundle from the dev server: the nonce of this run is in the start line, import() works,
 #            the server has a `native` event (connected) and a `bundle` event for the platform
-#   reload   a change of a helper module is a reload (stage 1 of native dev has no Fast Refresh): a new start line,
-#            the new text, and the state of the lab starts again
-#   error    a syntax error gives the `failed` event and an error on the screen; the fix gives a build and the lab again
+#   refresh  a change of a text of the lab is a Fast Refresh: the `applied` event says `refresh`, the new text shows, the
+#            counter keeps its value, and the app has no new start line
+#   hooks    a second `useState` in the counter is a Fast Refresh that starts the state of the counter again (count 0)
+#   helper   a change of a module that is no component (lib/dev-helper.ts) is a Fast Refresh: the new value shows and the
+#            counter keeps its value
+#   error    a syntax error gives the `failed` event and an error on the screen; the fix is a Fast Refresh, and the
+#            counter has the value that it had before the error
 #   route    a new route file gives a reload, and the new route is in the sitemap and opens
-#   class    a change of the class of a view changes the size that the view reports
+#   class    a new class of a view (the style module and the component change) is a Fast Refresh: the view reports its new
+#            place, the counter keeps its value, and the app has no new start line
 #   server   a change of a rule of the schema starts the backend again; the app loads again and reads the rows of a
 #            second client (lib/second-client.mjs) and of its own write
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, jq, node (the second client), cargo (it builds the release
@@ -66,16 +71,18 @@ source "$HERE/lib/fixture.sh"
 # A run that was killed with `kill -9` left its edits in the fixture: put the files back before this run reads them.
 fixture_reset "$FIXTURE" || fail_setup "the fixture files could not be restored from git"
 
-ALL_FLOWS=(start reload error route class server)
+ALL_FLOWS=(start refresh hooks helper error route class server)
 # The checks of each flow: the runner's own (events and Maestro) and the lines of the log checker. A different number
 # is a failed run.
 expected_checks() {
     case "$1" in
         start) echo 7 ;;
-        reload) echo 10 ;;
-        error) echo 9 ;;
+        refresh) echo 10 ;;
+        hooks) echo 10 ;;
+        helper) echo 10 ;;
+        error) echo 12 ;;
         route) echo 7 ;;
-        class) echo 7 ;;
+        class) echo 10 ;;
         server) echo 11 ;;
         *) echo 0 ;;
     esac
@@ -104,8 +111,8 @@ for file in app/dev.tsx app/_layout.tsx lib/dev-helper.ts lib/dev-notes.ts lib/s
     packages/notes/migrations/0001_init.sql; do
     [ -f "$FIXTURE/$file" ] || fail_setup "$file is not in the fixture"
 done
-for file in dev-files/extra.tsx lib/second-client.mjs maestro/dev-start.yaml maestro/dev-reload.yaml maestro/dev-error.yaml \
-    maestro/dev-route.yaml maestro/dev-class.yaml maestro/dev-server.yaml; do
+for file in dev-files/extra.tsx lib/second-client.mjs maestro/dev-start.yaml maestro/dev-refresh.yaml maestro/dev-hooks.yaml \
+    maestro/dev-helper.yaml maestro/dev-error.yaml maestro/dev-route.yaml maestro/dev-class.yaml maestro/dev-server.yaml; do
     [ -f "$HERE/$file" ] || fail_setup "$file is not in e2e-native"
 done
 [ ! -e "$FIXTURE/app/extra.tsx" ] || fail_setup "app/extra.tsx is in the fixture: the flow route adds it"
@@ -266,7 +273,9 @@ checks() {
 # maestro <flow file> <step> [mark]: one part of a Maestro flow. Sets MAESTRO_OK; records one check.
 maestro() {
     local file="$1" step="$2" mark="${3:-1}" label="$FLOW: the screen shows the $2 state"
-    if (cd "$D" && "$MAESTRO" --device "$DEVICE" test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
+    # MAESTRO_DRIVER_STARTUP_TIMEOUT is Maestro's own wait for its XCTest driver (default 120 s): a host with other
+    # builds running can need longer, and the run then fails with "iOS driver not ready in time" before the app is read.
+    if (cd "$D" && env MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 "$MAESTRO" --device "$DEVICE" test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
         -e STEP="$step" "$HERE/maestro/$file") > "$D/maestro-$step.log" 2>&1; then
         record ok "$label"
     else
@@ -380,20 +389,54 @@ flow_start() {
     flow_end
 }
 
-flow_reload() {
-    flow_begin reload || return 0
-    maestro dev-reload.yaml before
+flow_refresh() {
+    flow_begin refresh || return 0
+    maestro dev-refresh.yaml before
     marker changed
-    edit lib/dev-helper.ts HELPER_A HELPER_B
-    # Stage 1 of native dev has no Fast Refresh: a change of a module of the app is a reload.
-    built lib/dev-helper.ts reload
-    applied reload
-    maestro dev-reload.yaml after 1
+    edit app/dev.tsx DEV_LAB_TEXT_A DEV_LAB_TEXT_B
+    built app/dev.tsx refresh
+    applied refresh
+    maestro dev-refresh.yaml after 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
         checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
-        # A reload runs the app again: a new start line, a new count of mounts, and the mark of the new context is 1.
-        checks after "count:1:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$" "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
+        # No reload: no new start line, and the app does not mount the lab again (a mount line of any number is new).
+        checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
+    fi
+    flow_end
+}
+
+flow_hooks() {
+    flow_begin hooks || return 0
+    maestro dev-hooks.yaml before
+    marker changed
+    edit app/dev.tsx 'const [count, setCount] = useState(0)' 'const [count, setCount] = useState(0)
+    const [other] = useState(0)
+    void other'
+    built app/dev.tsx refresh
+    applied refresh
+    maestro dev-hooks.yaml after 1
+    flow_dump
+    if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
+        # Only the counter starts its state again: the lab does not mount again.
+        checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
+    fi
+    flow_end
+}
+
+flow_helper() {
+    flow_begin helper || return 0
+    maestro dev-helper.yaml before
+    marker changed
+    edit lib/dev-helper.ts HELPER_A HELPER_B
+    built lib/dev-helper.ts refresh
+    applied refresh
+    maestro dev-helper.yaml after 1
+    flow_dump
+    if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
+        checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
     fi
     flow_end
 }
@@ -416,13 +459,14 @@ flow_error() {
     maestro dev-error.yaml red
     marker fixed
     edit app/dev.tsx "export default function DevLab ) (" "export default function DevLab"
-    built app/dev.tsx reload
-    reconnected
+    built app/dev.tsx refresh
+    applied refresh
     maestro dev-error.yaml fixed 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin broken before && window fixed end after; then
         checks before "noline:$ERRORS" "line:^\\[fixture\\] dev-lab mounted "
-        checks after "line:^\\[fixture\\] mark 1$STACK\$"
+        # The error did not reload the app, and its fix does not: no new start line.
+        checks after "line:^\\[fixture\\] mark 1$STACK\$" "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted "
     fi
     flow_end
 }
@@ -447,15 +491,15 @@ flow_class() {
     flow_begin class || return 0
     maestro dev-class.yaml before
     marker changed
-    edit app/dev.tsx 'className="p-4 bg-amber-300"' 'className="p-8 bg-amber-300"'
-    built app/dev.tsx reload
-    reconnected
+    edit app/dev.tsx 'className="p-4 bg-amber-300"' 'className="p-4 pt-[37px] bg-amber-300"'
+    built app/dev.tsx refresh
+    applied refresh
     maestro dev-class.yaml after 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
-        # 40 wide child + 2 x 16 padding; then 2 x 32.
-        checks before "line:^\\[fixture\\] dev-pad w=72$STACK\$"
-        checks after "line:^\\[fixture\\] dev-pad w=104$STACK\$" "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
+        # The child of the box is at the top padding: 16 (p-4), then 37 (pt-[37px]).
+        checks before "line:^\\[fixture\\] dev-pad 16$STACK\$"
+        checks after "line:^\\[fixture\\] dev-pad 37$STACK\$" "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
     fi
     flow_end
 }
