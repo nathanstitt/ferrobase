@@ -5,6 +5,8 @@
 
 export const CHECK_GATE_MS = 3000
 export const CHECK_INTERVAL_MS = 900_000
+/** A failed check is tried again at most once in this time, at a foreground (review 18, item 4). */
+export const RETRY_MS = 60_000
 /** The file in the documents directory that holds the update URL; the launcher reads it at each start. */
 export const URL_FILE = 'ferrobase-updates-url'
 /** The file of the module: the last current pair (URL and update id) and the id of the last reload. */
@@ -36,6 +38,7 @@ export interface UpdatesDeps {
     readFile(name: string): Promise<string | undefined>
     writeFile(name: string, text: string): Promise<void>
     bytecodeVersion: number | undefined
+    /** A monotonic clock in ms (the native file gives the host's time since boot): a change of the wall clock does not move it. */
     now(): number
     log(line: string): void
     /** Calls `fire` one time after `ms`; the result cancels it. */
@@ -50,7 +53,12 @@ export interface Running {
     bytecodeVersion: number
 }
 export interface Updates {
-    connectUpdates(options: { server: string; channel?: string }): Promise<UpdateState>
+    /**
+     * Connects to `server` (and `channel`) and runs the steps "At start". Call it only for a server that the user chose
+     * or confirmed: a link gives a pending request (parseConnectLink) that the app must show to the user first (spec 11
+     * and 13). `allowPunycode`: the app allows a host with a punycode label (`xn--`).
+     */
+    connectUpdates(options: ConnectOptions): Promise<UpdateState>
     /**
      * The steps "At start": a fetched update is started at once (`reload()`). During a check that is in flight it gives
      * that check's result; a check at run time stages a fetched update (`staged`), and the shell calls `applyUpdate`.
@@ -68,6 +76,13 @@ export interface Updates {
     subscribe(listener: (state: UpdateState) => void): () => void
     /** Starts the checks at the foreground; the result stops them. */
     watchForeground(): () => void
+}
+
+/** The options of connectUpdates; a ConnectRequest of parseConnectLink is one. */
+export interface ConnectOptions {
+    readonly server: string
+    readonly channel?: string
+    readonly allowPunycode?: boolean
 }
 
 export class UpdatesError extends Error {
@@ -163,12 +178,16 @@ function isLocalHost(host: string): boolean {
  * Refuses a host name that is not a DNS name (ruling after Task 18, review 17 probe P21): each label 1 to 63
  * characters, no "-" at a label's start or end, no empty label (also no "." at the end), at most 253 characters. A host
  * whose last label is a number is an IPv4 address for a URL parser, so it must be one in dotted form with no leading
- * zero (no "1.2.3", "0x7f.0.0.1" or "01.2.3.4").
+ * zero (no "1.2.3", "0x7f.0.0.1" or "01.2.3.4"). A punycode label (`xn--`) can show as a name that looks like another
+ * one: it is refused unless the app allows it (review 18, item 2).
  */
-function checkHostName(server: string, host: string): void {
+function checkHostName(server: string, host: string, allowPunycode: boolean): void {
     const labels = host.split('.')
     if (host.length > 253 || !labels.every((label) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
         throw invalidUrl(server, 'the host must be a DNS name: labels of 1 to 63 letters, digits and "-", with no "-" at a label\'s start or end')
+    }
+    if (!allowPunycode && labels.some((label) => label.startsWith('xn--'))) {
+        throw invalidUrl(server, 'the host has a punycode label (xn--), which can look like another name; the app must allow such hosts')
     }
     const lastLabel = labels[labels.length - 1] ?? ''
     if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(lastLabel) && !ipv4(host)) {
@@ -194,8 +213,11 @@ function checkPath(server: string, path: string): void {
     }
 }
 
-/** `<server>/ota/v1/<channel>/hbc-<n>`; throws UpdatesError for a URL or a channel that section 11 refuses. */
-export function updatesUrl(server: string, channel: string, bytecodeVersion: number): string {
+/**
+ * `<server>/ota/v1/<channel>/hbc-<n>`; throws UpdatesError for a URL or a channel that section 11 refuses.
+ * `allowPunycode`: the app allows a host with a punycode label (`xn--`).
+ */
+export function updatesUrl(server: string, channel: string, bytecodeVersion: number, options: { allowPunycode?: boolean } = {}): string {
     if (!CHANNEL.test(channel)) {
         throw new UpdatesError('invalid_channel', `The channel ${JSON.stringify(channel)} is not valid: use [a-z][a-z0-9-]{0,31}.`)
     }
@@ -224,7 +246,7 @@ export function updatesUrl(server: string, channel: string, bytecodeVersion: num
         if (host === '' || ![...host].every((c) => HOST_CHARACTER.test(c))) {
             throw invalidUrl(server, 'the host must have only letters, digits, "." and "-"')
         }
-        checkHostName(server, host)
+        checkHostName(server, host, options.allowPunycode === true)
     }
     if (port !== '') {
         const value = /^:([0-9]{1,5})$/.exec(port)?.[1]
@@ -298,11 +320,26 @@ export function stateOfError(error: unknown, usable: boolean): UpdateState {
     return { status: 'offline', code, usable }
 }
 
-/** `server` and `channel` of a link `<scheme>:///?server=<url>&channel=<name>`; undefined with no `server`. */
-export function parseConnectLink(url: string | null | undefined): { server: string; channel?: string } | undefined {
+/**
+ * A server change that a link asks for (review 18, item 2). The module never applies it by itself: a link can come from
+ * anyone. The app shows the server to the user and, after the user agrees, calls `connectUpdates(request)`.
+ */
+export interface ConnectRequest {
+    readonly kind: 'connect-request'
+    readonly server: string
+    readonly channel?: string
+}
+
+/**
+ * The pending request of a link `<scheme>:///?server=<url>&channel=<name>`; undefined with no `server`. Only the query
+ * before a `#` is read.
+ */
+export function parseConnectLink(url: string | null | undefined): ConnectRequest | undefined {
     if (!url) return undefined
-    const query = /\?([^#]*)/.exec(url)?.[1]
-    if (query === undefined) return undefined
+    const beforeFragment = url.split('#', 1)[0] ?? ''
+    const at = beforeFragment.indexOf('?')
+    if (at === -1) return undefined
+    const query = beforeFragment.slice(at + 1)
     const params = new Map<string, string>()
     for (const part of query.split('&')) {
         const equals = part.indexOf('=')
@@ -317,7 +354,8 @@ export function parseConnectLink(url: string | null | undefined): { server: stri
     const server = params.get('server')
     if (!server) return undefined
     const channel = params.get('channel')
-    return channel ? { server, channel } : { server }
+    const request: ConnectRequest = channel ? { kind: 'connect-request', server, channel } : { kind: 'connect-request', server }
+    return Object.freeze(request)
 }
 
 /** May the app open its screens? True for `current`, and for `offline` with `usable`. */
@@ -406,6 +444,8 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     let changes = 0
     // The time at which the last check that did not fail ended; a check at the foreground waits for the interval.
     let lastChecked: number | undefined
+    // The time at which the last failed check ended; a check at the foreground waits RETRY_MS after it.
+    let lastFailed: number | undefined
     const listeners = new Set<(state: UpdateState) => void>()
 
     const readStored = async () => parseStored(await deps.readFile(STATE_FILE))
@@ -463,6 +503,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
         const message = errorMessage(error)
         deps.log(`error code=${code} message=${capped(message)}`)
         if (!live()) return last
+        lastFailed = deps.now()
         if (code === 'E_UPDATES_BAD_UPDATE') {
             const bad = parseBadUpdate(message)
             deps.log(bad ? `bad update id=${capped(bad.id)} reason=${capped(bad.reason)}` : `bad update ${capped(message)}`)
@@ -559,14 +600,25 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     const checkUpdates = (): Promise<UpdateState> => startFlight({ reload: true, background: false }).promise
 
     const startGate = (): Promise<UpdateState> => {
-        const started = startFlight({ reload: true, background: false })
+        // Review 18, item 3: a check at run time (a foreground event before the gate) is not taken over: the gate waits
+        // for its end and then runs its own check, with the rules of the gate (a failure sets its state, with the pair
+        // rule; a fetched update is started while the gate waits).
+        const mode: Mode = { reload: true, background: false }
+        const background = flight?.mode.background ? flight.promise : undefined
+        const own = background
+            ? background.then(
+                  () => undefined,
+                  () => undefined
+              ).then(() => startFlight(mode).promise)
+            : startFlight(mode).promise
         return new Promise((resolve, reject) => {
             let settled = false
             const cancel = deps.timer(CHECK_GATE_MS, () => {
                 if (settled) return
                 settled = true
                 // The shell opens now: the check goes on, and a fetched update is staged, not started.
-                started.mode.reload = false
+                mode.reload = false
+                if (flight) flight.mode.reload = false
                 const before = changes
                 deps.log('gate')
                 Promise.all([readUrl(), readStored()]).then(([url, stored]) => {
@@ -576,7 +628,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
                     resolve(setState({ status: 'offline', code: 'E_UPDATES_GATE', usable }))
                 }, reject)
             })
-            started.promise.then(
+            own.then(
                 (state) => {
                     if (settled) return
                     settled = true
@@ -594,8 +646,8 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     }
 
     return {
-        async connectUpdates({ server, channel }) {
-            const url = updatesUrl(server, channel ?? DEFAULT_CHANNEL, deps.bytecodeVersion ?? 0)
+        async connectUpdates({ server, channel, allowPunycode }) {
+            const url = updatesUrl(server, channel ?? DEFAULT_CHANNEL, deps.bytecodeVersion ?? 0, { allowPunycode })
             newServer()
             const write = deps.writeFile(URL_FILE, url)
             urlWrite = write
@@ -622,8 +674,16 @@ export function createUpdates(deps: UpdatesDeps): Updates {
                     return
                 }
                 const now = deps.now()
-                if (lastChecked !== undefined && now - lastChecked <= CHECK_INTERVAL_MS) {
-                    deps.log(`foreground skip lastCheck=${now - lastChecked}ms`)
+                // A time before the last check (a clock that went back) is no reason to wait: the check runs.
+                const since = (time: number | undefined) => (time === undefined || now < time ? undefined : now - time)
+                const sinceCheck = since(lastChecked)
+                if (sinceCheck !== undefined && sinceCheck <= CHECK_INTERVAL_MS) {
+                    deps.log(`foreground skip lastCheck=${sinceCheck}ms`)
+                    return
+                }
+                const sinceFailure = since(lastFailed)
+                if (sinceFailure !== undefined && sinceFailure <= RETRY_MS) {
+                    deps.log(`foreground skip lastFailure=${sinceFailure}ms`)
                     return
                 }
                 deps.log('foreground check')
@@ -644,6 +704,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             await deps.writeFile(URL_FILE, '')
             await deps.writeFile(STATE_FILE, '')
             lastChecked = undefined
+            lastFailed = undefined
             setState({ status: 'no-server' })
         },
         running: {

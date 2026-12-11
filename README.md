@@ -395,6 +395,10 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 
 `nativeFiles` lists, for each platform, files that are inputs of the fingerprint. A path is a file or a directory in the app. A listed directory adds each file below it. Use this key for native config that One's config cannot express (for example Android's network security config). A listed path that does not exist is the error `fingerprint`.
 
+### A change of the update server
+
+`@ferrobase/client/updates` runs the update that its server names. A link never changes the server by itself: anyone can send a link. `parseConnectLink(url)` of a link `<scheme>:///?server=<url>&channel=<name>` gives only a pending request (`{ kind: 'connect-request', server, channel }`). The app must show the server to the user, ask the user to confirm the change, and only then call `connectUpdates(request)`. `disconnectUpdates()` removes the server, and the module's state is `no-server` (the screens stay closed). The launcher of part 5c still starts the update that it selected last, until a server names another one; it does not go back to the bundle that the binary embeds. `connectUpdates` refuses a host with a punycode label (`xn--`, which can look like another name) unless the app gives `allowPunycode: true`. Plain `http:` is allowed only to `localhost`, a `.local` name, or a private or link-local address, for development on a local network.
+
 ### Native e2e (local)
 
 `e2e-native/` proves the bundle of `build-native` in a release binary on the iOS simulator and the Android emulator, with Maestro flows. It is a local command on macOS, not a CI job.

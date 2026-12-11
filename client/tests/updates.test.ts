@@ -11,6 +11,7 @@ import {
     DEFAULT_CHANNEL,
     MAX_MESSAGE_LENGTH,
     opensScreens,
+    RETRY_MS,
     parseConnectLink,
     parseRefusal,
     STATE_FILE,
@@ -596,6 +597,36 @@ describe('the start gate', () => {
         expect(fake.lines.some((line) => line.includes('E_UPDATES_GATE'))).toBe(false)
     })
 
+    // Review 18, item 3 (probe P25): a foreground event before the gate starts a check at run time. The gate does not
+    // take that check over: it waits for its end and then runs its own check, with the rules of the gate.
+    it('a_gate_during_a_foreground_check_waits_for_it_and_runs_its_own_check', async () => {
+        // b: the foreground check fails; the gate's own check fails too, and the stored pair makes it usable.
+        {
+            const fake = fakeUpdates({ files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'running-id', null) } })
+            const updates = createUpdates(fake.deps)
+            updates.watchForeground()
+            const foreground = held<{ type: 'none' }>()
+            fake.native.script.check = [foreground.promise, nativeError('E_UPDATES_CHECK', 'no network')]
+            fake.foreground()
+            const gate = updates.startGate()
+            foreground.resolve(Promise.reject(nativeError('E_UPDATES_CHECK', 'no network')) as never)
+            expect(await gate).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: true })
+            expect(fake.calls).toEqual(['check', 'check'])
+            expect(opensScreens(updates.state())).toBe(true)
+        }
+        // a: the foreground check stages an update; the gate's own check starts it, as the steps at start do.
+        {
+            const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+            const updates = createUpdates(fake.deps)
+            updates.watchForeground()
+            fake.native.script.check = [available('n1'), available('n1')]
+            fake.native.script.fetch = [fetched('n1'), fetched('n1')]
+            fake.foreground()
+            expect(await updates.startGate()).toEqual({ status: 'staged', updateId: 'n1' })
+            expect(fake.calls).toEqual(['check', 'fetch', 'check', 'fetch', 'reload'])
+        }
+    })
+
     // Task 19: the fixture calls connectUpdates for the server of its start link and then the gate, with no wait between
     // them. The gate's check waits for the URL write of connectUpdates, and the two calls share one check.
     it('a_gate_that_starts_during_connect_checks_the_new_url_one_time', async () => {
@@ -781,11 +812,29 @@ describe('at run time', () => {
         expect(fake.lines).toContain('error code=E_UPDATES_CHECK message=no network')
         expect(updates.state()).toEqual({ status: 'current', updateId: 'running-id' })
         expect(seen).toEqual([])
-        // The next foreground, at once, checks again.
+        // Review 18, item 4: a failed check is tried again at most once a minute. A foreground at once does not check.
+        fake.clock.now += RETRY_MS
+        fake.foreground()
+        expect(fake.lines.at(-1)).toBe(`foreground skip lastFailure=${RETRY_MS}ms`)
+        // The next foreground after a minute checks again.
+        fake.clock.now += 1
         fake.native.script.check = [{ type: 'none' }]
         fake.foreground()
         await updates.checkUpdates()
         expect(fake.calls).toEqual(['check', 'check', 'check'])
+    })
+
+    // Review 18, item 4 (probe P26): the interval is measured on a monotonic clock (the native file gives the time of
+    // the host's monotonic clock); a time that goes back is no reason to skip a check.
+    it('a_clock_that_goes_back_does_not_stop_the_checks', async () => {
+        const { fake, updates } = await started()
+        fake.clock.now -= 86_400_000
+        fake.native.script.check = [{ type: 'none' }]
+        fake.foreground()
+        expect(fake.lines).toContain('foreground check')
+        // The check that the foreground started is in flight: this call waits for it.
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check'])
     })
 
     it('a_refusal_at_run_time_changes_the_state', async () => {
@@ -816,19 +865,64 @@ describe('at run time', () => {
 })
 
 describe('parseConnectLink', () => {
+    const request = (server: string, channel?: string) =>
+        channel === undefined ? { kind: 'connect-request', server } : { kind: 'connect-request', server, channel }
+
     it('parse_connect_link_reads_server_and_channel', () => {
-        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example&channel=staging')).toEqual({
-            server: 'https://a.example',
-            channel: 'staging',
-        })
-        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example')).toEqual({ server: 'https://a.example' })
+        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example&channel=staging')).toEqual(request('https://a.example', 'staging'))
+        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example')).toEqual(request('https://a.example'))
         expect(parseConnectLink('app:///?channel=staging')).toBeUndefined()
         expect(parseConnectLink('app:///?server=')).toBeUndefined()
         expect(parseConnectLink('app:///?server=%E0%A4%A')).toBeUndefined()
         expect(parseConnectLink('app:///')).toBeUndefined()
         expect(parseConnectLink(null)).toBeUndefined()
         expect(parseConnectLink(undefined)).toBeUndefined()
-        expect(parseConnectLink('app:///?x=1&server=http%3A%2F%2Fbox.local%3A8080#top')).toEqual({ server: 'http://box.local:8080' })
+        expect(parseConnectLink('app:///?x=1&server=http%3A%2F%2Fbox.local%3A8080#top')).toEqual(request('http://box.local:8080'))
+    })
+
+    // Review 18, item 2: a link never changes the server by itself. It gives a pending request, which the module does
+    // not apply: the app asks the user and then calls connectUpdates(request).
+    it('a_link_gives_only_a_pending_request', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        createUpdates(fake.deps)
+        const pending = parseConnectLink('app:///?server=https%3A%2F%2Fb.example')
+        expect(pending).toEqual(request('https://b.example'))
+        expect(Object.isFrozen(pending)).toBe(true)
+        expect(fake.files.get(URL_FILE)).toBe(URL)
+        expect(fake.calls).toEqual([])
+        // The app applies it after the user agrees.
+        fake.native.script.check = [{ type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        expect(await updates.connectUpdates(pending ?? { server: '' })).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(fake.files.get(URL_FILE)).toBe('https://b.example/ota/v1/production/hbc-99')
+    })
+
+    // Review 18, item 2 (probe P27): the query is read only before a `#`.
+    it('the_query_is_read_only_before_a_hash', () => {
+        expect(parseConnectLink('app:///#frag?server=https%3A%2F%2Fevil.example')).toBeUndefined()
+        expect(parseConnectLink('app:///?channel=a#x&server=https%3A%2F%2Fevil.example')).toBeUndefined()
+        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example#&server=https%3A%2F%2Fevil.example')).toEqual(
+            request('https://a.example')
+        )
+    })
+
+    // Review 18, item 2 (probe P27): a punycode host (an `xn--` label) can look like another name: refused unless the
+    // app's own code allows it.
+    it('a_punycode_host_is_refused_unless_the_app_allows_it', async () => {
+        for (const server of ['https://xn--pple-43d.com', 'https://a.xn--p1ai', 'https://XN--pple-43d.com/p']) {
+            expect(() => updatesUrl(server, 'production', 99), server).toThrow(UpdatesError)
+        }
+        expect(updatesUrl('https://xn--pple-43d.com', 'production', 99, { allowPunycode: true })).toBe(
+            'https://xn--pple-43d.com/ota/v1/production/hbc-99'
+        )
+        const fake = fakeUpdates()
+        const updates = createUpdates(fake.deps)
+        const refused = await updates.connectUpdates({ server: 'https://xn--pple-43d.com' }).catch((e: unknown) => e)
+        expect((refused as UpdatesError).code).toBe('invalid_server_url')
+        expect(fake.files.size).toBe(0)
+        fake.native.script.check = [{ type: 'none' }]
+        await updates.connectUpdates({ server: 'https://xn--pple-43d.com', allowPunycode: true })
+        expect(fake.files.get(URL_FILE)).toBe('https://xn--pple-43d.com/ota/v1/production/hbc-99')
     })
 })
 
@@ -841,7 +935,7 @@ describe('the web file', () => {
         expect(web.updateState()).toEqual({ status: 'disabled' })
         expect(web.running).toEqual({ updateId: '', embedded: false, fingerprint: '', bytecodeVersion: 0 })
         expect(web.opensScreens({ status: 'current', updateId: 'u1' })).toBe(true)
-        expect(web.parseConnectLink('app:///?server=https%3A%2F%2Fa.example')).toEqual({ server: 'https://a.example' })
+        expect(web.parseConnectLink('app:///?server=https%3A%2F%2Fa.example')).toEqual({ kind: 'connect-request', server: 'https://a.example' })
         expect(web.CHECK_GATE_MS).toBe(3000)
         const stop = web.watchForeground()
         stop()

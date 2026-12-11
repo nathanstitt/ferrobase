@@ -1,11 +1,15 @@
 // `@ferrobase/client/updates` for the web (and each target with no React Native): a web app has no OTA updates, so
 // each function answers `disabled` or does nothing. The native file is updates.native.ts; both export the same names.
-import type { Running, UpdateState } from './updates-core.ts'
+import type { ConnectOptions, Running, UpdateState } from './updates-core.ts'
 
 export {
     CHECK_GATE_MS,
     CHECK_INTERVAL_MS,
+    type ConnectOptions,
+    type ConnectRequest,
     DEFAULT_CHANNEL,
+    MAX_MESSAGE_LENGTH,
+    RETRY_MS,
     type Manifest,
     type NativeUpdates,
     opensScreens,
@@ -22,7 +26,7 @@ export {
 
 const DISABLED: UpdateState = { status: 'disabled' }
 
-export const connectUpdates = (_options: { server: string; channel?: string }): Promise<UpdateState> => Promise.resolve(DISABLED)
+export const connectUpdates = (_options: ConnectOptions): Promise<UpdateState> => Promise.resolve(DISABLED)
 export const checkUpdates = (): Promise<UpdateState> => Promise.resolve(DISABLED)
 export const startGate = (): Promise<UpdateState> => Promise.resolve(DISABLED)
 export const applyUpdate = (): Promise<void> => Promise.resolve()

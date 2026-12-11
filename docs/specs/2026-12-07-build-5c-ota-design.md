@@ -352,19 +352,24 @@ The app shell calls `checkUpdates()` before it opens the app's screens:
 
 **The app opens its screens only for `current`, and for `offline` with `usable: true`.** For each other state it shows a screen with the message and a way to change the server. So a bundle of one server never works on the data of another server (section 13).
 
-- The module reloads at most one time for one update id. Before `reload()` it stores the id. When the next check is `available` for that id again (the launcher did not start it), the module does not reload: the state is `offline` with the code `E_UPDATES_NOT_APPLIED` and `usable: false`. An `E_UPDATES_BAD_UPDATE` clears the stored id: the refused list of the launcher is then the guard.
-- The shell waits for the check at most `CHECK_GATE_MS` (3000). After that it goes on as for `offline`, and the check continues. A `fetch` that then ends gives `staged`.
-- `connectUpdates` refuses a URL that is not `https:`, except `http:` to `localhost`, a `.local` name, or an IP address of a private or link-local range. iOS ATS and the Android release config refuse such a URL too (spike 2 Q7); the module gives the error before a request.
+- The module reloads at most one time for one update id. Before `reload()` it stores the id. When the next check is `available` for that id again (the launcher did not start it), the module does not reload: the state is `offline` with the code `E_UPDATES_NOT_APPLIED` and `usable: false`. An `E_UPDATES_BAD_UPDATE` clears the stored id: the refused list of the launcher is then the guard. The guard holds only for its id (ruling after Task 18): a check that gives another id clears it, and the next start tries that newer release. A start that found the guard reloads no more, so there is at most one reload in each start sequence (a start and the start that its reload gives).
+- The shell waits for the check at most `CHECK_GATE_MS` (3000). After that it goes on as for `offline`, and the check continues. A `fetch` that then ends gives `staged`. A check at run time that is in flight when the gate starts (a foreground event before the gate) is not taken over: the gate waits for its end and then runs its own check (review 18).
+- `connectUpdates` refuses a URL that is not `https:`, except `http:` to `localhost`, a `.local` name, or an IP address of a private or link-local range. iOS ATS and the Android release config refuse such a URL too (spike 2 Q7); the module gives the error before a request. It also refuses a host that is not a DNS name or a dotted IPv4 address, a path with an empty, `.` or `..` part or the parts `ota/v1`, and a host with a punycode label (`xn--`) unless the app gives `allowPunycode` (ruling after Task 18; review 18).
 
 ### At run time
 
 - When the app comes to the foreground and the last check is older than `CHECK_INTERVAL_MS` (15 minutes), the module checks again. An `available` update is fetched in the background: the launcher selects it, so it runs at the next cold start. The state is `staged`, and the shell can offer "restart now" (`applyUpdate`). The module never reloads a running app by itself: the user can have work that is not saved.
 - When the sync connection stops with `unsupported_protocol`, the shell calls `checkUpdates()` at once, and reloads when an update was fetched.
-- A failed check is logged with its code and tried again at the next start or the next foreground (spike 2 Q3).
+- A failed check is logged with its code and tried again at the next start, or at a foreground at most one time in `RETRY_MS` (60 000; review 18) (spike 2 Q3).
+- The 15 minutes and the 60 seconds are measured on a monotonic clock: the native file gives the host's time since boot (React Native's `performance.now()`), so a change of the wall clock cannot stop the checks (review 18).
 
 ### A change of server
 
 `connectUpdates({server, channel})` writes `<server>/ota/v1/<channel>/hbc-<n>` to the URL file and runs the steps "At start". The caller must delete the session of the old server first (section 18). The channel is a run-time value that the app keeps with the server URL; the default is `production`. A deep link can carry both (`<scheme>:///?server=<url>&channel=<name>`).
+
+**A link never changes the server by itself** (review 18). Anyone can send a link. `parseConnectLink` gives only a pending request (`{kind: 'connect-request', server, channel}`; only the query before a `#` is read). The app must show the server to the user and ask the user to confirm the change; only then does it call `connectUpdates(request)`. The UI is the app's.
+
+`disconnectUpdates` writes an empty URL file and clears the module's state: the state is `no-server`. The launcher of this part does not go back to the embedded bundle then: `select()` still launches the update that it selected last (change 2), until a server names another update. (Review 18 asked the documents to say that `disconnectUpdates` resets the app to the embedded bundle; the launcher does not do that. A launcher change for it is an open point for the owner.)
 
 ## 12. The binary
 
@@ -402,6 +407,9 @@ The embedded id is then the update id of the files in the binary. A server that 
 1. An id is content (change 5). Without it, server A could give its own code the id of server B's update; the app would keep A's code when it changes to B, because B names an id that it has.
 2. The app opens its screens only when the connected server named the running update (section 11).
 3. The caller deletes the old server's session before `connectUpdates` (section 18).
+4. The app changes the server only after the user confirms it (review 18). A link gives a pending request (section 11); it never calls `connectUpdates`. So a link that someone sends cannot move the app to their server.
+
+**Accepted risk: plain HTTP to `<name>.local`.** `connectUpdates` allows `http://` to a `.local` name, for development on a local network (review 18). Any device on that network can answer for such a name (mDNS), and plain HTTP protects nothing; the user still has to confirm the server.
 
 **Accepted risk.** A hostile server's bundle controls the app while it runs. It can refuse to leave: it can show its own "connect to server" screen and read what the user types. Only a path that no bundle controls can end that (a native reset, or a new install). Part 5c has no such path (decision 8). The user typed that server, as a user of a browser opens a site.
 

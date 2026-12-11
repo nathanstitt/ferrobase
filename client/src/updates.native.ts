@@ -9,7 +9,11 @@ import { createUpdates, type UpdatesDeps } from './updates-core.ts'
 export {
     CHECK_GATE_MS,
     CHECK_INTERVAL_MS,
+    type ConnectOptions,
+    type ConnectRequest,
     DEFAULT_CHANNEL,
+    MAX_MESSAGE_LENGTH,
+    RETRY_MS,
     type Manifest,
     type NativeUpdates,
     opensScreens,
@@ -65,7 +69,9 @@ const deps: UpdatesDeps = {
     },
     writeFile: (name, text) => One.FileSystem.writeFile(path(name), text),
     bytecodeVersion: hermesBytecodeVersion(),
-    now: () => Date.now(),
+    // Review 18, item 4: a monotonic clock. React Native's performance.now() reads the host's steady clock (the time
+    // since boot), so a change of the wall clock does not move it and cannot stop the checks.
+    now: () => performance.now(),
     log,
     timer(ms, fire) {
         const handle = setTimeout(fire, ms)
