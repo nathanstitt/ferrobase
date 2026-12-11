@@ -455,8 +455,9 @@ where
     ready(&serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id}))?;
     // A writer that dies takes no more writes: the server stops, so that its supervisor starts it again (part 1 fixes,
     // M3). The wait ends at the orderly stop below too (`WriterEnd::Closed`), and frees its thread then.
-    let watched = database.clone();
-    let writer_end = tokio::task::spawn_blocking(move || watched.wait_for_writer_end());
+    // The watch does not own the database: a panic that unwinds the server must still run the orderly stop.
+    let watched = database.writer_watch();
+    let writer_end = tokio::task::spawn_blocking(move || watched.wait());
     #[cfg(feature = "test-support")]
     if kill_writer {
         let killed = database.clone();

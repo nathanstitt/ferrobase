@@ -916,6 +916,19 @@ impl WriterLife {
     }
 }
 
+/// A watch on the end of the writer thread that does not own the database. A wait that holds the `Database` itself
+/// keeps its orderly stop from running when the owner unwinds (a panic): the mark of an open database stays, and the
+/// next start gives the database a new id (spec 8.10).
+#[derive(Clone)]
+pub struct WriterWatch(Arc<WriterLife>);
+
+impl WriterWatch {
+    /// Blocks until the writer thread ends, as [`Database::wait_for_writer_end`] does.
+    pub fn wait(&self) -> WriterEnd {
+        self.0.wait()
+    }
+}
+
 /// The error of a write that reaches a writer that has stopped: `server_busy`, so that the client sends it again
 /// (a write key makes that safe). The writer stops at an orderly stop of the server (SIGTERM), and when it dies, after
 /// which the server stops; either way a new start takes the write (part 1 fixes, M4).
@@ -4001,6 +4014,11 @@ impl Database {
     /// pool.
     pub fn wait_for_writer_end(&self) -> WriterEnd {
         self.life.wait()
+    }
+
+    /// A watch that waits for the end of the writer without holding the database alive.
+    pub fn writer_watch(&self) -> WriterWatch {
+        WriterWatch(self.life.clone())
     }
 
     /// Makes the writer thread panic: it dies (`WriterEnd::Died`), as a defect of the writer would make it.

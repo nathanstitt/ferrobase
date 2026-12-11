@@ -643,6 +643,7 @@ fn a_panic_at_the_stop_ends_the_process_with_a_failure_status() {
     let (status, text) = log.stop_with(server, |_| {});
     assert!(!status.success(), "a panic at the stop ends serve with a failure status: {status:?}\n{text}");
     assert!(text.contains("a test panic at the stop"), "{text}");
+    assert!(!open_mark(data.path()), "a panic of the main thread still closes the database in order:\n{text}");
 }
 
 /// Task 8 follow-up (the open failure of `the_example_job_runs`, made deterministic): a job run held at the end of its
