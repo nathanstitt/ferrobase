@@ -383,8 +383,11 @@ async fn at_most_concurrency_jobs_run_at_one_time() {
         settings(),
         |job_settings| JobSettings { concurrency: 1, ..job_settings },
     );
+    // The claim takes the lowest `run_at`, then the lowest id; two ids of one millisecond have a random order. So the
+    // second job is due 1 ms later: the first job is always the one that runs first.
     let first = server.enqueue("gated", "{\"gate\":\"a\"}");
-    let second = server.enqueue("gated", "{\"gate\":\"b\"}");
+    let second = server.enqueue_after("gated", "{\"gate\":\"b\"}", 1);
+    server.advance(ms(1));
     seen(&server.pool, "wait:a");
     wait_for(&server.pool, |counts| counts.shared_calls == 1);
     let rows = server.job_rows();
