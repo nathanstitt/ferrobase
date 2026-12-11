@@ -289,6 +289,50 @@ fn in_a_workspace_the_path_is_relative_to_the_workspace_root() {
     assert_eq!(run(&["ota", "patch", "--app", text(&member)]).status.code(), Some(0));
 }
 
+/// Review 17, item 5 (P16a): an entry that names the same file in another form (`./`, `..`, an absolute path, a link)
+/// is no conflict: entries are compared by the file that they resolve to.
+#[test]
+fn an_entry_of_the_same_file_in_another_form_is_no_conflict() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("ws");
+    stand_in_app(&root, &[("one", "2.24.0")]);
+    let member = root.join("apps/mobile");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(member.join("package.json"), r#"{"name":"mobile"}"#).unwrap();
+    std::os::unix::fs::symlink("apps/mobile", root.join("mobile-link")).unwrap();
+    let absolute = format!("{}/apps/mobile/patches/one@2.24.0.patch", root.display());
+    for entry in [
+        "./apps/mobile/patches/one@2.24.0.patch",
+        "apps/other/../mobile/patches/one@2.24.0.patch",
+        "apps//mobile/./patches/one@2.24.0.patch",
+        absolute.as_str(),
+        "mobile-link/patches/one@2.24.0.patch",
+    ] {
+        std::fs::write(root.join("pnpm-workspace.yaml"), format!("packages:\n  - apps/*\npatchedDependencies:\n  one@2.24.0: '{entry}'\n"))
+            .unwrap();
+        let output = run(&["ota", "patch", "--app", text(&member), "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{entry}: {}", stdout(&output));
+    }
+}
+
+/// Review 17, item 6 (P16c): the workspace root is found from the app path as given, not from its canonical path, as
+/// pnpm finds it: a member that is a link to a directory out of the workspace gets the entry of the link.
+#[test]
+fn a_member_that_is_a_link_gets_the_entry_of_its_path_in_the_workspace() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("ws");
+    std::fs::create_dir_all(root.join("apps")).unwrap();
+    std::fs::write(root.join("pnpm-workspace.yaml"), "packages: [apps/*]\n").unwrap();
+    let real = work.path().join("real/mobile");
+    stand_in_app(&real, &[("one", "2.24.0")]);
+    let member = root.join("apps/mobile");
+    std::os::unix::fs::symlink(&real, &member).unwrap();
+    let output = run(&["ota", "patch", "--app", text(&member), "--json"]);
+    let path = "apps/mobile/patches/one@2.24.0.patch";
+    assert_eq!(json(&output), serde_json::json!({"patch": path, "patchedDependencies": {"one@2.24.0": path}}));
+    assert!(std::fs::read(real.join(PATCH_FILE)).unwrap() == PATCH.as_bytes());
+}
+
 /// Review of Task 16, item 4: a workspace whose `patchedDependencies` has another patch for `one@2.24.0` is refused
 /// with `patch_conflict` (pnpm applies one patch for each version): nothing is written.
 #[test]

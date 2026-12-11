@@ -176,9 +176,38 @@ fn package_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, Str
 /// A reader of the `patchedDependencies` entries of one file: (key, patch file), or why the file cannot be read.
 type ReadEntries = fn(&str) -> Result<Vec<(String, String)>, String>;
 
+/// `path` with each `.` part removed and each `..` part applied to the part before it, as text (as pnpm's
+/// `path.resolve` does); no link is read.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The file that `path` names: its nearest directory that exists, with each link resolved, and the rest of the path
+/// (which does not exist yet) as text.
+fn resolved(path: &Path) -> PathBuf {
+    let path = lexical(path);
+    for dir in path.ancestors().skip(1) {
+        if let (Ok(real), Ok(rest)) = (std::fs::canonicalize(dir), path.strip_prefix(dir)) {
+            return real.join(rest);
+        }
+    }
+    path
+}
+
 /// Refuses another patch of this One in the workspace's `patchedDependencies`: of `pnpm-workspace.yaml` and of
-/// `pnpm.patchedDependencies` of `package.json`, both of the workspace root (pnpm reads both there).
-fn check_no_other_patch(root: &Path, entry: &str) -> Result<(), PatchError> {
+/// `pnpm.patchedDependencies` of `package.json`, both of the workspace root (pnpm reads both there). An entry is
+/// compared by the file that it names relative to the root (`ours`), not by its text.
+fn check_no_other_patch(root: &Path, entry: &str, ours: &Path) -> Result<(), PatchError> {
     let keys = [format!("one@{ONE_VERSION}"), "one".to_string()];
     let sources: [(&str, ReadEntries); 2] =
         [("pnpm-workspace.yaml", workspace_patched_dependencies), ("package.json", package_patched_dependencies)];
@@ -190,7 +219,8 @@ fn check_no_other_patch(root: &Path, entry: &str) -> Result<(), PatchError> {
             Err(source) => return Err(PatchError::Io { action: "read", path, source }),
         };
         let entries = read(&text).map_err(|reason| PatchError::Workspace { path: path.clone(), reason })?;
-        if let Some((key, existing)) = entries.into_iter().find(|(key, value)| keys.contains(key) && value != entry) {
+        let other = |value: &str| value != entry && resolved(&root.join(value)) != ours;
+        if let Some((key, existing)) = entries.into_iter().find(|(key, value)| keys.contains(key) && other(value)) {
             return Err(PatchError::Conflict { workspace: path, key, existing, wanted: entry.to_string() });
         }
     }
@@ -217,12 +247,16 @@ pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
         let path = path.to_path_buf();
         move |source| PatchError::Io { action, path, source }
     };
+    // pnpm finds the workspace root from the path as given (a member can be a link to a directory out of the
+    // workspace), and resolves `..` in it as text; the files are written at the canonical path.
+    let given = lexical(&std::path::absolute(app).map_err(io("read", app))?);
     let app = std::fs::canonicalize(app).map_err(io("read", app))?;
-    let root = workspace_root(&app);
-    let relative = app.strip_prefix(&root).unwrap_or(Path::new(""));
+    let root = workspace_root(&given);
+    let relative = given.strip_prefix(&root).unwrap_or(Path::new(""));
     let entry = relative.join(PATCH_FILE).to_string_lossy().replace('\\', "/");
-    check_no_other_patch(&root, &entry)?;
     let dir = app.join("patches");
+    let ours = resolved(&dir.join(format!("one@{ONE_VERSION}.patch")));
+    check_no_other_patch(&root, &entry, &ours)?;
     match std::fs::canonicalize(&dir) {
         Ok(target) if !target.starts_with(&app) => return Err(PatchError::OutsideApp { path: dir, target }),
         Ok(_) => {}
