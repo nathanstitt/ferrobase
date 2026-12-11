@@ -1186,6 +1186,34 @@ fn env_file_at_start() {
     start_fails(&mut serve_command(Path::new(EXAMPLE), data.path()), &[open.to_str().unwrap(), "0600"]);
 }
 
+/// Settings review 2: an environment variable that is not UTF-8 does not panic the start. A `FERROBASE_` one stops it
+/// with a message that names it; another one is not read.
+#[test]
+fn env_values_that_are_not_utf8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let not_utf8 = OsStr::from_bytes(b"\xff\xfe");
+    let data = tempfile::tempdir().unwrap();
+    start_fails(
+        serve_command(Path::new(EXAMPLE), data.path()).env("FERROBASE_AUTH_OTP_MINUTES", not_utf8),
+        &["FERROBASE_AUTH_OTP_MINUTES", "UTF-8"],
+    );
+    // The positive control: a variable of another program with the same value.
+    drop(start_command(serve_command(Path::new(EXAMPLE), data.path()).env("OTHER_PROGRAM_VALUE", not_utf8)));
+}
+
+/// Settings review 7: the start, under the lock of the data directory, removes the temporary key files that a crash
+/// left, and no other file.
+#[test]
+fn stale_temporary_key_files_are_removed_at_start() {
+    let data = tempfile::tempdir().unwrap();
+    for name in ["secret.key.new-0123456789abcdef", "secret.key.newer"] {
+        std::fs::write(data.path().join(name), b"x").unwrap();
+    }
+    drop(start_command(&mut serve_command(Path::new(EXAMPLE), data.path())));
+    assert!(!data.path().join("secret.key.new-0123456789abcdef").exists(), "a stale temporary key file was left");
+    assert!(data.path().join("secret.key.newer").exists(), "another file was removed");
+}
+
 #[tokio::test]
 async fn without_the_flag_only_the_local_origins_are_let_in() {
     let (server, _data) = start();

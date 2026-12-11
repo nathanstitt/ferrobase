@@ -351,6 +351,13 @@ impl AuthSettings {
         self.public_url.origin().ascii_serialization()
     }
 
+    /// The trusted proxy ranges that hold each address of their family (`0.0.0.0/0`, `::/0`): with one, each client
+    /// can set its own address in `X-Forwarded-For`. `serve` logs a warning for each at start.
+    #[must_use]
+    pub fn open_trusted_proxies(&self) -> Vec<String> {
+        self.trusted_proxies.iter().filter(|range| range.prefix_len() == 0).map(ToString::to_string).collect()
+    }
+
     /// The rank of a role: its index in `auth.roles` (0 is the highest), or `roles.len()` for a role not in the list.
     #[must_use]
     pub fn role_rank(&self, role: &str) -> usize {
@@ -484,6 +491,10 @@ fn is_secret(key: &str) -> bool {
 }
 
 /// The value and the source of each key that a source gives, the first source in the order of spec 24.1 winning.
+/// The keys of `"ferrobase"` in an app's `package.json`: the settings (`auth`, `http`) and the build's options
+/// (`reactCompiler`, `nativeAppName`, `nativeFiles`). A new key of the build goes here too.
+const PACKAGE_KEYS: [&str; 5] = ["auth", "http", "reactCompiler", "nativeAppName", "nativeFiles"];
+
 fn collect(sources: &Sources) -> AuthResult<BTreeMap<&'static str, (Raw, Source)>> {
     let mut found: BTreeMap<&'static str, (Raw, Source)> = BTreeMap::new();
     // 1. The flags.
@@ -526,6 +537,13 @@ fn collect(sources: &Sources) -> AuthResult<BTreeMap<&'static str, (Raw, Source)
     }
     // 4. package.json.
     let Some(ferrobase) = sources.package_json.get("ferrobase") else { return Ok(found) };
+    // Each key that a part of Ferrobase reads; another key is a mistake, such as a setting in the wrong place.
+    if let Some(unknown) = ferrobase.as_object().and_then(|keys| keys.keys().find(|key| !PACKAGE_KEYS.contains(&key.as_str()))) {
+        return Err(AuthError::storage(format!(
+            "package.json ferrobase.{unknown} is not a known key (the keys are {})",
+            PACKAGE_KEYS.join(", ")
+        )));
+    }
     if let Some(auth) = ferrobase.get("auth") {
         let mut leaves = Vec::new();
         package_leaves("auth", auth, &mut leaves)?;
@@ -577,9 +595,19 @@ fn package_leaves<'v>(path: &str, value: &'v Value, out: &mut Vec<(&'static Sett
     }
 }
 
+/// Refuses URL text with a control character or a backslash. The URL parser drops a tab or a line end and reads a
+/// backslash as `/`, so the text that an operator sees would not be the URL that the server uses.
+fn plain_url_text(key: &str, text: &str, source: &Source) -> AuthResult<()> {
+    if text.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(problem(key, source, "has a control character or a backslash; write the URL with neither"));
+    }
+    Ok(())
+}
+
 fn parse_public_url(raw: &Raw, source: &Source) -> AuthResult<Url> {
     let key = "http.publicUrl";
     let text = one_text(key, raw, source)?;
+    plain_url_text(key, &text, source)?;
     let url = Url::parse(&text).map_err(|error| problem(key, source, format!("is not a URL ({error}); the flag is --public-url")))?;
     let fit = matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some()
@@ -623,16 +651,26 @@ fn list_items(key: &str, raw: &Raw, source: &Source) -> AuthResult<Vec<String>> 
     }
 }
 
-/// Checks a URL template: one `{token}`, after the first `#`. Returns the URL with a sample token.
+/// Checks a URL template: one `{token}`, after the first `#`; no control character, no backslash and no user name or
+/// password. Returns the parsed URL; the setting stores its text, so that the stored text is the URL that is used.
 fn template_url(key: &str, text: &str, source: &Source) -> AuthResult<Url> {
     let token = "{token}";
+    plain_url_text(key, text, source)?;
     let hash = text.find('#');
     let at = text.find(token);
     let ok = matches!((hash, at), (Some(hash), Some(at)) if at > hash) && text.matches(token).count() == 1;
     if !ok {
         return Err(problem(key, source, "must hold {token} one time, after the #, such as https://app.example.com/reset#token={token}"));
     }
-    Url::parse(&text.replace(token, "x")).map_err(|error| problem(key, source, format!("is not a URL ({error})")))
+    let url = Url::parse(text).map_err(|error| problem(key, source, format!("is not a URL ({error})")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(problem(key, source, "must have no user name or password"));
+    }
+    // The parser keeps `{` and `}` in a fragment; a URL that lost the token is refused.
+    if url.as_str().matches(token).count() != 1 {
+        return Err(problem(key, source, "must keep {token} in the fragment"));
+    }
+    Ok(url)
 }
 
 fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>) -> AuthResult<Parsed> {
@@ -699,6 +737,10 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
             if name.trim().is_empty() || name.chars().count() > 64 {
                 return Err(problem(key, source, "must be a text of 1 to 64 characters"));
             }
+            // The name goes into authenticator apps and mail; a control character could change what they show.
+            if name.chars().any(char::is_control) {
+                return Err(problem(key, source, "has a control character"));
+            }
             Parsed::Text(name)
         }
         SettingKind::Template | SettingKind::NativeTemplate if empty => Parsed::None,
@@ -712,7 +754,7 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
                     format!("must have the origin of the public URL, {}", context.public.origin().ascii_serialization()),
                 ));
             }
-            Parsed::Text(text)
+            Parsed::Text(url.as_str().to_string())
         }
         SettingKind::NativeTemplate => {
             let text = one_text(key, raw, source)?;
@@ -724,7 +766,7 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
                     "must use a private-use scheme with a period, such as com.example.app:/oauth#code={token}",
                 ));
             }
-            Parsed::Text(text)
+            Parsed::Text(url.as_str().to_string())
         }
         SettingKind::Int { min, max } => {
             let text = one_text(key, raw, source)?;
@@ -756,6 +798,27 @@ fn check_roles(key: &str, roles: &[String], source: &Source) -> AuthResult<()> {
     Ok(())
 }
 
+/// True for a source that `script-src` may take: `'self'`, a hash (`'sha256-…'`, `'sha384-…'`, `'sha512-…'`), or an
+/// https host with no wildcard and no user name. A browser reads CSP keywords with no case, so the check has none.
+/// Each other source (`*`, a scheme such as `https:` or `data:`, `'unsafe-…'`, `'strict-dynamic'`, a nonce) is refused.
+fn script_source_ok(item: &str) -> bool {
+    let lower = item.to_ascii_lowercase();
+    if lower == "'self'" {
+        return true;
+    }
+    for prefix in ["'sha256-", "'sha384-", "'sha512-"] {
+        if let Some(rest) = lower.strip_prefix(prefix).and_then(|rest| rest.strip_suffix('\'')) {
+            return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'));
+        }
+    }
+    if !lower.starts_with("https://") || item.contains(['*', '@']) {
+        return false;
+    }
+    Url::parse(item).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str().is_some_and(|host| !host.is_empty()) && url.query().is_none() && url.fragment().is_none()
+    })
+}
+
 fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<String, Vec<String>>> {
     let value = match raw {
         Raw::Texts(texts) => {
@@ -781,11 +844,18 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
             let Some(item) = item.as_str() else {
                 return Err(problem(key, source, format!("the sources of {directive} must be a list of texts")));
             };
-            if item.is_empty() || item.contains([';', ',', ' ', '\t', '\n', '\r']) {
+            if item.is_empty() || item.chars().any(|c| c.is_control() || matches!(c, ';' | ',' | '"' | ' ')) {
                 return Err(problem(key, source, format!("{item:?} is not one source of {directive}")));
             }
-            if directive == "script-src" && matches!(item, "'unsafe-inline'" | "'unsafe-eval'") {
-                return Err(problem(key, source, format!("cannot add {item} to script-src")));
+            if directive == "script-src" && !script_source_ok(item) {
+                return Err(problem(
+                    key,
+                    source,
+                    format!(
+                        "cannot add {item:?} to script-src: it takes only 'self', a hash ('sha256-…', 'sha384-…', 'sha512-…') \
+                         and an https host with no wildcard"
+                    ),
+                ));
             }
             list.push(item.to_string());
         }

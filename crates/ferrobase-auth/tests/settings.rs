@@ -387,3 +387,156 @@ fn env_file_rules() {
     let error = envfile::read(&bad, &app, None).expect_err("a line with no = was taken");
     assert!(error.message.contains("line 2") && !error.message.contains("SECRET_NO_EQUALS"), "{}", error.message);
 }
+
+// ---- The settings review of Task 4 ----
+
+/// A CSP for `script-src` with the one source `item`, in package.json.
+fn script_src(item: &str) -> Sources {
+    sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "script-src": [item] } } } }))
+}
+
+/// Settings review 1: CSP keywords have no case, and `script-src` takes only `'self'`, hashes and https hosts.
+#[test]
+fn csp_script_src_takes_only_self_hashes_and_https_hosts() {
+    let refused_sources = [
+        "'Unsafe-Eval'",
+        "'UNSAFE-INLINE'",
+        "'unsafe-hashes'",
+        "'Strict-Dynamic'",
+        "'wasm-unsafe-eval'",
+        "'nonce-abc'",
+        "*",
+        "data:",
+        "blob:",
+        "https:",
+        "HTTP:",
+        "http://cdn.example.test",
+        "cdn.example.test",
+        "https://*.example.test",
+        "https://user@cdn.example.test",
+    ];
+    for item in refused_sources {
+        let message = refused(&script_src(item));
+        assert!(message.contains("http.csp") && message.contains("script-src"), "{item}: {message}");
+    }
+    // The positive controls.
+    let hash = "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='";
+    for item in ["'self'", "'SELF'", hash, "'sha384-abc'", "'sha512-abc'", "https://cdn.example.test", "https://cdn.example.test:8443/js/"] {
+        let settings = load(&script_src(item));
+        assert_eq!(settings.csp["script-src"], [item], "{item}");
+    }
+    // Another directive keeps its wider sources.
+    let images = load(&sources(&[], &[], &[], json!({ "ferrobase": { "http": { "csp": { "img-src": ["data:", "https:"] } } } })));
+    assert_eq!(images.csp["img-src"], ["data:", "https:"]);
+}
+
+/// Settings review 3: a CSP source with a control character, `"`, `;` or `,` is refused in each directive.
+#[test]
+fn csp_sources_with_control_characters_or_separators_are_refused() {
+    for item in ["https://a.example.test\u{7}", "https://a.example.test\u{7f}", "'self'\"", "https://a.example.test;", "https://a,b"] {
+        for directive in ["img-src", "script-src"] {
+            let package = json!({ "ferrobase": { "http": { "csp": { directive: [item] } } } });
+            let message = refused(&sources(&[], &[], &[], package));
+            assert!(message.contains("http.csp"), "{directive} {item:?}: {message}");
+        }
+    }
+}
+
+/// Settings review 4: each template and URL is stored as the URL parser gives it, and refuses user info, control
+/// characters and backslashes.
+#[test]
+fn templates_and_urls_are_stored_parsed_and_refuse_odd_text() {
+    let key = "auth.urls.reset";
+    let settings = load(&sources(&[(key, "HTTPS://APP.example.test/reset#token={token}")], &[], &[], Value::Null));
+    assert_eq!(settings.urls.reset.as_deref(), Some("https://app.example.test/reset#token={token}"));
+    let native = "auth.urls.oauthReturnNative";
+    let settings = load(&sources(&[(native, "com.example.app:/oauth#code={token}")], &[], &[], Value::Null));
+    assert_eq!(settings.urls.oauth_return_native.as_deref(), Some("com.example.app:/oauth#code={token}"));
+    for bad in [
+        "https://u:p@app.example.test/reset#token={token}",
+        "https://u@app.example.test/reset#token={token}",
+        "https://app.example.test/re\tset#token={token}",
+        "https://app.example.test/re\u{1}set#token={token}",
+        "https://app.example.test\\reset#token={token}",
+        "https://app.example.test/reset#token={token}\n",
+    ] {
+        let message = refused(&sources(&[(key, bad)], &[], &[], Value::Null));
+        assert!(message.contains(key), "{bad:?}: {message}");
+    }
+    for bad in ["com.example.app://u@x/oauth#code={token}", "com.example.app:/o\\auth#code={token}", "com.example.app:/o\tauth#code={token}"] {
+        let message = refused(&sources(&[(native, bad)], &[], &[], Value::Null));
+        assert!(message.contains(native), "{bad:?}: {message}");
+    }
+    for bad in ["https://app.example.test\\", "https://app.exa\tmple.test", "https://app.example.test\u{0}"] {
+        let sources = Sources { flags: flags(&[("http.publicUrl", bad)]), env: EnvValues::default(), package_json: Value::Null };
+        let message = refused(&sources);
+        assert!(message.contains("http.publicUrl"), "{bad:?}: {message}");
+    }
+}
+
+/// Settings review 5: the issuer name refuses control characters.
+#[test]
+fn the_issuer_name_refuses_control_characters() {
+    for bad in ["Example\u{1b}[31m", "Exa\nmple", "Example\u{7f}", "Ex\u{85}ample"] {
+        let message = refused(&sources(&[("auth.issuerName", bad)], &[], &[], Value::Null));
+        assert!(message.contains("auth.issuerName"), "{bad:?}: {message}");
+    }
+    assert_eq!(load(&sources(&[("auth.issuerName", "Example Notes")], &[], &[], Value::Null)).issuer_name, "Example Notes");
+}
+
+/// Settings review 10: a trusted proxy range that holds each address is named for the warning at start, and an
+/// unknown key under `ferrobase` of package.json stops the load.
+#[test]
+fn open_proxy_ranges_are_named_and_unknown_package_keys_are_refused() {
+    let wide = load(&sources(
+        &[("http.trustedProxy", "0.0.0.0/0"), ("http.trustedProxy", "::/0"), ("http.trustedProxy", "10.0.0.0/8")],
+        &[],
+        &[],
+        Value::Null,
+    ));
+    assert_eq!(wide.open_trusted_proxies(), ["0.0.0.0/0", "::/0"]);
+    assert!(load(&sources(&[("http.trustedProxy", "10.0.0.0/8")], &[], &[], Value::Null)).open_trusted_proxies().is_empty());
+    let message = refused(&sources(&[], &[], &[], json!({ "ferrobase": { "nope": 1 } })));
+    assert!(message.contains("package.json") && message.contains("ferrobase.nope"), "{message}");
+    // The positive control: the keys that other parts of Ferrobase read.
+    let known = json!({ "ferrobase": { "auth": {}, "http": {}, "reactCompiler": false, "nativeAppName": "Notes", "nativeFiles": {} } });
+    load(&sources(&[], &[], &[], known));
+}
+
+/// Settings review 9: the `.env` file is opened one time and checked on the open file, as the key file is: no
+/// link, a regular file, mode 0600 exactly, and no second name (a hard link can be a file of the app).
+#[test]
+fn env_file_is_checked_on_the_open_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = dir.path().join("app");
+    let data = dir.path().join("data");
+    for each in [&app, &data] {
+        std::fs::create_dir(each).expect("mkdir");
+    }
+    let text = "FERROBASE_AUTH_OTP_ENABLED=true\n";
+    let good = data.join("good.env");
+    write(&good, text, 0o600);
+    envfile::read(&good, &app, None).expect("the positive control");
+    // A link to a good file.
+    let link = data.join("link.env");
+    std::os::unix::fs::symlink(&good, &link).expect("symlink");
+    let error = envfile::read(&link, &app, None).expect_err("a link was taken");
+    assert!(error.message.contains(&link.display().to_string()), "{}", error.message);
+    // Mode 0400: no other user reads it, but the mode is not 0600.
+    let read_only = data.join("read-only.env");
+    write(&read_only, text, 0o400);
+    let error = envfile::read(&read_only, &app, None).expect_err("a file of mode 0400 was taken");
+    assert!(error.message.contains("0600"), "{}", error.message);
+    // A FIFO: refused at once, with no wait for a writer.
+    let fifo = data.join("fifo.env");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("mkfifo");
+    let error = envfile::read(&fifo, &app, None).expect_err("a FIFO was taken");
+    assert!(error.message.contains("not a file"), "{}", error.message);
+    // A second name of a file of the app.
+    let in_app = app.join("config.txt");
+    write(&in_app, text, 0o600);
+    let linked = data.join("linked.env");
+    std::fs::hard_link(&in_app, &linked).expect("hard link");
+    let error = envfile::read(&linked, &app, None).expect_err("a hard link of a file of the app was taken");
+    assert!(error.message.contains(&linked.display().to_string()) && error.message.contains("link"), "{}", error.message);
+}

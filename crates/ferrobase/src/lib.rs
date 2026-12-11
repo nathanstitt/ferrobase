@@ -121,10 +121,31 @@ pub struct AuthStart {
     pub env_file: Option<PathBuf>,
 }
 
+/// The `FERROBASE_` variables of the process environment. A variable of another program is not read, also when it is
+/// not UTF-8 (`std::env::vars` would panic on it).
+///
+/// # Errors
+///
+/// A `FERROBASE_` variable whose value is not UTF-8; the message names it and holds no value.
+fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("FERROBASE_") {
+            continue;
+        }
+        let Ok(value) = value.into_string() else {
+            bail!("the environment variable {name} is not UTF-8 text; give its value as UTF-8");
+        };
+        values.insert(name.to_string(), value);
+    }
+    Ok(values)
+}
+
 /// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
 /// (spec section 24.1).
 fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<AuthSettings> {
-    let process: BTreeMap<String, String> = std::env::vars().collect();
+    let process = ferrobase_environment()?;
     let default_file = data.join(".env");
     let env_file = match &start.env_file {
         Some(path) => Some(path.clone()),
@@ -325,8 +346,20 @@ pub async fn serve(
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
+    // Under the lock: no other start makes the key file now, so a temporary key file is what a crash left.
+    let stale = ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    if stale > 0 {
+        tracing::info!(count = stale, "removed temporary key files that an earlier start left");
+    }
     // The start-time settings stop a wrong start before anything is built.
     let auth_settings = load_auth_settings(app_dir, data, prebuilt, &auth)?;
+    for range in auth_settings.open_trusted_proxies() {
+        tracing::warn!(
+            %range,
+            "the trusted proxy range holds each address: each client can set its own address with X-Forwarded-For; give \
+             the range of the proxy only"
+        );
+    }
     // The owner's decision of 2026-12-10: the origin of the public URL may open a socket (React Native on Android
     // sends the endpoint's own origin).
     let public_origin = auth_settings.public_origin();

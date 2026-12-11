@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::{
     error::{AuthError, AuthResult},
     random,
-    secrets::{MasterKey, WrapLabel},
+    secrets::{BindError, MasterKey, WrapLabel},
 };
 
 /// The table of the keys.
@@ -147,11 +147,11 @@ impl SigningKeys {
             let row = new_row(master, clock.now_ms())?;
             let (kid, public, secret, created_at) = (row.kid.clone(), row.public.clone(), row.secret.clone(), row.created_at);
             let binding = master.binding();
-            db.with_writer(move |conn| -> rusqlite::Result<()> {
+            db.with_writer(move |conn| -> Result<(), BindError> {
                 let tx = conn.transaction()?;
                 insert(&tx, &Row { kid, public, secret, created_at, retired_at: None })?;
                 binding.write(&tx)?;
-                tx.commit()
+                Ok(tx.commit()?)
             })
             .map_err(|error| storage("written", error))?
             .map_err(|error| storage("written", error))?;
@@ -204,7 +204,7 @@ impl SigningKeys {
         let row = new_row(master, now)?;
         let kid = row.kid.clone();
         let binding = master.binding();
-        db.with_writer(move |conn| -> rusqlite::Result<()> {
+        db.with_writer(move |conn| -> Result<(), BindError> {
             let tx = conn.transaction()?;
             insert(&tx, &row)?;
             tx.execute(
@@ -212,7 +212,7 @@ impl SigningKeys {
                 rusqlite::params![now, row.kid],
             )?;
             binding.write(&tx)?;
-            tx.commit()
+            Ok(tx.commit()?)
         })
         .map_err(|error| storage("rotated", error))?
         .map_err(|error| storage("rotated", error))?;

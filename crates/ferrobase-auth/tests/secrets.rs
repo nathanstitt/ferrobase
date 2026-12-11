@@ -11,7 +11,7 @@ use std::{
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
     keys::SigningKeys,
-    secrets::{EnvValues, KeySource, MacLabel, MasterKey, WrapLabel},
+    secrets::{self, EnvValues, KeySource, MacLabel, MasterKey, WrapLabel},
 };
 use ferrobase_data::{Database, Options, Schema};
 use ferrobase_sync::test_support::TestClock;
@@ -478,4 +478,92 @@ fn key_file_mode() {
 #[test]
 fn key_file_mode_on_macos() {
     check_key_file_mode();
+}
+
+// ---- The settings review of Task 4 (secrets items) ----
+
+/// The check value that `master` binds into a database: read from a database that its first signing key bound.
+fn bound_check(master: &MasterKey) -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    SigningKeys::load(&database, master, clock_at(START).1).expect("the first signing key");
+    key_check(&database).expect("a check value")
+}
+
+fn set_key_check(database: &Database, check: Vec<u8>) {
+    database
+        .with_writer(move |conn| conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('auth_key_check', ?1)", [check]))
+        .expect("the writer")
+        .expect("write _meta");
+}
+
+fn signing_key_count(database: &Database) -> i64 {
+    database
+        .with_writer(|conn| conn.query_row("SELECT count(*) FROM _signing_keys", [], |row| row.get(0)))
+        .expect("the writer")
+        .expect("count")
+}
+
+/// Settings review 6: a keyed write fails when the database holds the check value of another key; it never writes
+/// its own check over it.
+#[test]
+fn a_keyed_write_does_not_replace_the_check_of_another_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2");
+    let second_check = bound_check(&second);
+    // The first signing key, with the check of another key in place.
+    set_key_check(&database, second_check.clone());
+    let error = SigningKeys::load(&database, &first, clock_at(START).1).err().expect("a keyed write over the check of another key");
+    assert_names(&error.message, "master key", &[]);
+    assert_eq!((key_check(&database), signing_key_count(&database)), (Some(second_check.clone()), 0), "the write changed the database");
+    // A rotation, with the check of another key in place.
+    let other = tempfile::tempdir().expect("tempdir");
+    let database = open_database(other.path());
+    let (clock, shared) = clock_at(START);
+    let keys = SigningKeys::load(&database, &first, shared).expect("the first signing key");
+    let own_check = key_check(&database).expect("bound");
+    set_key_check(&database, second_check.clone());
+    clock.advance(Duration::from_millis(MINUTE));
+    let error = keys.rotate(&database, &first).expect_err("a rotation over the check of another key");
+    assert_names(&error.message, "master key", &[]);
+    assert_eq!((key_check(&database), signing_key_count(&database)), (Some(second_check), 1), "the rotation changed the database");
+    // The positive control: with its own check in place, the rotation runs.
+    set_key_check(&database, own_check.clone());
+    keys.rotate(&database, &first).expect("a rotation with the own check");
+    assert_eq!((key_check(&database), signing_key_count(&database)), (Some(own_check), 2));
+}
+
+/// Settings review 7: the start removes the temporary key files that a crash left (`secret.key.new-*`), and no other
+/// file.
+#[test]
+fn stale_temporary_key_files_are_removed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_key, _) = MasterKey::load(dir.path(), &no_env()).expect("a key file");
+    for name in ["secret.key.new-0123456789abcdef", "secret.key.new-ffff", "secret.key.newer", "other.new-1"] {
+        std::fs::write(dir.path().join(name), b"x").expect("write");
+    }
+    assert_eq!(secrets::remove_stale_key_files(dir.path()).expect("removed"), 2);
+    let mut left: Vec<_> =
+        std::fs::read_dir(dir.path()).expect("read").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["other.new-1", "secret.key", "secret.key.newer"]);
+    assert_eq!(secrets::remove_stale_key_files(dir.path()).expect("none left"), 0);
+}
+
+/// Settings review 8: a FIFO in place of the key file is refused at once; the open does not wait for a writer.
+#[test]
+fn a_fifo_key_file_is_refused_with_no_wait() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("secret.key");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("mkfifo");
+    let data = dir.path().to_path_buf();
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(MasterKey::load(&data, &no_env()).map(|_| ()).map_err(|error| error.message));
+    });
+    let outcome = result.recv_timeout(ferrobase_sync::test_support::HANG_GUARD).expect("the load of a FIFO key file hung");
+    let message = outcome.expect_err("a FIFO was taken as the key file");
+    assert_names(&message, "not a file", &[]);
 }

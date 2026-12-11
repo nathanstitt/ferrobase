@@ -3,15 +3,58 @@
 //! Lines of `NAME=value`; a line that starts with `#` is a comment; a value can be in `"` or `'`; `$` is not expanded.
 //! Only names that start with `FERROBASE_` are kept, and none goes into the process env. The file must be outside the
 //! app directory and the prebuilt directory (the build reads those, and a file there can get into a bundle), and
-//! no other user may read it. An error names the file and the line, never a value.
+//! no other user may read it. The file is opened one time, as the master key file is, and the checks read the open
+//! file: not a link, a regular file, mode 0600, the user of the process as its owner, and one name only (a second
+//! name, a hard link, can be a file of the app). An error names the file and the line, never a value.
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use crate::error::{AuthError, AuthResult};
+
+/// The largest `.env` file that is read: the file holds some settings, not data.
+const MAX_BYTES: u64 = 1024 * 1024;
+
+/// The text of the file at `path`, after the checks of the module documentation on the open file.
+#[cfg(unix)]
+fn read_checked(path: &Path) -> AuthResult<String> {
+    let shown = path.display();
+    let unreadable = |error: &dyn std::fmt::Display| AuthError::storage(format!("the .env file {shown} cannot be read: {error}"));
+    // `O_NOFOLLOW`: a link is refused. `O_NONBLOCK`: a FIFO cannot hold the start; the file-type check refuses it.
+    let flags = nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags.bits()).open(path).map_err(|error| unreadable(&error))?;
+    let meta = file.metadata().map_err(|error| unreadable(&error))?;
+    if !meta.is_file() {
+        return Err(AuthError::storage(format!("the .env file {shown} is not a file")));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o600 {
+        return Err(AuthError::storage(format!("the .env file {shown} has mode {mode:03o}; set its mode to 0600")));
+    }
+    let owner = nix::unistd::geteuid().as_raw();
+    if meta.uid() != owner {
+        return Err(AuthError::storage(format!(
+            "the .env file {shown} belongs to the user {}, not to the user of this process ({owner})",
+            meta.uid()
+        )));
+    }
+    if meta.nlink() != 1 {
+        return Err(AuthError::storage(format!(
+            "the .env file {shown} has {} names (a hard link); a second name can be a file of the app: copy the file",
+            meta.nlink()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|error| unreadable(&error))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_BYTES {
+        return Err(AuthError::storage(format!("the .env file {shown} is larger than {MAX_BYTES} bytes")));
+    }
+    String::from_utf8(bytes).map_err(|_| AuthError::storage(format!("the .env file {shown} is not UTF-8 text")))
+}
 
 /// The path with its symbolic links resolved, or the path as it is when it cannot be resolved.
 fn resolved(path: &Path) -> PathBuf {
@@ -38,8 +81,8 @@ fn unquoted(value: &str) -> &str {
 ///
 /// # Errors
 ///
-/// `storage`, with a message that names the file, when the file is inside `app` or `prebuilt`, can be read by another
-/// user, cannot be read, or has a line that is not `NAME=value` (the message names the line number).
+/// `storage`, with a message that names the file, when the file is inside `app` or `prebuilt`, fails a check of the
+/// module documentation, cannot be read, or has a line that is not `NAME=value` (the message names the line number).
 pub fn read(path: &Path, app: &Path, prebuilt: Option<&Path>) -> AuthResult<BTreeMap<String, String>> {
     let shown = path.display();
     let file = resolved(path);
@@ -52,18 +95,7 @@ pub fn read(path: &Path, app: &Path, prebuilt: Option<&Path>) -> AuthResult<BTre
             )));
         }
     }
-    let meta = std::fs::metadata(path).map_err(|error| AuthError::storage(format!("the .env file {shown} cannot be read: {error}")))?;
-    if !meta.is_file() {
-        return Err(AuthError::storage(format!("the .env file {shown} is not a file")));
-    }
-    let mode = meta.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(AuthError::storage(format!(
-            "the .env file {shown} has mode {mode:03o}, so another user can read it; set its mode to 0600"
-        )));
-    }
-    let text =
-        std::fs::read_to_string(path).map_err(|error| AuthError::storage(format!("the .env file {shown} cannot be read: {error}")))?;
+    let text = read_checked(path)?;
     let mut values = BTreeMap::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();

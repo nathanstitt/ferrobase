@@ -353,6 +353,9 @@ fn dot_paths_are_not_found() {
 }
 
 /// The build copies no `.env` of the app directory and none of `public/`.
+///
+/// A guard, not a test of a change: the build never copied these files, so no code change of part 1c makes it pass,
+/// and it was never seen red. It stays so that a later change of the build that copies a dot file fails here.
 #[test]
 fn build_does_not_copy_env() {
     let app = example_copy();

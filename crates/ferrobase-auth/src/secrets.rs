@@ -323,13 +323,13 @@ fn unreadable(path: &Path, error: &dyn fmt::Display) -> AuthError {
     AuthError::storage(format!("the master key file {} cannot be read: {error}", path.display()))
 }
 
-/// Reads the key file: one open with `O_NOFOLLOW` (a link is refused), then the checks on the open file: a regular
-/// file, mode 0600, owned by the effective user of the process, 32 bytes.
+/// Reads the key file: one open with `O_NOFOLLOW` (a link is refused) and `O_NONBLOCK` (a FIFO cannot hold the start),
+/// then the checks on the open file: a regular file, mode 0600, owned by the effective user of the process, 32 bytes.
 #[cfg(unix)]
 fn read_key_file(path: &Path) -> AuthResult<Zeroizing<[u8; 32]>> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
         .open(path)
         .map_err(|error| unreadable(path, &error))?;
     let meta = file.metadata().map_err(|error| unreadable(path, &error))?;
@@ -388,6 +388,32 @@ fn make_key_file(data: &Path, path: &Path, key: &[u8; 32]) -> AuthResult<Option<
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
         Err(error) => Err(made(&error)),
     }
+}
+
+/// Removes the temporary key files (`secret.key.new-*`) that a start which crashed while it made the key file left in
+/// `data`; returns the count. Call it only while this process holds the lock of the data directory: a start that makes
+/// the key file at the same time could lose its temporary file. A missing directory has none.
+///
+/// # Errors
+///
+/// `storage` when the directory cannot be read or a file cannot be removed.
+pub fn remove_stale_key_files(data: &Path) -> AuthResult<usize> {
+    let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the data directory {} cannot be cleaned: {error}", data.display()));
+    let entries = match std::fs::read_dir(data) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(failed(&error)),
+    };
+    let prefix = format!("{SECRET_KEY_FILE}.new-");
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry.map_err(|error| failed(&error))?;
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix)) {
+            std::fs::remove_file(entry.path()).map_err(|error| failed(&error))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// True when another process holds the lock of the data directory (a running server).
@@ -544,14 +570,51 @@ impl MasterKey {
 pub(crate) struct KeyBinding([u8; 32]);
 
 impl KeyBinding {
-    /// Writes `_meta('auth_key_check')`.
+    /// Writes `_meta('auth_key_check')` when it is missing, and compares it when it is there. Call it in the
+    /// transaction of the keyed write: the compare and the write then see the same database.
     ///
     /// # Errors
     ///
+    /// [`BindError::OtherKey`] when the stored check value is of another master key (nothing is written), or a database
+    /// error.
+    pub(crate) fn write(self, conn: &rusqlite::Connection) -> Result<(), BindError> {
+        let stored: Option<Vec<u8>> = conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional()?;
+        match stored {
+            Some(stored) if bool::from(stored.ct_eq(&self.0)) => Ok(()),
+            Some(_) => Err(BindError::OtherKey),
+            None => {
+                conn.execute("INSERT INTO _meta (key, value) VALUES (?1, ?2)", rusqlite::params![KEY_CHECK, self.0.as_slice()])?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Why a keyed write did not bind its key.
+#[derive(Debug)]
+pub(crate) enum BindError {
+    /// The database is bound to another master key.
+    OtherKey,
     /// A database error.
-    pub(crate) fn write(self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-        conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, ?2)", rusqlite::params![KEY_CHECK, self.0.as_slice()])
-            .map(|_| ())
+    Database(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for BindError {
+    fn from(error: rusqlite::Error) -> Self {
+        BindError::Database(error)
+    }
+}
+
+impl fmt::Display for BindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BindError::OtherKey => write!(
+                f,
+                "the master key does not fit this database: its key check was made with another master key. Give the right \
+                 key ({SECRET_KEY_ENV} or the file {SECRET_KEY_FILE} of the data directory)"
+            ),
+            BindError::Database(error) => write!(f, "{error}"),
+        }
     }
 }
 
