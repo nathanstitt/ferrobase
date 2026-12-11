@@ -125,6 +125,9 @@ impl ExternalIds {
 /// The path below which the dev server serves the patches and the lazy chunks.
 pub const PAYLOAD_PATH: &str = "/__ferrobase/dev/payload/";
 
+/// The path at which the dev server serves the refresh script ([`DevWeb::refresh_script`]).
+pub const REFRESH_PATH: &str = "/__ferrobase/dev/refresh.js";
+
 /// The URL of the payload `file` (a patch, a lazy chunk or a map) of the engine `engine`:
 /// `/__ferrobase/dev/payload/<engine>/<file>`.
 #[must_use]
@@ -296,6 +299,8 @@ struct Core {
     app: PathBuf,
     /// The option of the start.
     fast_refresh: bool,
+    /// With Fast Refresh: the refresh script of the dev page ([`REFRESH_PATH`]), read once at the start.
+    refresh_script: Option<Arc<str>>,
     /// The number of this engine in the session ([`DevOptions::engine`]), for the URLs of its payloads.
     engine_number: u64,
     /// The tokens of the lazy ids outside the app ([`DevOptions::external_ids`]).
@@ -471,6 +476,14 @@ impl DevWeb {
         self.core.fast_refresh
     }
 
+    /// With Fast Refresh: the refresh script that the dev page runs as a module before the entry, at [`REFRESH_PATH`]
+    /// (spec 22, the blocker fix of Task 30). It puts the app's `react-refresh` into React's global hook, so no order of
+    /// the chunks can start `react-dom` first. `None` with no Fast Refresh.
+    #[must_use]
+    pub fn refresh_script(&self) -> Option<Arc<str>> {
+        self.core.refresh_script.clone()
+    }
+
     /// Makes each `lazy` call wait, after its compile and its build, before it records the route for its client, until
     /// the guard is dropped. A test hook, for a client that goes while its call runs.
     #[cfg(feature = "test-support")]
@@ -643,10 +656,15 @@ impl Core {
             },
         )
         .map_err(BuildError::Bundler)?;
+        let refresh_script = match runtime.as_deref().filter(|_| fast_refresh) {
+            Some(runtime) => Some(Arc::<str>::from(preamble::refresh_script(runtime)?)),
+            None => None,
+        };
         let dev = Core {
             engine,
             app,
             fast_refresh,
+            refresh_script,
             engine_number: options.engine,
             external: options.external_ids,
             state,

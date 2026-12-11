@@ -200,6 +200,27 @@ test('12 a rule change in schema.ts', async ({ page }) => {
     expect(errors).toEqual([])
 })
 
+test('a hot update after a lazy compile and a full reload renders', async ({ page }) => {
+    // The blocker of Task 30: the first lazy compile moves the code that the entry and the routes share (React DOM) into
+    // a plain chunk, which a later load runs before the entry. The refresh script runs before every chunk (spec 22), so
+    // React DOM finds the refresh runtime in its hook, and a hot update renders after the reload too.
+    const errors = collectErrors(page)
+    await open(page, server, '/')
+    await expect(page.getByTestId('title')).toBeVisible()
+    const ready = nextReadyFrame(page)
+    await page.reload()
+    await ready
+    await countToThree(page)
+    await stay(page)
+    const applied = nextApplied(page)
+    edit(server, 'app/Counter.tsx', (text) => text.replace('                inc\n', '                inc!\n'))
+    expect((await applied).result).toBe('refresh')
+    await expect(page.getByTestId('inc')).toHaveText('inc!')
+    await expect(page.getByTestId('count')).toHaveText('count:3')
+    expect(await stayed(page)).toBe(1)
+    expect(errors).toEqual([])
+})
+
 test('14 two tabs get the same message', async ({ context }) => {
     const first = await context.newPage()
     const second = await context.newPage()

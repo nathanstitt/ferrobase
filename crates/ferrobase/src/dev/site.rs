@@ -18,7 +18,7 @@ use axum::{
 };
 use ferrobase_build::{
     BuildError,
-    dev::{DevOutput, DevStylesheet, PAYLOAD_PATH, dev_index_html, dev_shell_html, payload_url},
+    dev::{DevOutput, DevStylesheet, PAYLOAD_PATH, REFRESH_PATH, dev_index_html, dev_shell_html, payload_url},
     one_artifact_stub, public_files,
 };
 
@@ -58,6 +58,8 @@ pub struct DevSite {
     patches: VecDeque<Payload>,
     /// The lazy chunks of the engine, each kept for the engine's life (a page can load a route at any time).
     lazy_chunks: Vec<Payload>,
+    /// The refresh script of the engine (Fast Refresh), at [`REFRESH_PATH`]; the page runs it before the entry.
+    refresh: Option<Bytes>,
     /// The entry of the last good build; `None` before the first.
     entry: Option<String>,
     /// The `href` of the stylesheet, `/assets/<name>`.
@@ -80,6 +82,7 @@ impl DevSite {
             engine: None,
             patches: VecDeque::new(),
             lazy_chunks: Vec::new(),
+            refresh: None,
             entry: None,
             stylesheet: None,
             html: Bytes::from(dev_shell_html(session, FIRST_BUILD)),
@@ -110,6 +113,12 @@ impl DevSite {
         self.set_stylesheet(stylesheet, build);
     }
 
+    /// The refresh script of the engine (`DevWeb::refresh_script`), or `None` with no Fast Refresh. The page gets it at
+    /// its next `set_build` or `set_stylesheet` (spec 22, the blocker fix of Task 30).
+    pub fn set_refresh_script(&mut self, script: Option<&str>) {
+        self.refresh = script.map(|script| Bytes::copy_from_slice(script.as_bytes()));
+    }
+
     /// Only the stylesheet and the page change.
     pub fn set_stylesheet(&mut self, stylesheet: Option<&DevStylesheet>, build: u64) {
         self.style.clear();
@@ -127,7 +136,7 @@ impl DevSite {
             self.stylesheet = Some(format!("/{path}"));
         }
         let html = match &self.entry {
-            Some(entry) => dev_index_html(entry, self.stylesheet.as_deref(), &self.session, build),
+            Some(entry) => dev_index_html(entry, self.stylesheet.as_deref(), &self.session, build, self.refresh.is_some()),
             None => dev_shell_html(&self.session, build),
         };
         self.html = Bytes::from(html);
@@ -200,6 +209,9 @@ impl DevSite {
         // A payload that is not kept is 404, never the page: the page then reloads (spec 16).
         if path.starts_with(PAYLOAD_PATH) {
             return self.payload(path).map_or_else(not_found, |found| send(&found, head));
+        }
+        if path == REFRESH_PATH {
+            return self.refresh.as_ref().map_or_else(not_found, |code| send(&(code.clone(), content_type(path)), head));
         }
         let Some(key) = lookup_key(path) else {
             return not_found();
@@ -389,7 +401,7 @@ mod tests {
         assert_eq!(ok_text(&site, "/assets/app-0123456789abcdef.css.map").await, "{\"version\":3}");
         assert_eq!(ok_text(&site, "/assets/logo-1.png").await, "png");
 
-        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2);
+        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2, false);
         assert!(index.contains(r#"src="/assets/entry.js""#), "{index}");
         for path in ["/", "/notes/7", "/notes/7/", "/index.html"] {
             assert_eq!(ok_text(&site, path).await, index, "{path}");
@@ -435,7 +447,25 @@ mod tests {
         for path in ["/assets/old.js", "/assets/app-1.css", "/assets/app-1.css.map", "/assets/logo-1.png"] {
             assert_eq!(status(&site, path), StatusCode::NOT_FOUND, "{path}");
         }
-        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 3));
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 3, false));
+    }
+
+    /// The blocker fix of Task 30 (spec 22): the site serves the refresh script of the engine, and the page runs it
+    /// before the entry; with none, the path is 404 and the page has no such script.
+    #[tokio::test]
+    async fn the_refresh_script_is_served_and_the_page_runs_it() {
+        let mut site = built();
+        assert_eq!(status(&site, "/__ferrobase/dev/refresh.js"), StatusCode::NOT_FOUND);
+        site.set_refresh_script(Some("REFRESH CODE"));
+        site.set_stylesheet(None, 3);
+        let script = get(&site, "/__ferrobase/dev/refresh.js");
+        assert_eq!(content_type(&script), "text/javascript; charset=utf-8");
+        assert_eq!(text(script).await, "REFRESH CODE");
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 3, true));
+        site.set_refresh_script(None);
+        site.set_stylesheet(None, 4);
+        assert_eq!(status(&site, "/__ferrobase/dev/refresh.js"), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4, false));
     }
 
     #[tokio::test]
@@ -445,10 +475,13 @@ mod tests {
         assert_eq!(ok_text(&site, "/assets/app-2.css").await, ".a{color:blue}");
         assert_eq!(status(&site, "/assets/app-0123456789abcdef.css"), StatusCode::NOT_FOUND);
         assert_eq!(ok_text(&site, "/assets/entry.js").await, "entry code");
-        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-2.css"), "s1", 3));
+        assert_eq!(
+            ok_text(&site, "/").await,
+            ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-2.css"), "s1", 3, false)
+        );
         site.set_stylesheet(None, 4);
         assert_eq!(status(&site, "/assets/app-2.css"), StatusCode::NOT_FOUND);
-        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4));
+        assert_eq!(ok_text(&site, "/").await, ferrobase_build::dev::dev_index_html("assets/entry.js", None, "s1", 4, false));
     }
 
     #[tokio::test]
@@ -615,7 +648,7 @@ mod tests {
         site.add_patch("hmr_patch_1.js", "patch code", None);
         assert_eq!(ok_text(&site, "/assets/entry.js?v=1").await, "entry code");
         assert_eq!(ok_text(&site, &format!("{}?t=2", at(3, "hmr_patch_1.js"))).await, "patch code");
-        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2);
+        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2, false);
         assert_eq!(ok_text(&site, "/notes/7?tab=a").await, index);
         assert_eq!(ok_text(&site, "/?v=1").await, index);
         assert_eq!(status(&site, "/assets/nope.js?v=1"), StatusCode::NOT_FOUND);

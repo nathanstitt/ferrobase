@@ -23,7 +23,7 @@ use tracing::Instrument;
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
 use crate::depfix;
-use crate::dev::preamble::{FOOTER, PREAMBLE, PREAMBLE_RESOLVED, jsx_options, preamble_module};
+use crate::dev::preamble::{FOOTER, jsx_options};
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
@@ -168,8 +168,8 @@ pub(crate) struct OneEntryPlugin {
     /// The package roots of the app, for the source test of React Compiler (`react_compiler::is_source`), which also
     /// picks the modules that get the dev footer.
     sources: BTreeMap<PathBuf, String>,
-    /// With Fast Refresh: the `runtime.js` of `react-refresh` that the preamble imports (`preamble::refresh_runtime`).
-    /// `None`: no footer, no preamble.
+    /// With Fast Refresh: the `runtime.js` of `react-refresh` (`preamble::refresh_runtime`), which the refresh script
+    /// holds. `None`: no footer.
     refresh_runtime: Option<PathBuf>,
 }
 
@@ -196,20 +196,10 @@ impl OneEntryPlugin {
         Some(output(code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len()))))
     }
 
-    /// Whether Fast Refresh is on: the footer and the preamble (the refresh transform is an option of the build).
+    /// Whether Fast Refresh is on: the footer (the refresh transform is an option of the build; the refresh runtime is
+    /// in the refresh script of the dev page, not in the build).
     fn fast_refresh(&self) -> bool {
         self.refresh_runtime.is_some()
-    }
-
-    /// The refresh runtime that the preamble imports: its path, resolved as a file, with the facts of its package
-    /// (a CommonJS module).
-    async fn resolve_refresh_runtime(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
-        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        let from_app = self.app.join("package.json").display().to_string();
-        match ctx.resolve(args.specifier, Some(&from_app), Some(options)).await? {
-            Ok(resolved) => Ok(Some(with_facts(&resolved, resolved.id.to_string()))),
-            Err(_) => anyhow::bail!("the refresh runtime {} cannot be read", display_name(&self.app, Path::new(args.specifier))),
-        }
     }
 }
 
@@ -419,13 +409,7 @@ impl Plugin for OneEntryPlugin {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
         }
-        if args.specifier == PREAMBLE && self.fast_refresh() {
-            return Ok(Some(HookResolveIdOutput::from_id(PREAMBLE_RESOLVED)));
-        }
         let Some(importer) = args.importer else { return Ok(None) };
-        if importer == PREAMBLE_RESOLVED {
-            return self.resolve_refresh_runtime(ctx, args).await;
-        }
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
                 // Defence in depth: the scan refuses links in `app/`, and the route table is still checked here: a
@@ -574,17 +558,12 @@ impl Plugin for OneEntryPlugin {
                 ..Default::default()
             }));
         }
-        if args.id == PREAMBLE_RESOLVED
-            && let Some(runtime) = &self.refresh_runtime
-        {
-            return Ok(Some(HookLoadOutput { code: preamble_module(runtime).into(), ..Default::default() }));
-        }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
+        // No preamble: the refresh script of the dev page puts the refresh runtime into React's hook before any chunk
+        // runs (the blocker fix of Task 30, spec 22).
         let code = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry_code.clone();
-        // The preamble is the first import of the entry: it must run before `react-dom` starts (fact U2).
-        let code = if self.fast_refresh() { format!("import \"{PREAMBLE}\";\n{code}") } else { code };
         Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
     }
 
@@ -913,7 +892,8 @@ pub(crate) enum Mode {
     Production,
     /// `ferrobase dev`: the output in memory, for the dev engine.
     Dev {
-        /// Whether the build prepares React Fast Refresh: the refresh transform, the dev footer and the preamble.
+        /// Whether the build prepares React Fast Refresh: the refresh transform and the dev footer (the refresh runtime
+        /// is in the refresh script of the dev page).
         fast_refresh: bool,
     },
 }
@@ -952,8 +932,8 @@ pub(crate) struct BuildInputs<'a> {
     /// The React Compiler compiles that run now, for both bundle runs.
     pub(crate) watch: &'a CompileWatch,
     pub(crate) mode: Mode,
-    /// With `Mode::Dev { fast_refresh: true }`: the `runtime.js` of `react-refresh` that the preamble imports. The dev
-    /// build gives it only when it found one (`preamble::refresh_runtime`); else Fast Refresh is off.
+    /// With `Mode::Dev { fast_refresh: true }`: the `runtime.js` of `react-refresh`, which the refresh script holds. The
+    /// dev build gives it only when it found one (`preamble::refresh_runtime`); else Fast Refresh is off.
     pub(crate) refresh_runtime: Option<&'a Path>,
 }
 
@@ -1623,6 +1603,8 @@ mod tests {
         let html = std::fs::read_to_string(dir.path().join("index.html")).unwrap();
         assert!(html.contains("<script type=\"module\" src=\"/assets/entry-abc.js\"></script>"));
         assert!(!html.contains("rel=\"stylesheet\""));
+        // The refresh script of dev mode is never in the production page (the blocker of Task 30).
+        assert!(!html.contains(crate::dev::REFRESH_PATH) && !html.contains("__ferrobase"), "{html}");
         write_html(dir.path(), &["entry-abc.js".into()], &["/assets/a.css".into()]).unwrap();
         let html = std::fs::read_to_string(dir.path().join("index.html")).unwrap();
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/a.css\">"));

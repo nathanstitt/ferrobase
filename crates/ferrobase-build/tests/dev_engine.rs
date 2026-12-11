@@ -184,13 +184,14 @@ fn own_package(app: &App, name: &str) -> PathBuf {
 ///
 /// The observer holds the modules of the first build only: no app module, because the routes are lazy and the
 /// observer asks for none (the ruling of Task 2 for Task 12: no route is compiled at the start). So a change of a
-/// route module with no page gives `None`. A module of the first build is a module of a package: here the refresh
-/// runtime, which the preamble of Fast Refresh imports, in a copy of the package that the test can change. Its
-/// change gives `Code`; the same bytes then give `None`, because the observer's patch was reported as run.
+/// route module with no page gives `None`. A module of the first build is a module of a package: here `react`'s
+/// `index.js`, which the entry holds, in a copy of the package that the test can change (the refresh runtime is no
+/// module of the build since the blocker fix of Task 30). Its change gives `Code`; the same bytes then give `None`,
+/// because the observer's patch was reported as run.
 #[tokio::test]
 async fn with_no_page_the_task_says_what_a_page_would_get() {
     let app = App::new();
-    let refresh = own_package(&app, "react-refresh");
+    let react = own_package(&app, "react");
     let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
     output(&first);
     let index = app.write("app/index.tsx", home_page(&app, "ENGINE_NO_PAGE"));
@@ -198,7 +199,7 @@ async fn with_no_page_the_task_says_what_a_page_would_get() {
     output(&task);
     assert_eq!((task.updates.as_slice(), &task.page_change), (&[][..], &PageChange::None));
 
-    let runtime = refresh.join("runtime.js");
+    let runtime = react.join("index.js");
     // Code, not a comment: a module whose output does not change gives no patch.
     let changed = format!("{}\nglobalThis.ENGINE_NO_PAGE = 1;\n", std::fs::read_to_string(&runtime).unwrap());
     std::fs::write(&runtime, &changed).unwrap();
@@ -241,7 +242,7 @@ async fn a_patch_of_a_page_is_the_page_change() {
 #[tokio::test]
 async fn the_observer_is_not_a_page() {
     let app = App::new();
-    let refresh = own_package(&app, "react-refresh");
+    let react = own_package(&app, "react");
     let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
     output(&first);
     dev.register_client(OBSERVER).await;
@@ -257,7 +258,7 @@ async fn the_observer_is_not_a_page() {
     // the first build, as in `with_no_page_the_task_says_what_a_page_would_get`).
     dev.remove_client(OBSERVER).await;
     dev.remove_client("c1").await;
-    let runtime = refresh.join("runtime.js");
+    let runtime = react.join("index.js");
     std::fs::write(&runtime, format!("{}\nglobalThis.ENGINE_OBSERVER = 1;\n", std::fs::read_to_string(&runtime).unwrap())).unwrap();
     let task = dev.change(&[update(runtime)]).await;
     output(&task);

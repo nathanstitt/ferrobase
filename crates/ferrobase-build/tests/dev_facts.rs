@@ -8,7 +8,8 @@
 //! U3: `dev_mode.lazy` works with the web plugin and One's route table: the entry holds no route code, and each
 //! route is a lazy compile for one client, judged by the same rules as the rest of the build.
 //!
-//! U2: with Fast Refresh, the preamble is the first import of the entry, before the code of `react-dom`.
+//! U2: with Fast Refresh, the refresh runtime is out of the entry: the refresh script of the dev page holds it, and the
+//! page runs that script before the entry (the blocker fix of Task 30, spec 22).
 //!
 //! U6: a task runs the plugin's `transform` hook only for the changed module, and its React Compiler counts are of
 //! that task.
@@ -1456,8 +1457,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Fix round 3, item 4: with no `react-refresh` in the app, the preamble takes the one beside `react-native` itself,
-/// not the one beside `react-native-web` (the bundler's alias of `react-native` on the web).
+/// Fix round 3, item 4: with no `react-refresh` in the app, the refresh script takes the one beside `react-native`
+/// itself, not the one beside `react-native-web` (the bundler's alias of `react-native` on the web).
 #[tokio::test]
 async fn u2_the_refresh_runtime_beside_react_native_is_found_without_the_alias() {
     let app = App::new().with_thirdparty();
@@ -1468,58 +1469,34 @@ async fn u2_the_refresh_runtime_beside_react_native_is_found_without_the_alias()
     let native = modules.join("react-native");
     std::fs::create_dir_all(&native).unwrap();
     std::fs::copy(example.join("react-native/package.json"), native.join("package.json")).unwrap();
-    copy_dir(&example.join("react-refresh"), &native.join("node_modules/react-refresh"));
-    let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
-    let entry = text(output(&first), "assets/entry.js");
-    let registrations: Vec<&str> =
-        entry.lines().filter(|line| line.contains("registerModule(") && line.contains("react-refresh")).collect();
-    assert!(
-        registrations.iter().any(|line| line.contains("\"node_modules/react-native/node_modules/react-refresh/runtime.js\"")),
-        "{registrations:#?}"
-    );
+    let beside = native.join("node_modules/react-refresh");
+    copy_dir(&example.join("react-refresh"), &beside);
+    let runtime = beside.join("runtime.js");
+    let text = std::fs::read_to_string(&runtime).unwrap();
+    std::fs::write(&runtime, format!("{text}\n// BESIDE_REACT_NATIVE\n")).unwrap();
+    let (dev, _first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
+    let script = dev.refresh_script().expect("Fast Refresh is on with the runtime beside react-native");
+    assert!(script.contains("// BESIDE_REACT_NATIVE"), "the refresh script has another runtime");
     dev.close().await.unwrap();
 }
 
-/// The end of the module id that the dev output gives to `react-dom/client` (read in the output of the entry: the id is
-/// the path of the file, relative to the output directory).
-const REACT_DOM_CLIENT: &str = "/node_modules/react-dom/client.js\"";
+/// The call of the refresh script that puts the runtime into React's global hook.
+const HOOK_CALL: &str = "RefreshRuntime.injectIntoGlobalHook(globalThis);";
 
-/// The call of the preamble. The text `injectIntoGlobalHook` occurs first in the code of `react-refresh` that the
-/// preamble imports, so the test finds the call itself.
-const PREAMBLE_CALL: &str = ".injectIntoGlobalHook(globalThis);";
-
-/// Fact U2 (spec 22): in a build with Fast Refresh, the preamble puts the refresh runtime into React's global hook
-/// before the code of `react-dom` is registered: the first `injectIntoGlobalHook`, and the preamble's call of it, come
-/// before the registration of `react-dom/client` in the entry.
+/// Fact U2 as the blocker fix of Task 30 gives it (spec 22): the refresh runtime is out of the build. The entry has no
+/// preamble and no code of `react-refresh`; the refresh script, which the dev page runs as a module before the entry,
+/// puts the runtime into React's global hook. So no order of the chunks can start `react-dom` before the hook. The
+/// browser test `a hot update after a full reload renders` proves what runs.
 #[tokio::test]
-async fn u2_the_preamble_is_the_first_import_of_the_entry() {
+async fn u2_the_refresh_runtime_is_out_of_the_entry_and_in_the_refresh_script() {
     let app = App::new();
     let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
     let entry = text(output(&first), "assets/entry.js");
-    let mut offset = 0;
-    let mut react_dom = None;
-    for line in entry.split_inclusive('\n') {
-        if line.contains("registerModule(") && line.contains(REACT_DOM_CLIENT) {
-            react_dom = Some(offset);
-            break;
-        }
-        offset += line.len();
+    for gone in ["injectIntoGlobalHook", "ferrobase-preamble", "react-refresh/runtime.js"] {
+        assert!(!entry.contains(gone), "the entry has {gone}");
     }
-    let registrations: Vec<&str> = entry.lines().filter(|line| line.contains("registerModule(")).collect();
-    let dom = react_dom.unwrap_or_else(|| panic!("no registration of {REACT_DOM_CLIENT} in the entry: {registrations:#?}"));
-    let hook = entry.find("injectIntoGlobalHook").expect("the entry has the refresh runtime");
-    let call = entry.find(PREAMBLE_CALL).expect("the entry has the preamble");
-    assert!(hook < dom, "injectIntoGlobalHook at {hook}, the registration of react-dom/client at {dom}");
-    assert!(call < dom, "the preamble's call at {call}, the registration of react-dom/client at {dom}");
-    // The call is a statement of its own at the top level of the module (no indent, no condition before it): it runs
-    // when the preamble runs. This pins the text and the order only; the browser test `u2 the hook exists before
-    // react-dom starts` proves what runs.
-    let line = entry.lines().find(|line| line.contains(PREAMBLE_CALL)).unwrap_or_default();
-    let receiver = line.strip_suffix(PREAMBLE_CALL).unwrap_or("-");
-    assert!(
-        !receiver.is_empty() && receiver.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'),
-        "the preamble's call is not a plain top-level statement: {line:?}"
-    );
+    let script = dev.refresh_script().expect("a build with Fast Refresh has a refresh script");
+    assert!(script.contains(HOOK_CALL) && script.contains("globalThis.__ferrobase_refresh__ = RefreshRuntime;"), "{script}");
     dev.close().await.unwrap();
 }
 
@@ -1642,11 +1619,12 @@ async fn the_footer_is_only_in_app_and_package_source() {
     dev.close().await.unwrap();
 }
 
-/// With Fast Refresh off, the output has no refresh code: no registration, no footer, no preamble.
+/// With Fast Refresh off, the output has no refresh code: no registration, no footer, no preamble, no refresh script.
 #[tokio::test]
 async fn with_fast_refresh_off_the_output_has_no_refresh_code() {
     let (_dir, _root, dev, first) = fixture_dev(false, &[]).await;
     assert!(!dev.fast_refresh());
+    assert!(dev.refresh_script().is_none(), "no Fast Refresh, no refresh script");
     let lazy = visit_as_c1(&dev, "app/index.tsx").await;
     let entry = text(output(&first), "assets/entry.js");
     for (name, code) in [("the entry", entry.as_str()), ("the lazy chunk", lazy.code.as_str())] {
@@ -1659,7 +1637,9 @@ async fn with_fast_refresh_off_the_output_has_no_refresh_code() {
     assert!(on.fast_refresh());
     let lazy = visit_as_c1(&on, "app/index.tsx").await;
     let entry = text(output(&first), "assets/entry.js");
-    assert!(entry.contains("injectIntoGlobalHook(globalThis)") && entry.contains("ferrobase-preamble"), "the entry has the preamble");
+    // The runtime and the hook are in the refresh script now, not in the entry (the blocker fix of Task 30).
+    assert!(on.refresh_script().is_some_and(|script| script.contains("injectIntoGlobalHook(globalThis)")), "no refresh script");
+    assert!(!entry.contains("injectIntoGlobalHook") && !entry.contains("ferrobase-preamble"), "the entry has the preamble");
     assert!(lazy.code.contains("$RefreshReg$(") && lazy.code.contains(FOOTER_CALL), "the lazy chunk has the registrations");
     dev.close().await.unwrap();
     on.close().await.unwrap();

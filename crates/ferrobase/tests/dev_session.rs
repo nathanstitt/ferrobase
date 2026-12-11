@@ -95,6 +95,31 @@ async fn page_on_home(h: &mut Harness) -> DevSocket {
     socket
 }
 
+/// The blocker fix of Task 30 (spec 22): with Fast Refresh the page runs the refresh script before the entry, and the
+/// site serves it (through the same request checks as each path); with no Fast Refresh there is neither. A new engine
+/// keeps it.
+#[tokio::test]
+async fn the_page_runs_the_refresh_script_before_the_entry() {
+    let script = r#"<script type="module" src="/__ferrobase/dev/refresh.js"></script>"#;
+    let mut h = start().await;
+    let (_, html) = h.get("/").await;
+    let refresh = html.find(script).unwrap_or_else(|| panic!("no refresh script: {html}"));
+    let entry = html.find(r#"<script type="module" src="/assets/entry.js"></script>"#).unwrap();
+    assert!(refresh < entry, "{html}");
+    let (status, code) = h.get("/__ferrobase/dev/refresh.js").await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("RefreshRuntime.injectIntoGlobalHook(globalThis);"), "{code}");
+    let (status, _) = h.raw(&format!("GET /__ferrobase/dev/refresh.js HTTP/1.1\r\nHost: evil.com:{}", h.port)).await;
+    assert_eq!(status, 403);
+    h.send_one(h.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert!(h.get("/").await.1.contains(script), "the page of a new engine has the refresh script");
+    assert_eq!(h.get("/__ferrobase/dev/refresh.js").await.0, 200);
+    let h = start_with_no_fast_refresh().await;
+    assert!(!h.get("/").await.1.contains("refresh.js"));
+    assert_eq!(h.get("/__ferrobase/dev/refresh.js").await.0, 404);
+}
+
 #[tokio::test]
 async fn the_first_build_is_served() {
     let h = start().await;

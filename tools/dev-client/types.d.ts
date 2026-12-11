@@ -96,6 +96,11 @@ declare var __ferrobase_dev__: FerrobaseDevShell
  * page when an update opened a connection (spec 11, rule 10).
  */
 declare var __ferrobase_dev_connection__: (() => void) | undefined
+/**
+ * React's refresh runtime, which the refresh script of the dev page (`/__ferrobase/dev/refresh.js`) put into React's
+ * hook before every chunk; the dev runtime takes it when it starts (spec 22).
+ */
+declare var __ferrobase_refresh__: RefreshRuntime | undefined
 /** The dev runtime of the page: Rolldown's code calls it by this name. */
 declare var __rolldown_runtime__: DevRuntime | undefined
 /** The registration function of the refresh transform. */

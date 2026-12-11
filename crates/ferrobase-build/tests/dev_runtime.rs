@@ -64,7 +64,7 @@ globalThis.__ferrobase_dev__ = {
 };
 ";
 
-/// The globals that the preamble sets in a page with Fast Refresh.
+/// The globals that the refresh script and the dev runtime set in a page with Fast Refresh.
 const REFRESH_GLOBALS: &str = r"
 globalThis.$RefreshReg$ = () => {};
 globalThis.$RefreshSig$ = () => () => {};
@@ -100,6 +100,14 @@ impl Page {
                 declared.push(Module::declare(ctx.clone(), name.as_str(), output.files[name].to_vec()).catch(&ctx).unwrap());
             }
             let promise = Module::evaluate(ctx.clone(), output.entry.as_str(), output.files[&output.entry].to_vec()).catch(&ctx).unwrap();
+            promise.finish::<()>().catch(&ctx).unwrap();
+        });
+    }
+
+    /// Runs `code` as the module `name` (the refresh script of the dev page), with each job it queues.
+    fn run_module(&self, name: &str, code: &str) {
+        self.context.with(|ctx| {
+            let promise = Module::evaluate(ctx.clone(), name, code.as_bytes().to_vec()).catch(&ctx).unwrap();
             promise.finish::<()>().catch(&ctx).unwrap();
         });
     }
@@ -303,21 +311,26 @@ globalThis.console = {
 };
 ";
 
-/// Required by the review of Task 14 (Tasks 27 and 28): the entry of a dev build with the real preamble and the real
-/// `react-refresh` (the example's) runs with this runtime: the preamble puts the refresh runtime into React's global
-/// hook and gives it to the dev runtime, `$RefreshReg$` reaches the runtime for the component of app code, and no
-/// exception goes out (an exception fails `run_entry`) and nothing is written to the console.
+/// Required by the review of Task 14 (Tasks 27 and 28), and the blocker fix of Task 30 (spec 22): the refresh script
+/// with the real `react-refresh` (the example's) runs as a module before the entry, as the dev page has it. It puts the
+/// refresh runtime into React's global hook and keeps it for the dev runtime, which takes it when it starts;
+/// `$RefreshReg$` reaches the runtime for the component of app code, and no exception goes out (an exception fails
+/// `run_entry`) and nothing is written to the console. The entry holds no preamble.
 #[tokio::test]
-async fn the_real_preamble_and_react_refresh_run_with_this_runtime() {
+async fn the_refresh_script_and_react_refresh_run_with_this_runtime() {
     let app = App::of("tests/fixture-dev-react");
     let (dev, task) = DevWeb::start_plain_for_tests(&app.root, "main.jsx", options(true)).await.unwrap();
     assert!(dev.fast_refresh(), "the app has react-refresh: Fast Refresh is on");
+    let script = dev.refresh_script().expect("a build with Fast Refresh has a refresh script");
+    let output = output(&task);
+    assert!(!String::from_utf8_lossy(&output.files[&output.entry]).contains("ferrobase-preamble"), "the entry has a preamble");
     let page = Page::new(REACT_PRELUDE);
-    page.run_entry(output(&task));
+    page.run_module("refresh.js", &script);
+    page.run_entry(output);
     assert_eq!(page.json("globalThis.__runs"), serde_json::json!(["Comp.jsx", "main.jsx"]));
     // The component of app code reached the runtime through `$RefreshReg$`.
     assert_eq!(page.json("globalThis.__registered"), serde_json::json!([["function", "Comp"]]));
-    // The runtime holds React's refresh runtime, which the preamble put into React's global hook.
+    // The runtime holds React's refresh runtime, which the refresh script put into React's global hook.
     let refresh = "__rolldown_runtime__.refresh";
     assert_eq!(page.json(&format!("typeof {refresh}.performReactRefresh")), "function");
     assert_eq!(page.json(&format!("$RefreshSig$ === {refresh}.createSignatureFunctionForTransform")), true);
@@ -341,7 +354,7 @@ async fn a_build_with_fast_refresh_runs_with_this_runtime() {
 
 /// The prelude of the Fast Refresh tests. The shell's `load` evaluates the code that the test stored under the URL (a
 /// URL with no stored code rejects). A stub refresh runtime goes to the dev runtime when Rolldown's runtime module makes
-/// it, before any module runs, as the preamble does in a page.
+/// it, before any module runs, as the refresh script of a page gives it.
 const FAST_PRELUDE: &str = r"
 globalThis.__ferrobase_dev__.patches = {};
 globalThis.__ferrobase_dev__.load = function (url) {

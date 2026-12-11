@@ -106,8 +106,12 @@ struct ThreadHooks {
     /// The number of cancelled threads that an end waited for.
     awaited: tokio::sync::watch::Sender<u64>,
     /// A hold of the session before its first web build: the test is told, and the start waits for the release.
-    first_build: Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+    first_build: Arc<std::sync::Mutex<Option<FirstBuildHold>>>,
 }
+
+/// The hold of [`BackendThreads::hold_first_build`]: the sender that tells the test, the receiver of the release.
+#[cfg(feature = "test-support")]
+type FirstBuildHold = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(feature = "test-support")]
 impl Default for ThreadHooks {
@@ -1186,6 +1190,8 @@ impl DevSession {
         let pages = std::mem::take(&mut self.pages);
         match DevWeb::start(&self.app, self.dev_options()).await {
             Ok((web, task)) => {
+                // The page of the next good build runs the refresh script of this engine before its entry (spec 22).
+                write_site(&self.shared.site).set_refresh_script(web.refresh_script().as_deref());
                 // The stale ids are those of the last engine only (review of Task 23): a config batch always gives a new
                 // build number, so a page of an older engine comes back with an older build, which the sockets refuse.
                 self.stale.clear();

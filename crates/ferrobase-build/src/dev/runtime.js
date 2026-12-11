@@ -7,9 +7,9 @@
 // The runtime registers the modules, gives the hot contexts, asks the shell for lazy chunks, reports each payload that
 // ran, and applies the `js` part of an update by the Fast Refresh rules of spec 11 (`applyJs`, which the shell calls).
 
-// A module of a library can run before the preamble (its chunk is imported by the entry): the refresh transform
-// calls these two globals at its top level, so they must exist. The preamble replaces them (`$RefreshReg$` through
-// `setRefresh`).
+// The refresh transform calls these two globals at the top level of each module, so they must exist also with no
+// refresh script (no Fast Refresh). The refresh script sets `$RefreshSig$` before this runs; `setRefresh` replaces
+// `$RefreshReg$`.
 globalThis.$RefreshReg$ ??= () => {};
 globalThis.$RefreshSig$ ??= () => (type) => type;
 
@@ -111,7 +111,7 @@ class FerrobaseDevRuntime extends DevRuntime {
     contexts = new Map();
 
     /**
-     * React's refresh runtime, which the preamble gives. `null`: Fast Refresh is off, and no module is a component
+     * React's refresh runtime, which the refresh script of the page gives. `null`: Fast Refresh is off, and no module is a component
      * module.
      * @type {RefreshRuntime | null}
      */
@@ -155,6 +155,12 @@ class FerrobaseDevRuntime extends DevRuntime {
     constructor(clientId) {
         super(clientId);
         this.shell.applyJs = (js) => this.applyJs(js);
+        // The refresh script of the dev page ran before every chunk and kept React's refresh runtime here (spec 22, the
+        // blocker fix of Task 30); this runtime starts before any module runs, so each component registers.
+        const refresh = globalThis.__ferrobase_refresh__;
+        if (refresh !== undefined) {
+            this.setRefresh(refresh);
+        }
         // `@ferrobase/client` calls this when it opens a socket. Only a call during the runs of an update counts:
         // `applyJs` sets the count to 0 before them.
         globalThis.__ferrobase_dev_connection__ = () => {
@@ -198,8 +204,8 @@ class FerrobaseDevRuntime extends DevRuntime {
     }
 
     /**
-     * The preamble gives React's refresh runtime (spec 9). `$RefreshReg$` of the refresh transform then reaches
-     * `refreshRegister` of this runtime.
+     * Takes React's refresh runtime: the constructor calls it with the runtime that the refresh script of the page kept
+     * (spec 22). `$RefreshReg$` of the refresh transform then reaches `refreshRegister` of this runtime.
      * @param {RefreshRuntime} runtime
      */
     setRefresh(runtime) {

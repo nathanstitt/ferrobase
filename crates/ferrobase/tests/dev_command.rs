@@ -281,22 +281,31 @@ async fn entry_and_home_chunk(server: &DevServer, client: &str) -> (String, Stri
     (entry, chunk)
 }
 
-/// Task 30: `dev` gives the value of `--no-fast-refresh` to the session. With Fast Refresh the entry has the preamble and
-/// the chunk of a route registers its components; with the flag neither has refresh code.
+/// Task 30: `dev` gives the value of `--no-fast-refresh` to the session. With Fast Refresh the page runs the refresh
+/// script (the blocker fix: it puts the runtime into React's hook) and the chunk of a route registers its components;
+/// with the flag the page has no refresh script and no output has refresh code.
 #[tokio::test]
 async fn no_fast_refresh_is_a_flag() {
     let (_dir, app, data) = dev_copy();
     let server = start_dev(&app, &data, &[]);
+    let port = server.port();
     let (entry, chunk) = entry_and_home_chunk(&server, "00000001-0000-4000-8000-000000000004").await;
-    assert!(entry.contains("injectIntoGlobalHook"), "the entry has no preamble");
+    assert!(raw(port, &get_head(port, "/")).1.contains("/__ferrobase/dev/refresh.js"), "the page has no refresh script");
+    let (status, script) = raw(port, &get_head(port, "/__ferrobase/dev/refresh.js"));
+    assert_eq!(status, 200);
+    assert!(script.contains("injectIntoGlobalHook"), "the refresh script puts no runtime into the hook");
+    assert!(!entry.contains("injectIntoGlobalHook"), "the entry has the refresh runtime");
     assert!(chunk.contains("$RefreshReg$"), "the chunk of the home page registers no component");
     drop(server);
     let (_dir, app, data) = dev_copy();
     let server = start_dev(&app, &data, &["--no-fast-refresh"]);
+    let port = server.port();
     let (entry, chunk) = entry_and_home_chunk(&server, "00000001-0000-4000-8000-000000000005").await;
     for (name, code) in [("entry", &entry), ("chunk", &chunk)] {
         assert!(!code.contains("$RefreshReg$") && !code.contains("injectIntoGlobalHook"), "the {name} has refresh code");
     }
+    assert!(!raw(port, &get_head(port, "/")).1.contains("refresh.js"), "the page has a refresh script");
+    assert_eq!(raw(port, &get_head(port, "/__ferrobase/dev/refresh.js")).0, 404);
 }
 
 /// Review 26, item 2: a route that does not compile gives the `failed` event on stdout and an `error:` line on stderr
