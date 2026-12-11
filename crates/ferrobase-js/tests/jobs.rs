@@ -139,8 +139,12 @@ impl Server {
     }
 
     fn enqueue_after(&self, name: &str, payload: &str, delay_ms: i64) -> String {
+        self.enqueue_with(name, payload, None, delay_ms)
+    }
+
+    fn enqueue_with(&self, name: &str, payload: &str, key: Option<&str>, delay_ms: i64) -> String {
         let origin = Origin { request_id: "jobs-test".to_string(), caller: None, depth: 0, chain: Vec::new() };
-        let job = NewJob { name: name.to_string(), payload: payload.to_string(), key: None, delay_ms };
+        let job = NewJob { name: name.to_string(), payload: payload.to_string(), key: key.map(str::to_string), delay_ms };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }
 
@@ -617,4 +621,190 @@ async fn a_job_step_that_enqueues_the_next_step_in_one_transaction_moves_forward
     server.idle().await;
     assert_eq!(server.attempts_of("step"), [1, 2, 3], "a step moved forward again");
     assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// The insert of a `running` row of the job `name` with the key `key` and its `attempts`, as a stop leaves it.
+fn insert_running(conn: &rusqlite::Connection, id: &str, name: &str, key: &str, attempts: u32) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+         VALUES (?1, ?2, '{}', ?3, 'running', ?4, 0, NULL, 0, 0)",
+        rusqlite::params![id, name, key, attempts],
+    )
+}
+
+/// Q1 (review of Task 3): while a keyed job runs, a twin with the same name and key waits (spec 11.2). The retry of the
+/// running job would make a second waiting row of the key: the running row ends `replaced` (an event names both ids),
+/// the twin runs in its place, and a later start of the runner does not fail. Mutation: the retry sets the row back to
+/// `waiting` → the unique index refuses it, and the row stays `running`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q1_a_retry_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('k', async ({ payload }) => {
+    if (payload.first) { await __test.wait('g'); throw new Error('the first fails') }
+    await db.create('notes/results', { name: 'twin' })
+})
+",
+    );
+    let first = server.enqueue_with("k", "{\"first\":true}", Some("dedupe"), 0);
+    seen(&server.pool, "wait:g");
+    let twin = server.enqueue_with("k", "{\"first\":false}", Some("dedupe"), 60_000);
+    assert_ne!(first, twin);
+    server.pool.open_for_tests("g");
+    server.idle().await;
+    let row = |id: &str| server.job_rows().into_iter().find(|row| row.id == id);
+    assert_eq!(row(&first).map(|row| row.state), Some("replaced".to_string()));
+    let replaced = server.events.named("job_replaced");
+    assert_eq!(replaced.len(), 1, "{:?}", server.events.all());
+    assert_eq!((replaced[0].field("job_id"), replaced[0].field("by")), (Some(first.as_str()), Some(twin.as_str())));
+    assert!(Jobs::start(server.pool.clone(), server.db.clone(), JobSettings::for_pool(&settings())).is_ok());
+    server.advance(ms(60_000));
+    server.idle().await;
+    assert_eq!(server.runs(), 1);
+    assert_eq!(row(&twin), None);
+}
+
+/// Q1, the form of a stop during the run: a stop left the keyed row `running` while its twin waits. The recovery of the
+/// start sets the running row to `replaced`, the start does not fail, and the twin runs. Mutation: the recovery sets
+/// the row back to `waiting` → `Jobs::start` fails on the unique index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q1_a_recovery_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
+    let (cut, twin) = (test_id("cut"), test_id("twin"));
+    let (cut_row, twin_row) = (cut.clone(), twin.clone());
+    let server = server_before(
+        SCHEMA,
+        "jobs.define('k', async () => { await db.create('notes/results', { name: 'ran' }) })\n",
+        settings(),
+        |job_settings| job_settings,
+        move |db| {
+            db.with_writer(move |conn| {
+                insert_running(conn, &cut_row, "k", "dedupe", 1)?;
+                conn.execute(
+                    "INSERT INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+                     VALUES (?1, 'k', '{}', 'dedupe', 'waiting', 0, 0, NULL, 0, 0)",
+                    [&twin_row],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        },
+    );
+    server.idle().await;
+    let rows = server.job_rows();
+    assert_eq!(rows.iter().map(|row| (row.id.as_str(), row.state.as_str())).collect::<Vec<_>>(), [(cut.as_str(), "replaced")]);
+    assert_eq!(server.runs(), 1, "the twin did not run");
+}
+
+/// Q3 (review of Task 3): a replayed `db.transaction` does not run its callback; the ids of the run come from the order
+/// numbers of the writes, so the create after it gets the same id as in run 1, and the run does not diverge. Mutation:
+/// the ids count each `makeId` call → the create after the transaction gets another id, and the run diverges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q3_a_replayed_transaction_keeps_the_ids_of_the_later_writes() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('t', async ({ job }) => {
+    await db.transaction(async (tx) => { await tx.create('notes/results', { name: 'in-tx' }) })
+    await db.create('notes/results', { name: 'after' })
+    await db.create('notes/results', { name: 'later' })
+    if (job.attempt === 1) throw new Error('fail after the writes')
+})
+",
+    );
+    server.enqueue("t", "{}");
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    assert!(server.events.named("job_replay_diverged").is_empty(), "a run again of the same code diverged");
+    assert_eq!(server.runs(), 3);
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// Q4 (review of Task 3): a write with an own key that only run 1 makes takes its ids from its key, so the later writes
+/// keep their ids, and the run does not diverge. Mutation: the ids count each `makeId` call → run 2 diverges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q4_an_own_key_write_of_one_run_does_not_move_the_ids() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('o', async ({ job }) => {
+    if (job.attempt === 1) await db.create('notes/results', { name: 'once' }, { key: 'only-in-run-one-xx' })
+    await db.create('notes/results', { name: 'every' })
+    if (job.attempt === 1) throw new Error('fail after the writes')
+})
+",
+    );
+    server.enqueue("o", "{}");
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    assert!(server.events.named("job_replay_diverged").is_empty(), "a run again of the same code diverged");
+    assert_eq!(server.runs(), 2);
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+}
+
+/// Q2 (review of Task 3): two jobs that take turns on one shared thread keep the ids of their own job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q2_interleaved_jobs_on_one_shared_thread_keep_their_own_ids() {
+    let server = server_with(
+        SCHEMA,
+        "import { newId } from 'ferrobase:server'
+jobs.define('ids', async ({ payload, job }) => {
+    const a = newId()
+    await __test.wait(payload.gate)
+    const b = newId()
+    await db.create('notes/results', { name: payload.gate, text: [job.id, a, b].join(' ') })
+})
+",
+        PoolSettings { shared_threads: 1, ..settings() },
+        |job_settings| JobSettings { concurrency: 2, ..job_settings },
+    );
+    server.enqueue("ids", "{\"gate\":\"a\"}");
+    seen(&server.pool, "wait:a");
+    server.enqueue("ids", "{\"gate\":\"b\"}");
+    seen(&server.pool, "wait:b");
+    server.pool.open_for_tests("a");
+    server.pool.open_for_tests("b");
+    server.idle().await;
+    for (name, _, text) in server.results() {
+        let text = text.unwrap();
+        let parts: Vec<&str> = text.split(' ').collect();
+        let want = [ferrobase_data::job_ulid(parts[0], "n:0:0").unwrap(), ferrobase_data::job_ulid(parts[0], "n:0:1").unwrap()];
+        assert_eq!([parts[1], parts[2]], [want[0].as_str(), want[1].as_str()], "{name}");
+    }
+}
+
+/// A claim that fails (a trigger refuses it) makes the runner wait on the job clock: 1 s, then 2 s, with one
+/// `job_claim_failed` event for each step. When the claim works again, the job runs. Mutation: no backoff (the runner
+/// waits for the next event, and the due job is that event) → the second failure comes with no move of the clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_claim_waits_with_a_backoff_on_the_clock() {
+    let server = server_with_jobs(SCHEMA, RECORDS);
+    let refuse = "CREATE TRIGGER refuse_claim BEFORE UPDATE OF state ON _jobs WHEN NEW.state = 'running' \
+                  BEGIN SELECT RAISE(ABORT, 'the test refuses the claim'); END";
+    server.db.with_writer(move |conn| conn.execute_batch(refuse)).unwrap().unwrap();
+    server.enqueue("record", "{}");
+    let failures = |count| {
+        let wait = server.jobs.claims_failed_for_tests(count);
+        async move { tokio::time::timeout(HANG_GUARD, wait).await.unwrap_or_else(|_| panic!("{count} claims did not fail")) }
+    };
+    failures(1).await;
+    server.advance(ms(1_000));
+    failures(2).await;
+    let failed = server.events.named("job_claim_failed");
+    let steps: Vec<Option<&str>> = failed.iter().map(|event| event.field("backoff_ms")).collect();
+    assert_eq!(steps, [Some("1000"), Some("2000")]);
+    server.db.with_writer(|conn| conn.execute_batch("DROP TRIGGER refuse_claim")).unwrap().unwrap();
+    server.advance(ms(2_000));
+    server.idle().await;
+    assert_eq!(server.attempts_of("record"), [1]);
+    assert_eq!(server.events.named("job_claim_failed").len(), 2);
+}
+
+/// Q5 (review of Task 3): a job whose promise nothing can resolve is a failed attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q5_never_ends_is_a_failed_attempt() {
+    let server = server_with_jobs(SCHEMA, "jobs.define('n', () => new Promise(() => {}), { attempts: 1 })\n");
+    server.enqueue("n", "{}");
+    server.idle().await;
+    let row = server.job_row("n");
+    assert_eq!((row.state.as_str(), row.error.as_deref()), ("failed", Some("error: never_ends")));
 }

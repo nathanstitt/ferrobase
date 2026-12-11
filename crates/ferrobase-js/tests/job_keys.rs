@@ -464,8 +464,9 @@ jobs.define('plain', async () => newId())
     assert_eq!((server.count(&authors()), server.seq()), (2, after), "a write of the run again was new");
     assert_eq!(server.run("ids", "{\"fail\":false}").unwrap(), second);
     let ids: Vec<String> = serde_json::from_str(&second).unwrap();
-    assert!(ids.iter().all(|id| ferrobase_data::is_ulid(id) && id[..10] == JOB[..10]), "{ids:?}");
-    assert!(ids[0] < ids[1], "the ids of a run go up: {ids:?}");
+    // The create is write 0 (its id 0); the `newId()` comes before write 1.
+    let want = [ferrobase_data::job_ulid(JOB, "w:0:0").unwrap(), ferrobase_data::job_ulid(JOB, "n:1:0").unwrap()];
+    assert_eq!(ids, want);
     assert_ne!(server.plain("plain", "null").unwrap(), server.plain("plain", "null").unwrap());
 }
 
@@ -595,7 +596,7 @@ fn a_transaction_at_the_place_of_a_record_write_stops_the_replay() {
 /// fixed after a divergence → run 2 throws `conflict`.
 #[test]
 fn after_a_divergence_the_ids_of_the_run_are_random() {
-    let (owner, first) = (id("alice"), ferrobase_data::job_ulid(JOB, 0).unwrap());
+    let (owner, first) = (id("alice"), ferrobase_data::job_ulid(JOB, "w:0:0").unwrap());
     let server = server(&format!(
         "import {{ newId }} from 'ferrobase:server'
 jobs.define('one', async ({{ payload }}) => {{

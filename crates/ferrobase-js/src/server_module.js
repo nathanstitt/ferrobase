@@ -346,15 +346,50 @@ let openTransactions = 0
 // it for each call of the runtime.
 let jobRun = false
 
-// The job id of a job run, or null; and the number of the next id of the run (spec 11.4). In a job run, `newId()` and
-// the id of a create with no id come from the job id and this number, so that each run of the job makes the same ids.
+// The ids of a job run (spec 11.4). `jobRunId` is the job id, or null outside a job run and after a divergence. An id
+// of a run comes from the job id and a label: the write's order number k (`nextOrder` mirrors the numbers that Rust
+// gives: one for each record write outside a transaction and each `db.transaction`, with no own key) and the index of
+// the id within that write (`w:<k>:<i>`); the own key of a write (`o:<key>:<i>`); in a transaction, its label and a
+// count (`<label>:<n>`); a `newId()` outside a transaction, the next order number and a count (`n:<k>:<n>`). A replayed
+// write takes its number as the first run did, so unchanged code makes the same ids in each run.
 let jobRunId = null
-let nextJobId = 0
+let nextOrder = 0
+let newIdCount = 0
+let txScope = null
+let txIndex = 0
 
-/** A new id: in a job run the next id of the run, else a ULID that Rust makes. */
-function makeId() {
-    if (jobRunId === null) return native.newId()
-    return native.jobId(jobRunId, nextJobId++)
+/** A new id: the id of `label` in a job run, else a random ULID that Rust makes. */
+function makeId(label) {
+    if (jobRunId === null || label === null) return native.newId()
+    return native.jobId(jobRunId, label)
+}
+
+/**
+ * The label of the write of a view (`view`, its own `key` or null) that is about to send its request: it takes the
+ * next order number as Rust does. Null outside a job run, after a divergence, and for a write in a transaction.
+ */
+function writeScope(view, key) {
+    if (!jobRun || jobRunId === null || view === 'tx') return null
+    if (key !== null) return `o:${key}`
+    newIdCount = 0
+    return `w:${nextOrder++}`
+}
+
+/**
+ * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
+ * its label. In a job run the op says so (`generated`), so that Rust can give it a random id when the write diverges.
+ */
+function assignIds(view, ops, scope) {
+    let index = 0
+    for (let i = 0; i < ops.length; i++) {
+        const op = ops[i]
+        if (op.create === undefined || op.record.id !== undefined) continue
+        let label = null
+        if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
+        else if (scope !== null) label = `${scope}:${index++}`
+        defineValue(op.record, 'id', makeId(label))
+        if (label !== null && jobRunId !== null) defineValue(op, 'generated', true)
+    }
 }
 
 // A write key: 16 to 64 characters of `[A-Za-z0-9_-]` (`WriteKey::parse`).
@@ -510,22 +545,11 @@ function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {
         const record = writeValue(name, item.record)
-        return createOp(collectionArg(name, item.create), record)
+        return { create: collectionArg(name, item.create), record }
     }
     if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: writeValue(name, item.set) }
     if (item.delete !== undefined) return { delete: collectionArg(name, item.delete), id: idArg(name, item.id) }
     throw typeError(name, 'an item has create, update or delete')
-}
-
-/**
- * The create op of `record` in `collection`. A record with no id gets one (`makeId`); in a job run the op says so
- * (`generated`), so that Rust can give it a random id when the write diverges (spec 11.4).
- */
-function createOp(collection, record) {
-    if (record.id !== undefined) return { create: collection, record }
-    const generated = jobRunId !== null
-    defineValue(record, 'id', makeId())
-    return { create: collection, record, generated }
 }
 
 /**
@@ -593,7 +617,11 @@ function makeView(view, as, prefix) {
         return ask(message)
     }
     // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
-    const write = async (fn, ops, key) => (await request(fn, 'write', { ops, key })).written
+    // The checks of the write are done: it takes its order number and its ids (`writeScope`, `assignIds`), then sends.
+    const write = async (fn, ops, key) => {
+        assignIds(view, ops, writeScope(view, key))
+        return (await request(fn, 'write', { ops, key })).written
+    }
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
         async get(collection, id) {
@@ -613,7 +641,7 @@ function makeView(view, as, prefix) {
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
             const key = writeKeyOption(name('create'), view, options)
-            return (await write('create', [createOp(collection, row)], key))[0]
+            return (await write('create', [{ create: collection, record: row }], key))[0]
         },
         async update(collection, target, set, options) {
             checkScope(name('update'), view)
@@ -671,9 +699,13 @@ async function transaction(run, options) {
     if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
     checkScope('db.transaction', 'global')
     const key = writeKeyOption('db.transaction', 'global', options)
+    // The transaction takes its order number as the first run did, also when its key holds an answer.
+    const scope = writeScope('global', key)
     const begun = await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
     if (begun.replayed !== undefined) return JSONParse(begun.replayed)
     openTransactions++
+    txScope = scope
+    txIndex = 0
     let result
     let stored = null
     try {
@@ -681,12 +713,14 @@ async function transaction(run, options) {
         if (jobRun) stored = storedResult(result)
     } catch (error) {
         openTransactions--
+        txScope = null
         try {
             await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
         } catch {}
         throw error
     }
     openTransactions--
+    txScope = null
     await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
     return result
 }
@@ -740,9 +774,14 @@ export function reject(code, message, options) {
     return new FerrobaseError('rejected', StringConstructor(message), { reason: code, field })
 }
 
-/** A ULID that Rust makes (spec 6.7); in a job run, the next id of the run (spec 11.4). */
+/**
+ * A ULID that Rust makes (spec 6.7). In a job run (spec 11.4): in a transaction the next id of its label; else the next
+ * id before the next order number (`n:<k>:<n>`).
+ */
 export function newId() {
-    return makeId()
+    if (jobRunId === null) return native.newId()
+    if (openTransactions > 0 && txScope !== null) return makeId(`${txScope}:${txIndex++}`)
+    return makeId(`n:${nextOrder}:${newIdCount++}`)
 }
 
 /** The `db` of a guard: `get` and `find`, which read as the user of the write. */
@@ -779,7 +818,10 @@ async function runCall(kind, index, input) {
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
-    nextJobId = 0
+    nextOrder = 0
+    newIdCount = 0
+    txScope = null
+    txIndex = 0
     defineValue(context, 'db', dbFor(kind))
     const value = await entry.run(context)
     const result = JSONStringify(value)

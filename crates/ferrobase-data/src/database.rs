@@ -3887,14 +3887,16 @@ impl Database {
     }
 
     /// Ends the run of the job `id` (spec 11.4): `Done` deletes the row; `Retry` sets it back to `waiting` at its time
-    /// with its error; `Failed` sets it to `failed` with its error. The stored error is at most 8 KiB.
+    /// with its error; `Failed` sets it to `failed` with its error. The stored error is at most 8 KiB. A `Retry` of a
+    /// keyed row whose twin (the same name and key) waits ends the row `replaced` instead (spec 11.1): the answer is
+    /// then the id of the twin.
     ///
     /// # Errors
     ///
     /// `storage` for a failure of SQLite; `server_busy` when the writer has stopped.
-    pub fn end_job(&self, id: &str, end: crate::jobs::JobEnd) -> Result<(), WriteError> {
+    pub fn end_job(&self, id: &str, end: crate::jobs::JobEnd) -> Result<Option<String>, WriteError> {
         match self.job_command(crate::jobs::JobCommand::End { id: id.to_string(), end })? {
-            crate::jobs::JobAnswer::Ended => Ok(()),
+            crate::jobs::JobAnswer::Ended(replaced_by) => Ok(replaced_by),
             other => Err(write_storage(format!("the end of a job got the answer {other:?}"))),
         }
     }

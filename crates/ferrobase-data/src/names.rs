@@ -298,12 +298,13 @@ pub fn new_ulid(now_ms: u64, random: [u8; 10]) -> String {
         .collect()
 }
 
-/// The id number `number` of a run of the job `job` (spec 11.4): a ULID whose time part is the time part of the job id
-/// (the time of its enqueue), and whose 80 random bits are the first 48 bits of the SHA-256 of the job id and then
-/// `number` (32 bits). So each run of the job makes the same ids in the same order, the ids of one run go up, and two
-/// jobs make other ids. `None` when `job` is not a ULID.
+/// The id `label` of a run of the job `job` (spec 11.4): a ULID whose time part is the time part of the job id (the time
+/// of its enqueue), and whose 80 random bits are the first 80 bits of the SHA-256 of the job id and the label. The label
+/// names the place of the id in the run (the order number of its write and its index there, or the own key of the
+/// write), so each run of the job makes the same id at the same place, and two jobs make other ids. `None` when `job` is
+/// not a ULID.
 #[must_use]
-pub fn job_ulid(job: &str, number: u32) -> Option<String> {
+pub fn job_ulid(job: &str, label: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     if !is_ulid(job) {
         return None;
@@ -312,10 +313,14 @@ pub fn job_ulid(job: &str, number: u32) -> Option<String> {
         let index = ULID_ALPHABET.iter().position(|letter| *letter == byte)?;
         u64::try_from(index).ok().map(|index| (time << 5) | index)
     })?;
-    let hash = Sha256::digest(format!("ferrobase job ids {job}").as_bytes());
+    let mut hasher = Sha256::new();
+    hasher.update(b"ferrobase job ids\0");
+    hasher.update(job.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(label.as_bytes());
+    let hash = hasher.finalize();
     let mut random = [0_u8; 10];
-    random[..6].copy_from_slice(&hash[..6]);
-    random[6..].copy_from_slice(&number.to_be_bytes());
+    random.copy_from_slice(&hash[..10]);
     Some(new_ulid(time, random))
 }
 
@@ -377,18 +382,18 @@ pub fn test_id(name: &str) -> String {
 mod tests {
     use super::{UlidMaker, is_ulid, job_ulid, new_ulid, test_id};
 
-    /// The ids of a job run keep the time part of the job id, go up with their number, differ between jobs, and need a
-    /// job id that is a ULID.
+    /// The ids of a job run keep the time part of the job id, are the same for the same label, differ for other labels
+    /// and other jobs, and need a job id that is a ULID.
     #[test]
     fn the_ids_of_a_job_run_come_from_the_job_id() {
         let job = new_ulid(1_700_000_000_000, [7; 10]);
         let other = new_ulid(1_700_000_000_000, [8; 10]);
-        let (first, second) = (job_ulid(&job, 0).unwrap(), job_ulid(&job, 1).unwrap());
+        let (first, second) = (job_ulid(&job, "w:0:0").unwrap(), job_ulid(&job, "w:0:1").unwrap());
         assert!(is_ulid(&first) && first[..10] == job[..10], "{first}");
-        assert!(first < second);
-        assert_eq!(job_ulid(&job, 0), Some(first.clone()));
-        assert_ne!(job_ulid(&other, 0), Some(first));
-        assert_eq!(job_ulid("not a ulid", 0), None);
+        assert_ne!(first, second);
+        assert_eq!(job_ulid(&job, "w:0:0"), Some(first.clone()));
+        assert_ne!(job_ulid(&other, "w:0:0"), Some(first));
+        assert_eq!(job_ulid("not a ulid", "w:0:0"), None);
     }
 
     #[test]

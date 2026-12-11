@@ -23,6 +23,12 @@ use crate::{CallError, CallTarget, Class, Place, Pool, PoolSettings, Registratio
 /// The job permits of each shared thread by default (spec 11.3).
 const PERMITS_PER_THREAD: usize = 4;
 
+/// The wait of the runner after the first failed claim; each next failure doubles it, up to `CLAIM_BACKOFF_MAX`.
+const CLAIM_BACKOFF_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait of the runner after a failed claim.
+const CLAIM_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 /// The settings of the job runner.
 #[derive(Debug, Clone, Copy)]
 pub struct JobSettings {
@@ -87,6 +93,8 @@ struct Inner {
     running: AtomicUsize,
     /// The runs that ended (their row was changed after the run).
     ended: AtomicU64,
+    /// The claims that failed.
+    claims_failed: AtomicU64,
     /// Goes up at each change that `idle` checks again for: a claim and the end of a run.
     state: watch::Sender<u64>,
     /// Goes up at the end of each run: the runner checks the next due time again (a retry changes it).
@@ -118,6 +126,7 @@ impl Jobs {
             permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
             running: AtomicUsize::new(0),
             ended: AtomicU64::new(0),
+            claims_failed: AtomicU64::new(0),
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
@@ -160,12 +169,23 @@ impl Jobs {
     /// Resolves when at least `count` runs ended (their row was changed after the run).
     #[cfg(feature = "test-support")]
     pub fn ended_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.ended)
+    }
+
+    /// Resolves when at least `count` claims failed.
+    #[cfg(feature = "test-support")]
+    pub fn claims_failed_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.claims_failed)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn counted_for_tests(&self, count: u64, counter: fn(&Inner) -> &AtomicU64) -> impl Future<Output = ()> + Send + 'static {
         let inner = self.inner.clone();
         async move {
             let mut state = inner.state.subscribe();
             loop {
                 state.borrow_and_update();
-                if inner.ended.load(Ordering::SeqCst) >= count || state.changed().await.is_err() {
+                if counter(&inner).load(Ordering::SeqCst) >= count || state.changed().await.is_err() {
                     return;
                 }
             }
@@ -203,6 +223,8 @@ async fn run_loop(inner: Arc<Inner>) {
     let mut runs = JoinSet::new();
     let mut wake = inner.database.job_wake();
     let mut ends = inner.run_ends.subscribe();
+    // The wait after the last failed claim; `None` after a claim that did not fail.
+    let mut backoff: Option<Duration> = None;
     loop {
         while runs.try_join_next().is_some() {}
         let Ok(permit) = inner.permits.clone().acquire_owned().await else { return };
@@ -218,12 +240,26 @@ async fn run_loop(inner: Arc<Inner>) {
         .await;
         match claimed {
             Ok(Some(job)) => {
+                backoff = None;
                 inner.bump_state();
                 runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
                 continue;
             }
-            Ok(None) => {}
-            Err(error) => tracing::error!(error = %error, "the claim of a job failed; the runner waits for the next event"),
+            Ok(None) => backoff = None,
+            Err(error) => {
+                drop((place, permit, claim));
+                // A claim that fails can fail again at once: the runner waits on the clock, longer at each failure, and
+                // logs one line for each step (never a loop of claims).
+                let wait = backoff.map_or(CLAIM_BACKOFF_FIRST, |last: Duration| last.saturating_mul(2).min(CLAIM_BACKOFF_MAX));
+                backoff = Some(wait);
+                let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                tracing::error!(error = %error, backoff_ms = wait_ms, "job_claim_failed: the claim of a job failed; the runner waits");
+                inner.claims_failed.fetch_add(1, Ordering::SeqCst);
+                inner.bump_state();
+                let at = inner.clock.now_ms().saturating_add(i64::try_from(wait_ms).unwrap_or(i64::MAX));
+                inner.clock.sleep_until(at).await;
+                continue;
+            }
         }
         drop((place, permit, claim));
         let next = blocking({
@@ -283,8 +319,16 @@ impl Inner {
 async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
     let end = run_on_place(&inner, &job, place).await;
     let (database, id) = (inner.database.clone(), job.id.clone());
-    if let Err(error) = blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).await {
-        tracing::error!(job_id = %job.id, name = %job.name, error = %error, "the end of a job run was not stored; the row stays running until the next start");
+    match blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).await {
+        Ok(None) => {}
+        Ok(Some(twin)) => tracing::warn!(
+            job_id = %job.id, by = %twin, name = %job.name,
+            "job_replaced: a waiting job with the same name and key runs in the place of this job"
+        ),
+        Err(error) => tracing::error!(
+            job_id = %job.id, name = %job.name, error = %error,
+            "the end of a job run was not stored; the row stays running until the next start"
+        ),
     }
     inner.ended.fetch_add(1, Ordering::SeqCst);
     inner.run_ends.send_modify(|value| *value += 1);

@@ -1118,8 +1118,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     // The ids of a job run (spec 11.4): the same in each run of the job.
     natives.set(
         "jobId",
-        Function::new(ctx.clone(), |job: String, number: u32| {
-            ferrobase_data::job_ulid(&job, number).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
+        Function::new(ctx.clone(), |job: String, label: String| {
+            ferrobase_data::job_ulid(&job, &label).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
         })?,
     )?;
     let calls = state.clone();

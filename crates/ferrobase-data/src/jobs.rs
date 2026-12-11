@@ -18,7 +18,7 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     name TEXT NOT NULL,
     payload TEXT NOT NULL,
     key TEXT,
-    state TEXT NOT NULL CHECK (state IN ('waiting', 'running', 'failed')),
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'running', 'failed', 'replaced')),
     attempts INTEGER NOT NULL,
     run_at INTEGER NOT NULL,
     origin TEXT,
@@ -146,7 +146,8 @@ pub(crate) enum JobCommand {
 #[derive(Debug)]
 pub(crate) enum JobAnswer {
     Claimed(Option<ClaimedJob>),
-    Ended,
+    /// The end is stored; the id of the waiting twin when the row ended `replaced`.
+    Ended(Option<String>),
     Recovered(usize),
 }
 
@@ -173,19 +174,27 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
             JobAnswer::Claimed(claimed)
         }
         JobCommand::End { id, end } => {
+            let mut replaced_by = None;
             match end {
                 JobEnd::Done => tx.execute("DELETE FROM _jobs WHERE id = ?1", [&id]),
-                JobEnd::Retry { run_at_ms, error } => tx.execute(
-                    "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
-                    params![id, run_at_ms, capped(&error), now_ms],
-                ),
+                JobEnd::Retry { run_at_ms, error } => match waiting_twin(&tx, &id).map_err(write_storage)? {
+                    Some(twin) => {
+                        let changed = replace(&tx, &id, &twin, now_ms);
+                        replaced_by = Some(twin);
+                        changed
+                    }
+                    None => tx.execute(
+                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                        params![id, run_at_ms, capped(&error), now_ms],
+                    ),
+                },
                 JobEnd::Failed { error } => tx.execute(
                     "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
                     params![id, capped(&error), now_ms],
                 ),
             }
             .map_err(write_storage)?;
-            JobAnswer::Ended
+            JobAnswer::Ended(replaced_by)
         }
         JobCommand::Recover(rows) => {
             let mut count = 0;
@@ -196,10 +205,16 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                         params![id, STOPPED_AT_LIMIT, now_ms],
                     )
                 } else {
-                    tx.execute(
-                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, updated_at = ?2 WHERE id = ?1 AND state = 'running'",
-                        params![id, now_ms],
-                    )
+                    match waiting_twin(&tx, &id).map_err(write_storage)? {
+                        Some(twin) => {
+                            log_replaced(&id, &twin);
+                            replace(&tx, &id, &twin, now_ms)
+                        }
+                        None => tx.execute(
+                            "UPDATE _jobs SET state = 'waiting', run_at = ?2, updated_at = ?2 WHERE id = ?1 AND state = 'running'",
+                            params![id, now_ms],
+                        ),
+                    }
                 }
                 .map_err(write_storage)?;
             }
@@ -208,6 +223,32 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
     };
     tx.commit().map_err(write_storage)?;
     Ok(answer)
+}
+
+/// The id of the waiting twin of the row `id`: a waiting job with the same name and key (spec 11.2 makes one while the
+/// row runs). The key means "at most one job waiting", so the row cannot wait again beside it.
+fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
+         ON twin.name = row.name AND twin.key = row.key AND twin.state = 'waiting' AND twin.id <> row.id \
+         WHERE row.id = ?1 AND row.key IS NOT NULL",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Ends the row `id` as `replaced` by its waiting twin `twin` (a final state).
+fn replace(conn: &Connection, id: &str, twin: &str, now_ms: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE _jobs SET state = 'replaced', error = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, format!("replaced_by: {twin}"), now_ms],
+    )
+}
+
+/// Logs that the row `id` ended `replaced` by `twin` (in the recovery; the runner logs the end of a run itself).
+fn log_replaced(id: &str, twin: &str) {
+    tracing::warn!(job_id = %id, by = %twin, "job_replaced: a waiting job with the same name and key runs in the place of this job");
 }
 
 /// The id, the name and the attempts of each `running` row.
@@ -221,9 +262,10 @@ pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))
 }
 
-/// Deletes each `failed` row whose last change is before `before_ms` (the trim; spec 11.1). Returns the count.
+/// Deletes each `failed` or `replaced` row (a final state) whose last change is before `before_ms` (the trim; spec
+/// 11.1). Returns the count.
 pub(crate) fn trim_failed(conn: &Connection, before_ms: i64) -> rusqlite::Result<usize> {
-    conn.execute("DELETE FROM _jobs WHERE state = 'failed' AND updated_at < ?1", [before_ms])
+    conn.execute("DELETE FROM _jobs WHERE state IN ('failed', 'replaced') AND updated_at < ?1", [before_ms])
 }
 
 /// The first [`MAX_JOB_ERROR`] bytes of `error` at most, cut at a character boundary.
