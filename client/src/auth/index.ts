@@ -59,11 +59,26 @@ export const ACCESS_TOKEN_MARGIN_MS = 60_000
 export type ServerSignOut = { serverEnded: true; error: null } | { serverEnded: false; error: FerrobaseError }
 
 /**
+ * What the local stores did at a sign-out (review of Task 18): the refresh token removed from `storage`, and
+ * `lastUserId` and the "signed out" mark written to `plainStorage`. `stored` is false when a step failed (`error` names
+ * the first failure). `markInMemoryOnly` is true when the mark could not be written: this process does not sign in
+ * again by itself, but a new process can, with a refresh token or a cookie that is still live.
+ */
+export interface LocalSignOut {
+    stored: boolean
+    error: FerrobaseError | null
+    markInMemoryOnly: boolean
+}
+
+/**
  * The result of `signOut()` and `signOutAll()`, which resolve when the local sign-out is done: they never wait for the
- * network (review of Task 17). `server` resolves when the server answered (or the request failed); it never rejects.
+ * network (review of Task 17) or for a store (review of Task 18). The state is `signedOut` then. `server` resolves when
+ * the server answered (or the request failed); `storage` resolves when the stores are written (or a write failed).
+ * Neither rejects.
  */
 export interface SignOutResult {
     server: Promise<ServerSignOut>
+    storage: Promise<LocalSignOut>
 }
 
 /** The default of `requestTimeoutMs`. */
@@ -242,30 +257,49 @@ export function createAuth(options: CreateAuthOptions): Auth {
     })()
     const queueUserNow = () => store.fields.user?.id ?? store.fields.lastUserId
 
-    async function rememberUser(id: string | null): Promise<void> {
-        lastUserSet = true
-        await plainStorage.set(keys.user, id)
+    // The "signed out" mark in memory: set by each sign-out, also when the store cannot keep it (review of Task 18).
+    let markedSignedOut = false
+
+    // The writes of the stores run one at a time, in the order of the calls: a write of a sign-out that comes after a
+    // write of a refresh lands after it, and a held write never lets a later one pass it (review of Task 18).
+    let storeChain: Promise<unknown> = Promise.resolve()
+    function inOrder<T>(write: () => Promise<T>): Promise<T> {
+        const run = storeChain.then(write, write)
+        storeChain = run.catch(() => undefined)
+        return run
     }
 
-    // Keeps a session answer: the access token in memory, the refresh token (when the body has one) in `storage`.
-    async function accept(answer: SessionAnswer): Promise<void> {
+    // Keeps a session answer of the generation `began`: the refresh token (when the body has one) in `storage` and the
+    // user in `plainStorage`, then the access token in memory and the state. The generation is checked before the
+    // writes, after each write, and before the state: a sign-out or a sign-in that came while the store wrote takes the
+    // answer back (the refresh token is removed again), so that it never signs a user in after a sign-out (review of
+    // Task 18). False when the answer was dropped.
+    async function accept(answer: SessionAnswer, began: number): Promise<boolean> {
+        const kept = await inOrder(async () => {
+            if (began !== generation) return false
+            if (answer.refreshToken !== undefined) {
+                await storage.set(keys.refresh, answer.refreshToken)
+                if (began !== generation) {
+                    await storage.set(keys.refresh, null)
+                    return false
+                }
+            }
+            lastUserSet = true
+            await plainStorage.set(keys.user, answer.user.id)
+            return began === generation
+        })
+        if (!kept || began !== generation) return false
         access = { token: answer.accessToken, expiresAt: answer.expiresAt }
-        if (answer.refreshToken !== undefined) {
-            await storage.set(keys.refresh, answer.refreshToken)
-        }
-        await rememberUser(answer.user.id)
         store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
+        return true
     }
 
-    async function dropTokens(): Promise<void> {
-        access = null
-        await storage.set(keys.refresh, null)
-    }
-
-    // The session is gone on the server: `signedOut`, with `lastUserId` kept and no listener (ruling R-d).
+    // The session is gone on the server: `signedOut`, with `lastUserId` kept and no listener (ruling R-d). The state
+    // changes first; a store that cannot remove the token is reported.
     async function ended(): Promise<void> {
-        await dropTokens()
+        access = null
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
+        await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
     }
 
     // R3, one at a time. A request that loses its answer (the network) is sent one time more with the same token: the
@@ -275,8 +309,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     const refresh = shared(() =>
         underRefreshLock(async () => {
             const began = generation
-            if ((await plainStorage.get(signedOutKey)) !== null) {
-                if (began === generation) await ended()
+            if (markedSignedOut || (await plainStorage.get(signedOutKey)) !== null) {
+                if (began === generation && store.fields.state !== 'signedOut') await ended()
                 return null
             }
             const token = await storage.get(keys.refresh)
@@ -297,12 +331,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 throw error
             }
             const session = sessionAnswerOf(answer)
-            if (began !== generation) {
-                // A sign-in or a sign-out came while the request ran: the answer is of the session before it.
-                return null
-            }
-            await accept(session)
-            return session.accessToken
+            // A sign-in or a sign-out that came while the request ran, or while the store wrote, drops the answer: it is
+            // of the session before it.
+            return (await accept(session, began)) ? session.accessToken : null
         })
     )
 
@@ -388,12 +419,16 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     // A sign-out (review of Task 17). The first step sets `signingOut`: from then no token is given and a new `connect`
     // is refused, and the raised generation drops each refresh and each `token` frame answer in flight. The server call
-    // (it has its tokens already) runs in the background; the local part never waits for the network: the listeners (the
-    // queue of the user goes, ruling R-d), then the tokens, `lastUserId`, and the mark that keeps the next start from a
-    // silent sign-in. The result's `server` gives the server's answer when it comes.
+    // (it reads its tokens itself) runs in the background; the local part never waits for the network or for a store
+    // (review of Task 18): the memory and the mark in memory first, then the listeners (the queue of the user goes,
+    // ruling R-d), then `signedOut`. The stores are written after it, in order after each earlier write: the mark that
+    // keeps the next start from a silent sign-in, the refresh token, and `lastUserId`. The result's `server` and
+    // `storage` give the answers when they come.
     async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
         generation += 1
         access = null
+        markedSignedOut = true
+        lastUserSet = true
         store.update({ state: 'signingOut' })
         const server = serverCall().then(
             (): ServerSignOut => ({ serverEnded: true, error: null }),
@@ -407,17 +442,47 @@ export function createAuth(options: CreateAuthOptions): Auth {
         )
         try {
             await runSignOutListeners()
-            generation += 1
-            await plainStorage.set(signedOutKey, '1')
-            await dropTokens()
-            await rememberUser(null)
         } finally {
+            generation += 1
             store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
         }
-        return { server }
+        return { server, storage: inOrder(writeSignedOut) }
+    }
+
+    // The writes of a sign-out to the stores. Each step runs also when one before it failed; the first failure is the
+    // result's error. A mark that the store did not keep stays in memory only.
+    async function writeSignedOut(): Promise<LocalSignOut> {
+        const failures: unknown[] = []
+        const step = async (write: () => Promise<void>) => {
+            try {
+                await write()
+                return true
+            } catch (error) {
+                failures.push(error)
+                return false
+            }
+        }
+        const marked = await step(() => plainStorage.set(signedOutKey, '1'))
+        await step(() => storage.set(keys.refresh, null))
+        await step(() => plainStorage.set(keys.user, null))
+        const first = failures[0]
+        if (first === undefined) return { stored: true, error: null, markInMemoryOnly: false }
+        const message = `A store failed at the sign-out: ${first instanceof Error ? first.message : String(first)}`
+        return { stored: false, error: first instanceof FerrobaseError ? first : new FerrobaseError('storage', message), markInMemoryOnly: !marked }
     }
 
     // An access token for R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the session.
+    // The stored refresh token, for the server call of a sign-out. A store that fails makes the call fail with `storage`,
+    // which the result's `server` reports (review of Task 18).
+    function readRefresh(): Promise<string | null> {
+        const read = storage.get(keys.refresh).catch((error: unknown) => {
+            throw new FerrobaseError('storage', `The refresh token cannot be read: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        // The server call awaits it; until then a failure is not an unhandled rejection.
+        read.catch(() => undefined)
+        return read
+    }
+
     async function bearerForSignOut(token: string | null): Promise<string> {
         return sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } })).accessToken
     }
@@ -507,7 +572,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return (await route({ method: 'GET', path: '/config' })) as AuthConfig
         },
         async signIn(name, password) {
+            const began = generation
             const answer = await route({ method: 'POST', path: '/sign-in', body: { name, password } })
+            // A sign-out (or another sign-in) that came while the request ran wins: this answer is dropped (review of
+            // Task 18).
+            const dropped = () => new FerrobaseError('signed_out', 'A sign-out or another sign-in came while the sign-in ran')
+            if (began !== generation) throw dropped()
             if (isObject(answer) && isObject(answer.pending)) {
                 const pending = answer.pending as unknown as PendingAnswer
                 store.update({ state: 'pending', pending })
@@ -516,22 +586,32 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const session = sessionAnswerOf(answer)
             // A refresh or a `token` frame answer of the session before this one is dropped.
             generation += 1
-            await plainStorage.set(signedOutKey, null)
-            await accept(session)
+            const mine = generation
+            await inOrder(async () => {
+                if (mine === generation) await plainStorage.set(signedOutKey, null)
+            })
+            if (mine !== generation) throw dropped()
+            markedSignedOut = false
+            if (!(await accept(session, mine))) throw dropped()
             return { session }
         },
         async signOut() {
             const bearer = access?.token
-            const token = await storage.get(keys.refresh)
-            return signedOut(() => route({ method: 'POST', path: '/sign-out', body: token === null ? {} : { refreshToken: token }, ...(bearer === undefined ? {} : { bearer }) }))
+            // The stored token is read with the server call, in the background: the local sign-out waits for no store
+            // (review of Task 18). The read starts now, before the sign-out's own writes.
+            const token = readRefresh()
+            return signedOut(async () => {
+                const refreshToken = await token
+                return route({ method: 'POST', path: '/sign-out', body: refreshToken === null ? {} : { refreshToken }, ...(bearer === undefined ? {} : { bearer }) })
+            })
         },
         async signOutAll(options = {}) {
-            // The tokens come first, from memory and the store: the local sign-out waits for no request. With no live
-            // access token, the background call gets one with R3 before R5.
+            // The tokens come first, from memory and the store: the local sign-out waits for no request and no store.
+            // With no live access token, the background call gets one with R3 before R5.
             const live = liveToken()
-            const token = await storage.get(keys.refresh)
+            const token = readRefresh()
             return signedOut(async () => {
-                const bearer = live ?? (await bearerForSignOut(token))
+                const bearer = live ?? (await bearerForSignOut(await token))
                 return route({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true }, bearer })
             })
         },

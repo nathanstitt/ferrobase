@@ -19,18 +19,28 @@ const keychain = vi.hoisted(() => ({
     items: new Map<string, string>(),
     calls: [] as [string, string][],
     refuseNextSet: false,
+    // The answer of `getSecurityLevel`: null on iOS, the best level of the device on Android.
+    level: null as string | null,
+    // The options of each `setGenericPassword` but the service.
+    options: [] as { accessible?: string; securityLevel?: string }[],
 }))
 
 vi.mock('react-native-keychain', () => ({
+    ACCESSIBLE: { AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 'AccessibleAfterFirstUnlockThisDeviceOnly' },
+    SECURITY_LEVEL: { ANY: 'ANY', SECURE_SOFTWARE: 'SECURE_SOFTWARE', SECURE_HARDWARE: 'SECURE_HARDWARE' },
+    async getSecurityLevel() {
+        return keychain.level
+    },
     async getGenericPassword(options?: { service?: string }) {
         const service = options?.service ?? ''
         keychain.calls.push(['get', service])
         const password = keychain.items.get(service)
         return password === undefined ? false : { username: service, password, service, storage: 'fake' }
     },
-    async setGenericPassword(username: string, password: string, options?: { service?: string }) {
+    async setGenericPassword(username: string, password: string, options?: { service?: string; accessible?: string; securityLevel?: string }) {
         const service = options?.service ?? ''
         keychain.calls.push(['set', service])
+        keychain.options.push({ accessible: options?.accessible, securityLevel: options?.securityLevel })
         if (keychain.refuseNextSet) {
             keychain.refuseNextSet = false
             return false
@@ -169,13 +179,15 @@ describe('sign-out', () => {
         auth.onSignOut(() => {
             seen.push(`second ${auth.state} ${storage.values.size}`)
         })
-        await auth.signOut()
+        const result = await auth.signOut()
         // The stored token is still there when the listeners run; the state is `signingOut`, which gives no token
         // (review of Task 17).
         expect(seen).toEqual(['first signingOut 1 none', 'second signingOut 1'])
         expect(auth.state).toBe('signedOut')
         expect(auth.user).toBeNull()
         expect(auth.lastUserId).toBeNull()
+        // The stores are written after the local sign-out (review of Task 18).
+        expect((await result.storage).stored).toBe(true)
         expect(storage.values.size).toBe(0)
         // The plain store holds only the local sign-out mark (review of Task 16), no user id.
         expect([...plainStorage.values.keys()].map((key) => key.split('.').slice(0, 2).join('.'))).toEqual(['ferrobase.signedOut'])
@@ -295,6 +307,35 @@ describe('secureStorage (native)', () => {
             ['get', one],
             ['get', two],
         ])
+    })
+
+    it('an item is readable only on this device after the first unlock (iOS), in the secure hardware where the device has it (Android), else with one warning (review of Task 18)', async () => {
+        keychain.items.clear()
+        keychain.options.length = 0
+        const warnings: string[] = []
+        const onWarning = (message: string) => warnings.push(message)
+        // iOS: no security level.
+        keychain.level = null
+        await secureStorage({ onWarning }).set('ferrobase.refresh.a', 'token')
+        // Android with secure hardware.
+        keychain.level = 'SECURE_HARDWARE'
+        await secureStorage({ onWarning }).set('ferrobase.refresh.b', 'token')
+        expect(warnings).toEqual([])
+        // Android with no secure hardware: the best level, and one warning for two writes.
+        keychain.level = 'SECURE_SOFTWARE'
+        const software = secureStorage({ onWarning })
+        await software.set('ferrobase.refresh.c', 'token')
+        await software.set('ferrobase.refresh.c', 'token 2')
+        const accessible = 'AccessibleAfterFirstUnlockThisDeviceOnly'
+        expect(keychain.options).toEqual([
+            { accessible, securityLevel: undefined },
+            { accessible, securityLevel: 'SECURE_HARDWARE' },
+            { accessible, securityLevel: 'SECURE_SOFTWARE' },
+            { accessible, securityLevel: 'SECURE_SOFTWARE' },
+        ])
+        expect(warnings).toHaveLength(1)
+        expect(warnings[0]).toContain('SECURE_HARDWARE')
+        keychain.level = null
     })
 
     it('a refused write of the key store throws: the token is not silently lost', async () => {

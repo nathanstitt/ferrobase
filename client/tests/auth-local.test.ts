@@ -275,6 +275,8 @@ describe('a sign-out that never waits for the network (review of Task 17)', () =
         const result = await auth.signOut()
         expect(auth.state).toBe('signedOut')
         expect(auth.lastUserId).toBeNull()
+        // The stores are written after the local sign-out, also while R4 and the refresh hang (review of Task 18).
+        expect(await result.storage).toEqual({ stored: true, error: null, markInMemoryOnly: false })
         expect([...storage.values.values()]).toEqual([])
         // The answers come later: R4's goes to `result.server`; the refresh's is dropped.
         r4.resolve(json({}))
@@ -416,6 +418,7 @@ describe('the local sign-out mark', () => {
         await first.signIn('a', 'pw')
         const result = await first.signOut()
         expect((await result.server).serverEnded).toBe(false)
+        expect((await result.storage).stored).toBe(true)
         // A reload: a new Auth on the same plain storage.
         const reloaded = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
         await reloaded.start()
@@ -427,5 +430,110 @@ describe('the local sign-out mark', () => {
         await again.start()
         expect(again.state).toBe('signedIn')
         expect(fake.count('/api/auth/refresh')).toBe(1)
+    })
+})
+
+/** A store whose reads and writes can fail, and whose next write can be held until the test lets it go. */
+function controlledStorage() {
+    const inner = memoryStorage()
+    const control = { failGet: false, failSet: false, hold: null as ReturnType<typeof deferred<void>> | null, writing: deferred<void>() }
+    return {
+        control,
+        values: inner.values,
+        async get(key: string) {
+            if (control.failGet) throw new Error('E_CRYPTO_FAILED')
+            return inner.get(key)
+        },
+        async set(key: string, value: string | null) {
+            if (control.failSet) throw new Error('E_CRYPTO_FAILED')
+            const hold = control.hold
+            if (hold !== null && value !== null) {
+                control.hold = null
+                control.writing.resolve()
+                await hold.promise
+            }
+            return inner.set(key, value)
+        },
+    }
+}
+
+describe('the sign-out and the key store (review of Task 18)', () => {
+    it('N1: a key store whose read fails does not stop the sign-out; the server result says storage', async () => {
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 's1')) })
+        const storage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        storage.control.failGet = true
+        const result = await auth.signOut()
+        expect([auth.state, auth.user, await auth.accessToken()]).toEqual(['signedOut', null, null])
+        expect((await result.server).error?.code).toBe('storage')
+    })
+
+    it('N1: a key store whose writes fail: signOut resolves, the state is signedOut, the result names the failure, and the mark stays in memory', async () => {
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 's1')), '/api/auth/refresh': () => json(answer('A', 's1')) })
+        const storage = controlledStorage()
+        const plainStorage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage, fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        storage.control.failSet = true
+        plainStorage.control.failSet = true
+        const result = await auth.signOut()
+        expect([auth.state, auth.user, auth.lastUserId]).toEqual(['signedOut', null, null])
+        const local = await result.storage
+        expect([local.stored, local.error?.code, local.markInMemoryOnly]).toEqual([false, 'storage', true])
+        // The mark in memory keeps a later refresh from signing in again with the token that the store still holds.
+        await auth.start()
+        expect(auth.state).toBe('signedOut')
+        expect(fake.count('/api/auth/refresh')).toBe(0)
+    })
+
+    it('N2: a refresh whose key store write is held when the sign-out comes does not sign the user in again, and takes back its write', async () => {
+        let refreshes = 0
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
+            '/api/auth/refresh': () => {
+                refreshes += 1
+                return json({ ...answer('A', 's1'), refreshToken: `fb_rt_s1_${refreshes}` })
+            },
+        })
+        const storage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const states: string[] = []
+        auth.subscribe(() => states.push(auth.state))
+        const hold = deferred<void>()
+        storage.control.hold = hold
+        // The token in memory is near its end: the call refreshes, and the write of the new refresh token is held.
+        const token = auth.accessToken()
+        await storage.control.writing.promise
+        const result = await auth.signOut()
+        hold.resolve()
+        expect(await token).toBeNull()
+        await result.storage
+        expect(states).toEqual(['signingOut', 'signedOut'])
+        expect([auth.state, auth.user]).toEqual(['signedOut', null])
+        expect(storage.values.get(keysOf(URL).refresh)).toBeUndefined()
+    })
+
+    it('N3: a sign-in answer that comes after a later sign-out is dropped', async () => {
+        const held = deferred<Response>()
+        const fake = fakeFetch({ '/api/auth/sign-in': () => held.promise })
+        const storage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        const signIn = auth.signIn('a', 'pw')
+        await (await auth.signOut()).storage
+        held.resolve(json(answer('A', 's1')))
+        await expect(signIn).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+        expect([auth.state, auth.user]).toEqual(['signedOut', null])
+        expect(storage.values.get(keysOf(URL).refresh)).toBeUndefined()
+        // Positive control: a sign-in with no sign-out after it signs in.
+        const fresh = createAuth({
+            url: URL,
+            storage: controlledStorage(),
+            plainStorage: memoryStorage(),
+            fetch: fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 's2')) }).fetcher,
+        })
+        await fresh.signIn('a', 'pw')
+        expect(fresh.state).toBe('signedIn')
     })
 })

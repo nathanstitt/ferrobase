@@ -2,15 +2,39 @@
 // (Keychain on iOS, Keystore on Android) through `react-native-keychain`, an optional peer of this package. The React
 // Native CLI links the module; no Expo is needed.
 
-import { getGenericPassword, resetGenericPassword, setGenericPassword } from 'react-native-keychain'
+import { ACCESSIBLE, getGenericPassword, getSecurityLevel, resetGenericPassword, SECURITY_LEVEL, setGenericPassword } from 'react-native-keychain'
 import { FerrobaseError } from '../protocol.ts'
 import type { TokenStorage } from './storage.ts'
+
+/** The options of {@link secureStorage}. */
+export interface SecureStorageOptions {
+    /** Gets the warning when the device has no secure hardware for the key (Android). Default: `console.warn`. */
+    onWarning?: (message: string) => void
+}
 
 /**
  * A {@link TokenStorage} over the OS key store. Each key is its own key-store item: the key is the item's `service`, and
  * the keys of the auth module name the server URL (`ferrobase.refresh.<hash>`), so each server has its own item.
+ *
+ * The item can be read only on this device, after its first unlock (iOS: `AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`; it does
+ * not go into a backup that another device restores). On Android the key is in the secure hardware where the device has
+ * it (`SECURE_HARDWARE`); else the item takes the best level of the device, and one warning goes to `onWarning`
+ * (review of Task 18).
  */
-export function secureStorage(): TokenStorage {
+export function secureStorage(options: SecureStorageOptions = {}): TokenStorage {
+    const warn = options.onWarning ?? ((message: string) => globalThis.console?.warn(message))
+    // The security level of the writes, read one time: undefined on iOS (no levels).
+    let level: Promise<SECURITY_LEVEL | undefined> | null = null
+    const securityLevel = () => {
+        level ??= getSecurityLevel().then((best) => {
+            if (best === null) return undefined
+            if (best !== SECURITY_LEVEL.SECURE_HARDWARE) {
+                warn(`The key store of this device has no SECURE_HARDWARE level; the refresh token is kept at the level ${best}`)
+            }
+            return best
+        })
+        return level
+    }
     return {
         async get(key) {
             const found = await getGenericPassword({ service: key })
@@ -21,7 +45,12 @@ export function secureStorage(): TokenStorage {
                 await resetGenericPassword({ service: key })
                 return
             }
-            if ((await setGenericPassword(key, value, { service: key })) === false) {
+            const stored = await setGenericPassword(key, value, {
+                service: key,
+                accessible: ACCESSIBLE.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+                securityLevel: await securityLevel(),
+            })
+            if (stored === false) {
                 throw new FerrobaseError('storage', 'The OS key store did not keep the value')
             }
         },

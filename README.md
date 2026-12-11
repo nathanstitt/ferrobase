@@ -29,7 +29,7 @@ Run these commands in the root of the repository. The `create-user` lines make t
 
 The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`.
 
-The example page signs in with an email and a password (`example/app/sign-in.tsx`, through `@ferrobase/client/auth`).
+The example page signs in with an email and a password (`example/app/sign-in.tsx`, through `@ferrobase/client/auth`). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store: on iOS readable only on this device after its first unlock (`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`), on Android in the secure hardware (`SECURE_HARDWARE`) where the device has it, else at the best level of the device with one warning (`secureStorage({ onWarning })`). `auth.signOut()` resolves when the state is `signedOut`, also when the network or a store fails; its result has `server` (the server's answer) and `storage` (the writes of the stores; a failure is reported there, not thrown).
 
 Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser keeps one session), and sign in as `alice@example.test`, `bob@example.test` and `carol@example.test`. The page keeps the session over a reload; "Sign out" ends it in each tab of that browser. The browser keeps the refresh token in an HttpOnly cookie that Chromium and Firefox accept on `http://localhost` and `http://127.0.0.1`; Safari needs TLS for it.
 

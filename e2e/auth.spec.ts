@@ -184,3 +184,69 @@ test('a cross-site page cannot refresh', async ({ browser }) => {
     // The positive control: the page of the server's own origin refreshes, and the session stays.
     expect((await sessionsOf(victim)).session).toBe(session)
 })
+
+// The review of Task 18, item 5: a page of another site, whose origin is not a loopback origin (`attacker.test`, which
+// Chromium maps to 127.0.0.1). The browser sends no `SameSite=Strict` cookie with its requests, and it sends no JSON
+// request to another origin without a CORS preflight, which the server does not allow. So a browser never brings such a
+// request to the server's origin check: the Rust test `csrf_refresh` proves that check, with a JSON request and the
+// cookie from a foreign origin. This test proves the two browser rules that come before it.
+test('a page of another site sends no cookie and no JSON request', async ({ playwright }) => {
+    const browser = await playwright.chromium.launch({ args: ['--host-resolver-rules=MAP attacker.test 127.0.0.1'] })
+    try {
+        const context = contexts.track(await browser.newContext({ baseURL: direct }))
+        const victim = await context.newPage()
+        await signIn(victim, 'alice')
+        await expect(victim.getByTestId('notes-count')).toBeVisible()
+        const { session, access } = await sessionsOf(victim)
+        const before = await listedSessions(victim, access)
+        const cookieOf = async () => (await context.cookies(direct)).find((cookie) => cookie.name === '__Host-fb_refresh')?.value
+        const cookie = await cookieOf()
+        expect(cookie).toMatch(/^fb_rt_/)
+
+        proxy = await startProxy(port)
+        const attacker = await context.newPage()
+        await attacker.goto(`http://attacker.test:${proxy.port}/api/auth/config`)
+        const refreshUrl = `${direct}/api/auth/refresh`
+        // A form post: the browser sends it, with no cookie (another site), and the server refuses it.
+        const answers = attacker.waitForResponse((response) => response.url() === refreshUrl && response.request().method() === 'POST')
+        await attacker.evaluate((url) => {
+            const frame = document.createElement('iframe')
+            frame.name = 'target'
+            document.body.append(frame)
+            const form = document.createElement('form')
+            form.method = 'POST'
+            form.action = url
+            form.target = 'target'
+            document.body.append(form)
+            form.submit()
+        }, refreshUrl)
+        const formAnswer = await answers
+        expect((await formAnswer.request().allHeaders()).cookie ?? '').not.toContain('__Host-fb_refresh=')
+        expect(formAnswer.status()).toBeGreaterThanOrEqual(400)
+        expect(formAnswer.headers()['set-cookie']).toBeUndefined()
+        // A JSON request with the cookie: the browser asks the server first (a preflight), and stops at its answer. The
+        // POST gets no answer of the server (Playwright shows the request that the browser stopped, with no response).
+        const posts: number[] = []
+        attacker.on('response', (response) => {
+            if (response.url() === refreshUrl && response.request().method() === 'POST') posts.push(response.status())
+        })
+        const outcome = await attacker.evaluate(
+            (url) =>
+                fetch(url, { method: 'POST', mode: 'cors', credentials: 'include', headers: { 'content-type': 'application/json' }, body: '{}' }).then(
+                    (answer) => `answered ${answer.status}`,
+                    (error: unknown) => `refused ${error instanceof TypeError}`
+                ),
+            refreshUrl
+        )
+        expect(outcome).toBe('refused true')
+        expect(posts).toEqual([])
+        // The session is the same: not rotated and not ended.
+        expect(await cookieOf()).toBe(cookie)
+        expect(await listedSessions(victim, access)).toEqual(before)
+        // The positive control: the page of the server's own origin refreshes.
+        expect((await sessionsOf(victim)).session).toBe(session)
+    } finally {
+        await contexts.closeAll()
+        await browser.close()
+    }
+})
