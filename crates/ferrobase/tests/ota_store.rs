@@ -268,10 +268,10 @@ fn a_release_adds_to_the_list_and_is_current() {
     let empty = Store::open(&work.path().join("empty"));
     assert_eq!(
         empty.read_index().unwrap(),
-        Index { format_version: 1, generation: 0, channels: Default::default() },
+        Index { format_version: 1, generation: 0, nonce: String::new(), channels: Default::default() },
         "no file: the empty index"
     );
-    assert_eq!(empty.generation().unwrap(), 0);
+    assert_eq!(empty.generation().unwrap(), ferrobase::ota::Generation::default());
     let first = import(&store, work.path(), "ios", FINGERPRINT, "first");
     let released = store.release(&production(), &first, Source::Serve, NOW).unwrap();
     assert_eq!(released.channel, "production");
@@ -308,11 +308,14 @@ fn index_json_has_the_form_of_the_spec() {
     let id = store.import(&dir, PlainJs::Refuse).unwrap().update_id;
     store.release(&production(), &id, Source::Serve, NOW).unwrap();
     let bundle_id = native.bundle_id;
+    // The random nonce of the last commit (review of Task 15, item 1).
+    let nonce = store.generation().unwrap().nonce;
     // Three records of `open_store` and one release: four changes.
     let expected = format!(
         r#"{{
     "formatVersion": 1,
     "generation": 4,
+    "nonce": "{nonce}",
     "channels": {{
         "production": {{
             "ios": {{
@@ -399,6 +402,8 @@ fn a_publish_of_a_listed_update_only_moves_current() {
     let after = store.read_index().unwrap();
     let mut expected = before.clone();
     expected.generation += 1;
+    assert_ne!(after.nonce, before.nonce, "a change writes a new nonce");
+    expected.nonce.clone_from(&after.nonce);
     expected.channels.get_mut("production").unwrap().get_mut("ios").unwrap().get_mut(FINGERPRINT).unwrap().current = first.clone();
     assert_eq!(after, expected, "the list, its times and its sources stay; only current moves");
     // A publish of the current update of an active line changes nothing.
@@ -428,22 +433,24 @@ fn a_serve_release_of_a_listed_update_changes_nothing() {
     assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
 }
 
+/// A new line of `publish` sets the other lines of its channel and platform inactive (review of Task 15, item 2: no
+/// longer a `serve` release), and a publish to an old fingerprint sets its line active again.
 #[test]
-fn a_new_fingerprint_of_serve_sets_the_others_inactive_and_a_publish_sets_one_active_again() {
+fn a_new_fingerprint_of_publish_sets_the_others_inactive_and_a_publish_sets_one_active_again() {
     const THIRD: &str = "fedcba9876543210fedc";
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     let old = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "old", Source::Serve);
-    let other = import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "other", Source::Publish);
+    let other = import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "other", Source::Serve);
     import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "android", Source::Serve);
     import_and_release(&store, work.path(), &"staging".parse().unwrap(), "ios", FINGERPRINT, "staging", Source::Serve);
     let active = |index: &Index, channel: &str, platform: &str, fingerprint: &str| index.channels[channel][platform][fingerprint].active;
     let index = store.read_index().unwrap();
     assert!(active(&index, "production", "ios", FINGERPRINT) && active(&index, "production", "ios", OTHER_FINGERPRINT));
 
-    // The server's own build for a new fingerprint: the other iOS lines of the channel are inactive, and nothing else.
+    // A publish for a new fingerprint: the other iOS lines of the channel are inactive, and nothing else.
     let new = import(&store, work.path(), "ios", THIRD, "new");
-    assert!(store.release(&production(), &new, Source::Serve, NOW + 1).unwrap().changed);
+    assert!(store.release(&production(), &new, Source::Publish, NOW + 1).unwrap().changed);
     let index = store.read_index().unwrap();
     assert!(active(&index, "production", "ios", THIRD));
     assert!(!active(&index, "production", "ios", FINGERPRINT));
@@ -593,14 +600,29 @@ fn an_index_of_format_2_is_ota_store_invalid() {
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     std::fs::create_dir_all(store.root()).unwrap();
-    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 2, "generation": 1, "channels": {}}"#).unwrap();
+    std::fs::write(
+        store.root().join("index.json"),
+        r#"{"formatVersion": 2, "generation": 1, "nonce": "0123456789abcdef", "channels": {}}"#,
+    )
+    .unwrap();
     let error = store.read_index().unwrap_err();
     assert_eq!(error.code(), "ota_store_invalid", "{error}");
     assert!(error.to_string().contains("formatVersion"), "{error}");
+    std::fs::write(
+        store.root().join("index.json"),
+        r#"{"formatVersion": 1, "generation": 7, "nonce": "0123456789abcdef", "channels": {}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store.read_index().unwrap(),
+        Index { format_version: 1, generation: 7, nonce: "0123456789abcdef".into(), channels: Default::default() }
+    );
+    // The generation and its nonce are part of the format.
+    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "nonce": "0123456789abcdef", "channels": {}}"#).unwrap();
+    assert_eq!(store.read_index().unwrap_err().code(), "ota_store_invalid");
     std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "generation": 7, "channels": {}}"#).unwrap();
-    assert_eq!(store.read_index().unwrap(), Index { format_version: 1, generation: 7, channels: Default::default() });
-    // The generation is part of the format.
-    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "channels": {}}"#).unwrap();
+    assert_eq!(store.read_index().unwrap_err().code(), "ota_store_invalid");
+    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "generation": 7, "nonce": "XYZ", "channels": {}}"#).unwrap();
     assert_eq!(store.read_index().unwrap_err().code(), "ota_store_invalid");
 }
 
@@ -680,7 +702,8 @@ fn rollback_to_an_unknown_update_is_refused() {
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     three_releases(&store, work.path());
-    let other = import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "other", Source::Publish);
+    // A serve release: a new line of a publish would retire the line of FINGERPRINT (review of Task 15, item 2).
+    let other = import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "other", Source::Serve);
     let before = std::fs::read(store.root().join("index.json")).unwrap();
     for to in ["0123456789abcdef0123456789abcdef", other.as_str(), "../x"] {
         let error = store.rollback(&production(), Platform::Android, Some(FINGERPRINT), Some(to)).unwrap_err();
@@ -694,8 +717,9 @@ fn rollback_needs_a_fingerprint_when_two_are_active() {
     let work = tempfile::tempdir().unwrap();
     let store = open_store(&work.path().join("data"));
     let [_, b, _] = three_releases(&store, work.path());
-    import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "o1", Source::Publish);
-    import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "o2", Source::Publish);
+    // Serve releases: a new line of a publish would retire the line of FINGERPRINT (review of Task 15, item 2).
+    import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "o1", Source::Serve);
+    import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "o2", Source::Serve);
     let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
     assert!(matches!(error, OtaError::AmbiguousFingerprint { .. }), "{error:?}");
     assert_eq!(error.code(), "ota_ambiguous_fingerprint");
@@ -899,9 +923,10 @@ fn each_change_bumps_the_generation() {
     let work = tempfile::tempdir().unwrap();
     let store = Store::open(&work.path().join("data"));
     let generation = |expected: u64| {
-        assert_eq!(store.generation().unwrap(), expected);
-        assert_eq!(store.read_index().unwrap().generation, expected);
-        assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), format!("{expected}\n"));
+        let index = store.read_index().unwrap();
+        assert_eq!(store.generation().unwrap().number, expected);
+        assert_eq!(index.generation, expected);
+        assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), format!("{expected} {}\n", index.nonce));
     };
     store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
     generation(1);
@@ -932,11 +957,11 @@ fn a_call_under_the_lock_repairs_a_stale_generation_file() {
     let work = tempfile::tempdir().unwrap();
     let store = Store::open(&work.path().join("data"));
     let [a, ..] = three_releases(&store, work.path());
-    assert_eq!(store.generation().unwrap(), 3);
-    std::fs::write(store.root().join("generation"), "2\n").unwrap();
-    assert_eq!(store.generation().unwrap(), 2);
+    assert_eq!(store.generation().unwrap().number, 3);
+    std::fs::write(store.root().join("generation"), format!("2 {}\n", "0".repeat(16))).unwrap();
+    assert_eq!(store.generation().unwrap().number, 2);
     store.release(&production(), &a, Source::Serve, NOW).unwrap();
-    assert_eq!(store.generation().unwrap(), 3);
+    assert_eq!(store.generation().unwrap().number, 3);
     // A file that does not read is the store's fault.
     std::fs::write(store.root().join("generation"), "x").unwrap();
     assert_eq!(store.generation().unwrap_err().code(), "ota_store_invalid");
@@ -954,17 +979,18 @@ fn the_reconcile_writes_a_generation_file_that_is_older_than_the_index() {
     store.reconcile_generation().unwrap();
     assert!(!data.exists(), "the reconcile makes no store");
     three_releases(&store, work.path());
-    assert_eq!(store.generation().unwrap(), 3);
-    std::fs::write(store.root().join("generation"), "2\n").unwrap();
+    assert_eq!(store.generation().unwrap().number, 3);
+    let nonce = store.read_index().unwrap().nonce;
+    std::fs::write(store.root().join("generation"), format!("2 {nonce}\n")).unwrap();
     store.reconcile_generation().unwrap();
-    assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), "3\n");
+    assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), format!("3 {nonce}\n"));
     std::fs::write(store.root().join("generation"), "x").unwrap();
     store.reconcile_generation().unwrap();
-    assert_eq!(store.generation().unwrap(), 3);
+    assert_eq!(store.generation().unwrap().number, 3);
     // A file that is newer than the index is not the window of a stopped change: it stays.
-    std::fs::write(store.root().join("generation"), "9\n").unwrap();
+    std::fs::write(store.root().join("generation"), format!("9 {}\n", "1".repeat(16))).unwrap();
     store.reconcile_generation().unwrap();
-    assert_eq!(store.generation().unwrap(), 9);
+    assert_eq!(store.generation().unwrap().number, 9);
     assert_eq!(store.read_index().unwrap().generation, 3);
 }
 
@@ -1026,11 +1052,11 @@ fn a_damaged_record_is_replaced_with_an_audit_line() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "{").unwrap();
     assert_eq!(store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap_err().code(), "ios_link_set_invalid");
-    let generation = store.generation().unwrap();
+    let generation = store.generation().unwrap().number;
     let old = store.replace_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
     assert_eq!(old.as_deref(), Some("{"), "the text of the damaged record");
     assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(groups(&["maps"])));
-    assert_eq!(store.generation().unwrap(), generation + 1);
+    assert_eq!(store.generation().unwrap().number, generation + 1);
     let audit = std::fs::read_to_string(store.root().join("audit.log")).unwrap();
     assert_eq!(audit.lines().count(), 1, "{audit}");
     assert!(audit.contains(FINGERPRINT) && audit.contains("replace") && audit.contains("maps"), "{audit}");
@@ -1078,8 +1104,10 @@ fn a_serve_release_sets_its_own_line_active_again() {
     let a2 = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a2", Source::Serve);
     store.rollback(&production(), Platform::Ios, Some(FINGERPRINT), None).unwrap();
     assert_eq!(line(FINGERPRINT).current, a1);
-    // B by serve: the new-line rule sets A inactive.
+    // B by serve (no line is set inactive by it: review of Task 15, item 2), and the operator retires A.
     import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "b", Source::Serve);
+    assert!(line(FINGERPRINT).active);
+    store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap();
     assert!(!line(FINGERPRINT).active);
     assert!(line(OTHER_FINGERPRINT).active);
 
@@ -1119,4 +1147,124 @@ fn a_serve_release_sets_its_own_line_active_again() {
     assert!(line(FINGERPRINT).active);
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains(&warning), "{warned:?}");
+}
+
+/// Review of Task 15, item 1: the file `generation` holds the counter and a random nonce that each commit of the index
+/// writes, and the index holds the same nonce. So a store whose counter comes back to the same number (a backup put
+/// back, then as many changes) has another pair.
+#[test]
+fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let pair = |store: &Store| {
+        let generation = store.generation().unwrap();
+        let index = store.read_index().unwrap();
+        assert_eq!((generation.number, generation.nonce.as_str()), (index.generation, index.nonce.as_str()));
+        let file = std::fs::read_to_string(store.root().join("generation")).unwrap();
+        assert_eq!(file, format!("{} {}\n", index.generation, index.nonce));
+        assert_eq!(index.nonce.len(), 16, "{file:?}");
+        assert!(index.nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{file:?}");
+        generation
+    };
+    store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
+    let first = pair(&store);
+    assert_eq!(first.number, 1);
+    // No change: the same pair.
+    store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
+    assert_eq!(pair(&store), first);
+    let [a, ..] = three_releases(&store, work.path());
+    let later = pair(&store);
+    assert_eq!(later.number, 4);
+    assert_ne!(later.nonce, first.nonce);
+    // The reconcile: a file of the same number and another nonce is written again from the index.
+    std::fs::write(store.root().join("generation"), format!("4 {}\n", "0".repeat(16))).unwrap();
+    store.reconcile_generation().unwrap();
+    assert_eq!(pair(&store), later);
+    // A backup of the store put back, and as many changes again: the number comes back, the nonce does not.
+    let backup = (std::fs::read(store.root().join("index.json")).unwrap(), std::fs::read(store.root().join("generation")).unwrap());
+    store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap();
+    let after = pair(&store);
+    std::fs::write(store.root().join("index.json"), &backup.0).unwrap();
+    std::fs::write(store.root().join("generation"), &backup.1).unwrap();
+    store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap();
+    let again = pair(&store);
+    assert_eq!(again.number, after.number);
+    assert_ne!(again.nonce, after.nonce);
+    // A file that is not `<number> <nonce>` does not read.
+    for text in ["4\n", "4 xyz\n", "4  0000000000000000\n", "4 0000000000000000"] {
+        std::fs::write(store.root().join("generation"), text).unwrap();
+        assert_eq!(store.generation().unwrap_err().code(), "ota_store_invalid", "{text:?}");
+    }
+}
+
+/// Review of Task 15, item 2: a `serve` release never sets another line inactive (it activates only its own line). A
+/// `publish` that makes a new line sets each other line of the channel and platform inactive (its warning line:
+/// `ota_command::a_publish_of_a_new_line_names_each_line_that_it_retires`).
+#[test]
+fn only_a_new_line_of_publish_retires_the_other_lines() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let active = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].active;
+    import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a", Source::Serve);
+    import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "b", Source::Serve);
+    assert!(active(FINGERPRINT) && active(OTHER_FINGERPRINT), "a serve release retires no line");
+    import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "android", Source::Serve);
+    import_and_release(&store, work.path(), &"staging".parse().unwrap(), "ios", FINGERPRINT, "staging", Source::Serve);
+
+    import_and_release(&store, work.path(), &production(), "ios", THIRD_FINGERPRINT, "c", Source::Publish);
+    assert!(active(THIRD_FINGERPRINT));
+    assert!(!active(FINGERPRINT) && !active(OTHER_FINGERPRINT), "a new line of publish retires the others");
+    let index = store.read_index().unwrap();
+    assert!(index.channels["production"]["android"][FINGERPRINT].active, "another platform");
+    assert!(index.channels["staging"]["ios"][FINGERPRINT].active, "another channel");
+    // A publish to an existing line retires nothing.
+    import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "d", Source::Publish);
+    assert!(active(FINGERPRINT) && active(THIRD_FINGERPRINT));
+}
+
+/// Review of Task 15, item 3: a rollback to a release that the link-set record of its iOS fingerprint does not hold
+/// (the record was replaced by a narrower one after the release) is refused with `ota_record_conflict`.
+#[test]
+fn a_rollback_to_a_release_that_the_record_does_not_fit_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(FINGERPRINT, &groups(&["maps", "media"])).unwrap();
+    for (label, used) in [("r1", &["maps", "media"][..]), ("r2", &["maps"][..])] {
+        let dir = ios_bundle(work.path(), FINGERPRINT, label, used);
+        store.import_and_release(&dir, PlainJs::Refuse, &production(), Source::Publish, NOW).unwrap();
+    }
+    store.replace_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    let current = store.read_index().unwrap().channels["production"]["ios"][FINGERPRINT].current.clone();
+    let error = store.rollback(&production(), Platform::Ios, Some(FINGERPRINT), None).unwrap_err();
+    assert_eq!(error.code(), "ota_record_conflict", "{error}");
+    assert!(error.to_string().contains("media"), "{error}");
+    assert_eq!(store.read_index().unwrap().channels["production"]["ios"][FINGERPRINT].current, current, "nothing moved");
+}
+
+/// Review of Task 15, item 3: the check of the live releases of a new record does not skip a current release whose
+/// `native.json` does not read: the record is refused.
+#[test]
+fn a_new_record_beside_a_live_release_that_does_not_read_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    let dir = ios_bundle(work.path(), FINGERPRINT, "r1", &["maps"]);
+    let (imported, _) = store.import_and_release(&dir, PlainJs::Refuse, &production(), Source::Publish, NOW).unwrap();
+    std::fs::write(store.update_dir(&imported.update_id).join("native.json"), "{").unwrap();
+    let error = store.replace_ios_binary(FINGERPRINT, &groups(&[])).unwrap_err();
+    assert_eq!(error.code(), "ota_record_conflict", "{error}");
+    assert!(error.to_string().contains(&imported.update_id), "{error}");
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(groups(&["maps"])), "the record stays");
+}
+
+/// Review of Task 15, item 4: an `index.json` larger than the cap (64 MiB) is a damaged index, read no further.
+#[test]
+fn an_index_over_the_size_cap_is_ota_store_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let file = std::fs::OpenOptions::new().write(true).truncate(true).open(store.root().join("index.json")).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let error = store.read_index().unwrap_err();
+    assert_eq!(error.code(), "ota_store_invalid", "{error}");
+    assert!(error.to_string().contains("64 MiB"), "{error}");
 }

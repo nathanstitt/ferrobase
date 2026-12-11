@@ -197,20 +197,21 @@ fn each_command_reconciles_a_stale_generation_file() {
     let data = work.path().join("data");
     publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
     let file = data.join("ota/generation");
-    let index_generation = status(&data).generation;
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"));
-    let stale = |file: &Path| std::fs::write(file, format!("{}\n", index_generation - 1)).unwrap();
+    let index = status(&data);
+    let good = format!("{} {}\n", index.generation, index.nonce);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), good);
+    let stale = |file: &Path| std::fs::write(file, format!("{} {}\n", index.generation - 1, index.nonce)).unwrap();
     stale(&file);
     status(&data);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"), "status");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), good, "status");
     stale(&file);
     let output = ota(&["rollback", "--data", text(&data), "--platform", "android", "--json"]);
     assert_eq!(output.status.code(), Some(1), "a rollback with no earlier release fails: {}", stderr(&output));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"), "a failed rollback");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), good, "a failed rollback");
     stale(&file);
     let output = ota(&["retire", "--data", text(&data), "--platform", "ios", "--fingerprint", FINGERPRINT, "--json"]);
     assert_eq!(output.status.code(), Some(1), "an unknown line: {}", stderr(&output));
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"), "a failed retire");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), good, "a failed retire");
 }
 
 #[test]
@@ -354,4 +355,56 @@ fn register_replace_replaces_a_damaged_record() {
     let audit = std::fs::read_to_string(data.join("ota/audit.log")).unwrap();
     assert_eq!(audit.lines().count(), 1, "{audit}");
     assert_eq!(std::fs::read_to_string(&stored).unwrap(), "{\"groups\":[],\"frameworks\":[]}\n");
+}
+
+/// Review of Task 15, item 2: a publish that makes a new line of a channel and platform sets the other lines inactive,
+/// and its stderr has one warning line that names each of them; a publish to an existing line warns nothing.
+#[test]
+fn a_publish_of_a_new_line_names_each_line_that_it_retires() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    const THIRD: &str = "fedcba9876543210fedc";
+    let quiet = |dir: &Path| {
+        let output = ota(&["publish", "--data", text(&data), "--bundle", text(dir), "--allow-plain-js"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        output
+    };
+    assert!(stderr(&quiet(&bundle(work.path(), "a", "android", Some(FINGERPRINT)))).is_empty());
+    // OTHER is a new line: FINGERPRINT is set inactive, with a warning.
+    let output = quiet(&bundle(work.path(), "b", "android", Some(OTHER_FINGERPRINT)));
+    let warned: Vec<String> = stderr(&output).lines().filter(|line| line.contains("WARN")).map(String::from).collect();
+    assert_eq!(warned.len(), 1, "{}", stderr(&output));
+    assert!(warned[0].contains(&format!("production android {FINGERPRINT}")), "{warned:?}");
+    // A publish to FINGERPRINT again: an existing line, set active, no warning; then THIRD retires both others.
+    assert!(stderr(&quiet(&bundle(work.path(), "c", "android", Some(FINGERPRINT)))).is_empty());
+    let output = quiet(&bundle(work.path(), "d", "android", Some(THIRD)));
+    let warned: Vec<String> = stderr(&output).lines().filter(|line| line.contains("WARN")).map(String::from).collect();
+    assert_eq!(warned.len(), 1, "{}", stderr(&output));
+    for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT] {
+        assert!(warned[0].contains(&format!("production android {fingerprint}")), "{warned:?}");
+    }
+    let line = |fingerprint: &str| status(&data).channels["production"]["android"][fingerprint].active;
+    assert!(!line(FINGERPRINT) && !line(OTHER_FINGERPRINT) && line(THIRD));
+}
+
+/// Review of Task 15, item 3: `register --replace` with the record `"all"` writes a warning line: only a debug binary
+/// links every group, so an iOS update of any set then passes the record of that fingerprint.
+#[test]
+fn register_replace_with_all_warns() {
+    let work = tempfile::tempdir().unwrap();
+    let record = work.path().join("record.json");
+    std::fs::write(&record, r#"{"groups": ["maps"], "frameworks": []}"#).unwrap();
+    let all = work.path().join("all.json");
+    std::fs::write(&all, "\"all\"").unwrap();
+    let replaced = work.path().join("replaced");
+    let args = ["register", "--data", text(&replaced), "--fingerprint", OTHER_FINGERPRINT, "--record", text(&record)];
+    assert_eq!(ota(&args).status.code(), Some(0));
+    for data in [replaced, work.path().join("fresh")] {
+        let output = ota(&["register", "--data", text(&data), "--fingerprint", OTHER_FINGERPRINT, "--record", text(&all), "--replace"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let err = stderr(&output);
+        let warned: Vec<&str> = err.lines().filter(|line| line.contains("every group")).collect();
+        assert_eq!(warned.len(), 1, "{err}");
+        assert!(warned[0].contains("WARN") && warned[0].contains(OTHER_FINGERPRINT), "{warned:?}");
+    }
 }

@@ -70,6 +70,30 @@ fn publish(data: &Path, work: &Path, label: &str, fingerprint: &str) -> String {
     ota(&["publish", "--data", text(data), "--bundle", text(&dir), "--allow-plain-js"])["updateId"].as_str().unwrap().to_string()
 }
 
+/// [`publish`] of a new Android line that keeps the other Android lines active: a new line of a publish sets them
+/// inactive (review of Task 15, item 2), so the current update of each other line is published again by its id.
+fn publish_beside(data: &Path, work: &Path, label: &str, fingerprint: &str) -> String {
+    let id = publish(data, work, label, fingerprint);
+    let index = ota(&["status", "--data", text(data)]);
+    let lines = index["channels"]["production"]["android"].as_object().unwrap().clone();
+    for (other, line) in lines.iter().filter(|(other, _)| *other != fingerprint) {
+        let current = line["current"].as_str().unwrap();
+        assert_eq!(ota(&["publish", "--data", text(data), "--id", current])["fingerprint"], other.as_str());
+    }
+    id
+}
+
+/// Writes the file `generation` of the store of `data` as `<number> <nonce>` (review of Task 15, item 1), with the
+/// nonce of the index (sixteen zeros when the index does not read).
+fn write_generation(data: &Path, number: u64) {
+    let nonce = std::fs::read_to_string(data.join("ota/index.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|index| index["nonce"].as_str().map(String::from))
+        .unwrap_or_else(|| "0".repeat(16));
+    std::fs::write(data.join("ota/generation"), format!("{number} {nonce}\n")).unwrap();
+}
+
 /// An answer: the status, the headers (names in lower case) and the body bytes.
 struct Answer {
     status: u16,
@@ -231,7 +255,7 @@ fn each_refusal_has_its_status_and_body() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
-    publish(&data, work.path(), "b", OTHER_FP);
+    publish_beside(&data, work.path(), "b", OTHER_FP);
     let server = start(&data, &work.path().join("log"));
     let no_update = refusal(&get(&server, "/ota/v1/staging/hbc-99/android/5e9a21c0075632d98638/manifest.json"), 404, "no_update");
     assert_eq!(no_update["message"], "This server has no app for this device.");
@@ -354,7 +378,7 @@ fn an_index_that_does_not_parse_closes_every_line_and_logs_one_error() {
     // A damaged index with a new generation, as a change that a hand edit broke.
     let good = std::fs::read(data.join("ota/index.json")).unwrap();
     std::fs::write(data.join("ota/index.json"), "{").unwrap();
-    std::fs::write(data.join("ota/generation"), "99\n").unwrap();
+    write_generation(&data, 99);
     for _ in 0..3 {
         refusal(&get(&server, &manifest_path("android", FP)), 503, "ota_unavailable");
         refusal(&get(&server, &launch), 503, "ota_unavailable");
@@ -366,7 +390,7 @@ fn an_index_that_does_not_parse_closes_every_line_and_logs_one_error() {
     let mut index: Value = serde_json::from_slice(&good).unwrap();
     index["generation"] = 100.into();
     std::fs::write(data.join("ota/index.json"), serde_json::to_string_pretty(&index).unwrap()).unwrap();
-    std::fs::write(data.join("ota/generation"), "100\n").unwrap();
+    write_generation(&data, 100);
     assert_eq!(manifest_id(&server), id);
 }
 
@@ -378,7 +402,7 @@ fn a_damaged_release_closes_only_its_line() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
-    let other = publish(&data, work.path(), "o", OTHER_FP);
+    let other = publish_beside(&data, work.path(), "o", OTHER_FP);
     let log = work.path().join("log");
     let server = start(&data, &log);
     assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
@@ -425,7 +449,7 @@ fn a_retired_line_is_not_verified() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
-    let other = publish(&data, work.path(), "o", OTHER_FP);
+    let other = publish_beside(&data, work.path(), "o", OTHER_FP);
     ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", OTHER_FP]);
     let launch = data.join("ota/updates").join(&other).join("bundle.hbc");
     let mut bytes = std::fs::read(&launch).unwrap();
@@ -456,6 +480,64 @@ fn a_generation_that_goes_back_is_loaded() {
     std::fs::write(data.join("ota/generation"), &backup_generation).unwrap();
     ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", FP]);
     refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+}
+
+/// Review of Task 15, item 1 (probe P6): a backup of the store put back beside a running server, and then as many
+/// changes as the server had seen: the counter comes back to the number that the server loaded, but each commit wrote
+/// a new nonce, so the server loads the index again and serves the last change (the retire).
+#[test]
+fn a_generation_that_comes_back_to_the_loaded_number_is_loaded() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let backup_index = std::fs::read(data.join("ota/index.json")).unwrap();
+    let backup_generation = std::fs::read(data.join("ota/generation")).unwrap();
+    for label in ["b", "c", "d"] {
+        publish(&data, work.path(), label, FP);
+    }
+    let server = start(&data, &work.path().join("log"));
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    let loaded = generation_file(&data);
+    std::fs::write(data.join("ota/index.json"), &backup_index).unwrap();
+    std::fs::write(data.join("ota/generation"), &backup_generation).unwrap();
+    publish(&data, work.path(), "e", FP);
+    publish(&data, work.path(), "f", FP);
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", FP]);
+    assert_eq!(generation_file(&data), loaded, "the counter came back to the number that the server loaded");
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+}
+
+/// Review of Task 15, item 2 (probe P7): a `--prebuilt-native` bundle of another fingerprint than the app's binary is
+/// one `WARN` line that names both fingerprints, and its release at start sets no other line inactive: a binary of the
+/// line that the operator published still gets its update.
+#[test]
+fn a_prebuilt_bundle_of_another_fingerprint_warns_and_retires_no_line() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let dir = bundle(work.path(), "stale", "android", OTHER_FP);
+    let app_fingerprint =
+        ferrobase_build::fingerprint(Path::new(EXAMPLE), ferrobase_build::Platform::Android, ferrobase_build::BYTECODE_VERSION)
+            .unwrap()
+            .value;
+    assert_ne!(app_fingerprint, OTHER_FP);
+    let log = work.path().join("log");
+    let mut child = serve_command(Path::new(EXAMPLE), &data)
+        .arg("--ota-allow-plain-js")
+        .args(["--prebuilt-native", text(&dir)])
+        .env("RUST_LOG", "info,ota=debug")
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200, "the published line is still active");
+    assert_eq!(get(&server, &manifest_path("android", OTHER_FP)).status, 200);
+    let warned = log_lines(&log, &["WARN", OTHER_FP, &app_fingerprint]);
+    assert_eq!(warned.len(), 1, "{}", std::fs::read_to_string(&log).unwrap());
 }
 
 /// Review of Task 14, item 6: an asset whose file is gone between the lookup and the open is 404, not 500.
@@ -502,9 +584,9 @@ fn the_index_is_read_again_only_after_a_change() {
         assert_eq!(get(&server, &manifest_path("android", FP)).status, 200, "the index is not read again");
     }
     // Damaged files that a load would read: no request reads them.
-    let generation: u64 = std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap();
+    let generation = generation_file(&data);
     assert!(log_lines(&log, &["ERROR"]).is_empty());
-    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
+    write_generation(&data, generation + 1);
     refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
 }
 
@@ -518,7 +600,8 @@ fn edit_index(data: &Path, generation: u64, active: bool) {
 }
 
 fn generation_file(data: &Path) -> u64 {
-    std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap()
+    let text = std::fs::read_to_string(data.join("ota/generation")).unwrap();
+    text.trim_end().split(' ').next().unwrap().parse().unwrap_or_else(|e| panic!("{e}: {text:?}"))
 }
 
 /// Review of Task 14 (the reconcile): a server start writes the file `generation` again when the index's own
@@ -529,7 +612,7 @@ fn a_server_start_reconciles_a_stale_generation_file() {
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
     let generation = generation_file(&data);
-    std::fs::write(data.join("ota/generation"), format!("{}\n", generation - 1)).unwrap();
+    write_generation(&data, generation - 1);
     let _server = start(&data, &work.path().join("log"));
     assert_eq!(generation_file(&data), generation);
 }
@@ -562,14 +645,14 @@ fn a_generation_file_equal_to_the_loaded_index_loads_nothing() {
     let generation = generation_file(&data);
     // The index of two changes; the file of the first one only.
     edit_index(&data, generation + 2, false);
-    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
+    write_generation(&data, generation + 1);
     refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
-    // The late file of the loaded index, and a hand edit that keeps its generation: no load.
+    // The late file of the loaded index, and a hand edit that keeps its generation and nonce: no load.
     edit_index(&data, generation + 2, true);
-    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 2)).unwrap();
+    write_generation(&data, generation + 2);
     refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
     // A newer file: the server loads the index.
-    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 3)).unwrap();
+    write_generation(&data, generation + 3);
     assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
 }
 
@@ -673,7 +756,7 @@ fn an_update_that_does_not_verify_closes_its_line_at_start() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
-    publish(&data, work.path(), "o", OTHER_FP);
+    publish_beside(&data, work.path(), "o", OTHER_FP);
     let launch = data.join("ota/updates").join(&id).join("bundle.hbc");
     let mut bytes = std::fs::read(&launch).unwrap();
     let last = bytes.len() - 1;
@@ -695,7 +778,7 @@ fn a_release_at_start_beside_a_damaged_store_does_not_stop_the_start() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     let a = publish(&data, work.path(), "a", FP);
-    let other = publish(&data, work.path(), "o", OTHER_FP);
+    let other = publish_beside(&data, work.path(), "o", OTHER_FP);
     std::fs::remove_file(data.join("ota/updates").join(&other).join("native.json")).unwrap();
     let dir = bundle(work.path(), "b", "android", FP);
     let log = work.path().join("log");
@@ -747,8 +830,7 @@ fn an_ios_update_is_served_only_with_its_record() {
     assert_eq!(get(&server, &manifest_path("ios", FP)).status, 200);
     // A record that no longer holds the group (a hand edit), and a new generation: the line is closed.
     std::fs::write(data.join(format!("ota/binaries/ios/{FP}.json")), "{\"groups\": [], \"frameworks\": []}\n").unwrap();
-    let generation: u64 = std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap();
-    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
+    write_generation(&data, generation_file(&data) + 1);
     refusal(&get(&server, &manifest_path("ios", FP)), 503, "ota_unavailable");
     let errors = log_lines(&log, &["ERROR"]);
     assert_eq!(errors.len(), 1, "{errors:?}");

@@ -49,6 +49,11 @@ const INDEX: &str = "index.json";
 const AUDIT: &str = "audit.log";
 /// The name of the generation file in the store directory.
 const GENERATION: &str = "generation";
+/// The length of the nonce of a generation: hex characters.
+const NONCE_LEN: usize = 16;
+/// The largest `index.json` that a read takes (review of Task 15, item 4): a larger file is a damaged index. An index
+/// of [`MAX_CHANNELS`] channels of lines of [`MAX_RELEASES`] releases is far smaller.
+pub const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 /// The directory of the link-set records of iOS binaries, below the store directory.
 const RECORDS: &str = "binaries/ios";
 /// The launch file of a bytecode bundle.
@@ -133,20 +138,42 @@ pub struct Index {
     /// The count of the changes of the store: each change that writes the index adds one, under the lock. The file
     /// `generation` beside the index holds the same number, for a reader that must not read the index to see a change.
     pub generation: u64,
+    /// 16 random hex characters that each change writes with its generation (review of Task 15, item 1); the file
+    /// `generation` holds the same pair. A counter that comes back to a number (a backup put back, then as many
+    /// changes) comes back with another nonce. Empty only in the index of a store with no change.
+    pub nonce: String,
     /// The lines.
     pub channels: BTreeMap<String, BTreeMap<String, BTreeMap<String, Line>>>,
+}
+
+/// The generation of the store: the pair of the index's counter and nonce, as the file `generation` holds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Generation {
+    /// The counter.
+    pub number: u64,
+    /// The nonce of the change; empty for a store with no change.
+    pub nonce: String,
 }
 
 impl Index {
     /// The index of a store with no release.
     fn empty() -> Index {
-        Index { format_version: INDEX_FORMAT_VERSION, generation: 0, channels: BTreeMap::new() }
+        Index { format_version: INDEX_FORMAT_VERSION, generation: 0, nonce: String::new(), channels: BTreeMap::new() }
+    }
+
+    /// The generation of this index: its counter and its nonce.
+    #[must_use]
+    pub fn generation_pair(&self) -> Generation {
+        Generation { number: self.generation, nonce: self.nonce.clone() }
     }
 
     /// The checks of a read: the format, the limits, the form of each key and id, and `current` in its list.
     fn check(&self) -> Result<(), String> {
         if self.format_version != INDEX_FORMAT_VERSION {
             return Err(format!("formatVersion is {}; this store reads {INDEX_FORMAT_VERSION}", self.format_version));
+        }
+        if !(is_lower_hex(&self.nonce, NONCE_LEN) || (self.nonce.is_empty() && self.generation == 0)) {
+            return Err(format!("the nonce {:?} does not have the form [0-9a-f]{{{NONCE_LEN}}}", self.nonce));
         }
         if self.channels.len() > MAX_CHANNELS {
             return Err(format!("it has {} channels; a store has at most {MAX_CHANNELS}", self.channels.len()));
@@ -540,6 +567,13 @@ pub enum OtaError {
         /// Each live release that needs more than the new record, and what it needs.
         what: String,
     },
+    /// A release rollback of an iOS line to a release that the link-set record of its fingerprint does not hold
+    /// (review of Task 15, item 3): the record was replaced by a narrower one after the release.
+    #[error("{what}. Roll back to another release (`--to`), or publish an update that the record holds")]
+    RollbackConflict {
+        /// The line, the release and what it needs.
+        what: String,
+    },
     /// A link-set record cannot be read or is not the record of its fingerprint, or an update uses a group or a
     /// framework that the record does not hold: the code and the message of `ferrobase_build`.
     #[error("{0}")]
@@ -572,7 +606,7 @@ impl OtaError {
             OtaError::UnknownLine { .. } => "ota_unknown_line",
             OtaError::LineRetired { .. } => "line_retired",
             OtaError::IosRecordMissing { .. } => "ios_link_set_missing",
-            OtaError::RecordConflict { .. } => "ota_record_conflict",
+            OtaError::RecordConflict { .. } | OtaError::RollbackConflict { .. } => "ota_record_conflict",
             OtaError::LinkSet(error) => error.code(),
             OtaError::Io { .. } => "io_error",
         }
@@ -600,6 +634,22 @@ fn is_lower_hex(text: &str, len: usize) -> bool {
 }
 
 /// 16 hex characters from the random keys of the standard hasher (seeded by the operating system for each process).
+/// The text of `index.json`, read no further than [`MAX_INDEX_BYTES`] (review of Task 15, item 4): a larger file is
+/// `InvalidData` (a damaged index), as a text that is not UTF-8 is.
+fn read_index_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the file is larger than {} MiB, the most that a store reads", MAX_INDEX_BYTES / (1024 * 1024)),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 fn random_hex() -> String {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
@@ -990,7 +1040,7 @@ impl Store {
     fn read_index_unlocked(&self, strict: Strict) -> Result<(Index, Vec<Damage>), OtaError> {
         let path = self.root.join(INDEX);
         let invalid = |reason: String| OtaError::StoreInvalid { dir: path.clone(), reason };
-        let text = match std::fs::read_to_string(&path) {
+        let text = match read_index_text(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Index::empty(), Vec::new())),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(invalid(error.to_string())),
@@ -1061,8 +1111,9 @@ impl Store {
     /// 1970 (the caller reads the clock). The platform and the fingerprint come from the update's `native.json`.
     ///
     /// An update that is not in the list of its line is added at its end and becomes `current`; a list beyond
-    /// [`MAX_RELEASES`] then loses its oldest release that is not `current`. A [`Source::Serve`] release that makes a
-    /// new line sets `active: false` on each other line of the channel and platform. A release of either source sets
+    /// [`MAX_RELEASES`] then loses its oldest release that is not `current`. A [`Source::Publish`] release that makes a
+    /// new line sets `active: false` on each other line of the channel and platform, with one warning that names each
+    /// such line; a [`Source::Serve`] release never sets another line inactive (review of Task 15, item 2). A release of either source sets
     /// `active: true` on its own line (`serve` owns the lines that it builds: ruling of 2026-12-10), also when the update
     /// is in the list; a serve release that sets an inactive line active logs one warning, because it can undo
     /// `ota retire`. An update that is in the list: [`Source::Publish`] makes it `current`; [`Source::Serve`] does not
@@ -1128,9 +1179,23 @@ impl Store {
                 true
             }
             None => {
-                if source == Source::Serve {
-                    for other in lines.values_mut() {
-                        other.active = false;
+                // A new line of `publish` retires the other lines of its channel and platform (review of Task 15, item
+                // 2); a `serve` release never sets another line inactive.
+                if source == Source::Publish {
+                    let retired: Vec<String> = lines
+                        .iter_mut()
+                        .filter(|(_, other)| other.active)
+                        .map(|(other, line)| {
+                            line.active = false;
+                            format!("{} {platform} {other}", channel.as_str())
+                        })
+                        .collect();
+                    if !retired.is_empty() {
+                        tracing::warn!(
+                            "ota: the publish of the new line {} {platform} {fingerprint} set these lines inactive (their binaries now get 426; publish to a line to set it active again): {}",
+                            channel.as_str(),
+                            retired.join(", ")
+                        );
                     }
                 }
                 lines.insert(fingerprint.clone(), Line { active: true, current: update_id.to_string(), releases: vec![release] });
@@ -1224,6 +1289,9 @@ impl Store {
         if let Some(damage) = damaged.iter().find(|damage| damage.update_id == target) {
             return Err(OtaError::StoreInvalid { dir: self.update_dir(&target), reason: damage.reason.clone() });
         }
+        if platform == Platform::Ios && line.current != target {
+            self.check_restored_release(channel, &fingerprint, &target)?;
+        }
         let changed = line.current != target;
         line.current.clone_from(&target);
         let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current: target, changed };
@@ -1309,7 +1377,8 @@ impl Store {
 
     /// Refuses a new record of `fingerprint` that a live release does not fit (review of Task 14, item 3): the current
     /// release of each active iOS line of the fingerprint, in each channel, must use only what `record` holds. A
-    /// release whose `native.json` does not read is not served (the server closes its line), so it is not checked.
+    /// release whose `native.json` does not read, or has no `iosLinkSet`, is not known to fit: the record is refused
+    /// too (review of Task 15, item 3).
     fn check_live_releases(&self, index: &Index, fingerprint: &str, record: &LinkedSet) -> Result<(), OtaError> {
         let mut conflicts = Vec::new();
         for (channel, platforms) in &index.channels {
@@ -1317,18 +1386,33 @@ impl Store {
             if !line.active {
                 continue;
             }
-            let path = self.update_dir(&line.current).join("native.json");
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let Ok(native) = serde_json::from_str::<NativeManifest>(&text) else { continue };
-            let Some(used) = &native.ios_link_set else { continue };
-            if let Err(error) = ferrobase_build::check_linked(record, used) {
-                conflicts.push(format!("the live release {} of the line {channel} ios {fingerprint}: {error}", line.current));
+            if let Err(reason) = self.release_fits(&line.current, record) {
+                conflicts.push(format!("the live release {} of the line {channel} ios {fingerprint}: {reason}", line.current));
             }
         }
         if conflicts.is_empty() {
             return Ok(());
         }
         Err(OtaError::RecordConflict { fingerprint: fingerprint.to_string(), what: conflicts.join("; ") })
+    }
+
+    /// Whether the iOS update `update_id` uses only what `record` holds; the reason when it does not, or when its
+    /// `native.json` does not read or has no `iosLinkSet`.
+    fn release_fits(&self, update_id: &str, record: &LinkedSet) -> Result<(), String> {
+        let path = self.update_dir(update_id).join("native.json");
+        let text = std::fs::read_to_string(&path).map_err(|error| format!("its native.json cannot be read ({error})"))?;
+        let native = serde_json::from_str::<NativeManifest>(&text).map_err(|error| format!("its native.json does not read ({error})"))?;
+        let used = native.ios_link_set.ok_or("its native.json has no iosLinkSet")?;
+        ferrobase_build::check_linked(record, &used).map_err(|error| error.to_string())
+    }
+
+    /// A release rollback of an iOS line to `target` (review of Task 15, item 3): the restored release must fit the
+    /// link-set record that the fingerprint has now (a narrower record can have replaced the one of its import).
+    fn check_restored_release(&self, channel: &Channel, fingerprint: &str, target: &str) -> Result<(), OtaError> {
+        let record = self.ios_binary(fingerprint)?.ok_or_else(|| OtaError::IosRecordMissing { fingerprint: fingerprint.to_string() })?;
+        self.release_fits(target, &record).map_err(|reason| OtaError::RollbackConflict {
+            what: format!("the line {} ios {fingerprint} is not rolled back to the release {target}: {reason}", channel.as_str()),
+        })
     }
 
     /// `ota register --replace` (review of Task 13): keeps `record` for `fingerprint` also when the store has another
@@ -1353,6 +1437,14 @@ impl Store {
         };
         self.check_live_releases(&index, fingerprint, &record)?;
         self.write_record(&path, &record)?;
+        if record == LinkedSet::All {
+            // Review of Task 15, item 3: only a debug binary links every group; with "all" an iOS update of any set
+            // passes the record of this fingerprint.
+            tracing::warn!(
+                fingerprint,
+                "the link-set record of {fingerprint} is now \"all\": it says that the binary links every group, which only a debug binary does, so an iOS update of any set passes for this fingerprint"
+            );
+        }
         if let Some(old) = &old {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
             let line = format!(
@@ -1422,27 +1514,30 @@ impl Store {
         LinkedSet::from_json(&value).map(Some).map_err(OtaError::LinkSet)
     }
 
-    /// Replaces `index.json`: a new file beside it, on the disk, renamed, and the rename on the disk.
-    /// The generation of the store: the number in the file `generation`, which each change writes after it renames the
-    /// index; 0 when the file is absent. Takes no lock and reads only this small file, so a server can call it for each
-    /// request. A change that stopped between the two renames leaves an older number; the next call under the lock
+    /// The generation of the store: the pair `<number> <nonce>` in the file `generation`, which each change writes
+    /// after it renames the index (review of Task 15, item 1: the nonce of the change, also in the index); 0 and no
+    /// nonce when the file is absent. Takes no lock and reads only this small file, so a server can call it for each
+    /// request. A change that stopped between the two renames leaves an older pair; the next call under the lock
     /// writes the file again.
     ///
     /// # Errors
     ///
-    /// [`OtaError::StoreInvalid`] for a file that is not a number and a line end; [`OtaError::Io`].
-    pub fn generation(&self) -> Result<u64, OtaError> {
+    /// [`OtaError::StoreInvalid`] for a file that is not a number, one space, 16 hex characters and a line end;
+    /// [`OtaError::Io`].
+    pub fn generation(&self) -> Result<Generation, OtaError> {
         let path = self.root.join(GENERATION);
         let text = match std::fs::read(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Generation::default()),
             Err(error) => return Err(io("read", &path)(error)),
         };
-        let number = text.strip_suffix(b"\n").filter(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit));
-        number
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .ok_or_else(|| OtaError::StoreInvalid { dir: path.clone(), reason: "is not a number and a line end".into() })
+        let pair = std::str::from_utf8(&text).ok().and_then(|text| text.strip_suffix('\n')).and_then(|line| line.split_once(' '));
+        pair.filter(|(digits, nonce)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && is_lower_hex(nonce, NONCE_LEN))
+            .and_then(|(digits, nonce)| Some(Generation { number: digits.parse().ok()?, nonce: nonce.to_string() }))
+            .ok_or_else(|| OtaError::StoreInvalid {
+                dir: path.clone(),
+                reason: format!("is not a number, a space, {NONCE_LEN} hex characters and a line end"),
+            })
     }
 
     /// Reconciles the file `generation` with the index, under the lock (each `ota` command and each server start): when
@@ -1465,31 +1560,39 @@ impl Store {
         }
     }
 
-    /// A change: the index with the next generation, then the file `generation`.
+    /// A change: the index with the next generation and a new nonce, then the file `generation` with the same pair.
     fn commit(&self, index: &mut Index) -> Result<(), OtaError> {
         index.generation += 1;
+        index.nonce = random_hex();
         self.write_index(index)?;
-        self.write_generation(index.generation)
+        self.write_generation(&index.generation_pair())
     }
 
-    /// For a call under the lock that changes nothing: writes the file `generation` again when it is older than the
-    /// generation of the index (a change that stopped between its two renames). A newer file is not the window of a
-    /// stopped change, and stays; the next change writes the file with its own number.
+    /// For a call under the lock that changes nothing: writes the file `generation` again when it is not the pair of
+    /// the index and its number is not newer (a change that stopped between its two renames leaves an older number; a
+    /// file of the same number and another nonce is not the index's either). A newer number is not the window of a
+    /// stopped change (a backup of the index put back), and stays; the next change writes the file with its own pair.
     fn repair_generation(&self, index: &Index) -> Result<(), OtaError> {
+        let own = index.generation_pair();
         match self.generation() {
-            Ok(number) if number >= index.generation => Ok(()),
-            // A file that does not read is written again too: the index holds the number.
-            Ok(_) | Err(OtaError::StoreInvalid { .. }) => self.write_generation(index.generation),
+            Ok(file) if file == own || file.number > own.number => Ok(()),
+            // A store with no change has no pair to write: its file goes (an absent file is the pair of no change).
+            Ok(_) | Err(OtaError::StoreInvalid { .. }) if own.nonce.is_empty() => {
+                let path = self.root.join(GENERATION);
+                std::fs::remove_file(&path).map_err(io("delete", &path))
+            }
+            // A file that does not read is written again too: the index holds the pair.
+            Ok(_) | Err(OtaError::StoreInvalid { .. }) => self.write_generation(&own),
             Err(other) => Err(other),
         }
     }
 
-    /// Replaces the file `generation` by a `tmp-` file and a rename. After the rename the number is live: a failed sync
+    /// Replaces the file `generation` by a `tmp-` file and a rename. After the rename the pair is live: a failed sync
     /// of the rename is a warning, as for the index.
-    fn write_generation(&self, generation: u64) -> Result<(), OtaError> {
+    fn write_generation(&self, generation: &Generation) -> Result<(), OtaError> {
         let path = self.root.join(GENERATION);
         let tmp = self.root.join(format!("tmp-{}", random_hex()));
-        std::fs::write(&tmp, format!("{generation}\n")).map_err(io("write", &tmp))?;
+        std::fs::write(&tmp, format!("{} {}\n", generation.number, generation.nonce)).map_err(io("write", &tmp))?;
         sync(&tmp)?;
         std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
         if let Err(error) = sync(&self.root) {

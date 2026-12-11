@@ -3,9 +3,10 @@
 //!
 //! The service keeps the parsed and checked index as a map from (channel, platform, fingerprint) to its line. A request
 //! part is checked against its pattern and looked up in this map; no part is joined to a directory. Before each answer
-//! the service reads the store's generation (one small file). The index is loaded again when that number is not the
-//! index's own generation of the loaded index, in either direction (review of Task 14, item 4), and is not the number of
-//! the file at the last good load (a late file of a loaded index loads nothing).
+//! the service reads the store's generation (one small file: a counter and the random nonce of the last change). The
+//! index is loaded again when that pair is not the loaded index's own pair, in either direction (review of Task 14,
+//! item 4; a counter that comes back to the loaded number has another nonce: review of Task 15, item 1), and is not the
+//! pair of the file at the last good load (a late file of a loaded index loads nothing).
 //!
 //! **Fail closed (review of Task 14, items 1 and 2).** A load that fails (an index that does not read) leaves no index:
 //! each request below `/ota/v1` is 503 `ota_unavailable` until a load succeeds, with one `ERROR` line for each
@@ -27,7 +28,7 @@ use axum::response::{IntoResponse, Response};
 use ferrobase_build::{NativeManifest, Platform, asset_hash, check_linked};
 use tokio::io::AsyncReadExt;
 
-use super::store::{Channel, Damage, Index, Line, OtaError, PlainJs, Store};
+use super::store::{Channel, Damage, Generation, Index, Line, OtaError, PlainJs, Store};
 use crate::build_command::printable;
 use crate::static_files::{matches_etag, server_error};
 
@@ -85,8 +86,8 @@ type Assets = HashMap<String, (PathBuf, u64)>;
 /// The loaded index.
 #[derive(Default)]
 struct Loaded {
-    /// The index's own generation.
-    generation: u64,
+    /// The index's own generation: its counter and nonce.
+    generation: Generation,
     lines: HashMap<(String, Platform, String), LineState>,
     /// Each (channel, platform) that has a line.
     platforms: HashSet<(String, Platform)>,
@@ -106,10 +107,10 @@ struct Shared {
     served: Option<Arc<Loaded>>,
     /// The last good load, whose verified updates a load reuses.
     cache: Arc<Loaded>,
-    /// The number of the file `generation` at the last good load.
-    file_at_load: Option<u64>,
-    /// The file number whose failed load was logged (one `ERROR` line for each generation).
-    logged_failure: Option<Option<u64>>,
+    /// The pair of the file `generation` at the last good load.
+    file_at_load: Option<Generation>,
+    /// The file pair whose failed load was logged (one `ERROR` line for each generation).
+    logged_failure: Option<Option<Generation>>,
     /// The generation file could not be read at the last request (logged once).
     unreadable: bool,
     /// A load runs.
@@ -141,7 +142,12 @@ impl Inner {
         let mut shared = self.shared();
         match (file, built) {
             (Ok(file), Ok(loaded)) => {
-                tracing::info!(generation = loaded.generation, lines = loaded.lines.len(), "the update store is loaded");
+                tracing::info!(
+                    generation = loaded.generation.number,
+                    nonce = %loaded.generation.nonce,
+                    lines = loaded.lines.len(),
+                    "the update store is loaded"
+                );
                 let loaded = Arc::new(loaded);
                 shared.served = Some(Arc::clone(&loaded));
                 shared.cache = loaded;
@@ -149,16 +155,16 @@ impl Inner {
                 shared.logged_failure = None;
             }
             (file, built) => {
-                let number = file.as_ref().ok().copied();
+                let pair = file.as_ref().ok().cloned();
                 shared.served = None;
                 shared.file_at_load = None;
-                if shared.logged_failure != Some(number) {
-                    shared.logged_failure = Some(number);
+                if shared.logged_failure != Some(pair.clone()) {
+                    shared.logged_failure = Some(pair.clone());
                     let ((Err(error), _) | (_, Err(error))) = (file, built) else { return };
                     tracing::error!(
                         code = error.code(),
                         reason = %printable(&error.to_string()),
-                        generation = ?number,
+                        generation = ?pair.map(|pair| pair.number),
                         "the update store does not load: no update is offered until it loads"
                     );
                 }
@@ -333,7 +339,7 @@ impl OtaService {
     /// The index generation of the loaded index; none when no index is loaded (a test accessor).
     #[cfg(test)]
     fn loaded_generation(&self) -> Option<u64> {
-        self.inner.shared().served.as_ref().map(|served| served.generation)
+        self.inner.shared().served.as_ref().map(|served| served.generation.number)
     }
 
     /// The answer to a request below `/ota/v1`. Each request is one `debug` line with the target `ota`: the path, the
@@ -435,7 +441,7 @@ impl OtaService {
             let mut shared = inner.shared();
             shared.unreadable = false;
             if let Some(served) = &shared.served
-                && (served.generation == file || shared.file_at_load == Some(file))
+                && (served.generation == file || shared.file_at_load.as_ref() == Some(&file))
             {
                 return Some(Arc::clone(served));
             }
@@ -537,7 +543,7 @@ fn build(store: &Store, plain_js: PlainJs, cache: &Loaded) -> Result<Loaded, Ota
 }
 
 fn build_from(store: &Store, plain_js: PlainJs, cache: &Loaded, index: &Index, damaged: &[Damage]) -> Loaded {
-    let mut loaded = Loaded { generation: index.generation, ..Loaded::default() };
+    let mut loaded = Loaded { generation: index.generation_pair(), ..Loaded::default() };
     for (channel, platforms) in &index.channels {
         for (platform_name, lines) in platforms {
             // `read_index` checked each key.
@@ -699,9 +705,10 @@ mod tests {
     fn write_index(data: &Path, generation: u64) {
         let root = data.join("ota");
         std::fs::create_dir_all(&root).unwrap();
-        let index = serde_json::json!({"formatVersion": 1, "generation": generation, "channels": {}});
+        let nonce = format!("{generation:016x}");
+        let index = serde_json::json!({"formatVersion": 1, "generation": generation, "nonce": nonce, "channels": {}});
         std::fs::write(root.join("index.json"), serde_json::to_string_pretty(&index).unwrap()).unwrap();
-        std::fs::write(root.join("generation"), format!("{generation}\n")).unwrap();
+        std::fs::write(root.join("generation"), format!("{generation} {nonce}\n")).unwrap();
     }
 
     /// Review of Task 14, item 5: a load runs on its own, so a request that is dropped while its load runs (a client

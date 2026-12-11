@@ -252,29 +252,36 @@ async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
 
 /// The `updates` of the ready line: for each platform that `serve` released at start, its fingerprint and the update id
 /// and bundle id of the current release of its line. After a release rollback that is the release that the operator
-/// chose, not the bundle that this start built (a serve release never moves `current`).
+/// chose, not the bundle that this start built (a serve release never moves `current`). A release whose line the load
+/// does not find (the index did not read after the release) has no entry: it is one `ERROR` line, the start goes on,
+/// and the OTA requests are 503 until a load succeeds (review of Task 15, item 5).
 fn ready_updates(
     service: &ota::OtaService,
     native: &NativeServe,
     released: &[ota::StartUpdate],
-) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+) -> serde_json::Map<String, serde_json::Value> {
     let channel = native.channel.clone().unwrap_or_else(ota::Channel::production);
     let mut updates = serde_json::Map::new();
     for update in released {
         let Some((update_id, bundle_id)) = service.current(&channel, update.platform, &update.fingerprint) else {
-            bail!(
-                "the update store has no line {} {} {} after its release at start",
+            tracing::error!(
+                channel = channel.as_str(),
+                platform = %update.platform,
+                fingerprint = %update.fingerprint,
+                "the update store has no line {} {} {} after its release at start: the ready line has no update of {}, and no update is offered until the store loads",
                 channel.as_str(),
                 update.platform,
-                update.fingerprint
+                update.fingerprint,
+                update.platform
             );
+            continue;
         };
         updates.insert(
             update.platform.as_str().to_string(),
             serde_json::json!({"fingerprint": update.fingerprint, "updateId": update_id, "bundleId": bundle_id}),
         );
     }
-    Ok(updates)
+    updates
 }
 
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
@@ -386,7 +393,7 @@ pub async fn serve(
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
     let ota_service = ota::OtaService::load(data, plain_js);
-    let updates = ready_updates(&ota_service, &native, &released)?;
+    let updates = ready_updates(&ota_service, &native, &released);
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
     let database = Database::open(&db_dir, app.schema.clone(), options)
@@ -515,5 +522,32 @@ mod tests {
         assert!(warnings[0].contains("code=react_compiler_restart") && warnings[0].contains("Restart the process"), "{text}");
         let compiler = text.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {text}"));
         assert!(compiler.contains("compiled_files=0") && compiler.contains("failed_files=4"), "{compiler}");
+    }
+
+    /// Review of Task 15, item 5: when the load after the release at start finds no index (it does not read), the ready
+    /// line of `serve` has no entry for the release, the start goes on, and one `ERROR` line says so (the OTA requests
+    /// are 503).
+    #[test]
+    fn a_release_that_the_load_does_not_find_is_an_error_line_not_a_stop() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("ota")).unwrap();
+        std::fs::write(data.path().join("ota/index.json"), "{").unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let service = super::ota::OtaService::load(data.path(), super::ota::PlainJs::Refuse);
+        let native = super::NativeServe::default();
+        let released = [super::ota::StartUpdate {
+            platform: ferrobase_build::Platform::Android,
+            fingerprint: "5e9a21c0075632d98638".into(),
+            update_id: "0".repeat(32),
+            bundle_id: "0".repeat(20),
+        }];
+        let updates = super::ready_updates(&service, &native, &released);
+        assert!(updates.is_empty(), "{updates:?}");
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let errors: Vec<&str> = text.lines().filter(|l| l.contains(" ERROR ") && l.contains("5e9a21c0075632d98638")).collect();
+        assert_eq!(errors.len(), 1, "{text}");
     }
 }

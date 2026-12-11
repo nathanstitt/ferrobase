@@ -307,8 +307,10 @@ fn a_start_after_a_rollback_keeps_the_rollback() {
     assert_eq!(manifest(&server, "production", "ios", &ios)["id"], update_id(&first, "ios"));
 }
 
+/// Review of Task 15, item 2: a `serve` release for a new fingerprint sets no other line inactive. A binary of the old
+/// fingerprint keeps its update until the operator retires its line (`ota retire`), and then gets 426.
 #[test]
-fn a_new_fingerprint_gives_the_old_one_426() {
+fn a_new_fingerprint_keeps_the_old_line_until_it_is_retired() {
     let work = tempfile::tempdir().unwrap();
     let app = app(work.path());
     let data = work.path().join("data");
@@ -318,6 +320,9 @@ fn a_new_fingerprint_gives_the_old_one_426() {
     let (server, ready) = start(&app, &data, &["--native", "android"], &log).ready(&log);
     let new = fingerprint_of(&ready, "android");
     assert_ne!(old, new);
+    assert_eq!(manifest_status(&server, "production", "android", &old), 200);
+    assert_eq!(manifest_status(&server, "production", "android", &new), 200);
+    run(&["ota", "retire", "--data", text(&data), "--platform", "android", "--fingerprint", &old]);
     assert_eq!(manifest_status(&server, "production", "android", &old), 426);
     assert_eq!(manifest_status(&server, "production", "android", &new), 200);
 }
@@ -347,8 +352,10 @@ fn a_return_to_an_old_fingerprint_gives_it_its_update() {
         assert_eq!(fingerprint_of(&again, platform), fingerprint_a, "{platform}");
         assert_eq!(manifest(&server, "production", platform, &fingerprint_a)["id"], update_id(&a, platform), "{platform}");
         assert_eq!(update_id(&again, platform), update_id(&a, platform), "{platform}");
+        // The serve release of B set A's line inactive no more (review of Task 15, item 2): B's line stays active too.
+        assert_eq!(manifest(&server, "production", platform, &fingerprint_b)["id"], update_id(&b, platform), "{platform}");
     }
-    assert_eq!(lines_with(&log, "active again"), 2, "{}", std::fs::read_to_string(&log).unwrap());
+    assert_eq!(lines_with(&log, "active again"), 0, "{}", std::fs::read_to_string(&log).unwrap());
 }
 
 #[test]
@@ -454,4 +461,34 @@ fn an_ios_start_with_no_record_stops() {
     assert_eq!(code, Some(1));
     let stderr = std::fs::read_to_string(&log).unwrap();
     assert!(stderr.contains("ios_link_set_missing") && stderr.contains("ferrobase ota register"), "{stderr}");
+}
+
+/// Review of Task 15, item 2: when the app has an `ios/one-link-set.json` that is not the set of the bundle that
+/// `serve` built, the stop names the binary's fingerprint (of the file) and the bundle's, and says to build the binary
+/// or the bundle again; it does not tell the operator to register a record under the bundle's fingerprint, which no
+/// binary has.
+#[test]
+fn an_ios_start_whose_link_set_file_is_not_the_bundles_names_both_fingerprints() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let data = work.path().join("data");
+    // The binary's record is registered, but the binary links another set than the app's code uses now.
+    std::fs::create_dir_all(app.join("ios")).unwrap();
+    std::fs::write(app.join("ios/one-link-set.json"), r#"{"groups":["wallet"],"frameworks":[]}"#).unwrap();
+    let binary = binary_fingerprint(&app, "ios");
+    register(&data, work.path(), &binary, &serde_json::json!({"groups": ["wallet"], "frameworks": []}));
+    let log = work.path().join("log");
+    let Start::Stopped(code) = start(&app, &data, &["--native", "ios"], &log) else {
+        panic!("the start went on with no record of the bundle's fingerprint")
+    };
+    assert_eq!(code, Some(1));
+    let stderr = std::fs::read_to_string(&log).unwrap();
+    let error = stderr.lines().find(|line| line.contains("ios_link_set_missing")).unwrap_or_else(|| panic!("{stderr}"));
+    let bundle = std::fs::read_to_string(data.join("native/ios/native.json")).unwrap();
+    let bundle: Value = serde_json::from_str(&bundle).unwrap();
+    let bundle_fingerprint = bundle["fingerprint"].as_str().unwrap();
+    assert_ne!(bundle_fingerprint, binary);
+    assert!(error.contains(&binary) && error.contains(bundle_fingerprint), "{error}");
+    assert!(error.contains("ios/one-link-set.json"), "{error}");
+    assert!(!error.contains("ferrobase ota register"), "{error}");
 }
