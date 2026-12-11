@@ -43,25 +43,6 @@ use crate::routes::{RouteScan, scan_routes_for};
 use crate::uniwind::{NativeStyles, Uniwind};
 use crate::web::{app_name, is_dependency_missing_export};
 
-/// The stand-in shell of part A (plan, Task 2), after the prelude of a dev bundle. It has each member of the shell
-/// contract of 5d (`tools/dev-client/types.d.ts`), and its `load` fetches a payload and runs it. It reads the client id
-/// and the origin from the head line `var __FERROBASE_DEV__={...};` before the bundle. The native shell (spec 9)
-/// replaces it.
-pub(crate) const STAND_IN_SHELL: &str = r"globalThis.__ferrobase_dev__ = {
-    client: globalThis.__FERROBASE_DEV__.client,
-    build: 1,
-    send() {}, reload() {}, showError() {},
-    load(url) {
-        const full = (globalThis.__FERROBASE_DEV__.origin || '') + url
-        return fetch(full)
-            .then((answer) => { if (!answer.ok) throw new Error('load ' + answer.status + ' ' + full); return answer.text() })
-            .then((text) => globalThis.globalEvalWithSourceUrl
-                ? globalThis.globalEvalWithSourceUrl(text, full)
-                : (0, eval)(text + '\n//# sourceURL=' + full))
-    },
-};
-";
-
 /// The options of the native dev build.
 #[derive(Debug, Clone)]
 pub struct NativeDevOptions {
@@ -448,7 +429,7 @@ impl Core {
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         let entry_text = match plain {
-            None => entry_module(&scan.routes, fast_refresh),
+            None => entry_module(&scan.routes, NativeMode::Dev { fast_refresh }),
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
                 let first = if fast_refresh { dev_stubs::preamble_import() } else { "" };
@@ -622,7 +603,7 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         if !self.plain {
-            *lock(&self.entry) = entry_module(&scan.routes, self.fast_refresh);
+            *lock(&self.entry) = entry_module(&scan.routes, NativeMode::Dev { fast_refresh: self.fast_refresh });
         }
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;

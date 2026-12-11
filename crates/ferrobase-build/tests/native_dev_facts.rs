@@ -60,6 +60,42 @@ fn update(path: PathBuf) -> FileChange {
     FileChange { path, kind: ChangeKind::Update }
 }
 
+/// Task 11: the chunk runs React Native's set-up, then the native shell (phase 2), then the routes. The three are
+/// statements at the top level of the chunk (column 0), which run in the order of the text: Rolldown puts the entry's
+/// require of the set-up (a CommonJS module) first in the region of the next module that the entry imports, the shell
+/// (an ESM module with no exports, not wrapped), and the entry's own code, with `createApp`, is last.
+#[tokio::test]
+async fn the_shell_module_is_after_react_natives_setup_and_before_the_routes() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let chunk = &output(platform, &task).chunk;
+        let at = |needle: &str| {
+            let found: Vec<usize> = chunk.match_indices(needle).map(|(at, _)| at).collect();
+            let [one] = found.as_slice() else { panic!("{platform}: {needle:?} at the top level {} times", found.len()) };
+            *one
+        };
+        let setup = at("\nvar import_setup_env = /* @__PURE__ */ __toESM(require_setup_env());");
+        let shell = at("\nglobalThis.__ferrobase_dev__.connect = start");
+        let routes = at("\ncreateApp({");
+        assert!(setup < shell && shell < routes, "{platform}: set-up {setup}, shell {shell}, routes {routes}");
+        dev.close().await.unwrap();
+    }
+}
+
+/// Task 11: phase 1 of the shell is in the prelude, before Rolldown's runtime makes the dev runtime, which reads the shell.
+#[tokio::test]
+async fn the_prelude_has_the_shell_head_before_the_runtime() {
+    let app = App::new();
+    let (dev, task) = start(&app, Platform::Android).await;
+    let chunk = &output(Platform::Android, &task).chunk;
+    let head = chunk.find("globalThis.__ferrobase_dev__ = shell").expect("no phase 1 of the shell");
+    let runtime = chunk.find("new FerrobaseDevRuntime(").expect("no dev runtime");
+    assert!(head < runtime, "phase 1 at {head}, the runtime at {runtime}");
+    assert!(chunk.find("__ferrobase_dev__ =").is_some_and(|first| first == head + "globalThis.".len()), "another shell is set first");
+    dev.close().await.unwrap();
+}
+
 /// The one patch of the task, for the client `spike`.
 fn the_patch(platform: Platform, task: &NativeTask) -> &ferrobase_build::dev::Patch {
     match task.updates.as_slice() {
@@ -262,8 +298,21 @@ async fn n2_a_syntax_error_then_the_fix() {
     }
 }
 
-/// The head line of part A, as the scratch server of Task 3 writes it, with no origin (no server in a VM).
-const HEAD_LINE: &str = r#"var __FERROBASE_DEV__={"client":"spike","origin":""};"#;
+/// The head line of a bundle (`head_line`), for the client `spike`.
+const HEAD_LINE: &str = r#"var __FERROBASE_DEV__={"session":"s","build":1,"platform":"ios","client":"spike","secret":"k"};"#;
+
+/// Phase 2 of the native shell in a VM with no React Native (Task 11): a `load` that fetches a payload by its URL (the
+/// stand-in `fetch`, no origin) and runs it, as `dev_shell.js` does, then each call that waited for phase 2.
+const PHASE_2: &str = r"(function () {
+    var shell = globalThis.__ferrobase_dev__;
+    shell.load = function (url) {
+        return fetch(url)
+            .then(function (answer) { if (!answer.ok) throw new Error('load ' + answer.status + ' ' + url); return answer.text(); })
+            .then(function (text) { return (0, eval)(text + '\n//# sourceURL=' + url); });
+    };
+    shell.kept.splice(0).forEach(function (call) { call(shell); });
+})();
+";
 
 /// A stand-in `fetch` that answers from `globalThis.__payloads` (a map of URL to text that a test can fill).
 const FETCH: &str = r"globalThis.__payloads = globalThis.__payloads || {};
@@ -343,7 +392,8 @@ async fn n2_the_fixture_chunk_runs_in_the_hermes_vm_up_to_the_native_modules() {
 }
 
 /// Task 2 Step 5, the patch half (moved to Task 5, which has `applyJs`): a lowered patch of `loop.js` runs in the
-/// Hermes VM through the runtime's `applyJs` and the stand-in shell's `load`, after the chunk.
+/// Hermes VM through the runtime's `applyJs` and the `load` of `PHASE_2` (phase 2 of the shell with no React Native),
+/// after the chunk.
 #[tokio::test]
 async fn n2_a_lowered_patch_runs_through_apply_js_in_the_hermes_vm() {
     let (_dir, root) = plain_app();
@@ -363,7 +413,7 @@ async fn n2_a_lowered_patch_runs_through_apply_js_in_the_hermes_vm() {
         seq = patch.seq,
         ids = serde_json::Value::from(patch.changed_ids.clone()),
     );
-    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{apply}"));
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{PHASE_2}\n{apply}"));
     // The chunk's own line, then the patch: `loop.js` accepts itself, so it runs again with the new loop.
     assert_eq!(printed.trim_end(), "0,1,2 lazy Klass lazy-default sloppy\napplied refresh 0,1,2,3", "{printed}");
     dev.close().await.unwrap();
@@ -446,7 +496,7 @@ async fn n2_a_patch_with_a_top_level_await_is_refused() {
 }
 
 /// Review 3, item 9: the one `import()` of the chunk, in Rolldown's `DevRuntime.loadLazyChunk` (which the runtime of the
-/// dev client overrides), runs through the shell's `load` after the lowering step: the stand-in shell fetches the
+/// dev client overrides), runs through the shell's `load` after the lowering step: the `load` of `PHASE_2` fetches the
 /// payload and runs it.
 #[tokio::test]
 async fn n2_the_runtimes_import_runs_through_the_shells_load() {
@@ -457,7 +507,7 @@ async fn n2_the_runtimes_import_runs_through_the_shells_load() {
 var base = Object.getPrototypeOf(Object.getPrototypeOf(globalThis.__rolldown_runtime__));
 base.loadLazyChunk.call({ clientId: 'spike' }, 'x').then(function () { print('lazy ' + globalThis.lazyRan); }, function (e) { print('failed ' + e); });
 ";
-    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{call}"));
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{PHASE_2}\n{call}"));
     assert!(printed.lines().any(|line| line == "lazy 7"), "{printed}");
     dev.close().await.unwrap();
 }

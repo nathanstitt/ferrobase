@@ -1,5 +1,5 @@
-//! The virtual modules of the native dev build: the id of the native shell (phase 2, spec 9), the native preamble of
-//! Fast Refresh (spec 10), and the stub of React Native's `HMRClient` (spec 8). The shell itself comes with Task 11.
+//! The virtual modules of the native dev build: the native shell (phase 1 in the prelude, phase 2 a module, spec 9),
+//! the native preamble of Fast Refresh (spec 10), and the stub of React Native's `HMRClient` (spec 8).
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -7,13 +7,24 @@ use crate::dev::preamble::runtime_file;
 use crate::error::BuildError;
 use crate::sources::node_package_root;
 
-/// The id of the native shell, phase 2: a virtual module that the native entry imports after React Native's set-up.
-#[expect(dead_code, reason = "the native shell (plan Task 11) imports it; part A has no shell module")]
-pub(crate) const SHELL: &str = "virtual:ferrobase-dev-native-shell";
+/// The native shell, phase 1 (spec 9): the text that the prelude of a dev bundle has after its own text. It makes
+/// `globalThis.__ferrobase_dev__` from the head line, with nothing of React Native.
+pub(crate) const SHELL_HEAD: &str = include_str!("dev_shell_head.js");
 
-/// The resolved id of [`SHELL`].
-#[expect(dead_code, reason = "the native shell (plan Task 11) loads it; part A has no shell module")]
+/// The native shell, phase 2 (spec 9): the text of the module [`SHELL_ID`]. It connects the dev socket with React
+/// Native's parts.
+pub(crate) const SHELL: &str = include_str!("dev_shell.js");
+
+/// The id of the native shell, phase 2: a virtual module that the native entry imports after React Native's set-up.
+pub(crate) const SHELL_ID: &str = "virtual:ferrobase-dev-native-shell";
+
+/// The resolved id of [`SHELL_ID`].
 pub(crate) const SHELL_RESOLVED: &str = "\0virtual:ferrobase-dev-native-shell";
+
+/// The import line of the shell, which `entry_module` puts after React Native's set-up in dev mode.
+pub(crate) fn shell_import() -> &'static str {
+    "import \"virtual:ferrobase-dev-native-shell\";\n"
+}
 
 /// The id of the native preamble and its resolved id.
 pub(crate) const NATIVE_PREAMBLE: &str = "virtual:ferrobase-native-preamble";

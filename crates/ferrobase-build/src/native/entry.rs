@@ -1,5 +1,6 @@
 //! One's native entry (`virtual:one-entry-native`): React Native's environment, the native WebSocket,
 //! and `createApp` with the route table of the platform.
+use super::NativeMode;
 use crate::routes::Route;
 
 /// The specifier of the entry, and its resolved id.
@@ -19,10 +20,16 @@ fn json_string(text: &str) -> String {
 /// and the plain file stays out of the bundle. The bundle has no code splitting: each import is part
 /// of the one chunk. The same routes give the same text.
 ///
-/// With `preamble` (dev mode with Fast Refresh), the first import is the native preamble
-/// (`dev_stubs::preamble_import`): it must run before React Native's set-up (spec 10).
-pub(crate) fn entry_module(routes: &[Route], preamble: bool) -> String {
-    let first = if preamble { super::dev_stubs::preamble_import() } else { "" };
+/// In dev mode with Fast Refresh, the first import is the native preamble (`dev_stubs::preamble_import`): it must run
+/// before React Native's set-up (spec 10). In dev mode, the import of the native shell, phase 2
+/// (`dev_stubs::shell_import`), comes after React Native's set-up and before the routes (spec 9).
+pub(crate) fn entry_module(routes: &[Route], mode: NativeMode) -> String {
+    let (first, shell) = match mode {
+        NativeMode::Production => ("", ""),
+        NativeMode::Dev { fast_refresh } => {
+            (if fast_refresh { super::dev_stubs::preamble_import() } else { "" }, super::dev_stubs::shell_import())
+        }
+    };
     let path = |file: &std::path::Path| file.to_string_lossy().replace('\\', "/");
     let mut table: Vec<(String, String)> = Vec::new();
     for route in routes {
@@ -36,7 +43,7 @@ pub(crate) fn entry_module(routes: &[Route], preamble: bool) -> String {
     let table: String = table.iter().map(|(file, load)| format!("  {}: {load},\n", json_string(&format!("/{file}")))).collect();
     format!(
         "{first}import * as ReactNativeEnvironment from 'react-native/setup-env';\n\
-         import NativeWebSocket from 'react-native/Libraries/WebSocket/WebSocket';\n\
+         {shell}import NativeWebSocket from 'react-native/Libraries/WebSocket/WebSocket';\n\
          import {{ createApp }} from 'one';\n\
          void ReactNativeEnvironment;\n\
          globalThis.WebSocket = NativeWebSocket;\n\
@@ -66,13 +73,17 @@ mod tests {
 
     #[test]
     fn the_plain_file_of_a_platform_route_has_a_key_and_no_import() {
-        let code = entry_module(&[route("app/platform.native.tsx", Some("app/platform.tsx")), route("app/index.tsx", None)], false);
+        let code = entry_module(
+            &[route("app/platform.native.tsx", Some("app/platform.tsx")), route("app/index.tsx", None)],
+            NativeMode::Production,
+        );
         assert!(code.contains("  \"/app/index.tsx\": () => import(\"./app/index.tsx\"),\n"));
         assert!(code.contains("  \"/app/platform.native.tsx\": () => import(\"./app/platform.native.tsx\"),\n"));
         assert!(code.contains("  \"/app/platform.tsx\": () => Promise.resolve({}),\n"));
         assert!(!code.contains("import(\"./app/platform.tsx\")"));
         assert!(code.contains("createApp({ routes, routerRoot: \"app\", flags: {} });"));
         assert!(!code.contains(crate::native::dev_stubs::NATIVE_PREAMBLE), "{code}");
+        assert!(!code.contains(crate::native::dev_stubs::SHELL_ID), "{code}");
     }
 
     /// Fact N4: in dev mode with Fast Refresh, the preamble is the first import of the native entry, before React
@@ -80,9 +91,21 @@ mod tests {
     #[test]
     fn n4_the_preamble_is_the_first_import_of_the_native_entry() {
         let routes = [route("app/index.tsx", None)];
-        let code = entry_module(&routes, true);
+        let code = entry_module(&routes, NativeMode::Dev { fast_refresh: true });
         assert!(code.starts_with(crate::native::dev_stubs::preamble_import()), "{code}");
         assert_eq!(code.matches(crate::native::dev_stubs::NATIVE_PREAMBLE).count(), 1, "{code}");
-        assert_eq!(&code[crate::native::dev_stubs::preamble_import().len()..], entry_module(&routes, false));
+        assert_eq!(
+            &code[crate::native::dev_stubs::preamble_import().len()..],
+            entry_module(&routes, NativeMode::Dev { fast_refresh: false })
+        );
+    }
+
+    /// Task 11: in dev mode the shell's import is after React Native's set-up and before the routes.
+    #[test]
+    fn the_shell_import_is_after_the_setup_import_and_before_the_routes() {
+        let code = entry_module(&[route("app/index.tsx", None)], NativeMode::Dev { fast_refresh: false });
+        let at = |needle: &str| code.find(needle).unwrap_or_else(|| panic!("no {needle} in:\n{code}"));
+        let (setup, shell, routes) = (at("'react-native/setup-env';"), at(crate::native::dev_stubs::shell_import()), at("const routes"));
+        assert!(setup < shell && shell < routes, "{code}");
     }
 }

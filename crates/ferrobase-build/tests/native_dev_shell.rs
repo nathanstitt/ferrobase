@@ -1,0 +1,338 @@
+//! The native shell of the dev client (spec 9 of part 5e) in QuickJS: phase 1 (`dev_shell_head.js`, in the prelude) and
+//! phase 2 (`dev_shell.js`, the module `virtual:ferrobase-dev-native-shell`), with stand-ins for React Native's parts: a
+//! `FakeSocket` that records what was sent and lets the test call `onopen`, `onmessage` and `onclose`, a `fetch` that
+//! answers from a map, a `setTimeout` that only records, and `DevSettings` and `LogBox` that count calls.
+use rquickjs::{CatchResultExt, Context, Module, Runtime};
+
+const HEAD: &str = include_str!("../src/native/dev_shell_head.js");
+const SHELL: &str = include_str!("../src/native/dev_shell.js");
+
+/// The head line of the bundle, as `head_line` writes it.
+const HEAD_LINE: &str = r#"var __FERROBASE_DEV__={"session":"s-1","build":4,"platform":"ios","client":"c-1","secret":"k-secret"};"#;
+
+/// The stand-ins of the parts that `start` takes.
+const STAND_INS: &str = r"
+globalThis.sockets = [];
+globalThis.FakeSocket = class FakeSocket {
+    constructor(url) { this.url = url; this.sent = []; this.onopen = null; this.onmessage = null; this.onclose = null; sockets.push(this); }
+    send(text) { this.sent.push(JSON.parse(text)); if (globalThis.logInSend) { console.log('inside send'); } }
+    close() {}
+};
+globalThis.WebSocket = FakeSocket;
+globalThis.timers = [];
+globalThis.setTimeout = function (run, ms) { timers.push({ run, ms }); return timers.length; };
+globalThis.fetches = [];
+globalThis.answers = {};
+globalThis.fetch = function (url, init) {
+    fetches.push({ url, init });
+    const answer = answers[url] || { status: 404, text: '' };
+    return Promise.resolve({ ok: answer.status === 200, status: answer.status, text: () => Promise.resolve(answer.text) });
+};
+globalThis.reloads = [];
+globalThis.exceptions = [];
+globalThis.cleared = 0;
+globalThis.printed = [];
+globalThis.console = {};
+for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
+    console[level] = function (...args) { printed.push([level, ...args]); };
+}
+";
+
+/// React Native's modules that phase 2 imports, as stand-ins.
+const REACT_NATIVE: &str = r"
+export const DevSettings = { reload(reason) { reloads.push(reason === undefined ? null : reason); } };
+export const LogBox = { addException(error) { exceptions.push(error); }, clearAllLogs() { cleared += 1; } };
+";
+const GET_DEV_SERVER: &str =
+    "export default function getDevServer() { return { url: 'http://127.0.0.1:8081/', bundleLoadedFromServer: true }; }\n";
+const ONE: &str = "export const createApp = () => {};\n";
+
+/// A QuickJS context with the stand-ins and phase 1 of the shell.
+struct Phone {
+    _runtime: Runtime,
+    context: Context,
+}
+
+impl Phone {
+    /// Phase 1 only: the head line, the stand-ins, then `dev_shell_head.js`.
+    fn head() -> Self {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>(HEAD_LINE).catch(&ctx).unwrap();
+            ctx.eval::<(), _>(STAND_INS).catch(&ctx).unwrap();
+            ctx.eval::<(), _>(HEAD).catch(&ctx).unwrap();
+        });
+        Self { _runtime: runtime, context }
+    }
+
+    /// Phase 1, then phase 2 (the module, with React Native's modules as stand-ins).
+    fn started() -> Self {
+        let phone = Self::head();
+        phone.connect();
+        phone
+    }
+
+    /// Runs phase 2: the module `dev_shell.js`, which starts the shell at its top level.
+    fn connect(&self) {
+        self.context.with(|ctx| {
+            let declared = [
+                Module::declare(ctx.clone(), "react-native", REACT_NATIVE).catch(&ctx).unwrap(),
+                Module::declare(ctx.clone(), "react-native/Libraries/Core/Devtools/getDevServer", GET_DEV_SERVER).catch(&ctx).unwrap(),
+                Module::declare(ctx.clone(), "one", ONE).catch(&ctx).unwrap(),
+            ];
+            let promise = Module::evaluate(ctx.clone(), "virtual:ferrobase-dev-native-shell", SHELL).catch(&ctx).unwrap();
+            promise.finish::<()>().catch(&ctx).unwrap();
+            drop(declared);
+        });
+        self.jobs();
+    }
+
+    /// Runs `code` as a script, then each job that it queued.
+    fn run(&self, code: &str) {
+        self.context.with(|ctx| ctx.eval::<(), _>(code).catch(&ctx).unwrap());
+        self.jobs();
+    }
+
+    fn jobs(&self) {
+        self.context.with(|ctx| ctx.drain_jobs().unwrap());
+    }
+
+    /// The value of the expression `code`, as JSON.
+    fn json(&self, code: &str) -> serde_json::Value {
+        self.context.with(|ctx| {
+            let text: String = ctx.eval(format!("JSON.stringify({code})")).catch(&ctx).unwrap();
+            serde_json::from_str(&text).unwrap()
+        })
+    }
+
+    /// The frames that the socket `n` got.
+    fn sent(&self, n: usize) -> Vec<serde_json::Value> {
+        self.json(&format!("sockets[{n}].sent")).as_array().unwrap().clone()
+    }
+
+    /// Opens the socket `n`.
+    fn open(&self, n: usize) {
+        self.run(&format!("sockets[{n}].onopen()"));
+    }
+
+    /// The server sends `frame` on the socket `n`.
+    fn frame(&self, n: usize, frame: &serde_json::Value) {
+        self.run(&format!("sockets[{n}].onmessage({{ data: {} }})", serde_json::Value::String(frame.to_string())));
+    }
+}
+
+fn types(frames: &[serde_json::Value]) -> Vec<&str> {
+    frames.iter().map(|frame| frame["t"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn frames_before_the_socket_wait_in_the_queue() {
+    let phone = Phone::head();
+    phone.run("__ferrobase_dev__.send({ t: 'delivered', file: 'a' })");
+    phone.connect();
+    assert_eq!(phone.sent(0), Vec::<serde_json::Value>::new(), "a frame went before the socket opened");
+    phone.open(0);
+    let sent = phone.sent(0);
+    assert_eq!(types(&sent), ["hello", "delivered"]);
+    assert_eq!(sent[1], serde_json::json!({ "t": "delivered", "file": "a" }));
+    assert_eq!(phone.json("__ferrobase_dev__.queue.length"), 0);
+}
+
+#[test]
+fn hello_has_the_platform_the_secret_and_the_build() {
+    let phone = Phone::started();
+    assert_eq!(phone.json("sockets[0].url"), "ws://127.0.0.1:8081/__ferrobase/dev/ws");
+    phone.open(0);
+    assert_eq!(
+        phone.sent(0)[0],
+        serde_json::json!({ "t": "hello", "client": "c-1", "session": "s-1", "build": 4, "platform": "ios", "secret": "k-secret" })
+    );
+}
+
+#[test]
+fn a_console_call_is_a_log_frame_and_still_reaches_the_console() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("console.warn('a', { b: 1 }, 3, undefined)");
+    assert_eq!(phone.sent(0)[1], serde_json::json!({ "t": "log", "level": "warn", "message": "a {\"b\":1} 3 undefined" }));
+    assert_eq!(phone.json("printed"), serde_json::json!([["warn", "a", { "b": 1 }, 3, null]]));
+    for level in ["log", "info", "error", "debug"] {
+        phone.run(&format!("console.{level}('x')"));
+        assert_eq!(phone.sent(0).last().unwrap()["level"], level);
+    }
+}
+
+#[test]
+fn a_long_message_is_cut_and_the_queue_drops_the_oldest() {
+    let phone = Phone::started();
+    phone.run("console.log('x'.repeat(1000000))");
+    phone.run("__ferrobase_dev__.send({ t: 'delivered', file: 'kept' })");
+    phone.run("for (let i = 0; i < 300; i++) { console.log('line ' + i) }");
+    let queue = phone.json("__ferrobase_dev__.queue");
+    let queue = queue.as_array().unwrap();
+    let logs: Vec<&serde_json::Value> = queue.iter().filter(|frame| frame["t"] == "log").collect();
+    assert_eq!(logs.len(), 256);
+    assert_eq!(logs[0]["message"], "line 44", "the oldest log frames are not the ones dropped");
+    assert!(queue.iter().any(|frame| frame["t"] == "delivered"), "a frame that is not a log was dropped");
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("console.log('x'.repeat(1000000))");
+    assert_eq!(phone.sent(0)[1]["message"].as_str().unwrap().len(), 4096);
+}
+
+#[test]
+fn a_console_call_inside_send_does_not_loop() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("globalThis.logInSend = true; console.log('outside')");
+    let logs: Vec<serde_json::Value> = phone.sent(0).into_iter().filter(|frame| frame["t"] == "log").collect();
+    assert_eq!(logs, [serde_json::json!({ "t": "log", "level": "log", "message": "outside" })]);
+    assert_eq!(phone.json("printed.length"), 2, "the console call inside send did not reach the console");
+}
+
+#[test]
+fn a_reload_frame_calls_devsettings_reload() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.frame(0, &serde_json::json!({ "t": "reload", "build": 5, "reason": "a full build" }));
+    assert_eq!(phone.json("reloads.length"), 1);
+    assert_eq!(phone.json("__ferrobase_dev__.build"), 5);
+}
+
+#[test]
+fn a_reload_frame_is_applied_one_time_for_one_build() {
+    let phone = Phone::started();
+    phone.open(0);
+    for _ in 0..2 {
+        phone.frame(0, &serde_json::json!({ "t": "reload", "build": 4, "reason": "r" }));
+    }
+    assert_eq!(phone.json("reloads.length"), 1);
+    phone.frame(0, &serde_json::json!({ "t": "reload", "build": 6, "reason": "r" }));
+    assert_eq!(phone.json("reloads.length"), 2);
+}
+
+#[test]
+fn load_sends_the_secret_and_runs_the_text_with_a_source_url() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run(
+        "answers['http://127.0.0.1:8081/__ferrobase/dev/payload/1/p.js'] = { status: 200, text: 'globalThis.__ran = 1;' };
+         answers['http://127.0.0.1:8081/__ferrobase/dev/payload/1/t.js'] = { status: 200, text: 'throw new Error(\"in the patch\")' };
+         globalThis.evaluated = [];
+         const realEval = globalThis.eval;
+         globalThis.eval = function (text) { evaluated.push(text); return realEval(text); };
+         globalThis.results = [];
+         __ferrobase_dev__.load('/__ferrobase/dev/payload/1/p.js').then(() => results.push('ok'), (e) => results.push('failed ' + e.message));
+         __ferrobase_dev__.load('/__ferrobase/dev/payload/1/t.js').then(() => results.push('ok'), (e) => results.push('failed ' + e.message));",
+    );
+    assert_eq!(phone.json("globalThis.__ran"), 1);
+    assert_eq!(phone.json("results"), serde_json::json!(["ok", "failed in the patch"]));
+    assert_eq!(phone.json("fetches[0].init.headers['X-Ferrobase-Dev-Secret']"), "k-secret");
+    assert_eq!(phone.json("evaluated[0]"), "globalThis.__ran = 1;\n//# sourceURL=http://127.0.0.1:8081/__ferrobase/dev/payload/1/p.js");
+    // A host with `globalEvalWithSourceUrl` (no device of the facts has it) gets the text and the URL.
+    phone.run(
+        "globalThis.globalEvalWithSourceUrl = function (text, url) { globalThis.withUrl = [text, url]; };
+         __ferrobase_dev__.load('/__ferrobase/dev/payload/1/p.js');",
+    );
+    assert_eq!(phone.json("withUrl"), serde_json::json!(["globalThis.__ran = 1;", "http://127.0.0.1:8081/__ferrobase/dev/payload/1/p.js"]));
+}
+
+#[test]
+fn a_failed_load_rejects() {
+    let phone = Phone::started();
+    phone.run(
+        "answers['http://127.0.0.1:8081/x.js'] = { status: 403, text: 'no' };
+         globalThis.results = [];
+         __ferrobase_dev__.load('/x.js').then(() => results.push('ok'), (e) => results.push('rejected ' + e.message));",
+    );
+    let results = phone.json("results");
+    let text = results[0].as_str().unwrap();
+    assert!(text.starts_with("rejected ") && text.contains("403") && text.contains("/x.js"), "{results}");
+}
+
+#[test]
+fn a_reconnect_keeps_the_client_id() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("sockets[0].onclose({ code: 1006 })");
+    assert_eq!(phone.json("sockets.length"), 1, "a socket opened before the delay");
+    phone.run("timers[0].run()");
+    assert_eq!(phone.json("sockets.length"), 2);
+    phone.open(1);
+    assert_eq!(phone.sent(1)[0]["client"], "c-1");
+    assert_eq!(phone.sent(1)[0]["t"], "hello");
+}
+
+#[test]
+fn a_reconnect_uses_the_one_delay() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("sockets[0].onclose({ code: 1001 })");
+    assert_eq!(phone.json("timers.map((t) => t.ms)"), serde_json::json!([1000]));
+    phone.run("timers[0].run()");
+    phone.open(1);
+    phone.run("sockets[1].onclose({ code: 1006 })");
+    assert_eq!(phone.json("timers.map((t) => t.ms)"), serde_json::json!([1000, 1000]));
+}
+
+#[test]
+fn a_close_with_4003_reloads_one_time() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("sockets[0].onclose({ code: 4003 })");
+    phone.run("sockets[0].onclose({ code: 4003 })");
+    assert_eq!(phone.json("reloads"), serde_json::json!(["secret"]));
+    assert_eq!(phone.json("timers.length"), 0, "a new socket was planned");
+    assert_eq!(phone.json("sockets.length"), 1);
+}
+
+#[test]
+fn an_update_frame_reloads_in_stage_1() {
+    let phone = Phone::started();
+    phone.open(0);
+    let update = serde_json::json!({ "t": "update", "build": 5, "js": { "url": "/p.js", "seq": 1, "changedIds": ["a"] } });
+    phone.frame(0, &update);
+    assert_eq!(phone.json("reloads.length"), 1);
+    assert_eq!(phone.sent(0).last().unwrap(), &serde_json::json!({ "t": "applied", "build": 5, "result": "reload" }));
+}
+
+#[test]
+fn the_head_has_each_member_of_the_shell_contract() {
+    let phone = Phone::head();
+    let kinds = phone.json(
+        "[typeof __ferrobase_dev__.client, typeof __ferrobase_dev__.build, typeof __ferrobase_dev__.send,
+          typeof __ferrobase_dev__.load, typeof __ferrobase_dev__.reload, typeof __ferrobase_dev__.showError,
+          __ferrobase_dev__.client, __ferrobase_dev__.build, __ferrobase_dev__.session, __ferrobase_dev__.platform,
+          __ferrobase_dev__.connect]",
+    );
+    assert_eq!(
+        kinds,
+        serde_json::json!(["string", "number", "function", "function", "function", "function", "c-1", 4, "s-1", "ios", null])
+    );
+    // Phase 1 uses nothing of React Native and opens nothing.
+    assert_eq!(phone.json("sockets.length"), 0);
+}
+
+#[test]
+fn show_error_before_phase_2_is_kept_and_runs_at_connect() {
+    let phone = Phone::head();
+    phone.run("__ferrobase_dev__.showError('update', [{ code: 'update_error', message: 'boom' }])");
+    assert_eq!(phone.json("exceptions.length"), 0);
+    phone.connect();
+    assert_eq!(phone.json("exceptions.length"), 1);
+    assert_eq!(phone.json("typeof __ferrobase_dev__.connect"), "function");
+}
+
+#[test]
+fn show_error_of_the_kind_update_is_a_logbox_exception_that_is_not_fatal() {
+    let phone = Phone::started();
+    phone.run(
+        "__ferrobase_dev__.showError('update', [{ code: 'update_error', message: 'first' }, { code: 'update_error', message: 'second' }])",
+    );
+    assert_eq!(phone.json("exceptions.length"), 1);
+    assert_eq!(phone.json("exceptions[0].isFatal"), false);
+    let message = phone.json("exceptions[0].message");
+    assert!(message.as_str().unwrap().contains("first"), "{message}");
+    assert_eq!(phone.json("reloads.length"), 0);
+}

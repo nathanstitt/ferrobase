@@ -88,9 +88,9 @@ pub(crate) enum NativeMode {
 }
 
 /// The prelude of a bundle for `platform` in `mode`. A production bundle has the values of vxrn's prelude
-/// (`__DEV__` false, `NODE_ENV` `production`); a dev bundle has `true` and `development`, and after the prelude the
-/// stand-in shell of part A (`dev::STAND_IN_SHELL`), then the marker of the module scope (`swc::MODULE_SCOPE_MARKER`):
-/// the text for Hermes runs each statement after it in a function.
+/// (`__DEV__` false, `NODE_ENV` `production`); a dev bundle has `true` and `development`, and after the prelude phase 1
+/// of the native shell (`dev_stubs::SHELL_HEAD`, spec 9), then the marker of the module scope
+/// (`swc::MODULE_SCOPE_MARKER`): the text for Hermes runs each statement after it in a function.
 fn prelude(platform: Platform, mode: NativeMode) -> String {
     let (dev, node_env) = match mode {
         NativeMode::Production => ("false", "production"),
@@ -102,7 +102,7 @@ fn prelude(platform: Platform, mode: NativeMode) -> String {
         NativeMode::Dev { .. } => {
             // The first line is the notice; a dev bundle's notice names development values.
             let rest = prelude.strip_prefix(notice(NativeMode::Production)).unwrap_or(&prelude);
-            format!("{}{rest}\n{}\n{}\n", notice(mode), dev::STAND_IN_SHELL, swc::MODULE_SCOPE_MARKER)
+            format!("{}{rest}\n{}\n{}\n", notice(mode), dev_stubs::SHELL_HEAD, swc::MODULE_SCOPE_MARKER)
         }
     }
 }
@@ -467,6 +467,9 @@ impl Plugin for NativePlugin {
         if args.specifier == NATIVE_PREAMBLE && self.refresh_runtime.is_some() {
             return Ok(Some(HookResolveIdOutput::from_id(NATIVE_PREAMBLE_RESOLVED)));
         }
+        if args.specifier == dev_stubs::SHELL_ID && matches!(self.mode, NativeMode::Dev { .. }) {
+            return Ok(Some(HookResolveIdOutput::from_id(dev_stubs::SHELL_RESOLVED)));
+        }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
@@ -567,6 +570,9 @@ impl Plugin for NativePlugin {
         }
         if args.id == HMR_CLIENT_STUB {
             return Ok(Some(HookLoadOutput { code: hmr_client_stub().into(), ..Default::default() }));
+        }
+        if args.id == dev_stubs::SHELL_RESOLVED && matches!(self.mode, NativeMode::Dev { .. }) {
+            return Ok(Some(HookLoadOutput { code: dev_stubs::SHELL.into(), ..Default::default() }));
         }
         if args.id == NATIVE_PREAMBLE_RESOLVED
             && let Some(runtime) = &self.refresh_runtime
@@ -1179,7 +1185,7 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, false)));
+    let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, NativeMode::Production)));
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
@@ -1309,8 +1315,8 @@ mod tests {
         assert!(!error.to_string().contains(&app.display().to_string()), "no absolute path: {error}");
     }
 
-    /// A production bundle keeps vxrn's values; a dev bundle has the development values, then the stand-in shell and
-    /// the marker of the module scope as its last line.
+    /// A production bundle keeps vxrn's values; a dev bundle has the development values, then phase 1 of the native
+    /// shell and the marker of the module scope as its last line.
     #[test]
     fn the_prelude_has_the_values_of_its_mode() {
         let production = prelude(Platform::Ios, NativeMode::Production);
@@ -1319,7 +1325,7 @@ mod tests {
         let dev = prelude(Platform::Android, NativeMode::Dev { fast_refresh: false });
         assert!(dev.contains("globalThis.__DEV__ = true;\n") && dev.contains("process.env.NODE_ENV = \"development\";\n"));
         assert!(dev.contains("process.env.ONE_PLATFORM = \"android\";"));
-        assert!(dev.contains("globalThis.__ferrobase_dev__ = {"));
+        assert!(dev.contains(dev_stubs::SHELL_HEAD));
         assert_eq!(dev.trim_end().lines().last(), Some(swc::MODULE_SCOPE_MARKER));
         for text in [&production, &dev] {
             assert!(!text.contains("__DEV_VALUE__") && !text.contains("__NODE_ENV_VALUE__") && !text.contains("__PLATFORM__"));
