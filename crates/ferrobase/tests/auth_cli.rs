@@ -461,6 +461,39 @@ fn an_acl_on_the_data_directory_is_found() {
     let _server = common::start_app_with(Path::new(EXAMPLE), data.path(), &["--allow-acl"]);
 }
 
+/// Review 14, item 1, macOS: the ACL check follows a symlink. An ACL on the directory that `--data` links to, or on
+/// the directory that `db` links to, is found, and `serve` refuses it. The positive control is the same links with no
+/// ACL.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_behind_a_symlink_is_found() {
+    let add_acl = |path: &Path| {
+        let added = Command::new("/bin/chmod").args(["+a", "everyone allow list,search,read"]).arg(path).status().expect("chmod");
+        assert!(added.success());
+    };
+    // D9: `--data` is a link to the real directory.
+    let root = tempfile::tempdir().expect("root");
+    let real = root.path().join("real");
+    create(&real, "alice@example.test", "member");
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("a link");
+    assert!(ferrobase::acl_paths(&link).is_empty(), "the positive control: no ACL");
+    add_acl(&real);
+    assert!(!ferrobase::acl_paths(&link).is_empty(), "the ACL of the linked data directory");
+    let refused = exit_output(&mut common::serve_command(Path::new(EXAMPLE), &link));
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("access control list"), "{refused:?}");
+    // D9b: `db` is a link to a directory elsewhere.
+    let data = root.path().join("data");
+    create(&data, "bob@example.test", "member");
+    let elsewhere = root.path().join("realdb");
+    std::fs::rename(data.join("db"), &elsewhere).expect("a move");
+    std::os::unix::fs::symlink(&elsewhere, data.join("db")).expect("a link");
+    assert!(ferrobase::acl_paths(&data).is_empty(), "the positive control: no ACL");
+    add_acl(&elsewhere);
+    assert!(!ferrobase::acl_paths(&data).is_empty(), "the ACL of the linked db directory");
+}
+
 /// Review 13, item 4, macOS: the ACL check fails closed. When the lister cannot run, or exits with an error, each
 /// path counts as not checked, with the reason, as an ACL counts: `serve` refuses it unless `--allow-acl`. The
 /// positive control is `/bin/ls` on the same directory with no ACL.

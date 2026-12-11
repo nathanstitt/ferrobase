@@ -362,7 +362,12 @@ pub fn acl_findings_with(data: &Path, ls: &Path) -> Vec<(std::path::PathBuf, Acl
     candidates
         .into_iter()
         .filter(|path| path.symlink_metadata().is_ok())
-        .filter_map(|path| acl_of(&path, ls).map(|finding| (path, finding)))
+        .filter_map(|path| {
+            // The ACL that counts is the one on the real directory or file, at the end of each link on the way (review
+            // 14, item 1). A path that does not resolve (a link to nothing) is checked as it is.
+            let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+            acl_of(&real, ls).map(|finding| (path, finding))
+        })
         .collect()
 }
 
