@@ -158,6 +158,19 @@ fn a_thread_total_below_the_memory_of_a_call_is_refused() {
     assert_eq!(one_place.pool().places_of_a_thread(), 1);
 }
 
+/// The ruling after review 5 of 3a: a first retry delay above the largest is refused at start, with a message that
+/// names the two flags. The twins: equal values pass, and a base above the default largest delay is refused too.
+#[test]
+fn a_retry_base_above_the_retry_max_is_refused() {
+    let flags = parse(&["--job-retry-base-ms", "5000", "--job-retry-max-ms", "4000"]).unwrap();
+    let error = format!("{:#}", flags.settings().unwrap_err());
+    assert!(error.contains("--job-retry-base-ms (5000)") && error.contains("--job-retry-max-ms (4000)"), "{error}");
+    let above_default = parse(&["--job-retry-base-ms", "3600001"]).unwrap();
+    assert!(above_default.settings().is_err(), "a base above the default largest delay passed");
+    let equal = settings_of(&["--job-retry-base-ms", "4000", "--job-retry-max-ms", "4000"]);
+    assert_eq!((equal.job_retry_base, equal.job_retry_max), (ms(4000), ms(4000)));
+}
+
 #[test]
 fn each_flag_sets_its_field() {
     let values = [
@@ -198,7 +211,9 @@ fn each_flag_sets_its_field() {
     // Each value differs from its default.
     let defaults = ServerCodeSettings::default();
     for (flag, value) in FLAGS.iter().zip(values) {
-        let alone = settings_of(&[flag, value]);
+        // A largest retry delay of 43 ms needs a first delay that is not above it.
+        let base: &[&str] = if *flag == "--job-retry-max-ms" { &["--job-retry-base-ms", "41"] } else { &[] };
+        let alone = settings_of(&[&[*flag, value], base].concat());
         assert_ne!(alone, defaults, "{flag} {value} changes nothing");
     }
 

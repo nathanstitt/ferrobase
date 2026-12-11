@@ -229,7 +229,9 @@ impl ServerCodeFlags {
     ///
     /// # Errors
     ///
-    /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call.
+    /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
+    /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
+    /// be above the largest.
     pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
@@ -237,6 +239,13 @@ impl ServerCodeFlags {
                 "--shared-thread-memory-mb ({}) is below --shared-call-memory-mb ({}): a shared thread would have no place for a call",
                 settings.shared_thread_memory_mb,
                 settings.shared_call_memory_mb
+            );
+        }
+        if settings.job_retry_base > settings.job_retry_max {
+            bail!(
+                "--job-retry-base-ms ({}) is above --job-retry-max-ms ({}): the first retry delay would be above the largest",
+                settings.job_retry_base.as_millis(),
+                settings.job_retry_max.as_millis()
             );
         }
         Ok(settings)

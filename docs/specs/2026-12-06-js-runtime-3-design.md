@@ -960,7 +960,7 @@ Each limit is a field of a new `ServerCodeSettings` in `Settings` (`crates/ferro
 | Backlog of `after` runs | 10,000 | `--after-hook-backlog` |
 | Jobs at one time | 4 for each shared thread, at least 1 | `--job-concurrency` |
 | Job attempts | 5 | `--job-attempts` |
-| Retry delay: first, and largest | 10 s, 1 h | `--job-retry-base-ms`, `--job-retry-max-ms` |
+| Retry delay: first, and largest | 10 s, 1 h (a first delay above the largest is refused at start) | `--job-retry-base-ms`, `--job-retry-max-ms` |
 | Failed jobs kept | 7 days | `--failed-job-retention-days` |
 
 Constants: 8 runtimes kept aside in one process (section 7.4); 10,000 records for one `db.find`; 256 KiB for a job payload; 8 KiB for `extra` and for a stored job error; one fifth of the transaction limit for hooks for the event `hooks_slow`.
