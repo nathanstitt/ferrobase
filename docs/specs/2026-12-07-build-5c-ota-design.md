@@ -643,3 +643,4 @@ S0, 2026-12-07, Linux x64, the branch of this spec: `pnpm install --frozen-lockf
 | Section | Correction | Reason |
 |---|---|---|
 | 10 (change 10), 11 | With no URL, `select()` launches the embedded bundle and clears `selected` and `previous` (the pure function `launch`, with vectors) | `disconnectUpdates` left the app on the update that it selected last: the screens stayed closed (`no-server`) over another server's code, and review 18 asked for a reset to the bundle of the binary |
+| 5 (F18), 12 | A native file of an installed package that One's prebuild patched (it keeps the installed bytes as `<file>.vxrn.original`) is an input with its installed bytes | The fingerprint after the prebuild was another value (React Native's `RCTTurboModule.mm`): `ota embed` after the binary build refused the binary's own bundle (`ota_fingerprint_mismatch`; found by the first `build-binaries.sh ios` of Task 20) |

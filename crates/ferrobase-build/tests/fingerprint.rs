@@ -253,7 +253,9 @@ fn build_directories_are_not_inputs() {
         "android/.gradle/cache.bin",
         "android/.cxx/obj.o",
         "android/node_modules/x/index.js",
-        "android/src/A.kt.vxrn.original",
+        // A copy of One's prebuild is no input of its own (beside a file it is that file's input:
+        // a_prebuild_patch_of_a_native_file_does_not_change_it).
+        "android/src/Gone.kt.vxrn.original",
         "ios/build/out.txt",
         "cpp/build/a.o",
         "build/x.o",
@@ -280,6 +282,28 @@ fn build_directories_are_not_inputs() {
     let (ios, android) = both(&app);
     assert_ne!(ios.value, before.0.value);
     assert_ne!(android.value, before.1.value);
+}
+
+/// One's prebuild patches native files of the installed packages in place and keeps each original as
+/// `<file>.vxrn.original` (React Native's `RCTTurboModule.mm` in One 2.24.0). The value is that of the clean install,
+/// so a fingerprint after the prebuild (`ota embed`, after the binary build) equals the binary's runtimeVersion,
+/// which the build computed before the prebuild.
+#[test]
+fn a_prebuild_patch_of_a_native_file_does_not_change_it() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let before = both(&app);
+    let pkg = app.join("node_modules/pkg-a");
+    write(&pkg, "ios/A.m.vxrn.original", "// ios\n");
+    write(&pkg, "ios/A.m", "// ios, patched by one prebuild\n");
+    write(&pkg, "android/src/A.kt.vxrn.original", "// android\n");
+    write(&pkg, "android/src/A.kt", "// android, patched by one prebuild\n");
+    assert_eq!(both(&app), before, "the patched files with their originals give the value of the clean install");
+    // The original is the input: another original (another installed source) changes the value.
+    write(&pkg, "ios/A.m.vxrn.original", "// ios, another source\n");
+    let (ios, android) = both(&app);
+    assert_ne!(ios.value, before.0.value);
+    assert_eq!(android.value, before.1.value);
 }
 
 #[test]

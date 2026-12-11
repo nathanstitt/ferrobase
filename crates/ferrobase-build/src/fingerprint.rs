@@ -1096,6 +1096,19 @@ impl Walk<'_> {
 
 /// The SHA-256 over the input files of a package for the platform, in the order of their paths in the package (each:
 /// the path, a zero byte, the SHA-256 of the contents), and the number of files.
+/// The bytes of a native file as pnpm installed it. One's prebuild (vxrn's built-in dependency patches) changes some
+/// native files of installed packages in place, and keeps the installed bytes as `<file>.vxrn.original` (React
+/// Native's `RCTTurboModule.mm` in One 2.24.0). The original is then the input: the value is that of the clean
+/// install whether the prebuild ran or not, so `ota embed` after the binary build computes the binary's
+/// runtimeVersion, which the build computed before the prebuild. The prebuild's change is a function of One's
+/// version, which is an input already.
+fn installed_bytes(app: &Path, path: &Path) -> Result<Vec<u8>, BuildError> {
+    let mut original = path.as_os_str().to_owned();
+    original.push(".vxrn.original");
+    let original = PathBuf::from(original);
+    if original.is_file() { read(app, &original) } else { read(app, path) }
+}
+
 fn native_hash(app: &Path, workspace: &Path, package: &str, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
     let own = root.canonicalize().map_err(|error| fail(format!("cannot read {}: {error}", sources::display(app, root))))?;
     // op-sqlite's Gradle build copies the app's `c_sources/` here when tokenizers are on
@@ -1125,7 +1138,7 @@ fn native_hash(app: &Path, workspace: &Path, package: &str, root: &Path, platfor
     for (name, path) in &named {
         hasher.update(name.as_bytes());
         hasher.update([0]);
-        hasher.update(Sha256::digest(read(app, path)?));
+        hasher.update(Sha256::digest(installed_bytes(app, path)?));
     }
     let files = named.len();
     // The `codegenConfig` object of `package.json` (codegen reads its name, type and options): not a file of its own.
