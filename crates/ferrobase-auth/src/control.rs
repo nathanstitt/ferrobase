@@ -512,20 +512,24 @@ async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
 /// never logged. A write of the answer that does not end at once gives its permit back when the accept loop needs one
 /// (review 11, item 7): its client does not read, and the connection is dropped with no answer.
 async fn connection(auth: &Auth, mut stream: UnixStream, own: u32, demand: &Demand) {
-    let answer = match stream.peer_cred() {
-        Ok(peer) if peer_allowed(peer.uid(), own) => match read_request(auth, &mut stream).await {
-            Ok(request) => dispatch(auth, &Actor::Cli { uid: peer.uid() }, request).await,
+    let answer = match peer_uid(auth, &stream) {
+        Ok(peer) if peer_allowed(peer, own) => match read_request(auth, &mut stream).await {
+            Ok(request) => dispatch(auth, &Actor::Cli { uid: peer }, request).await,
             Err(error) => {
                 tracing::info!(code = error.code, "control request refused");
                 failure(&error)
             }
         },
         Ok(peer) => {
-            tracing::warn!(uid = peer.uid(), "a control connection of another uid was refused");
+            tracing::warn!(uid = peer, "a control connection of another uid was refused");
+            // The line is read and dropped, never dispatched: a close with unread bytes resets the connection on
+            // Linux, and the client would get no answer (the ruling after Task 12).
+            let _ = read_request(auth, &mut stream).await;
             failure(&AuthError::new("forbidden", 403, "only the user of the server or root can use the control socket"))
         }
         Err(error) => {
             tracing::warn!(%error, "the uid of a control connection cannot be read");
+            let _ = read_request(auth, &mut stream).await;
             failure(&AuthError::new("forbidden", 403, "the uid of the peer cannot be read"))
         }
     };
@@ -556,6 +560,17 @@ async fn connection(auth: &Auth, mut stream: UnixStream, own: u32, demand: &Dema
         return;
     }
     let _ = stream.shutdown().await;
+}
+
+/// The uid of the peer of `stream`. With the feature `test-support`, the gate of the tests can give another uid.
+fn peer_uid(auth: &Auth, stream: &UnixStream) -> std::io::Result<u32> {
+    #[cfg(feature = "test-support")]
+    if let Some(uid) = auth.control_gate().and_then(|gate| gate.peer_uid()) {
+        return Ok(uid);
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = auth;
+    stream.peer_cred().map(|peer| peer.uid())
 }
 
 /// The one line of a request, in [`REQUEST_TIME`] of the clock of `auth`.
@@ -727,6 +742,8 @@ struct GateInner {
     write_open: tokio::sync::Semaphore,
     /// The times that the accept loop waited for a permit with none free.
     loop_waits: std::sync::atomic::AtomicUsize,
+    /// The uid that the server reads for each peer in place of the real one.
+    peer_uid: std::sync::Mutex<Option<u32>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -745,6 +762,7 @@ impl Default for GateInner {
             stalled: std::sync::atomic::AtomicUsize::new(0),
             write_open: tokio::sync::Semaphore::new(0),
             loop_waits: std::sync::atomic::AtomicUsize::new(0),
+            peer_uid: std::sync::Mutex::default(),
         }
     }
 }
@@ -904,5 +922,15 @@ impl ControlGate {
     /// Lets `count` more requests through.
     pub fn open(&self, count: usize) {
         self.0.open.add_permits(count);
+    }
+
+    /// With `Some(uid)`, the server reads `uid` as the uid of each peer in place of its real uid: a test of a peer of
+    /// another user with no second user on the machine.
+    pub fn fake_peer_uid(&self, uid: Option<u32>) {
+        *self.0.peer_uid.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = uid;
+    }
+
+    pub(crate) fn peer_uid(&self) -> Option<u32> {
+        *self.0.peer_uid.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

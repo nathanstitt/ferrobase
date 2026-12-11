@@ -304,6 +304,33 @@ async fn control_client_checks_the_server_uid() {
     assert!(!names.iter().any(|name| name.starts_with("control.sock.")), "{names:?}");
 }
 
+/// The ruling after Task 12: the server reads the request line of a peer of another uid before it answers `forbidden`
+/// and closes, so the client gets the answer and not a reset (a close with unread bytes resets a Unix socket on
+/// Linux). The test hook gives each peer another uid; the request is not dispatched. The positive control is the
+/// same request with the hook off.
+#[tokio::test]
+async fn control_another_uid_gets_forbidden_and_not_a_reset() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let gate = ControlGate::passing();
+    auth.set_control_gate(Some(gate.clone()));
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    let other = if own_uid() == 1 { 2 } else { 1 };
+    gate.fake_peer_uid(Some(other));
+    let before = snapshot(&auth);
+    for _ in 0..20 {
+        let mut stream = tokio::net::UnixStream::connect(&path).await.expect("a connection");
+        let sent = stream.write_all(b"{\"v\":1,\"op\":\"ping\"}\n").await;
+        let mut answer = Vec::new();
+        let read = stream.read_to_end(&mut answer).await;
+        assert!(sent.is_ok() && read.is_ok(), "the client got no answer: send {sent:?}, read {read:?}");
+        let answer: Value = serde_json::from_slice(&answer).unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&answer)));
+        assert_eq!(error_code(&answer), "forbidden");
+    }
+    assert_eq!(snapshot(&auth), before, "nothing changed");
+    gate.fake_peer_uid(None);
+    assert_eq!(control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await["ok"], true, "the own uid is served");
+}
+
 /// Plan Task 11: `OPS` is the list of this task, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {
