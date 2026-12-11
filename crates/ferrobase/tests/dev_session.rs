@@ -1060,3 +1060,22 @@ async fn edits_and_reloads_keep_one_chunk_in_the_engine_and_in_the_site() {
     // The edits change one line of a module of the chunk: the chunk keeps its size within a few bytes.
     assert!(bytes.last().unwrap() - bytes.first().unwrap() < 100, "{bytes:?}");
 }
+
+/// Review 16 of 5e, item 7: a file of a native platform (`*.native.*`, `*.ios.*`, `*.android.*`) that no web module
+/// imports is nothing for the web engine, as in the production web build: its create, a delete below it, and a broken
+/// import in it give a good web build.
+#[tokio::test]
+async fn a_native_only_file_does_not_fail_the_web_build() {
+    let mut h = start().await;
+    let extra = h.write("lib/extra/a.native.ts", "export const extra = 'EXTRA'\n");
+    let platform = h.write("lib/platform.native.ts", "import { extra } from './extra/a.native'\nexport const name = 'native' + extra\n");
+    let ios = h.write("lib/platform.ios.tsx", "import { gone } from './nothing-here'\nexport const name = gone\n");
+    let android = h.write("lib/platform.android.js", "import { gone } from './nothing-here'\nexport const name = gone\n");
+    h.send(vec![vec![extra, platform, ios, android]]);
+    built(h.event().await);
+    h.send_one(h.remove("lib/extra"));
+    built(h.event().await);
+    h.send_one(h.write("lib/platform.native.ts", "import { extra } from './nothing-here'\nexport const name = 'native' + extra\n"));
+    built(h.event().await);
+    h.stop().await;
+}
