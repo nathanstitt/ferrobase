@@ -68,8 +68,9 @@ source "$HERE/lib/wait.sh"
 # shellcheck source=lib/fixture.sh
 source "$HERE/lib/fixture.sh"
 
-# A run that was killed with `kill -9` left its edits in the fixture: put the files back before this run reads them.
-fixture_reset "$FIXTURE" || fail_setup "the fixture files could not be restored from git"
+# A run that was killed with `kill -9` left its edits in the fixture, and a marker for each: put those files back before
+# this run reads them. A fixture file that differs from HEAD with no marker is the edit of a developer: the run stops.
+fixture_reset "$FIXTURE" || fail_setup "the fixture is not clean (the lines above name the file); no edit of yours was changed"
 
 ALL_FLOWS=(start refresh hooks helper error route class server)
 # The checks of each flow: the runner's own (events and Maestro) and the lines of the log checker. A different number
@@ -273,8 +274,9 @@ checks() {
 # maestro <flow file> <step> [mark]: one part of a Maestro flow. Sets MAESTRO_OK; records one check.
 maestro() {
     local file="$1" step="$2" mark="${3:-1}" label="$FLOW: the screen shows the $2 state"
-    # MAESTRO_DRIVER_STARTUP_TIMEOUT is Maestro's own wait for its XCTest driver (default 120 s): a host with other
-    # builds running can need longer, and the run then fails with "iOS driver not ready in time" before the app is read.
+    # MAESTRO_DRIVER_STARTUP_TIMEOUT is the hang guard of Maestro's own wait for its XCTest driver, and nothing more: it
+    # only fails a driver that hangs ("iOS driver not ready in time"). It is no tolerance for a loaded host, and no flow
+    # waits on it.
     if (cd "$D" && env MAESTRO_DRIVER_STARTUP_TIMEOUT=600000 "$MAESTRO" --device "$DEVICE" test --test-output-dir "$D/maestro-$step" -e APP_ID="$APP_ID" -e MARK="$mark" \
         -e STEP="$step" "$HERE/maestro/$file") > "$D/maestro-$step.log" 2>&1; then
         record ok "$label"
@@ -292,6 +294,8 @@ maestro() {
 # keeps the original in $D/orig.
 edit() {
     if [ ! -e "$D/orig/$1" ]; then
+        # The marker comes before the change: a run that is killed in between leaves it, and the next run restores the file.
+        fixture_mark "$FIXTURE" "$1" || fail_setup "edit: the marker of $1 was not written"
         mkdir -p "$D/orig/$(dirname "$1")"
         cp "$APPDIR/$1" "$D/orig/$1"
         CHANGED_FILES+=("$1")
@@ -311,9 +315,11 @@ fixture_restore() {
     local file
     for file in ${CHANGED_FILES[@]+"${CHANGED_FILES[@]}"}; do
         cp "$D/orig/$file" "$FIXTURE/$file"
+        fixture_unmark "$FIXTURE" "$file"
     done
     CHANGED_FILES=()
     rm -f "$FIXTURE/app/extra.tsx"
+    fixture_unmark "$FIXTURE" app/extra.tsx
 }
 
 # built <file> <action>: the next `built` event of this platform that has <file> in `changed` has the action.
@@ -475,6 +481,7 @@ flow_route() {
     flow_begin route || return 0
     maestro dev-route.yaml before
     marker added
+    fixture_mark "$FIXTURE" app/extra.tsx || fail_setup "the marker of app/extra.tsx was not written"
     cp "$HERE/dev-files/extra.tsx" "$FIXTURE/app/extra.tsx"
     built app/extra.tsx reload
     reconnected

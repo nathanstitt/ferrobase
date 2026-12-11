@@ -421,6 +421,15 @@ The device flows:
 7. A new Tailwind class shows (stage 1 with a reload; stage 2 with the state kept). Stage 2 built as `class`: the counter at 2, the class `pt-[37px]`, the `applied` event `refresh`, the line `[fixture] dev-pad 37`, the counter still 2, no start line.
 8. A `server.ts` change: the next note has the new prefix, and the list is still live.
 
+**Device coverage that the eight flows do not have (decisions C2 and C3).** The device flows prove a text change, a hook change, a helper change, an error and its fix, a new route, a new class and a server change, each with one update at a time on one platform. Four cases of the Fast Refresh rules have layer (b) tests only (`crates/ferrobase-build/tests/native_dev_shell.rs`) and no device flow:
+
+- a module that throws in an update (the app stays, LogBox shows the error, the next good update removes the entry, the pending modules run again);
+- a gap in `seq` (the app reloads one time, and `applied` is sent before the reload);
+- two updates in one run of the shell, and two `update` frames that come in one tick (they run one after the other);
+- two platforms at one time (an iOS phone and an Android phone, each with its own patches).
+
+Task 34's checklist of the real phones, or a later flow, covers them on a device. Until then a defect that only a device shows in these four cases (for example the order of Hermes jobs) is not found by CI.
+
 **The device lock.** One device run at a time on a machine. `e2e-native/run.sh`, `e2e-native/run-dev.sh` and `e2e-native/build-binaries.sh` take one lock before their first device or build step: the file `${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}/device.lock`, held as a `flock` lock on a descriptor that the runner's own shell opens, so that each child of the run inherits it (review 3: a lock that only a `lockf` process holds ends with that process, and the children of a killed runner then run with no lock). The lock is free only when the last process that holds the descriptor ended. The runner runs as the leader of its own process group, and a guard process stops the whole group with `kill -9` when the runner ends, also after a `kill -9` of the runner. A daemon that leaves the group (the `adb` server) starts with the descriptor closed. A run that finds the lock held stops at once with the exit code 75 and a message that names the lock file; it does not wait. Only that refusal gives the message. The file is outside the repository, so each worktree uses the same lock.
 
 **A device run cannot wait for ever.** Each blocking read of a runner ends on its event line, and also when the server exits, when a `failed` event comes in place of a good build, when the process of the app exits or crashes, and when the source of the watcher (Android's `logcat`) ends. The stream of events is a file that each writer appends to, so the server's output never waits for a reader (review 3). The runner watches the process (its pid on the host for a simulator, an `adb` event line for Android), not the time. A crash fails the run and releases the lock.

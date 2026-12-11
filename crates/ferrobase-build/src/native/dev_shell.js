@@ -11,6 +11,8 @@ import * as One from 'one';
 
 /** The one delay before a new socket after a lost one (the 5d shell has the same one). */
 const RECONNECT_MS = 1000;
+/** The longest wait for a patch (the fetch and its run), in ms. */
+const LOAD_MS = 10000;
 /** The close code of a socket whose client fell behind the frames of the server (`CLOSE_BEHIND`): the app reloads. */
 const CLOSE_BEHIND = 4001;
 /** The close code of a `hello` whose secret is not the server's: the dev server started again. */
@@ -368,7 +370,16 @@ function start(parts) {
         if (!own || ownOrigin === null) {
             return Promise.reject(new Error('load refused: ' + url + ' is not a path of the origin of the bundle'));
         }
-        return parts
+        // A fetch that hangs would stop the chain of frames for ever: after `LOAD_MS` the load fails, the update ends with a
+        // reload, and a patch that comes later is not run.
+        let late = false;
+        const limit = new Promise((_, reject) => {
+            parts.setTimeout(() => {
+                late = true;
+                reject(new Error('load timed out after ' + LOAD_MS + ' ms ' + full));
+            }, LOAD_MS);
+        });
+        const loaded = parts
             .fetch(full, { headers: { 'X-Ferrobase-Dev-Secret': head.secret } })
             .then((answer) => {
                 if (!answer.ok) {
@@ -377,12 +388,16 @@ function start(parts) {
                 return answer.text();
             })
             .then((code) => {
+                if (late) {
+                    return undefined;
+                }
                 const withUrl = globalThis.globalEvalWithSourceUrl;
                 if (withUrl) {
                     return withUrl(code, full);
                 }
                 return (0, eval)(code + '\n//# sourceURL=' + full);
             });
+        return Promise.race([loaded, limit]);
     }
 
     /**
@@ -421,9 +436,13 @@ function start(parts) {
             reason = 'the runtime gave the result reload';
         }
         shell.build = frame.build;
-        send({ t: 'applied', build: frame.build, result });
-        if (reason !== null) {
-            reloadFor(frame.build, reason);
+        try {
+            send({ t: 'applied', build: frame.build, result });
+        } finally {
+            // A socket that throws (it is closing) must not keep the app on the old code.
+            if (reason !== null) {
+                reloadFor(frame.build, reason);
+            }
         }
     }
 
@@ -438,14 +457,19 @@ function start(parts) {
             case 'reload':
                 clear('build');
                 clear('backend');
-                send({ t: 'applied', build: frame.build, result: 'reload' });
-                shell.build = frame.build;
-                reloadFor(frame.build, frame.reason);
+                try {
+                    send({ t: 'applied', build: frame.build, result: 'reload' });
+                } finally {
+                    shell.build = frame.build;
+                    reloadFor(frame.build, frame.reason);
+                }
                 return;
             case 'update':
-                // A good build: its errors are gone.
+                // A good build: its errors are gone, also the error of a module that threw in an update before (the web
+                // shell's `removeOverlay()` clears each kind).
                 clear('build');
                 clear('backend');
+                clear('update');
                 return applyUpdate(frame);
             case 'error':
                 showError(frame.kind, frame.errors);

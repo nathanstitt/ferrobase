@@ -488,6 +488,26 @@ async fn a_component_change_gives_a_native_client_an_update_with_a_payload_url()
     h.stop().await;
 }
 
+/// Review of stage 2, item 5: the style module is the last of `changedIds` in the frame, because the walk of the runtime
+/// takes the last id first and the style module has to run before the components that use its classes.
+#[tokio::test]
+async fn the_style_module_is_last_in_the_changed_ids_of_the_frame() {
+    let mut h = ios_with_fast_refresh().await;
+    let (mut phone, _, _) = h.phone("ios").await;
+    let css = h.read("global.css");
+    assert!(css.contains("--color-ink: #111827;"), "the fixture's CSS entry changed");
+    // The CSS file is the first change of the batch, so a frame that keeps the order of the batch has it first.
+    let css_change = h.write("global.css", &css.replacen("--color-ink: #111827;", "--color-ink: #13579b;", 1));
+    h.send(vec![vec![css_change, change_home(&h, "MARKER_IDS_ORDER")]]);
+    h.engine_events(2).await;
+    let (frame, _) = phone.next_of("update").await;
+    let ids: Vec<&str> = frame["js"]["changedIds"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+    assert!(ids.len() >= 2, "{frame}");
+    assert!(ids.last().is_some_and(|id| id.ends_with(".css")), "the style module is not last: {ids:?}");
+    assert_eq!(ids.iter().filter(|id| id.ends_with(".css")).count(), 1, "{ids:?}");
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn with_no_fast_refresh_a_native_client_gets_reload() {
     let h = ios().await;

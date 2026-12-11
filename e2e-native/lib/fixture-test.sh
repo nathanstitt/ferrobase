@@ -37,24 +37,54 @@ echo "untouched" > "$FIX/app/index.tsx"
 git -C "$REPO" add -A
 git -C "$REPO" commit -qm base
 
-# A run that was killed with kill -9: files edited, a route added, an unrelated file with a change of the user.
+# A run that was killed with kill -9: the runner marked and edited the files and added a route, and an unrelated file has
+# a change of the user.
 for file in "${FIXTURE_EDITED_FILES[@]}"; do
+    fixture_mark "$FIX" "$file"
     echo "broken $file" > "$FIX/$file"
 done
+fixture_mark "$FIX" app/extra.tsx
 echo "route" > "$FIX/app/extra.tsx"
 echo "own change" > "$FIX/app/index.tsx"
 
 fixture_reset "$FIX" > /dev/null 2>&1
+check "a reset of marked files is no error" "$?"
 RESTORED=0
 for file in "${FIXTURE_EDITED_FILES[@]}"; do
     [ "$(cat "$FIX/$file")" = "original $file" ] || RESTORED=1
 done
-check "each edited file is as in git" "$RESTORED"
+check "each marked file is as in git" "$RESTORED"
 check "the added route is gone" "$([ ! -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
 check "a file that the runner does not edit keeps its change" "$([ "$(cat "$FIX/app/index.tsx")" = "own change" ] && echo 0 || echo 1)"
+check "the markers are gone after the reset" "$([ -z "$(ls "$(fixture_markers "$FIX")" 2> /dev/null)" ] && echo 0 || echo 1)"
 
 fixture_reset "$FIX" > /dev/null 2>&1
 check "a second restore of a clean fixture is no error" "$?"
+
+# The edit of a developer: a file that the runner edits, changed, with no marker. The reset refuses, says which file, and
+# leaves the edit.
+echo "developer edit" > "$FIX/app/dev.tsx"
+MESSAGE=$(fixture_reset "$FIX" 2>&1 > /dev/null)
+STATUS=$?
+check "an edit with no marker makes the reset fail" "$([ "$STATUS" != 0 ] && echo 0 || echo 1)"
+check "the message names the file" "$([[ "$MESSAGE" == *"app/dev.tsx"* ]] && echo 0 || echo 1)"
+check "the edit of the developer is kept" "$([ "$(cat "$FIX/app/dev.tsx")" = "developer edit" ] && echo 0 || echo 1)"
+git -C "$FIX" checkout -- app/dev.tsx
+
+# A route that no marker names is not removed: the reset refuses.
+echo "mine" > "$FIX/app/extra.tsx"
+fixture_reset "$FIX" > /dev/null 2>&1
+check "a route with no marker makes the reset fail" "$([ "$?" != 0 ] && echo 0 || echo 1)"
+check "and the file stays" "$([ -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
+rm -f "$FIX/app/extra.tsx"
+
+# The runner marks, edits, restores, and unmarks: the next reset has nothing to do.
+fixture_mark "$FIX" app/dev.tsx
+echo "edit" > "$FIX/app/dev.tsx"
+git -C "$FIX" checkout -- app/dev.tsx
+fixture_unmark "$FIX" app/dev.tsx
+fixture_reset "$FIX" > /dev/null 2>&1
+check "a run that ended well leaves a clean reset" "$?"
 
 if [ "$FAILED" != 0 ]; then
     echo "fixture-test: $PASSED checks ok, $FAILED failed"

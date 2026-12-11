@@ -24,7 +24,7 @@ const STAND_INS: &str = r"
 globalThis.sockets = [];
 globalThis.FakeSocket = class FakeSocket {
     constructor(url) { this.url = url; this.sent = []; this.onopen = null; this.onmessage = null; this.onclose = null; sockets.push(this); }
-    send(text) { this.sent.push(JSON.parse(text)); if (globalThis.logInSend) { console.log('inside send'); } }
+    send(text) { this.sent.push(JSON.parse(text)); trail.push('send:' + this.sent[this.sent.length - 1].t); if (globalThis.logInSend) { console.log('inside send'); } }
     close() {}
 };
 globalThis.WebSocket = FakeSocket;
@@ -32,14 +32,19 @@ globalThis.timers = [];
 globalThis.setTimeout = function (run, ms) { timers.push({ run, ms }); return timers.length; };
 globalThis.fetches = [];
 globalThis.answers = {};
+// A URL in `holds` answers when its promise settles (a fetch that hangs has a promise that never does).
+globalThis.holds = {};
 globalThis.fetch = function (url, init) {
     fetches.push({ url, init });
     const answer = answers[url] || { status: 404, text: '' };
-    return Promise.resolve({ ok: answer.status === 200, status: answer.status, text: () => Promise.resolve(answer.text) });
+    const reply = { ok: answer.status === 200, status: answer.status, text: () => Promise.resolve(answer.text) };
+    return holds[url] ? holds[url].then(() => reply) : Promise.resolve(reply);
 };
 globalThis.reloads = [];
 // The order of the calls that matter at a reload: `hide` of the native LogBox and `reload` of DevSettings.
 globalThis.order = [];
+// The frames that the socket sent and the reloads, in the order of their calls.
+globalThis.trail = [];
 globalThis.exceptions = [];
 globalThis.cleared = 0;
 globalThis.selected = [];
@@ -66,7 +71,7 @@ for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
 
 /// React Native's modules that phase 2 imports, as stand-ins.
 const REACT_NATIVE: &str = r"
-export const DevSettings = { reload(reason) { order.push('reload'); reloads.push(reason === undefined ? null : reason); } };
+export const DevSettings = { reload(reason) { order.push('reload'); trail.push('reload'); reloads.push(reason === undefined ? null : reason); } };
 // The native LogBox module (a dialog of its own on Android, `RCTLogBox` on iOS), which `hide` closes.
 export const TurboModuleRegistry = { get(name) { return name === 'LogBox' ? { hide() { order.push('hide'); if (globalThis.hideThrows) { throw new Error('hide'); } } } : null; } };
 export const LogBox = {
@@ -941,6 +946,7 @@ impl Live {
              globalThis.__mark = 7; globalThis.order.length = 0;",
         );
         phone.open(0);
+        phone.run("globalThis.trail.length = 0;");
         Self { phone, app, dev }
     }
 
@@ -1082,9 +1088,8 @@ async fn an_update_with_the_style_module_and_a_component_runs_the_style_module_f
     let file = app.write("widget.jsx", widget("p-4 pt-[37px]"));
     let task = dev.change(&[FileChange { path: file, kind: ChangeKind::Update }]).await;
     let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("one patch: {:#?}", task.updates) };
-    // The session's order: a CSS module last, because the runtime's walk takes the last changed id first.
-    let mut ids = patch.changed_ids.clone();
-    ids.sort_by_key(|id| id.ends_with(".css"));
+    // The session's order (its own function): a CSS module last, because the runtime's walk takes the last changed id first.
+    let ids = ferrobase_build::style_module_runs_first(&patch.changed_ids);
     assert!(ids[1].ends_with("global.css") && ids.len() == 2, "{ids:?}");
     let url = payload_url(1, &patch.file);
     phone.run(&format!(
@@ -1098,6 +1103,174 @@ async fn an_update_with_the_style_module_and_a_component_runs_the_style_module_f
     assert_eq!(phone.json("__refreshes"), 1);
     assert_eq!(phone.json("__mark"), 7);
     assert_eq!(phone.json("reloads.length"), 0);
+    dev.close().await.unwrap();
+}
+
+/// The number of the entries that LogBox holds now.
+fn logs_now(live: &Live) -> serde_json::Value {
+    live.phone.json("logs.size")
+}
+
+/// Review of stage 2, item 1: a module that threw is a LogBox entry of the kind `update`. The good update that fixes it
+/// clears the entry, as the web shell's `removeOverlay()` does; the entry must not stay over a working app.
+#[tokio::test]
+async fn a_good_update_after_a_throwing_module_removes_its_logbox_entry() {
+    let live = Live::start(&widget(2, "")).await;
+    let broken = live.update(&widget(3, "throw new Error('boom1');"), 5, 200, None).await;
+    live.phone.frame(0, &broken);
+    assert_eq!((logs_now(&live), live.phone.json("exceptions.length")), (serde_json::json!(1), serde_json::json!(1)));
+    let fixed = live.update(&widget(4, ""), 6, 200, None).await;
+    live.phone.frame(0, &fixed);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 6, "result": "refresh" }));
+    assert_eq!(logs_now(&live), 0, "the entry of the module that threw stays after the fix");
+    assert_eq!(live.phone.json("reloads.length"), 0);
+    live.dev.close().await.unwrap();
+}
+
+/// Review of stage 2, item 2: two frames that come in one tick run one after the other. The second frame does not ask
+/// for its patch before the first one ran, and the `applied` frames go in the order of the builds.
+#[tokio::test]
+async fn two_frames_in_one_tick_run_one_after_the_other() {
+    let live = Live::start(&widget(2, "")).await;
+    let first = live.update(&widget(3, ""), 5, 200, None).await;
+    let second = live.update(&widget(4, ""), 6, 200, None).await;
+    let url = |frame: &serde_json::Value| format!("http://127.0.0.1:8081{}", frame["js"]["url"].as_str().unwrap());
+    // The patch of the first frame is slow.
+    live.phone.run(&format!(
+        "globalThis.release = null; holds[{}] = new Promise((resolve) => {{ release = resolve; }});",
+        serde_json::json!(url(&first))
+    ));
+    live.phone.run(&format!(
+        "sockets[0].onmessage({{ data: {} }}); sockets[0].onmessage({{ data: {} }});",
+        serde_json::Value::String(first.to_string()),
+        serde_json::Value::String(second.to_string())
+    ));
+    assert_eq!(
+        live.phone.json("fetches.map((fetch) => fetch.url)"),
+        serde_json::json!([url(&first)]),
+        "the second patch was asked for early"
+    );
+    live.phone.run("release()");
+    let applied: Vec<serde_json::Value> = live.phone.sent(0).into_iter().filter(|frame| frame["t"] == "applied").collect();
+    assert_eq!(
+        applied,
+        [
+            serde_json::json!({ "t": "applied", "build": 5, "result": "refresh" }),
+            serde_json::json!({ "t": "applied", "build": 6, "result": "refresh" }),
+        ]
+    );
+    assert_eq!(live.phone.json("__loop"), "0,1,2,3");
+    assert_eq!(live.phone.json("reloads.length"), 0);
+    live.dev.close().await.unwrap();
+}
+
+/// Review of stage 2, item 2: the shell tells the server `applied` before it asks React Native to reload, for an update
+/// that the runtime turns into a reload, and for a `reload` frame.
+#[tokio::test]
+async fn applied_goes_to_the_server_before_the_reload() {
+    let live = Live::start(&widget(2, "")).await;
+    let gap = live.update(&widget(3, ""), 5, 200, Some(4)).await;
+    live.phone.frame(0, &gap);
+    assert_eq!(live.phone.json("trail"), serde_json::json!(["send:applied", "reload"]));
+    live.phone.run("trail.length = 0");
+    live.phone.frame(0, &serde_json::json!({ "t": "reload", "build": 9, "reason": "a full build" }));
+    assert_eq!(live.phone.json("trail"), serde_json::json!(["send:applied", "reload"]));
+    live.dev.close().await.unwrap();
+}
+
+/// Review of stage 2, item 3: a socket that throws at `send` (it is closing) must not keep the app on the old code.
+#[tokio::test]
+async fn a_failed_send_of_applied_does_not_stop_the_reload() {
+    let live = Live::start(&widget(2, "")).await;
+    live.phone.run("sockets[0].send = () => { throw new Error('socket closing'); };");
+    let gap = live.update(&widget(3, ""), 5, 200, Some(4)).await;
+    live.phone.frame(0, &gap);
+    assert_eq!(live.phone.json("reloads"), serde_json::json!(["the update 4 does not follow the update 0"]));
+    live.dev.close().await.unwrap();
+}
+
+/// The longest wait for a patch, in the shell (ms).
+const LOAD_MS: u64 = 10_000;
+
+/// Review of stage 2, item 3: a patch that never comes ends the update with a reload, and the frames after it run.
+#[tokio::test]
+async fn a_patch_that_hangs_fails_the_update_with_a_reload() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, ""), 5, 200, None).await;
+    let url = format!("http://127.0.0.1:8081{}", frame["js"]["url"].as_str().unwrap());
+    live.phone.run(&format!("holds[{}] = new Promise(() => {{}});", serde_json::json!(url)));
+    live.phone.frame(0, &frame);
+    assert_eq!(live.phone.json("reloads.length"), 0, "the update ended before its time limit");
+    live.phone.run(&format!("timers.filter((timer) => timer.ms === {LOAD_MS}).forEach((timer) => timer.run());"));
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "reload" }));
+    let reloads = live.phone.json("reloads");
+    assert!(reloads[0].as_str().unwrap().contains("did not load"), "{reloads}");
+    assert_eq!(live.phone.json("__loop"), "0,1", "a patch ran that was late");
+    live.dev.close().await.unwrap();
+}
+
+/// Review of stage 2, item 4: a style module that threw stays pending, and it runs before the components also when the
+/// next update names only a component (the runtime orders the pending style module itself).
+#[tokio::test]
+async fn a_pending_style_module_runs_first_on_the_retry() {
+    let app = App::new();
+    app.write(
+        "node_modules/uniwind/src/index.ts",
+        "export const Uniwind = { __reinit() { if (globalThis.__styleThrows) { throw new Error('style boom'); } (globalThis.__order ??= []).push('style'); } };\n",
+    );
+    let widget = |class: &str, comment: &str| {
+        format!(
+            "(globalThis.__order ??= []).push('widget');\nglobalThis.__n = '{comment}';\nexport function Widget() {{ return <view className=\"{class}\" />; }}\n"
+        )
+    };
+    app.write("widget.jsx", widget("p-4", "a"));
+    app.write("entry.js", "import './global.css';\nimport './widget.jsx';\n");
+    let options = NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, task) = DevNative::start_plain_for_tests(&app.root, "entry.js", options).await.unwrap();
+    let chunk = match &task.build {
+        Ok(output) => output.chunk.clone(),
+        Err(errors) => panic!("the build failed: {errors:#?}"),
+    };
+    dev.register_client("c-1").await;
+    let phone = Phone::with_chunk(&lower(&chunk).unwrap());
+    phone.run("globalThis.__refreshes = 0; globalThis.__ferrobase_refresh__.performReactRefresh = () => { __refreshes += 1; };");
+    phone.open(0);
+    phone.run("globalThis.__order = []; globalThis.__styleThrows = true;");
+    let mut build = 5;
+    let mut update = |class: &str, comment: &str| {
+        let file = app.write("widget.jsx", widget(class, comment));
+        build += 1;
+        (file, build)
+    };
+    // A new class changes the style module and the component; the style module throws.
+    let (file, number) = update("p-4 pt-[37px]", "a");
+    let task = dev.change(&[FileChange { path: file, kind: ChangeKind::Update }]).await;
+    let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("one patch: {:#?}", task.updates) };
+    let url = payload_url(1, &patch.file);
+    phone.run(&format!(
+        "answers['http://127.0.0.1:8081{url}'] = {{ status: 200, text: {} }}",
+        serde_json::Value::String(patch.code.clone())
+    ));
+    let ids = ferrobase_build::style_module_runs_first(&patch.changed_ids);
+    phone.frame(0, &serde_json::json!({ "t": "update", "build": number, "js": { "url": url, "seq": patch.seq, "changedIds": ids } }));
+    assert_eq!(phone.json("exceptions.length"), 1, "the style module did not throw");
+    // The retry names the component only, and the style module works now.
+    phone.run("globalThis.__order = []; globalThis.__styleThrows = false;");
+    let (file, number) = update("p-4 pt-[37px]", "b");
+    let task = dev.change(&[FileChange { path: file, kind: ChangeKind::Update }]).await;
+    let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("one patch: {:#?}", task.updates) };
+    assert!(patch.changed_ids.iter().all(|id| !id.ends_with(".css")), "{:?}", patch.changed_ids);
+    let url = payload_url(1, &patch.file);
+    phone.run(&format!(
+        "answers['http://127.0.0.1:8081{url}'] = {{ status: 200, text: {} }}",
+        serde_json::Value::String(patch.code.clone())
+    ));
+    phone.frame(
+        0,
+        &serde_json::json!({ "t": "update", "build": number, "js": { "url": url, "seq": patch.seq, "changedIds": patch.changed_ids } }),
+    );
+    assert_eq!(phone.json("reloads.length"), 0);
+    assert_eq!(phone.json("__order"), serde_json::json!(["style", "widget"]));
     dev.close().await.unwrap();
 }
 

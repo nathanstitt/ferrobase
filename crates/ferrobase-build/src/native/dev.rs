@@ -119,6 +119,16 @@ pub enum BundleError {
     Lower(#[from] BuildError),
 }
 
+/// The changed ids of a native patch as the phone gets them. The style module (a CSS entry, which is a module of
+/// uniwind's styles on native) has to run before the components that use it, and the runtime's walk takes the last
+/// changed id first, so the style module goes last. Other ids keep their order.
+#[must_use]
+pub fn style_module_runs_first(ids: &[String]) -> Vec<String> {
+    let mut sorted = ids.to_vec();
+    sorted.sort_by_key(|id| id.ends_with(".css"));
+    sorted
+}
+
 /// The first line of each bundle answer (spec 8): `var __FERROBASE_DEV__={…};` with the session, the build number of
 /// `bundle`, the platform, the client id and the session secret. Each text value is written as a JSON string with the
 /// line separators escaped, so the line is one line of JavaScript whatever the values hold.

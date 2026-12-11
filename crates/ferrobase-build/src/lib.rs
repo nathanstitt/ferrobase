@@ -45,6 +45,7 @@ pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifac
 
 pub use native::dev::{
     BundleError, DevNative, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeTask, head_line, lower, lower_mapped, lower_patch,
+    style_module_runs_first,
 };
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
