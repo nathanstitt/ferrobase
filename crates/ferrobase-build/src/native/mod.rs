@@ -356,18 +356,35 @@ impl NativePlugin {
     /// app lists uniwind, else empty. Each file with the import is recorded: the CSS entry rule of the web build
     /// (`web::uniwind_entry`) is checked after the bundle. One build makes the style module once, also when the bundle
     /// runs a second time with shimmed exports.
-    async fn css_module(&self, file: &Path) -> Result<String, anyhow::Error> {
+    ///
+    /// In dev mode, the module is uniwind's module of Metro's dev mode, and each input of the module (the CSS entry,
+    /// each file that Tailwind read, each directory of the class scan) is a watch path of the module: a batch that
+    /// names one of them, or a file below one of them, makes the module again in the same task (5d fact R12). One task
+    /// makes the module once: the engine empties `styles` at the start of each task (`dev::Core::begin`).
+    async fn css_module(&self, ctx: &SharedLoadPluginContext, file: &Path) -> Result<String, anyhow::Error> {
         let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
         if !imports_uniwind(&file) {
             return Ok(String::new());
         }
         self.css_entries.lock().unwrap_or_else(PoisonError::into_inner).insert(file.clone());
         let Some(uniwind) = &self.uniwind else { return Ok(String::new()) };
+        let dev = matches!(self.mode, NativeMode::Dev { .. });
+        let watch = |styles: &NativeStyles| {
+            if dev {
+                for input in &styles.inputs {
+                    ctx.add_watch_file(&input.to_string_lossy());
+                }
+            }
+        };
         if let Some(styles) = self.styles.lock().unwrap_or_else(PoisonError::into_inner).get(&file) {
+            watch(styles);
             return Ok(styles.module.clone());
         }
-        let styles =
-            uniwind.native_module(&self.app, &file, self.platform).await.map_err(|error| self.fail(display(&self.app, &file), error))?;
+        let styles = uniwind
+            .native_module(&self.app, &file, self.platform, dev)
+            .await
+            .map_err(|error| self.fail(display(&self.app, &file), error))?;
+        watch(&styles);
         let module = styles.module.clone();
         self.styles.lock().unwrap_or_else(PoisonError::into_inner).insert(file, styles);
         Ok(module)
@@ -542,7 +559,7 @@ impl Plugin for NativePlugin {
         }
     }
 
-    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+    async fn load(&self, ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(args.id.to_string());
         if args.id == ENTRY_RESOLVED {
             let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -575,7 +592,7 @@ impl Plugin for NativePlugin {
         // Native has no stylesheet: uniwind's CSS entry is its native style module, and any other CSS file is an empty
         // module (uniwind's Metro transformer, `transformer.ts` 58-76).
         if ext == "css" {
-            let code = self.css_module(Path::new(file)).await?;
+            let code = self.css_module(&ctx, Path::new(file)).await?;
             return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
         }
         // An asset registers itself with React Native's asset registry, as Metro's asset module does.

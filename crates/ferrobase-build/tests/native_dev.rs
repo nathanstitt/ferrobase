@@ -540,3 +540,74 @@ async fn the_engine_gives_its_options_and_its_module_files() {
     assert!(files.iter().all(|file| file.is_absolute()));
     dev.close().await.unwrap();
 }
+
+/// The id of uniwind's native style module (the CSS entry `global.css`) among `ids`, when it is there.
+fn style_id(ids: &[String]) -> Option<&String> {
+    ids.iter().find(|id| id.ends_with("global.css"))
+}
+
+/// A new class in a component: the scan directory of Tailwind is a watch path of the style module, so the task makes
+/// the style module again, and the client's patch holds its new text.
+#[tokio::test]
+async fn a_new_class_in_a_component_makes_the_style_module_again() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let styled = app.write("app/styled.tsx", app.read("app/styled.tsx").replace("h-24 w-24", "h-24 w-24 pt-[37px]"));
+    let task = dev.change(&[update(styled)]).await;
+    output(Platform::Ios, &task);
+    let patch = patch_of(&task, "c1");
+    assert!(style_id(&patch.changed_ids).is_some(), "the style module is not in the patch: {:?}", patch.changed_ids);
+    assert!(patch.code.contains("37"), "the patch has no style of pt-[37px]");
+    dev.close().await.unwrap();
+}
+
+/// A guard (no red run: the same text gives no update, 5d fact R4): a change with no new class makes the style module
+/// again with the text that it had, so the patch has no style module.
+#[tokio::test]
+async fn a_change_with_no_new_class_does_not_change_the_style_module() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let text = app.read("app/styled.tsx");
+    assert!(text.contains("\n                Styled\n"), "the fixture's styled screen changed");
+    let styled = app.write("app/styled.tsx", text.replace("\n                Styled\n", "\n                Styled again\n"));
+    let task = dev.change(&[update(styled)]).await;
+    output(Platform::Ios, &task);
+    let patch = patch_of(&task, "c1");
+    assert!(patch.code.contains("Styled again"), "the change is not in the patch");
+    assert_eq!(style_id(&patch.changed_ids), None, "the style module is in the patch: {:?}", patch.changed_ids);
+    dev.close().await.unwrap();
+}
+
+/// A change of the CSS entry: the next bundle has the new theme value.
+#[tokio::test]
+async fn a_css_entry_change_makes_the_style_module_again() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    assert!(!dev.bundle().await.unwrap().build_text.contains("#13579b"));
+    let css = app.write("global.css", app.read("global.css").replacen("--color-ink: #111827;", "--color-ink: #13579b;", 1));
+    let task = dev.change(&[update(css)]).await;
+    output(Platform::Ios, &task);
+    assert!(dev.bundle().await.unwrap().build_text.contains("#13579b"), "the bundle has not the new theme value");
+    dev.close().await.unwrap();
+}
+
+/// A CSS syntax error is an error of the build with the CSS file and its line; the fix builds.
+#[tokio::test]
+async fn a_style_error_is_a_build_error() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let good = app.read("global.css");
+    let broken = format!("{good}\n.broken {{\n    color: red;\n");
+    let line = broken.lines().position(|l| l == ".broken {").unwrap() + 1;
+    let css = app.write("global.css", &broken);
+    let task = dev.change(&[update(css.clone())]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.file.as_deref() == Some("global.css") && d.line == Some(line)), "line {line}: {found:#?}");
+    app.write("global.css", good.replacen("--color-ink: #111827;", "--color-ink: #2468ac;", 1));
+    let task = dev.change(&[update(css)]).await;
+    output(Platform::Ios, &task);
+    assert!(dev.bundle().await.unwrap().build_text.contains("#2468ac"), "the fix is not in the bundle");
+    dev.close().await.unwrap();
+}

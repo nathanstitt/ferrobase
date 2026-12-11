@@ -6,6 +6,10 @@
 // and no build or test runs it. Run it from anywhere after a change of the fixture or of the pinned uniwind, Tailwind
 // or Metro version: `node tools/uniwind-metro-reference/generate.cjs`.
 //
+// With `--dev`, the Metro run is a dev build (`dev: true`), and the tool writes only native-dev.<platform>.js: the
+// module of uniwind's transformer in Metro's dev mode, which starts with a `require` of each stylesheet that the CSS
+// entry imports from the app (so that Metro watches it). Run it after each run with no flag.
+//
 // It runs a real `Metro.runBuild` of the fixture's `native.js` (the CSS entry and the Q6 screen) for iOS and for
 // Android, with `@react-native/metro-config`'s default config wrapped by uniwind's `withUniwindConfig` (the options
 // from the `uniwind` key of the fixture's package.json). The transformer is uniwind's own with one spy
@@ -29,6 +33,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const dev = process.argv.includes('--dev')
 const repo = path.join(__dirname, '../..')
 const fixture = path.join(repo, 'crates/ferrobase-build/tests/fixture-uniwind')
 const expected = path.join(repo, 'crates/ferrobase-build/tests/fixture-uniwind-expected')
@@ -97,12 +102,17 @@ async function build(platform) {
     await Metro.runBuild(config, {
         entry: path.join(fixture, 'native.js'),
         platform,
-        dev: false,
+        dev,
         minify: false,
         out: path.join(work, `${platform}.bundle.js`),
     })
     const module = path.join(work, `native.${platform}.js`)
     if (!fs.existsSync(module)) throw new Error(`${platform}: uniwind's transformer gave no module for global.css`)
+    if (dev) {
+        fs.copyFileSync(module, path.join(expected, `native-dev.${platform}.js`))
+        console.log(`${platform}: uniwind dev module ${fs.statSync(module).size} bytes`)
+        return
+    }
     fs.copyFileSync(module, path.join(expected, `native.${platform}.js`))
     fs.writeFileSync(path.join(expected, `native.${platform}.resolutions.txt`), `${[...resolutions].sort().join('\n')}\n`)
     fs.writeFileSync(path.join(expected, `native.${platform}.kept.txt`), `${[...kept].sort().join('\n')}\n`)
@@ -129,6 +139,14 @@ async function main() {
     const before = inputs()
     for (const platform of ['ios', 'android']) await build(platform)
     if (JSON.stringify(inputs()) !== JSON.stringify(before)) throw new Error('the Metro run changed a file of the fixture')
+    if (dev) {
+        // The run with no flag wrote native.versions.json for these inputs; the dev run must have read the same.
+        const recorded = JSON.parse(fs.readFileSync(path.join(expected, 'native.versions.json'), 'utf8')).inputs
+        if (JSON.stringify(recorded) !== JSON.stringify(before)) throw new Error('the fixture changed after the last run with no flag: run it first')
+        fs.rmSync(work, { recursive: true, force: true })
+        console.log(`wrote the dev modules into ${expected}`)
+        return
+    }
     fs.copyFileSync(path.join(fixture, 'node_modules/uniwind/uniwind.css'), path.join(expected, 'native.uniwind.css'))
     const uniwind = path.join(fixture, 'node_modules/uniwind')
     // uniwind's own packages: in its node_modules, else beside it (the package manager decides).

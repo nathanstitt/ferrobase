@@ -40,7 +40,7 @@ use crate::output::{Cancel, ReactCompiler};
 use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
 use crate::routes::{RouteScan, scan_routes_for};
-use crate::uniwind::Uniwind;
+use crate::uniwind::{NativeStyles, Uniwind};
 use crate::web::{app_name, is_dependency_missing_export};
 
 /// The stand-in shell of part A (plan, Task 2), after the prelude of a dev bundle. It has each member of the shell
@@ -178,6 +178,9 @@ struct Core {
     /// The source of the native entry, shared with the plugin: `full_build` writes it again from the routes.
     entry: Arc<Mutex<String>>,
     findings: Findings,
+    /// uniwind's native style module of each CSS entry, shared with the plugin. The start of each task empties it, so
+    /// that a task makes each style module again from its inputs, once.
+    styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
     pending: Arc<Mutex<Pending>>,
@@ -379,6 +382,11 @@ impl DevNative {
         dev_stubs::refresh_copies(&files)
     }
 
+    /// The style module that the last task made (uniwind's native style module of the CSS entry), when it made one.
+    pub(crate) fn style_module(&self) -> Option<String> {
+        lock(&self.core.styles).values().next().map(|styles| styles.module.clone())
+    }
+
     /// Closes the engine. A call whose future was dropped still has its task; the close waits for its build.
     ///
     /// # Errors
@@ -496,6 +504,7 @@ impl Core {
             plain: plain.is_some(),
             entry: entry_code,
             findings,
+            styles,
             step,
             pending,
             turn: tokio::sync::Mutex::default(),
@@ -568,6 +577,8 @@ impl Core {
         let _ = self.engine.wait_for_ongoing_bundle().await;
         let _ = self.collect();
         self.settle().await;
+        // The style module of the last task was made from the inputs of then; a load in this task makes it again.
+        lock(&self.styles).clear();
     }
 
     /// The body of [`DevNative::full_build`].

@@ -116,6 +116,24 @@ async fn native_module_is_byte_equal_to_metros_for_each_platform() {
     }
 }
 
+/// Spec 10 of part 5e: the style module of the native dev engine is the module of uniwind's transformer in Metro's dev
+/// mode (`generate.cjs --dev`). The fixture imports no stylesheet of the app, so the two references are equal to the
+/// production ones; the `require` lines of dev mode are checked in `uniwind::native` (a unit test).
+#[tokio::test]
+async fn the_dev_style_module_is_the_reference_of_uniwinds_metro_dev_mode() {
+    let (_work, app) = fixture_app();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let module = ferrobase_build::uniwind_native_dev_module_for_tests(&app, platform).await.unwrap();
+        let reference = expected(&format!("native-dev.{name}.js"));
+        std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uniwind-native-dev.{name}.js")), &module).unwrap();
+        assert!(
+            module == reference,
+            "{name} differs: diff target/tmp/uniwind-native-dev.{name}.js crates/ferrobase-build/tests/fixture-uniwind-expected/native-dev.{name}.js"
+        );
+    }
+}
+
 /// The reference corpus keeps the cases that make the byte test strict (`app/corpus.tsx`): the two platforms give
 /// different modules (a build that compiles with the other platform's config fails the byte test), and the modules
 /// hold results of uniwind's `tryEval`, the one path that runs `new Function` (`uniwind/function.rs`).

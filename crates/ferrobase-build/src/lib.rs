@@ -89,6 +89,30 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
 }
 
+/// uniwind's native style module of the app's CSS entry for `platform`, as the first build of the native dev engine
+/// makes it, for the tests of the crate.
+///
+/// # Errors
+///
+/// As `DevNative::start`; `BuildError::Uniwind` when the first build made no style module.
+#[doc(hidden)]
+pub async fn uniwind_native_dev_module_for_tests(app: &std::path::Path, platform: Platform) -> Result<String, BuildError> {
+    let options = NativeDevOptions {
+        platform,
+        env: BuildEnv::new(),
+        fast_refresh: false,
+        react_compiler: ReactCompiler::FromApp,
+        cache: None,
+        maps: false,
+        watch: CompileWatch::default(),
+        engine: 1,
+    };
+    let (dev, _) = DevNative::start(app, options).await?;
+    let module = dev.style_module();
+    dev.close().await?;
+    module.ok_or_else(|| BuildError::Uniwind { reason: "the first build of the dev engine made no uniwind style module".into() })
+}
+
 pub use uniwind::native_resolve::UniwindResolutions;
 
 /// uniwind's `SUPPORTED_COMPONENTS`, as the native build's resolver rules hold it, for the tests of the crate.

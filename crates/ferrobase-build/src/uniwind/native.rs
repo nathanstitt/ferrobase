@@ -10,7 +10,8 @@
 //!    version, its scan sources, no `optimize`, and each `url()` as written (no rebase marks).
 //! 3. uniwind's `compileNativeCSS` runs in QuickJS on the AST in the form of its own `lightningcss` npm package.
 //! 4. The module text and its fingerprint are made here, as the transformer makes them.
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
@@ -27,11 +28,15 @@ pub(crate) struct NativeStyles {
     pub module: String,
     /// One line for each console line of uniwind's build code.
     pub warnings: Vec<String>,
+    /// What the module was made from: the CSS entry, each file that Tailwind read for it, and each directory of its
+    /// class scan. A dev build names each as a watch path of the module.
+    pub inputs: Vec<PathBuf>,
 }
 
 impl Uniwind {
     /// The native style module of the CSS entry `entry` (a canonical file of `app`, which is canonical) for
-    /// `platform`.
+    /// `platform`. With `dev`, the module that the transformer gives in Metro's dev mode: it first requires each
+    /// stylesheet that the entry imports from the app.
     ///
     /// # Errors
     ///
@@ -39,7 +44,7 @@ impl Uniwind {
     /// fails (`BuildError::Uniwind`, `BuildError::BuildScript`), a read is refused, Tailwind fails
     /// (`BuildError::Tailwind`), or the CSS has a shape that uniwind's Lightning CSS cannot read: the error names the
     /// entry, the shape and its rule.
-    pub(crate) async fn native_module(&self, app: &Path, entry: &Path, platform: Platform) -> Result<NativeStyles, BuildError> {
+    pub(crate) async fn native_module(&self, app: &Path, entry: &Path, platform: Platform, dev: bool) -> Result<NativeStyles, BuildError> {
         let in_entry = |error: BuildError| match error {
             BuildError::Uniwind { reason } => {
                 BuildError::Uniwind { reason: format!("the native styles of {}: {reason}", display(app, entry)) }
@@ -48,12 +53,17 @@ impl Uniwind {
         };
         let run = UniwindRun::start(self, app, NATIVE_ENTRY, self.native_tailwind_settings()?, CssAstForm::Npm).await.map_err(in_entry)?;
         run.artifact(entry, Some(platform)).map_err(in_entry)?;
-        self.module_of(&run, entry).map_err(in_entry)
+        self.module_of(&run, entry, dev).map_err(in_entry)
     }
 
     /// Steps 2 to 4 of a run whose artifact step ran.
-    fn module_of(&self, run: &UniwindRun, entry: &Path) -> Result<NativeStyles, BuildError> {
-        let css = run.tailwind(entry, None)?;
+    fn module_of(&self, run: &UniwindRun, entry: &Path, dev: bool) -> Result<NativeStyles, BuildError> {
+        let scan = run.scan(entry, None).map_err(|error| with_place(entry, error))?;
+        let mut inputs: BTreeSet<PathBuf> = scan.inputs.keys().cloned().collect();
+        inputs.extend(scan.scan_dirs.iter().cloned());
+        inputs.insert(entry.to_path_buf());
+        let requires = if dev { self.stylesheet_requires(entry, &scan.inputs) } else { String::new() };
+        let css = scan.build();
         let code = run.call("uniwind's native styles", "__uniwindNative", css)?;
         let themes = self.stringified_themes();
         // The transformer's `nativeStylesFingerprint`: SHA-256 of the code, a NUL and the themes.
@@ -62,10 +72,59 @@ impl Uniwind {
         hash.update(b"\0");
         hash.update(themes.as_bytes());
         let fingerprint: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        let module = format!("const {{ Uniwind }} = require('uniwind');Uniwind.__reinit(rt => {code}, {themes}, '{fingerprint}');");
-        Ok(NativeStyles { module, warnings: run.warnings() })
+        let module =
+            format!("{requires}const {{ Uniwind }} = require('uniwind');Uniwind.__reinit(rt => {code}, {themes}, '{fingerprint}');");
+        Ok(NativeStyles { module, warnings: run.warnings(), inputs: inputs.into_iter().collect() })
     }
 
+    /// The first lines of the module in Metro's dev mode (`transformer.ts`): a `require` of each stylesheet that the
+    /// compile of `entry` loaded (Tailwind's `onDependency`), sorted by its absolute path as a text, by its path from the
+    /// directory of `entry`. Not `entry` itself, not a file of `node_modules`, not uniwind's artifact
+    /// (`isImportedStylesheet`).
+    fn stylesheet_requires(&self, entry: &Path, inputs: &crate::css::Inputs) -> String {
+        let artifact = self.package.join("uniwind.css");
+        let artifact = artifact.canonicalize().unwrap_or(artifact);
+        let entry_canonical = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
+        let mut sheets: Vec<String> = inputs
+            .values()
+            .map(|(canonical, _)| canonical)
+            .filter(|file| **file != entry_canonical && **file != artifact)
+            .filter(|file| file.extension().is_some_and(|e| e == "css"))
+            .filter(|file| !file.components().any(|c| c.as_os_str() == "node_modules"))
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect();
+        sheets.sort();
+        sheets.dedup();
+        let base = entry_canonical.parent().unwrap_or(Path::new("/"));
+        sheets
+            .iter()
+            .map(|sheet| {
+                let relative = crate::sources::path_from(base, Path::new(sheet));
+                let relative = if relative.starts_with("../") { relative } else { format!("./{relative}") };
+                format!("require({});", serde_json::Value::String(relative))
+            })
+            .collect()
+    }
+}
+
+/// A Tailwind error of the CSS entry `entry` with its place. uniwind's Tailwind compile has no file name (`from`), so its
+/// syntax error has no line; when the text of the entry does not parse, the error is a [`BuildError::Css`] with the
+/// line and the column of the parser. Any other error (also a syntax error of an imported file) stays as it is.
+fn with_place(entry: &Path, error: BuildError) -> BuildError {
+    let BuildError::Tailwind { file, reason } = error else { return error };
+    let place = std::fs::read_to_string(entry).ok().and_then(|css| {
+        let failure = tailwind::css_parser::parse_with_source(&css, Some(&file)).err()?;
+        let loc = failure.loc?;
+        let start = tailwind::source_maps::LineTable::new(&loc.source.code).find(loc.start);
+        Some((start.line, start.column + 1))
+    });
+    match place {
+        Some((line, column)) => BuildError::Css { file, line, column, message: reason },
+        None => BuildError::Tailwind { file, reason },
+    }
+}
+
+impl Uniwind {
     /// uniwind's `stringifiedThemes`: `['light', 'dark', ...]` (the names were checked to be plain identifiers).
     pub(crate) fn stringified_themes(&self) -> String {
         let themes: Vec<String> = self.themes().iter().map(|t| format!("'{t}'")).collect();
@@ -137,7 +196,7 @@ mod tests {
             UniwindRun::start(&uniwind, &app, NATIVE_ENTRY, uniwind.native_tailwind_settings().unwrap(), CssAstForm::Npm).await.unwrap();
         run.artifact(&entry, Some(Platform::Ios)).unwrap();
         let in_memory = run.host.written.borrow().get(&artifact).cloned();
-        let module = uniwind.module_of(&run, &entry).unwrap().module;
+        let module = uniwind.module_of(&run, &entry, false).unwrap().module;
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), disk, "the disk file changed");
         (in_memory.is_some(), in_memory.unwrap_or_default(), module)
     }
@@ -158,6 +217,33 @@ mod tests {
         assert!(written, "uniwind did not write the artifact for a stale disk file");
         assert!(text == expected("native.uniwind.css"), "the artifact in memory differs from Metro's");
         assert!(module == expected("native.ios.js"), "the module differs from Metro's");
+    }
+
+    /// The rule of the transformer in Metro's dev mode (`transformer.ts`, `isImportedStylesheet`): a `require` of each
+    /// stylesheet that the entry imports, by its path from the entry's directory, sorted by its absolute path; not a
+    /// stylesheet of `node_modules`, not uniwind's artifact. The rest of the module is the module of production. The
+    /// fixture of the Metro reference imports no stylesheet of the app, so this case is here.
+    #[tokio::test]
+    async fn the_dev_module_requires_each_stylesheet_of_the_app_that_the_entry_imports() {
+        let (_dir, app) = fixture_copy();
+        std::fs::create_dir_all(app.join("styles")).unwrap();
+        std::fs::write(app.join("styles/b-extra.css"), "@import './nested.css';\n@utility gap-extra {\n    gap: 3px;\n}\n").unwrap();
+        std::fs::write(app.join("styles/nested.css"), "@utility gap-nested {\n    gap: 4px;\n}\n").unwrap();
+        std::fs::write(app.join("a-first.css"), "@utility gap-first {\n    gap: 5px;\n}\n").unwrap();
+        let entry = app.join("global.css");
+        let css = std::fs::read_to_string(&entry).unwrap();
+        let css = css.replacen("@import 'uniwind';", "@import 'uniwind';\n@import './styles/b-extra.css';\n@import './a-first.css';", 1);
+        std::fs::write(&entry, css).unwrap();
+        let uniwind = Uniwind::detect(&app).unwrap().unwrap();
+        let production = uniwind.native_module(&app, &entry, Platform::Ios, false).await.unwrap();
+        let dev = uniwind.native_module(&app, &entry, Platform::Ios, true).await.unwrap();
+        let requires = r#"require("./a-first.css");require("./styles/b-extra.css");require("./styles/nested.css");"#;
+        let head = &dev.module[..dev.module.find("const { Uniwind }").unwrap_or(0)];
+        assert_eq!(head, requires);
+        assert!(dev.module[head.len()..] == production.module, "after the requires, the dev module is not the module of production");
+        for input in [entry.clone(), app.join("styles/nested.css"), app.join("a-first.css"), app.clone()] {
+            assert!(dev.inputs.contains(&input), "{} is not an input: {:?}", input.display(), dev.inputs);
+        }
     }
 
     #[test]

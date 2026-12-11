@@ -401,11 +401,12 @@ impl UniwindRun {
     /// # Errors
     ///
     /// As `tailwind::compile_entry`.
+    #[cfg(test)]
     pub(crate) fn tailwind(&self, entry: &Path, marks: Option<&crate::css::UrlMarks>) -> Result<String, BuildError> {
         Ok(self.scan(entry, marks)?.build())
     }
 
-    /// The Tailwind scan of `entry` in the run (see [`Self::tailwind`]), before Tailwind makes the CSS.
+    /// The Tailwind scan of `entry` in the run, before Tailwind makes the CSS (`EntryScan::build` makes it).
     ///
     /// # Errors
     ///
