@@ -430,7 +430,10 @@ fn tell_key_out_fate(answer: &mut Value, path: &Path, answer_lost: bool) {
     } else {
         format!(" The rotation did not commit: the key in {} was not used, and you may delete that file", path.display())
     };
-    let message = format!("{}{note}", answer["error"]["message"].as_str().unwrap_or_default());
+    // The note is a sentence of its own (review 14, item 2): the message before it ends with a full stop.
+    let before = answer["error"]["message"].as_str().unwrap_or_default().trim_end();
+    let stop = if before.is_empty() || before.ends_with('.') { "" } else { "." };
+    let message = format!("{before}{stop}{note}");
     answer["error"]["message"] = Value::from(message);
 }
 

@@ -650,6 +650,8 @@ fn cli_rotate_master_key() {
             String::from_utf8_lossy(&refused.stderr).into_owned()
         };
         assert!(message.contains(&unused_text) && message.contains("was not used") && message.contains("may delete"), "{message}");
+        // Review 14, item 2: the note is its own sentence after the message of the server.
+        assert!(message.contains(". The rotation did not commit"), "{message}");
         assert!(unused.exists(), "the file is left: the CLI does not delete a key file");
     }
 }

@@ -235,25 +235,59 @@ async fn rotate_master_key_to_env() {
     assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
 }
 
-/// Review 13, item 3: when a rotation with `toEnv` commits and only the marker cannot be written, the answer has its
-/// own code (`key_marker_failed`), so the CLI keeps the `--key-out` file: the data needs the new key. Here the data
-/// directory is made read-only after the start (the database is in `db/`, which stays writable). The positive control:
-/// the same rotation in a writable directory is `ok`.
+/// Review 14, item 2: a rotation with `toEnv` writes its pending file before the commit, so a data directory that
+/// cannot take a file refuses the rotation before anything changes: the key file still opens the data. (Before review
+/// 14 this case committed and then failed at the marker.) The positive control: the same rotation in a writable
+/// directory is `ok`.
 #[tokio::test]
-async fn rotate_master_key_to_env_marker_failure_has_its_code() {
+async fn rotate_master_key_to_env_in_a_read_only_directory_changes_nothing() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
     let data = auth.data_dir().to_path_buf();
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).expect("a read-only directory");
     let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(7)}})).await;
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).expect("a writable directory");
-    assert_eq!(rotated["error"]["code"], ops::KEY_MARKER_FAILED, "{rotated}");
-    assert!(rotated["error"]["message"].as_str().is_some_and(|text| text.contains("committed")), "{rotated}");
-    let stopped = auth.stop().await;
-    let auth = stopped.with_env_key(&env_key(7)).start().await.expect("a start with the key of the committed rotation");
-    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+    assert_eq!(rotated["error"]["code"], "storage", "{rotated}");
+    assert!(events_named(&auth.events(), "key.master_rotated").is_empty(), "no rotation committed");
+    let auth = auth.restart().await;
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200, "the key file opens the data");
     let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(8)}})).await;
     assert_eq!(rotated["ok"], true, "{rotated}");
+}
+
+/// Review 13, item 3 and review 14, item 2: when a rotation with `toEnv` commits and only the marker cannot be written
+/// (here `secret.key` is a directory that is not empty, so the marker cannot take its name), the answer has its own code
+/// (`key_marker_failed`) and a message that ends its sentence. The pending file stays, so the state is not lost: a start
+/// without the variable names `FERROBASE_SECRET_KEY` and the `--key-out` file (never `reset-secrets`) and makes no new
+/// key, and `reset-secrets` refuses. A start with the key of the rotation opens the data and writes the marker.
+#[tokio::test]
+async fn a_marker_failure_after_the_commit_keeps_its_state() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let data = auth.data_dir().to_path_buf();
+    let key_file = data.join("secret.key");
+    std::fs::remove_file(&key_file).expect("the key file goes");
+    std::fs::create_dir(&key_file).expect("a directory in its place");
+    std::fs::write(key_file.join("keep"), b"x").expect("a file in it");
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(9)}})).await;
+    assert_eq!(rotated["error"]["code"], ops::KEY_MARKER_FAILED, "{rotated}");
+    let message = rotated["error"]["message"].as_str().expect("a message").to_string();
+    assert!(message.contains("committed") && message.ends_with('.'), "{message}");
+    let stopped = auth.stop().await;
+    std::fs::remove_dir_all(&key_file).expect("the directory goes");
+    let Err((refused, stopped)) = stopped.start().await else { panic!("a start without the variable must fail") };
+    assert!(refused.contains("FERROBASE_SECRET_KEY") && refused.contains("--key-out"), "{refused}");
+    assert!(!refused.contains("reset-secrets"), "{refused}");
+    assert!(!key_file.exists(), "no new key file");
+    {
+        let (db, clock) = stopped.open_database();
+        let reset = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect_err("the key is in the environment");
+        assert_eq!(reset.code, "invalid_request");
+        assert!(reset.message.contains("FERROBASE_SECRET_KEY"), "{}", reset.message);
+    }
+    let auth = stopped.with_env_key(&env_key(9)).start().await.expect("a start with the key of the committed rotation");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+    assert!(std::fs::read(&key_file).is_ok_and(|bytes| bytes.starts_with(b"ferrobase: this file holds no key")), "the marker is written");
 }
 
 /// Review 13, item 2 (probe R6): after a rotation with `toEnv`, `secret.key` holds the marker and the key is in

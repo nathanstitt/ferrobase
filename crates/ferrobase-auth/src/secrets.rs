@@ -61,6 +61,11 @@ pub(crate) const KEYED_TABLES: [&str; 6] = ["_signing_keys", "_totp", "_oauth_pr
 /// the key that fits the check value ([`MasterKey::settle`]).
 pub const NEW_KEY_FILE: &str = "secret.key.new";
 
+/// The pending file of a rotation with `--to-env` (review 14, item 2): written before its transaction, removed when the
+/// marker is in [`SECRET_KEY_FILE`]. While it is there the key may be in `FERROBASE_SECRET_KEY`: a start reads it
+/// ([`MasterKey::load`], [`MasterKey::settle`]) and `reset-secrets` refuses.
+pub const PENDING_ENV_FILE: &str = "secret.key.to-env";
+
 /// One column of a private table that holds values wrapped with the master key (decision P7).
 #[derive(Debug, Clone, Copy)]
 pub struct Wrapped {
@@ -217,10 +222,57 @@ pub(crate) fn key_file_fits(data: &Path, db: &Database) -> AuthResult<bool> {
     Ok(bool::from(MasterKey::from_bytes(&key)?.check.ct_eq(&stored)))
 }
 
-/// True when `<data>/secret.key` holds [`ENV_MARKER`] (review 13, item 2): a rotation with `--to-env` moved the key to
-/// `FERROBASE_SECRET_KEY`, so the key is not lost. A missing or unreadable file, or a key, is false.
+/// True when `<data>/secret.key` holds [`ENV_MARKER`] (review 13, item 2), or the pending file of a rotation with
+/// `--to-env` is there (review 14, item 2): the key may be in `FERROBASE_SECRET_KEY`, so it is not lost. A missing or
+/// unreadable file, or a key, with no pending file, is false.
 pub(crate) fn key_file_is_env_marker(data: &Path) -> bool {
-    matches!(read_key_or_marker(&data.join(SECRET_KEY_FILE)), Ok(KeyFile::EnvMarker))
+    pending_env(data) || matches!(read_key_or_marker(&data.join(SECRET_KEY_FILE)), Ok(KeyFile::EnvMarker))
+}
+
+/// True when the pending file of a rotation with `--to-env` ([`PENDING_ENV_FILE`]) is in `data`.
+fn pending_env(data: &Path) -> bool {
+    std::fs::symlink_metadata(data.join(PENDING_ENV_FILE)).is_ok()
+}
+
+/// The error of a start whose master key is in `FERROBASE_SECRET_KEY` and not given: it names the variable and the
+/// `--key-out` file of the rotation, and never advises `reset-secrets`.
+fn key_in_env(path: &Path) -> AuthError {
+    AuthError::storage(format!(
+        "the master key of this data directory is in the variable {SECRET_KEY_ENV}: a master key rotation with --to-env \
+         moved it there, and {} holds no key. Set {SECRET_KEY_ENV} (in the environment or the .env file) to the value of \
+         the --key-out file of that rotation",
+        path.display()
+    ))
+}
+
+/// Writes the pending file of a rotation with `--to-env` before its transaction (review 14, item 2): it holds
+/// [`ENV_MARKER`], and says that the key may be in the variable from the commit on. It stays until the marker is in
+/// `secret.key`, so a failure of the marker after the commit loses no state: a start and `reset-secrets` read it.
+///
+/// # Errors
+///
+/// `storage` when the file cannot be written; nothing changed then.
+#[cfg(unix)]
+pub(crate) fn write_pending_env(data: &Path) -> AuthResult<()> {
+    place_marker(data, PENDING_ENV_FILE).map_err(|error| {
+        AuthError::storage(format!("the rotation did not start: {} cannot be written: {error}", data.join(PENDING_ENV_FILE).display()))
+    })
+}
+
+/// Removes the pending file of a rotation with `--to-env`. A missing file is no error.
+///
+/// # Errors
+///
+/// `storage` when the file is there and cannot be removed.
+pub(crate) fn remove_pending_env(data: &Path) -> AuthResult<()> {
+    let path = data.join(PENDING_ENV_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => std::fs::File::open(data)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| AuthError::storage(format!("the directory of {} cannot be synced: {error}", path.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AuthError::storage(format!("{} cannot be removed: {error}", path.display()))),
+    }
 }
 
 /// The length of the nonce of a wrapped value.
@@ -510,12 +562,7 @@ fn unreadable(path: &Path, error: &dyn fmt::Display) -> AuthError {
 fn read_key_file(path: &Path) -> AuthResult<Zeroizing<[u8; 32]>> {
     match read_key_or_marker(path)? {
         KeyFile::Key(key) => Ok(key),
-        KeyFile::EnvMarker => Err(AuthError::storage(format!(
-            "the master key of this data directory is in the variable {SECRET_KEY_ENV}: a master key rotation with --to-env \
-             moved it there, and {} holds no key. Set {SECRET_KEY_ENV} (in the environment or the .env file) to the value \
-             of the --key-out file of that rotation",
-            path.display()
-        ))),
+        KeyFile::EnvMarker => Err(key_in_env(path)),
     }
 }
 
@@ -625,15 +672,21 @@ fn read_key_or_marker(path: &Path) -> AuthResult<KeyFile> {
 /// `storage` when the file cannot be written.
 #[cfg(unix)]
 pub(crate) fn write_env_marker(data: &Path) -> AuthResult<()> {
-    let path = data.join(SECRET_KEY_FILE);
-    let failed = |error: &dyn fmt::Display| {
+    place_marker(data, SECRET_KEY_FILE).map_err(|error| {
         AuthError::storage(format!(
-            "the rotation committed and the key is in {SECRET_KEY_ENV}, but {} cannot be replaced by its marker: {error}; \
-             remove that file, and set {SECRET_KEY_ENV} before the next start",
-            path.display()
+            "the rotation committed and the key is in {SECRET_KEY_ENV}, but {} cannot be replaced by its marker: {error}. \
+             The pending file {PENDING_ENV_FILE} stays, so a start without {SECRET_KEY_ENV} says where the key is; set \
+             {SECRET_KEY_ENV} before the next start.",
+            data.join(SECRET_KEY_FILE).display()
         ))
-    };
-    let temporary = data.join(format!("{SECRET_KEY_FILE}.new-{}", HEXLOWER.encode(&random::bytes::<8>()?)));
+    })
+}
+
+/// Puts [`ENV_MARKER`] at `<data>/<name>`: a temporary file (mode 0600, synced) takes the name, then the directory is
+/// synced.
+#[cfg(unix)]
+fn place_marker(data: &Path, name: &str) -> std::io::Result<()> {
+    let temporary = data.join(format!("{SECRET_KEY_FILE}.new-{}", HEXLOWER.encode(&random::bytes::<8>().map_err(std::io::Error::other)?)));
     let written = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -644,12 +697,12 @@ pub(crate) fn write_env_marker(data: &Path) -> AuthResult<()> {
             file.write_all(ENV_MARKER)?;
             file.sync_all()
         })
-        .and_then(|()| std::fs::rename(&temporary, &path));
+        .and_then(|()| std::fs::rename(&temporary, data.join(name)));
     if let Err(error) = written {
         let _ = std::fs::remove_file(&temporary);
-        return Err(failed(&error));
+        return Err(error);
     }
-    std::fs::File::open(data).and_then(|dir| dir.sync_all()).map_err(|error| failed(&error))
+    std::fs::File::open(data).and_then(|dir| dir.sync_all())
 }
 
 /// Makes the key file from a new key: a temporary file in the same directory (mode 0600, synced), linked to the final
@@ -791,6 +844,14 @@ impl MasterKey {
             return Ok((MasterKey::from_bytes(&bytes)?, key_source));
         }
         let path = data.join(SECRET_KEY_FILE);
+        // A rotation with --to-env may have committed (review 14, item 2): only a key in the file can still be the key
+        // (`settle` decides), and no new key is made.
+        if pending_env(data) {
+            return match read_key_or_marker(&path) {
+                Ok(KeyFile::Key(key)) => Ok((MasterKey::from_bytes(&key)?, KeySource::File(path))),
+                Ok(KeyFile::EnvMarker) | Err(_) => Err(key_in_env(&path)),
+            };
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(_) => Ok((MasterKey::from_bytes(&*read_key_file(&path)?)?, KeySource::File(path))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -861,6 +922,9 @@ impl MasterKey {
     ///
     /// `storage` when a file cannot be read, renamed or removed, or the check value cannot be read.
     pub fn settle(self, data: &Path, db: &Database, source: &KeySource) -> AuthResult<MasterKey> {
+        if pending_env(data) {
+            return self.settle_pending_env(data, db, source);
+        }
         if !matches!(source, KeySource::File(_)) {
             return Ok(self);
         }
@@ -894,6 +958,33 @@ impl MasterKey {
         remove()?;
         tracing::info!(path = %path.display(), "removed the new key file of a master key rotation that did not commit");
         Ok(self)
+    }
+
+    /// [`MasterKey::settle`] with the pending file of a rotation with `--to-env` (review 14, item 2). A key that fits
+    /// the check value of `db` decides: from the file, the rotation did not commit (the pending file goes); from the
+    /// environment, it committed (the marker takes the place of `secret.key`, then the pending file goes). A key of the
+    /// file that does not fit means the rotation committed: the start names `FERROBASE_SECRET_KEY` and the `--key-out`
+    /// file. A key of the environment that does not fit is left to the key check of `Auth::open`.
+    fn settle_pending_env(self, data: &Path, db: &Database, source: &KeySource) -> AuthResult<MasterKey> {
+        let stored: Option<Vec<u8>> = db
+            .auth_read(|conn| conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional())
+            .map_err(|error| AuthError::storage(format!("the key check cannot be read: {error}")))?;
+        let fits = stored.is_some_and(|stored| bool::from(stored.ct_eq(&self.check)));
+        match (source, fits) {
+            (KeySource::File(_) | KeySource::NewFile(_), true) => {
+                remove_pending_env(data)?;
+                tracing::info!("removed the pending file of a rotation with --to-env that did not commit");
+                Ok(self)
+            }
+            (KeySource::File(path) | KeySource::NewFile(path), false) => Err(key_in_env(path)),
+            (KeySource::Env | KeySource::EnvFile, true) => {
+                write_env_marker(data)?;
+                remove_pending_env(data)?;
+                tracing::info!("a rotation with --to-env committed before a stop: secret.key holds its marker now");
+                Ok(self)
+            }
+            (KeySource::Env | KeySource::EnvFile, false) => Ok(self),
+        }
     }
 
     /// The binding of this key to a database: its check value, which each keyed write writes in its own transaction,

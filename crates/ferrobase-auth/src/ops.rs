@@ -557,7 +557,10 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         None => Zeroizing::new(random::bytes::<32>()?),
     };
     let new = Arc::new(MasterKey::from_bytes(&bytes)?);
-    if !to_env {
+    if to_env {
+        // Before the commit: a failure of the marker after the commit then loses no state (review 14, item 2).
+        crate::secrets::write_pending_env(&data)?;
+    } else {
         crate::secrets::write_new_key_file(&data, &bytes)?;
     }
     let (service, now, actor) = (auth.arc()?, auth.timer.now_ms(), actor.clone());
@@ -582,15 +585,23 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
             if Arc::ptr_eq(&auth.master(), &new) {
                 auth.replace_master(before);
             }
-            if !to_env {
+            if to_env {
+                if let Err(failure) = crate::secrets::remove_pending_env(&data) {
+                    tracing::warn!(error = %failure.message, "the pending file of a rotation that did not commit stays; the next start removes it");
+                }
+            } else {
                 crate::secrets::remove_new_key_file(&data);
             }
             return Err(storage(error));
         }
     };
     if to_env {
-        // Its own code, so the CLI does not say that the --key-out file was not used (review 13, item 3).
+        // Its own code, so the CLI does not say that the --key-out file was not used (review 13, item 3). The pending
+        // file stays then: a start and `reset-secrets` read it.
         crate::secrets::write_env_marker(&data).map_err(|error| AuthError::new(KEY_MARKER_FAILED, 500, error.message))?;
+        if let Err(failure) = crate::secrets::remove_pending_env(&data) {
+            tracing::warn!(error = %failure.message, "the pending file of a committed rotation stays; the next start with the key removes it");
+        }
     } else {
         crate::secrets::install_new_key_file(&data)?;
     }
