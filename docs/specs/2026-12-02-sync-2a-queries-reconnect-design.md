@@ -314,6 +314,7 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 | No `hello` | no valid `hello` within `PRE_HELLO_TIMEOUT` 10 s of the socket's open, whatever else the socket sends | Close 4000 (reason `no_hello`) |
 | Unknown user | the `hello` names a user that `users` does not have | `error` `unknown_user`, then close 4002 at once |
 | Id length | an `id` of `sub`, `unsub` or `write` longer than `MAX_ID_BYTES` 128 bytes | `error` `invalid_message` with no `id`; no answer of the server echoes such an id |
+| Id text | an `id` (or the `sub` of `keys`) with a control character, U+2028 or U+2029 (review 4 of 3a) | `error` `invalid_message` with no `id`, as for a long id; the log records each id quoted and escaped |
 | Slow client | `COMMIT_BUFFER` 1024 commits in the hub's channel (kept). While a `sub` waits for its query permit or its query, the connection queues its commits, at most 8 × `COMMIT_BUFFER`, and handles them after the answer, one commit at a time | The hub drops the connection: close 1013 with the reason `fell_behind`; the same when the own queue passes its bound |
 | Subscriptions | `MAX_SUBSCRIPTIONS` 100 (as before) | `too_many_subscriptions` |
 | `Origin` | `localhost`, `127.0.0.1`, `[::1]` with any port, plus each `--allow-origin <origin>` (exact scheme, host and port) | HTTP 403 (as before) |

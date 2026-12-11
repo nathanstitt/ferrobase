@@ -1663,6 +1663,22 @@ impl Connection {
             }
             return vec![refusal];
         }
+        // An id goes into the log (the span of its frame) and back to the client: a control character in it could
+        // start a new line of the log or send a terminal command (review 4 of 3a, item 3). It is refused, and not echoed.
+        if let ClientMessage::Sub { id, .. }
+        | ClientMessage::Agg { id, .. }
+        | ClientMessage::Unsub { id }
+        | ClientMessage::Write { id, .. }
+        | ClientMessage::Keys { sub: id, .. } = &message
+            && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+        {
+            record_failure("invalid_message", "an id with a control character");
+            let mut refusal = error("invalid_message", "an id cannot hold a control character", None);
+            if let ServerMessage::Error { n, .. } = &mut refusal {
+                *n = keys_n;
+            }
+            return vec![refusal];
+        }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
                 ClientMessage::Sub { id, .. }
@@ -1698,10 +1714,12 @@ impl Connection {
                 // The until value is never logged; only the number of terms and whether there is a limit.
                 // Of `expand`, only the number of paths, then of nodes and of their rows.
                 let terms = order_by.as_ref().map_or(0, Vec::len);
+                // The id and the address are the client's text: recorded quoted and escaped (`?`), so that they cannot
+                // forge a field of a line of the log.
                 let span = tracing::debug_span!(
                     "sub",
-                    id = %id,
-                    collection = %collection,
+                    id = ?id,
+                    collection = ?collection,
                     terms,
                     limit = limit.is_some(),
                     since = since,
@@ -1726,8 +1744,8 @@ impl Connection {
                 // Only the sizes are logged: the filter and the names are the client's text.
                 let span = tracing::debug_span!(
                     "agg",
-                    id = %id,
-                    collection = %collection,
+                    id = ?id,
+                    collection = ?collection,
                     group_fields = group_by.as_ref().map_or(0, Vec::len),
                     measures = measures.len(),
                     groups = Empty,
@@ -1748,7 +1766,7 @@ impl Connection {
                 // Of the values, only their numbers are logged.
                 let span = tracing::debug_span!(
                     "keys",
-                    sub = %sub,
+                    sub = ?sub,
                     n,
                     add = add.as_ref().map(Vec::len),
                     remove = remove.as_ref().map(Vec::len),
@@ -1772,8 +1790,8 @@ impl Connection {
                 Vec::new()
             }
             ClientMessage::Write { id, key, ops } => {
-                // The key is never logged.
-                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
+                // The key is never logged; the id is the client's text, recorded quoted and escaped.
+                let span = tracing::debug_span!("write", id = ?id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
             }
         }
