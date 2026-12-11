@@ -201,6 +201,12 @@ impl DevSite {
         self.lazy_chunks.len()
     }
 
+    /// The bytes of the code and the maps of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_bytes(&self) -> usize {
+        self.lazy_chunks.iter().map(|chunk| chunk.code.len() + chunk.map.as_ref().map_or(0, |(_, map)| map.len())).sum()
+    }
+
     /// GET and HEAD of `uri` (its query is not part of the path). Each response has `Cache-Control: no-store`,
     /// `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and none has an
     /// `Access-Control-Allow-Origin` header.

@@ -722,6 +722,9 @@ pub struct DevSession {
     /// The count of `pages` after the last turn (a test hook).
     #[cfg(feature = "test-support")]
     kept_pages: Arc<std::sync::atomic::AtomicUsize>,
+    /// What the engine kept when the session sent its last event (a test hook).
+    #[cfg(feature = "test-support")]
+    kept_engine: Arc<std::sync::Mutex<Option<ferrobase_build::dev::Kept>>>,
     /// The test hooks of the backend procedure.
     #[cfg(feature = "test-support")]
     hooks: BackendHooks,
@@ -733,6 +736,7 @@ pub struct DevSession {
 pub struct KeptCounts {
     site: Arc<RwLock<DevSite>>,
     pages: Arc<std::sync::atomic::AtomicUsize>,
+    engine: Arc<std::sync::Mutex<Option<ferrobase_build::dev::Kept>>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -741,6 +745,18 @@ impl KeptCounts {
     #[must_use]
     pub fn lazy_chunks(&self) -> usize {
         read_site(&self.site).lazy_chunk_count()
+    }
+
+    /// The bytes of the code and the maps of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_bytes(&self) -> usize {
+        read_site(&self.site).lazy_chunk_bytes()
+    }
+
+    /// What the engine kept when the session sent its last event; `None` with no engine.
+    #[must_use]
+    pub fn engine(&self) -> Option<ferrobase_build::dev::Kept> {
+        *self.engine.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The clients that the engine has (open pages, and pages away that can come back), after the last turn.
@@ -948,6 +964,8 @@ impl DevSession {
             turns: Arc::default(),
             #[cfg(feature = "test-support")]
             kept_pages: Arc::default(),
+            #[cfg(feature = "test-support")]
+            kept_engine: Arc::default(),
         };
         dev.hooks_after_batch();
         #[cfg(feature = "test-support")]
@@ -986,7 +1004,7 @@ impl DevSession {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn kept(&self) -> KeptCounts {
-        KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone() }
+        KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone(), engine: self.kept_engine.clone() }
     }
 
     /// The test hooks of the backend procedure.
@@ -1213,6 +1231,11 @@ impl DevSession {
     }
 
     fn emit(&self, event: Event) {
+        // A test that got the event reads what the engine kept then.
+        #[cfg(feature = "test-support")]
+        {
+            *self.kept_engine.lock().unwrap_or_else(PoisonError::into_inner) = self.web.as_ref().map(DevWeb::kept);
+        }
         // No receiver is no error: the command or a test subscribes when it wants the events.
         let _ = self.events.send(event);
     }

@@ -262,6 +262,10 @@ pub struct Kept {
     pub parsed_modules: usize,
     /// The lazy chunks that a page holds (each chunk once).
     pub lazy_chunks: usize,
+    /// The kept lazy chunks of an older source, which no new page can get.
+    pub old_lazy_chunks: usize,
+    /// The bytes of the code and the maps of the kept lazy chunks.
+    pub lazy_chunk_bytes: usize,
 }
 
 /// The record of a client in the engine (its ship map, or the modules that its entry ran): each module id with its
@@ -643,13 +647,17 @@ impl DevWeb {
     pub fn kept(&self) -> Kept {
         let core = &self.core;
         let resolved = lock(&core.state.resolved);
+        let generation = core.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let chunks = lock(&core.chunks);
         Kept {
             engine_modules: core.engine.get_module_ids().len(),
             held_routes: lock(&core.held).values().flatten().collect::<HashSet<_>>().len(),
             resolution_importers: resolved.len(),
             resolutions: resolved.values().map(BTreeMap::len).sum(),
             parsed_modules: lock(&core.exports).len(),
-            lazy_chunks: lock(&core.chunks).len(),
+            lazy_chunks: chunks.len(),
+            old_lazy_chunks: chunks.values().filter(|chunk| chunk.generation != generation).count(),
+            lazy_chunk_bytes: chunks.values().map(|chunk| chunk.code.len() + chunk.map.as_ref().map_or(0, String::len)).sum(),
         }
     }
 

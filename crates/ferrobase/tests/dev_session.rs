@@ -1032,3 +1032,31 @@ async fn a_new_engine_forgets_the_pages_that_were_stale() {
     assert_eq!(ready["t"], "ready", "{ready}");
     h.visit(&mut again, "app/index.tsx").await;
 }
+
+/// Re-review item 2 (counters, no RSS): a page that stays open through edits holds one chunk of an older source. The
+/// engine and the site keep that one chunk, and no more after more edits; a reload replaces it with one chunk of the
+/// current source.
+#[tokio::test]
+async fn edits_and_reloads_keep_one_chunk_in_the_engine_and_in_the_site() {
+    let mut h = start().await;
+    let mut page = page_on_home(&mut h).await;
+    let mut bytes = std::collections::BTreeSet::new();
+    for round in 0..3 {
+        for edit in 0..5 {
+            h.send_one(h.write("app/Counter.tsx", &counter(&h, &format!("SESSION_KEPT_{round}_{edit}:"))));
+            built(h.event().await);
+            page.next_of("update").await;
+            let engine = h.kept.engine().expect("an engine runs");
+            assert_eq!((engine.lazy_chunks, engine.old_lazy_chunks, h.kept.lazy_chunks()), (1, 1, 1), "round {round}, edit {edit}");
+            assert_eq!(engine.lazy_chunk_bytes, h.kept.lazy_chunk_bytes());
+            bytes.insert(engine.lazy_chunk_bytes);
+        }
+        page.leave().await;
+        h.clients.until_sockets(0).await;
+        page = page_on_home(&mut h).await;
+        let engine = h.kept.engine().expect("an engine runs");
+        assert_eq!((engine.lazy_chunks, engine.old_lazy_chunks, h.kept.lazy_chunks()), (1, 0, 1), "reload {round}");
+    }
+    // The edits change one line of a module of the chunk: the chunk keeps its size within a few bytes.
+    assert!(bytes.last().unwrap() - bytes.first().unwrap() < 100, "{bytes:?}");
+}
