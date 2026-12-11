@@ -5152,36 +5152,13 @@
           "code": "import { One } from 'one'\n@One.Print\nexport class X {}\n"
         }
       ],
-      "all": true,
-      "names": [],
+      "all": false,
+      "names": [
+        "Print"
+      ],
       "keys": [],
       "dom": false,
-      "groups": [
-        "wallet",
-        "store",
-        "account",
-        "messaging",
-        "photos",
-        "charts",
-        "preview3d",
-        "speech",
-        "maps",
-        "video",
-        "contacts",
-        "vision",
-        "swiftdata",
-        "translation",
-        "workout",
-        "web",
-        "intents",
-        "widgets",
-        "controllers",
-        "credentials",
-        "detection",
-        "media",
-        "fitness",
-        "biometrics"
-      ]
+      "groups": []
     },
     {
       "name": "X decorator call on member",
@@ -7857,7 +7834,9 @@
       ],
       "all": true,
       "names": [
-        "UI"
+        "Print",
+        "UI",
+        "VStack"
       ],
       "keys": [],
       "dom": false,
@@ -10388,6 +10367,229 @@
         "fitness",
         "biometrics"
       ]
+    },
+    {
+      "name": "R13b Updates read",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const u = One.Updates.check\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Updates"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "R13b FileSystem read",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const f = One.FileSystem\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "FileSystem"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "R13b Updates and FileSystem as in the fixture",
+      "modules": [
+        {
+          "file": "lib/x.ts",
+          "code": "import { One } from 'one'\nexport const go = async () => { await One.Updates.check(); return One.FileSystem.documentDirectory }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "FileSystem",
+        "Updates"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "R13b member that One lacks",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const n = One.NotAMember\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13b toString",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const s = One.toString()\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13b valueOf",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const v = One.valueOf()\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13b iOS member that One lacks",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const n = One.iOS.NotAMember\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13b JSX of Updates",
+      "modules": [
+        {
+          "file": "app/x.tsx",
+          "code": "import { One } from 'one'\nexport const X = () => <One.Updates />\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Updates"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
     }
   ],
   "frameworks": [

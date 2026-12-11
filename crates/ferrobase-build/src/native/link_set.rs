@@ -152,8 +152,9 @@ impl LinkCatalog {
     }
 
     /// Reads one module into `usage` (One's `analyzeModule`). `filename` decides the syntax: `.tsx` is TSX, `.ts`,
-    /// `.mts` and `.cts` are TypeScript, any other is JavaScript with JSX.
-    pub fn analyze_module(&self, code: &str, filename: &str, usage: &mut LinkUsage) {
+    /// `.mts` and `.cts` are TypeScript, any other is JavaScript with JSX. `resolves` tells whether One's object
+    /// resolves `One.<path>` whole, by the member table of One's member rewrite.
+    pub fn analyze_module(&self, code: &str, filename: &str, resolves: &dyn Fn(&[String]) -> bool, usage: &mut LinkUsage) {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, code, super::one_members::source_type(filename)).parse();
         if parsed.fatal_error || parsed.diagnostics.has_errors() {
@@ -169,7 +170,7 @@ impl LinkCatalog {
         }
         let mut collect = Collect::default();
         collect.visit_program(&parsed.program);
-        let mut analysis = Analysis { keys: &self.keys, names: &self.names, bindings: HashMap::new(), usage };
+        let mut analysis = Analysis { keys: &self.keys, names: &self.names, resolves, bindings: HashMap::new(), usage };
         analysis.collect(&collect);
         analysis.visit_program(&parsed.program);
     }
@@ -467,7 +468,8 @@ impl LinkScan {
         }
         if self.files.catalog.might_use_groups(code) {
             let mut usage = LinkUsage::default();
-            self.files.catalog.analyze_module(code, file, &mut usage);
+            let members = &self.files.members;
+            self.files.catalog.analyze_module(code, file, &|path| members.resolves(path), &mut usage);
             self.usage.lock().unwrap_or_else(PoisonError::into_inner).merge(usage);
         }
         // One's test before the rewrite: `/["'`]one["'`]/`.
@@ -775,8 +777,10 @@ enum Parent {
 /// The second pass (One's `visit`).
 struct Analysis<'c, 'u> {
     keys: &'c HashMap<String, Vec<String>>,
-    /// The names of the catalog: a static read of another name (not a step into a namespace) is `all` (the patch).
+    /// The names of the catalog, and whether One's object resolves a path (the member table of One's member rewrite):
+    /// a static read of another name (not a step into a namespace) is `all` (the patch).
     names: &'c HashMap<String, Vec<String>>,
+    resolves: &'c dyn Fn(&[String]) -> bool,
     bindings: HashMap<String, Held>,
     usage: &'u mut LinkUsage,
 }
@@ -957,12 +961,23 @@ impl Analysis<'_, '_> {
         }
     }
 
+    /// Whether a static read of `name` off what `held` holds is safe (the patch of One: `allowed`): a step into a
+    /// namespace, a name of the catalog, or a member that One's object resolves (`One.Updates`; off a platform
+    /// namespace, a member of any of the three).
+    fn allowed(&self, held: Held, name: &str) -> bool {
+        let path = |first: &str| vec![first.to_string(), name.to_string()];
+        step(held, name).is_some()
+            || self.names.contains_key(name)
+            || (held == Held::One && (self.resolves)(&[name.to_string()]))
+            || (held == Held::Platform && ["iOS", "UI", "Android"].iter().any(|platform| (self.resolves)(&path(platform))))
+    }
+
     /// A member read (One's `MemberExpression` case, before the walk). The patch of One: a static read is safe only
-    /// for a step into a namespace or a name of the catalog, and a member `require` is `all`.
+    /// when it is [`Analysis::allowed`], and a member `require` is `all`.
     fn member(&mut self, object: &Expression<'_>, name: Option<String>) {
         if let Some(held) = held_by(&self.bindings, object) {
             match name.as_deref() {
-                Some(read) if step(held, read).is_none() && !self.names.contains_key(read) => self.all(),
+                Some(read) if !self.allowed(held, read) => self.all(),
                 Some(read) => {
                     self.usage.names.insert(read.to_string());
                 }
@@ -1370,8 +1385,8 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
         let mut held = base.and_then(|name| self.bindings.get(name).copied());
         for part in path {
             let Some(now) = held else { break };
-            // The patch of One: as a member read, a JSX member is a step or a name of the catalog.
-            if step(now, part).is_none() && !self.names.contains_key(part) {
+            // The patch of One: as a member read, a JSX member is a safe static read.
+            if !self.allowed(now, part) {
                 self.all();
             }
             self.usage.names.insert(part.to_string());
@@ -1569,7 +1584,8 @@ mod tests {
         let code = "import { One } from 'one'\nexport const c = One.Camera\n";
         let catalog = LinkCatalog::parse(CATALOG).unwrap();
         let mut usage = LinkUsage::default();
-        catalog.analyze_module(code, "/app/src/x.ts", &mut usage);
+        let members = OneMembers::new(&one.join("dist/esm/one-shared.native.js"));
+        catalog.analyze_module(code, "/app/src/x.ts", &|path| members.resolves(path), &mut usage);
         assert!(!usage.all, "the analysis alone finds the module safe");
         let scan = LinkScan::new(files(one));
         scan.module("/app/src/x.ts", code);

@@ -3217,6 +3217,74 @@
         "One read at 43",
         "One reference left unrewritten"
       ]
+    },
+    {
+      "name": "R13b Updates read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const u = One.Updates.check\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\n\nexport const u = __one_member_0.check\n",
+      "escapes": []
+    },
+    {
+      "name": "R13b FileSystem read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = One.FileSystem\n",
+      "output": "import { One } from 'one'\nimport { FileSystem as __one_member_0 } from \"<one>/dist/esm/platform/file-system/index.native.js\";\n\nexport const f = __one_member_0\n",
+      "escapes": []
+    },
+    {
+      "name": "R13b Updates and FileSystem as in the fixture: lib/x.ts",
+      "file": "lib/x.ts",
+      "code": "import { One } from 'one'\nexport const go = async () => { await One.Updates.check(); return One.FileSystem.documentDirectory }\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\nimport { FileSystem as __one_member_1 } from \"<one>/dist/esm/platform/file-system/index.native.js\";\n\nexport const go = async () => { await __one_member_0.check(); return __one_member_1.documentDirectory }\n",
+      "escapes": []
+    },
+    {
+      "name": "R13b member that One lacks: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const n = One.NotAMember\n",
+      "output": null,
+      "escapes": [
+        "One.NotAMember",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b toString: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const s = One.toString()\n",
+      "output": null,
+      "escapes": [
+        "One.toString",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b valueOf: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const v = One.valueOf()\n",
+      "output": null,
+      "escapes": [
+        "One.valueOf",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b iOS member that One lacks: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const n = One.iOS.NotAMember\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.NotAMember",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13b JSX of Updates: app/x.tsx",
+      "file": "app/x.tsx",
+      "code": "import { One } from 'one'\nexport const X = () => <One.Updates />\n",
+      "output": "import { One } from 'one'\nimport { Updates as __one_member_0 } from \"<one>/dist/esm/platform/updates/index.native.js\";\n\nexport const X = () => <__one_member_0 />\n",
+      "escapes": []
     }
   ]
 }

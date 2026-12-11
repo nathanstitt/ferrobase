@@ -1034,7 +1034,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              } catch (_: Exception) {
                  tmp.deleteRecursively()
 diff --git a/dist/cjs/cli/iosLinkSetAnalysis.cjs b/dist/cjs/cli/iosLinkSetAnalysis.cjs
-index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a3624379b9be35e 100644
+index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..c9a24a549dbb6c9ad57a92a14a6fc23e7f26e76a 100644
 --- a/dist/cjs/cli/iosLinkSetAnalysis.cjs
 +++ b/dist/cjs/cli/iosLinkSetAnalysis.cjs
 @@ -72,7 +72,7 @@ function catalogNames(catalog) {
@@ -1051,7 +1051,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  	return typeof value === "object" && value !== null && typeof value.type === "string";
  }
 -function analyzeModule(code, filename, keys, usage) {
-+function analyzeModule(code, filename, keys, usage, names) {
++function analyzeModule(code, filename, keys, usage, names, resolves) {
  	const lang = /\.tsx$/.test(filename) ? "tsx" : /\.[cm]?ts$/.test(filename) ? "ts" : "jsx";
  	let program;
  	try {
@@ -1064,7 +1064,19 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  		for (const key of keys) if (new RegExp(`(?<![\\w$])${key}(?![\\w$])`).test(code)) usage.keys.add(key);
  		return;
  	}
-@@ -163,6 +163,26 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -115,6 +115,11 @@ function analyzeModule(code, filename, keys, usage) {
+ 		"UI",
+ 		"Android"
+ 	].includes(name) ? "platform" : void 0;
++	const allowed = (held, name) => !!step(held, name) || names.has(name) || held === "one" && resolves([name]) || held === "platform" && [
++		"iOS",
++		"UI",
++		"Android"
++	].some((platform) => resolves([platform, name]));
+ 	const heldBy = (raw) => {
+ 		const node = unwrap(raw);
+ 		switch (node.type) {
+@@ -163,6 +168,26 @@ function analyzeModule(code, filename, keys, usage) {
  			default: if (record) usage.all = true;
  		}
  	};
@@ -1091,7 +1103,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  	const sites = [];
  	const collect = (node) => {
  		if (node.type === "ImportDeclaration" && importedOne(node)) {
-@@ -177,8 +197,13 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -177,8 +202,13 @@ function analyzeModule(code, filename, keys, usage) {
  			}
  		} else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source && importedOne(node)) {
  			if (node.type === "ExportAllDeclaration") usage.all = true;
@@ -1107,7 +1119,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  		else if (node.type === "AssignmentExpression" && node.operator === "=") sites.push(node);
  	};
  	const visitAll = (node, enter) => {
-@@ -200,9 +225,21 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -200,9 +230,21 @@ function analyzeModule(code, filename, keys, usage) {
  			else bindPattern(target, held, false);
  		}
  	}
@@ -1130,7 +1142,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  		switch (node.type) {
  			case "ImportDeclaration": return;
  			case "ExportNamedDeclaration":
-@@ -221,6 +258,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -221,6 +263,7 @@ function analyzeModule(code, filename, keys, usage) {
  			}
  			case "AssignmentExpression": {
  				const held = heldBy(node.right);
@@ -1138,22 +1150,22 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  				if (held && node.operator === "=" && node.left.type !== "Identifier" && node.left.type !== "MemberExpression") bindPattern(node.left, held, true);
  				else visitPattern(node.left);
  				visit(node.right, node, "right");
-@@ -231,8 +269,10 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -231,8 +274,10 @@ function analyzeModule(code, filename, keys, usage) {
  				const name = staticName(node);
  				if (object) {
  					if (name === void 0) usage.all = true;
-+					else if (!step(object, name) && !names.has(name)) usage.all = true;
++					else if (!allowed(object, name)) usage.all = true;
  					else usage.names.add(name);
  				}
 +				if (name === "require") usage.all = true;
  				if (!node.computed) {
  					visit(node.object, node, "object");
  					return;
-@@ -249,12 +289,24 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -249,12 +294,24 @@ function analyzeModule(code, filename, keys, usage) {
  				let held = name.type === "JSXIdentifier" ? bindings.get(name.name) : void 0;
  				for (const part of path) {
  					if (!held) break;
-+					if (!step(held, part) && !names.has(part)) usage.all = true;
++					if (!allowed(held, part)) usage.all = true;
  					usage.names.add(part);
  					held = step(held, part);
  				}
@@ -1174,7 +1186,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  			case "JSXAttribute":
  				if (node.name.type === "JSXIdentifier" && keys.has(node.name.name)) usage.keys.add(node.name.name);
  				if (node.value) visit(node.value, node, "value");
-@@ -266,6 +318,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -266,6 +323,7 @@ function analyzeModule(code, filename, keys, usage) {
  			case "PropertyDefinition":
  			case "MethodDefinition":
  			case "TSAbstractPropertyDefinition": {
@@ -1182,7 +1194,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  				if (!node.computed) {
  					const name = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? String(node.key.value) : void 0;
  					if (name !== void 0 && keys.has(name)) usage.keys.add(name);
-@@ -281,13 +334,19 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -281,13 +339,19 @@ function analyzeModule(code, filename, keys, usage) {
  				break;
  			case "Identifier":
  				if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true;
@@ -1204,7 +1216,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..e14d79eace4f69f3a2c607469a362437
  		if (node.type === "MemberExpression" && !node.computed) return;
  		for (const [childKey, value] of Object.entries(node)) {
 diff --git a/dist/cjs/vite/plugins/iosLinkSetPlugin.cjs b/dist/cjs/vite/plugins/iosLinkSetPlugin.cjs
-index 53d60123446423b3321b3c2f50ed314fa982d83f..6364988228029ad73f33bfb7e8b05bd284d34499 100644
+index 53d60123446423b3321b3c2f50ed314fa982d83f..ab60449c9c3ffff87d90f306b563eb75a1e9d2da 100644
 --- a/dist/cjs/vite/plugins/iosLinkSetPlugin.cjs
 +++ b/dist/cjs/vite/plugins/iosLinkSetPlugin.cjs
 @@ -37,8 +37,9 @@ function analysisPlugin() {
@@ -1223,7 +1235,7 @@ index 53d60123446423b3321b3c2f50ed314fa982d83f..6364988228029ad73f33bfb7e8b05bd2
  				if (file.startsWith("\0") || file.startsWith("virtual:")) return;
  				if (own.some((dir) => file.startsWith(dir + "/"))) return;
 -				if ((0, import_iosLinkSetAnalysis.mightUseGroups)(code, keySet, pattern)) (0, import_iosLinkSetAnalysis.analyzeModule)(code, file, keySet, usage);
-+				if ((0, import_iosLinkSetAnalysis.mightUseGroups)(code, keySet, pattern)) (0, import_iosLinkSetAnalysis.analyzeModule)(code, file, keySet, usage, nameSet);
++				if ((0, import_iosLinkSetAnalysis.mightUseGroups)(code, keySet, pattern)) (0, import_iosLinkSetAnalysis.analyzeModule)(code, file, keySet, usage, nameSet, rewriteMembers.resolves);
  				if (!/["'`]one["'`]/.test(code)) return;
 -				return rewriteMembers(code, file, (reason) => escapes.push(`${file}: ${reason}`));
 +				return rewriteMembers(code, file, (reason) => {
@@ -1233,8 +1245,27 @@ index 53d60123446423b3321b3c2f50ed314fa982d83f..6364988228029ad73f33bfb7e8b05bd2
  			}
  		},
  		generateBundle(_options, bundle) {
+diff --git a/dist/cjs/vite/plugins/oneNativeMembers.cjs b/dist/cjs/vite/plugins/oneNativeMembers.cjs
+index 375dbdd716135a01188ef60838910289c6132b1f..1742f15ab00b43782d0b6d7b28f6c805d12f97cf 100644
+--- a/dist/cjs/vite/plugins/oneNativeMembers.cjs
++++ b/dist/cjs/vite/plugins/oneNativeMembers.cjs
+@@ -210,7 +210,7 @@ function nativeOneMembers(file, platform = "ios") {
+ 	};
+ 	const shared = load(file);
+ 	const one = shared.values.get("One");
+-	return (source, id, escape = () => {}) => {
++	const rewrite = (source, id, escape = () => {}) => {
+ 		if (/\b(require|import)\s*\(\s*["'`]one["'`]\s*\)/.test(source) || /export\s*(\*(\s*as\s+[\w$]+)?|\{[^}]*\bOne\b[^}]*\})\s*from\s*["']one["']/.test(source)) escape("dynamic or re-exported one");
+ 		const parsed = (0, import_oxc_parser.parseSync)(id, source, { lang: /\.tsx$/.test(id) ? "tsx" : /\.[cm]?ts$/.test(id) ? "ts" : "jsx" });
+ 		if (parsed.errors.length) {
+@@ -400,4 +400,5 @@ function nativeOneMembers(file, platform = "ios") {
+ 			})
+ 		};
+ 	};
++	return Object.assign(rewrite, { resolves: (path) => member(shared, one, path)?.consumed === path.length });
+ }
 diff --git a/dist/esm/cli/iosLinkSetAnalysis.mjs b/dist/esm/cli/iosLinkSetAnalysis.mjs
-index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c8738247fa61efb 100644
+index 95198c5d345e607d78b657d29940569b6ef796ae..38dbdbeee2d620630557f033597561e3fd93f740 100644
 --- a/dist/esm/cli/iosLinkSetAnalysis.mjs
 +++ b/dist/esm/cli/iosLinkSetAnalysis.mjs
 @@ -43,7 +43,7 @@ function catalogNames(catalog) {
@@ -1251,7 +1282,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  	return typeof value === "object" && value !== null && typeof value.type === "string";
  }
 -function analyzeModule(code, filename, keys, usage) {
-+function analyzeModule(code, filename, keys, usage, names) {
++function analyzeModule(code, filename, keys, usage, names, resolves) {
  	const lang = /\.tsx$/.test(filename) ? "tsx" : /\.[cm]?ts$/.test(filename) ? "ts" : "jsx";
  	let program;
  	try {
@@ -1264,7 +1295,19 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  		for (const key of keys) if (new RegExp(`(?<![\\w$])${key}(?![\\w$])`).test(code)) usage.keys.add(key);
  		return;
  	}
-@@ -134,6 +134,26 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -86,6 +86,11 @@ function analyzeModule(code, filename, keys, usage) {
+ 		"UI",
+ 		"Android"
+ 	].includes(name) ? "platform" : void 0;
++	const allowed = (held, name) => !!step(held, name) || names.has(name) || held === "one" && resolves([name]) || held === "platform" && [
++		"iOS",
++		"UI",
++		"Android"
++	].some((platform) => resolves([platform, name]));
+ 	const heldBy = (raw) => {
+ 		const node = unwrap(raw);
+ 		switch (node.type) {
+@@ -134,6 +139,26 @@ function analyzeModule(code, filename, keys, usage) {
  			default: if (record) usage.all = true;
  		}
  	};
@@ -1291,7 +1334,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  	const sites = [];
  	const collect = (node) => {
  		if (node.type === "ImportDeclaration" && importedOne(node)) {
-@@ -148,8 +168,13 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -148,8 +173,13 @@ function analyzeModule(code, filename, keys, usage) {
  			}
  		} else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source && importedOne(node)) {
  			if (node.type === "ExportAllDeclaration") usage.all = true;
@@ -1307,7 +1350,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  		else if (node.type === "AssignmentExpression" && node.operator === "=") sites.push(node);
  	};
  	const visitAll = (node, enter) => {
-@@ -171,9 +196,21 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -171,9 +201,21 @@ function analyzeModule(code, filename, keys, usage) {
  			else bindPattern(target, held, false);
  		}
  	}
@@ -1330,7 +1373,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  		switch (node.type) {
  			case "ImportDeclaration": return;
  			case "ExportNamedDeclaration":
-@@ -192,6 +229,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -192,6 +234,7 @@ function analyzeModule(code, filename, keys, usage) {
  			}
  			case "AssignmentExpression": {
  				const held = heldBy(node.right);
@@ -1338,22 +1381,22 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  				if (held && node.operator === "=" && node.left.type !== "Identifier" && node.left.type !== "MemberExpression") bindPattern(node.left, held, true);
  				else visitPattern(node.left);
  				visit(node.right, node, "right");
-@@ -202,8 +240,10 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -202,8 +245,10 @@ function analyzeModule(code, filename, keys, usage) {
  				const name = staticName(node);
  				if (object) {
  					if (name === void 0) usage.all = true;
-+					else if (!step(object, name) && !names.has(name)) usage.all = true;
++					else if (!allowed(object, name)) usage.all = true;
  					else usage.names.add(name);
  				}
 +				if (name === "require") usage.all = true;
  				if (!node.computed) {
  					visit(node.object, node, "object");
  					return;
-@@ -220,12 +260,24 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -220,12 +265,24 @@ function analyzeModule(code, filename, keys, usage) {
  				let held = name.type === "JSXIdentifier" ? bindings.get(name.name) : void 0;
  				for (const part of path) {
  					if (!held) break;
-+					if (!step(held, part) && !names.has(part)) usage.all = true;
++					if (!allowed(held, part)) usage.all = true;
  					usage.names.add(part);
  					held = step(held, part);
  				}
@@ -1374,7 +1417,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  			case "JSXAttribute":
  				if (node.name.type === "JSXIdentifier" && keys.has(node.name.name)) usage.keys.add(node.name.name);
  				if (node.value) visit(node.value, node, "value");
-@@ -237,6 +289,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -237,6 +294,7 @@ function analyzeModule(code, filename, keys, usage) {
  			case "PropertyDefinition":
  			case "MethodDefinition":
  			case "TSAbstractPropertyDefinition": {
@@ -1382,7 +1425,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  				if (!node.computed) {
  					const name = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? String(node.key.value) : void 0;
  					if (name !== void 0 && keys.has(name)) usage.keys.add(name);
-@@ -252,13 +305,19 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -252,13 +310,19 @@ function analyzeModule(code, filename, keys, usage) {
  				break;
  			case "Identifier":
  				if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true;
@@ -1404,7 +1447,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..cf3172e1d846a51d0c0fa22d4c873824
  		if (node.type === "MemberExpression" && !node.computed) return;
  		for (const [childKey, value] of Object.entries(node)) {
 diff --git a/dist/esm/vite/plugins/iosLinkSetPlugin.mjs b/dist/esm/vite/plugins/iosLinkSetPlugin.mjs
-index 9b4006078aa182895102ce52b3031aa93e64f2b2..23544dac21d863b67cd9718032f37033038232f2 100644
+index 9b4006078aa182895102ce52b3031aa93e64f2b2..828c1e9c784a3cec4da005496727cdd2e99d875e 100644
 --- a/dist/esm/vite/plugins/iosLinkSetPlugin.mjs
 +++ b/dist/esm/vite/plugins/iosLinkSetPlugin.mjs
 @@ -15,8 +15,9 @@ function analysisPlugin() {
@@ -1423,7 +1466,7 @@ index 9b4006078aa182895102ce52b3031aa93e64f2b2..23544dac21d863b67cd9718032f37033
  				if (file.startsWith("\0") || file.startsWith("virtual:")) return;
  				if (own.some((dir) => file.startsWith(dir + "/"))) return;
 -				if (mightUseGroups(code, keySet, pattern)) analyzeModule(code, file, keySet, usage);
-+				if (mightUseGroups(code, keySet, pattern)) analyzeModule(code, file, keySet, usage, nameSet);
++				if (mightUseGroups(code, keySet, pattern)) analyzeModule(code, file, keySet, usage, nameSet, rewriteMembers.resolves);
  				if (!/["'`]one["'`]/.test(code)) return;
 -				return rewriteMembers(code, file, (reason) => escapes.push(`${file}: ${reason}`));
 +				return rewriteMembers(code, file, (reason) => {
@@ -1433,6 +1476,27 @@ index 9b4006078aa182895102ce52b3031aa93e64f2b2..23544dac21d863b67cd9718032f37033
  			}
  		},
  		generateBundle(_options, bundle) {
+diff --git a/dist/esm/vite/plugins/oneNativeMembers.mjs b/dist/esm/vite/plugins/oneNativeMembers.mjs
+index a2ceb7358e3bfcfab7531777abdcc10ee2a5070d..8706d91c59fd4e55c2d5a1771a4ad1ed3450d231 100644
+--- a/dist/esm/vite/plugins/oneNativeMembers.mjs
++++ b/dist/esm/vite/plugins/oneNativeMembers.mjs
+@@ -182,7 +182,7 @@ function nativeOneMembers(file, platform = "ios") {
+ 	};
+ 	const shared = load(file);
+ 	const one = shared.values.get("One");
+-	return (source, id, escape = () => {}) => {
++	const rewrite = (source, id, escape = () => {}) => {
+ 		if (/\b(require|import)\s*\(\s*["'`]one["'`]\s*\)/.test(source) || /export\s*(\*(\s*as\s+[\w$]+)?|\{[^}]*\bOne\b[^}]*\})\s*from\s*["']one["']/.test(source)) escape("dynamic or re-exported one");
+ 		const parsed = parseSync(id, source, { lang: /\.tsx$/.test(id) ? "tsx" : /\.[cm]?ts$/.test(id) ? "ts" : "jsx" });
+ 		if (parsed.errors.length) {
+@@ -372,6 +372,7 @@ function nativeOneMembers(file, platform = "ios") {
+ 			})
+ 		};
+ 	};
++	return Object.assign(rewrite, { resolves: (path) => member(shared, one, path)?.consumed === path.length });
+ }
+ 
+ export { nativeOneMembers };
 diff --git a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
 index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412bbb52a574 100644
 --- a/ios/Nitro/OneUpdatesLauncher.swift
@@ -2413,7 +2477,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      } catch {
        try? FileManager.default.removeItem(at: tmp)
 diff --git a/src/cli/iosLinkSetAnalysis.ts b/src/cli/iosLinkSetAnalysis.ts
-index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d007ae440 100644
+index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..eb3293a44f1f6936dc13cd8350b63af7e4972ead 100644
 --- a/src/cli/iosLinkSetAnalysis.ts
 +++ b/src/cli/iosLinkSetAnalysis.ts
 @@ -77,7 +77,8 @@ export function catalogNames(catalog: LinkSetCatalog) {
@@ -2426,18 +2490,20 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
  }
  
  export function keyPattern(keys: Iterable<string>) {
-@@ -95,7 +96,9 @@ export function analyzeModule(
+@@ -95,7 +96,11 @@ export function analyzeModule(
    code: string,
    filename: string,
    keys: ReadonlySet<string>,
 -  usage: LinkSetUsage
 +  usage: LinkSetUsage,
-+  // ferrobase: the names of the catalog (`catalogNames(catalog).names`): a static read of another name is `all`
-+  names: ReadonlySet<string>
++  // ferrobase: the names of the catalog (`catalogNames(catalog).names`), and whether One's object resolves a path
++  // (`nativeOneMembers(...).resolves`): a static read of another name is `all`
++  names: ReadonlySet<string>,
++  resolves: (path: string[]) => boolean
  ) {
    const lang = /\.tsx$/.test(filename) ? 'tsx' : /\.[cm]?ts$/.test(filename) ? 'ts' : 'jsx'
    let program: Node
-@@ -104,7 +107,7 @@ export function analyzeModule(
+@@ -104,7 +109,7 @@ export function analyzeModule(
      if (parsed.errors.length) throw new Error(parsed.errors[0].message)
      program = parsed.program as Node
    } catch {
@@ -2446,7 +2512,22 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
      for (const key of keys) if (new RegExp(`(?<![\\w$])${key}(?![\\w$])`).test(code)) usage.keys.add(key)
      return
    }
-@@ -205,6 +208,29 @@ export function analyzeModule(
+@@ -140,6 +145,14 @@ export function analyzeModule(
+   const step = (held: Held, name: string): Held | undefined =>
+     held === 'module' && name === 'One' ? 'one' : held === 'one' && ['iOS', 'UI', 'Android'].includes(name) ? 'platform' : undefined
+ 
++  // ferrobase: a static read that is safe: a step, a name of the catalog, or a member that One's object resolves
++  // (`One.Updates`; on a platform namespace, a member of any of the three)
++  const allowed = (held: Held, name: string) =>
++    !!step(held, name) ||
++    names.has(name) ||
++    (held === 'one' && resolves([name])) ||
++    (held === 'platform' && ['iOS', 'UI', 'Android'].some((platform) => resolves([platform, name])))
++
+   const heldBy = (raw: Node): Held | undefined => {
+     const node = unwrap(raw)
+     switch (node.type) {
+@@ -205,6 +218,29 @@ export function analyzeModule(
      }
    }
  
@@ -2476,7 +2557,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
    // aliases first, until none are left to find: a use can precede its declaration
    const sites: Node[] = []
    const collect = (node: Node) => {
-@@ -224,7 +250,17 @@ export function analyzeModule(
+@@ -224,7 +260,17 @@ export function analyzeModule(
        importedOne(node)
      ) {
        if (node.type === 'ExportAllDeclaration') usage.all = true
@@ -2495,7 +2576,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
      } else if (node.type === 'VariableDeclarator' && node.init) sites.push(node)
      else if (node.type === 'AssignmentExpression' && node.operator === '=') sites.push(node)
    }
-@@ -249,6 +285,8 @@ export function analyzeModule(
+@@ -249,6 +295,8 @@ export function analyzeModule(
        else bindPattern(target, held, false)
      }
    }
@@ -2504,7 +2585,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
  
    // what stands between a namespace and the code that holds it
    const safeParent = (node: Node, parent: Node | undefined, key: string) =>
-@@ -259,14 +297,30 @@ export function analyzeModule(
+@@ -259,14 +307,30 @@ export function analyzeModule(
      parent.type === 'TSSatisfiesExpression' ||
      parent.type === 'TSNonNullExpression' ||
      parent.type === 'TSTypeAssertion' ||
@@ -2536,7 +2617,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
      switch (node.type) {
        case 'ImportDeclaration':
          return
-@@ -288,6 +342,9 @@ export function analyzeModule(
+@@ -288,6 +352,9 @@ export function analyzeModule(
        }
        case 'AssignmentExpression': {
          const held = heldBy(node.right)
@@ -2546,13 +2627,13 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
          if (held && node.operator === '=' && node.left.type !== 'Identifier' && node.left.type !== 'MemberExpression')
            bindPattern(node.left, held, true)
          else visitPattern(node.left)
-@@ -299,8 +356,13 @@ export function analyzeModule(
+@@ -299,8 +366,13 @@ export function analyzeModule(
          const name = staticName(node)
          if (object) {
            if (name === undefined) usage.all = true
 +          // ferrobase: a static read is safe only for a step into a namespace or a name of the catalog
 +          // (`One.valueOf()`, `One.constructor` are not)
-+          else if (!step(object, name) && !names.has(name)) usage.all = true
++          else if (!allowed(object, name)) usage.all = true
            else usage.names.add(name)
          }
 +        // ferrobase: `require` that is not a direct call of the global name (`module.require('one')`)
@@ -2560,12 +2641,12 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
          if (!node.computed) {
            visit(node.object, node, 'object')
            return
-@@ -317,12 +379,28 @@ export function analyzeModule(
+@@ -317,12 +389,28 @@ export function analyzeModule(
          let held = name.type === 'JSXIdentifier' ? bindings.get(name.name) : undefined
          for (const part of path) {
            if (!held) break
 +          // ferrobase: as a member read, a JSX member is a step or a name of the catalog
-+          if (!step(held, part) && !names.has(part)) usage.all = true
++          if (!allowed(held, part)) usage.all = true
            usage.names.add(part)
            held = step(held, part)
          }
@@ -2589,7 +2670,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
        case 'JSXAttribute':
          if (node.name.type === 'JSXIdentifier' && keys.has(node.name.name)) usage.keys.add(node.name.name)
          if (node.value) visit(node.value, node, 'value')
-@@ -335,6 +413,8 @@ export function analyzeModule(
+@@ -335,6 +423,8 @@ export function analyzeModule(
        case 'PropertyDefinition':
        case 'MethodDefinition':
        case 'TSAbstractPropertyDefinition': {
@@ -2598,7 +2679,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
          if (!node.computed) {
            const name = node.key.type === 'Identifier' ? node.key.name : node.key.type === 'Literal' ? String(node.key.value) : undefined
            if (name !== undefined && keys.has(name)) usage.keys.add(name)
-@@ -351,13 +431,30 @@ export function analyzeModule(
+@@ -351,13 +441,30 @@ export function analyzeModule(
        case 'Identifier':
          // a use that is neither a read nor an alias hands the namespace elsewhere
          if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true
@@ -2631,7 +2712,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..15985ab5c613fc681d9f73cdc778159d
      if (node.type === 'MemberExpression' && !node.computed) return
      for (const [childKey, value] of Object.entries(node)) {
 diff --git a/src/vite/plugins/iosLinkSetPlugin.ts b/src/vite/plugins/iosLinkSetPlugin.ts
-index bc4a45ba1470347b79af97ede44413a56e034f50..4fa43734bedf2a6ab2a608de34a3671eac2787aa 100644
+index bc4a45ba1470347b79af97ede44413a56e034f50..475afed3f9a191caf3f25671e681552814ddea5b 100644
 --- a/src/vite/plugins/iosLinkSetPlugin.ts
 +++ b/src/vite/plugins/iosLinkSetPlugin.ts
 @@ -40,8 +40,10 @@ function analysisPlugin(): Plugin {
@@ -2651,7 +2732,7 @@ index bc4a45ba1470347b79af97ede44413a56e034f50..4fa43734bedf2a6ab2a608de34a3671e
          if (own.some((dir) => file.startsWith(dir + '/'))) return
          if (mightUseGroups(code, keySet, pattern))
 -          analyzeModule(code, file, keySet, usage)
-+          analyzeModule(code, file, keySet, usage, nameSet)
++          analyzeModule(code, file, keySet, usage, nameSet, rewriteMembers.resolves)
          if (!/["'`]one["'`]/.test(code)) return
 -        return rewriteMembers(code, file, (reason) => escapes.push(`${file}: ${reason}`))
 +        // ferrobase: a read of One that the member rewrite cannot follow counts every group, so the two analyses
@@ -2663,3 +2744,26 @@ index bc4a45ba1470347b79af97ede44413a56e034f50..4fa43734bedf2a6ab2a608de34a3671e
        },
      },
      generateBundle(_options, bundle) {
+diff --git a/src/vite/plugins/oneNativeMembers.ts b/src/vite/plugins/oneNativeMembers.ts
+index 88d6794bbe8f70fcc38f05ba8b01f13dc3a646d6..a46b41cf0832032fccf0a3329eb84cd150df1188 100644
+--- a/src/vite/plugins/oneNativeMembers.ts
++++ b/src/vite/plugins/oneNativeMembers.ts
+@@ -277,7 +277,7 @@ export function nativeOneMembers(file: string, platform = 'ios') {
+   const one = shared.values.get('One')!
+   // `escape` hears of every read of `One` the rewrite leaves in place, which keeps the
+   // whole of one's platform barrel reachable from the module
+-  return (source: string, id: string, escape: (reason: string) => void = () => {}) => {
++  const rewrite = (source: string, id: string, escape: (reason: string) => void = () => {}) => {
+     if (
+       /\b(require|import)\s*\(\s*["'`]one["'`]\s*\)/.test(source) ||
+       /export\s*(\*(\s*as\s+[\w$]+)?|\{[^}]*\bOne\b[^}]*\})\s*from\s*["']one["']/.test(
+@@ -544,4 +544,9 @@ export function nativeOneMembers(file: string, platform = 'ios') {
+       map: output.generateMap({ source: id, includeContent: true, hires: true }),
+     }
+   }
++  // ferrobase: whether One's object resolves `One.<path>` whole, by the member table of the rewrite (the link-set
++  // analysis takes a static read of such a member as safe; one source of truth)
++  return Object.assign(rewrite, {
++    resolves: (path: string[]) => member(shared, one, path)?.consumed === path.length,
++  })
+ }

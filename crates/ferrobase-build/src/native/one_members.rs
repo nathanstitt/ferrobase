@@ -515,6 +515,12 @@ impl OneMembers {
         self.member(&shared, one, path, 0)
     }
 
+    /// Whether One's object resolves `One.<path>` whole (the patch of One: `resolves`). The link-set analysis takes
+    /// a static read of such a member as safe, from this same member table.
+    pub(crate) fn resolves(&self, path: &[String]) -> bool {
+        self.resolve_one(path).is_some_and(|found| found.consumed == count(path.len()))
+    }
+
     /// One's rewrite of the module `id` (its code `source`).
     pub(crate) fn rewrite(&self, source: &str, id: &str) -> Rewritten {
         let mut escapes = Vec::new();

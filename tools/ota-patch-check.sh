@@ -79,7 +79,7 @@ cmp -s "$patch_file" "$root/e2e-native/fixture/patches/one@2.24.0.patch" ||
 version=$(sed -n 's/^one //p' "$lock" | head -n 1)
 installed=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$one/package.json")
 [ "$installed" = "$version" ] || fail "the installed one is $installed, the lock is for $version"
-[ "$(awk 'NR > 1' "$lock" | wc -l | tr -d ' ')" = 8 ] || fail "$lock must list eight files"
+[ "$(awk 'NR > 1' "$lock" | wc -l | tr -d ' ')" = 11 ] || fail "$lock must list eleven files"
 for path in "$swift_path" "$kotlin_path"; do
     file="$one/$path"
     [ "$(count_lines "$file" "$marker")" = 1 ] || fail "$file has no line \"$marker\""

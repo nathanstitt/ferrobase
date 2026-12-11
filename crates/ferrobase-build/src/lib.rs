@@ -61,6 +61,15 @@ pub fn one_members_rewrite_for_tests(shared: &std::path::Path, code: &str, id: &
     (rewritten.code, rewritten.escapes, rewritten.imports)
 }
 
+/// Whether One's object, against One's `one-shared.native.js` at `shared`, resolves `One.<path>` whole (the member
+/// table of One's member rewrite), for the tests of the crate: the `resolves` argument of
+/// [`LinkCatalog::analyze_module`].
+#[doc(hidden)]
+pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[String]) -> bool {
+    let members = native::one_members::OneMembers::new(shared);
+    move |path| members.resolves(path)
+}
+
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
 /// `@tailwindcss/node`), for the tests of the crate; `None` when the app does not list uniwind.
 ///

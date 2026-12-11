@@ -398,6 +398,15 @@ const cases = [
     ['R13 paren await', one1('src/x.ts', "import { One } from 'one'\nexport const b = (await (One))\n")],
     ['R13 satisfies await', one1('src/x.ts', "import { One } from 'one'\nexport const b = (await One) as any\n")],
     ['R13 namespace default member', one1('src/x.ts', "import * as N from 'one'\nexport const d = (N as any).default\n")],
+    // ruling (b): a member that One's own member rewrite resolves is a safe static read; others stay all
+    ['R13b Updates read', one1('src/x.ts', "import { One } from 'one'\nexport const u = One.Updates.check\n")],
+    ['R13b FileSystem read', one1('src/x.ts', "import { One } from 'one'\nexport const f = One.FileSystem\n")],
+    ['R13b Updates and FileSystem as in the fixture', one1('lib/x.ts', "import { One } from 'one'\nexport const go = async () => { await One.Updates.check(); return One.FileSystem.documentDirectory }\n")],
+    ['R13b member that One lacks', one1('src/x.ts', "import { One } from 'one'\nexport const n = One.NotAMember\n")],
+    ['R13b toString', one1('src/x.ts', "import { One } from 'one'\nexport const s = One.toString()\n")],
+    ['R13b valueOf', one1('src/x.ts', "import { One } from 'one'\nexport const v = One.valueOf()\n")],
+    ['R13b iOS member that One lacks', one1('src/x.ts', "import { One } from 'one'\nexport const n = One.iOS.NotAMember\n")],
+    ['R13b JSX of Updates', one1('app/x.tsx', "import { One } from 'one'\nexport const X = () => <One.Updates />\n")],
 ]
 
 const keySet = new Set(analysis.catalogNames(catalog).keys.keys())
@@ -411,7 +420,7 @@ const results = cases.map(([name, modules]) => {
     let dom = false
     for (const { file, code } of modules) {
         const id = `${ROOT}/${file}`
-        if (analysis.mightUseGroups(code, keySet, pattern)) analysis.analyzeModule(code, id, keySet, usage, nameSet)
+        if (analysis.mightUseGroups(code, keySet, pattern)) analysis.analyzeModule(code, id, keySet, usage, nameSet, guardRewrite.resolves)
         if (/["'`]one["'`]/.test(code)) guardRewrite(code, id, () => (usage.all = true))
         if (readDOMDirective(code, id, { root: ROOT, routerRoot: 'app' })) dom = true
     }

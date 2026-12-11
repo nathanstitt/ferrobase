@@ -34,6 +34,8 @@ fn each_vector_gives_the_result_of_ones_analysis() {
     // The guard of the patched plugin: a module whose member rewrite reports an escape counts every group.
     let shared = repo_root().join("e2e-native/fixture/node_modules/one/dist/esm/one-shared.native.js");
     assert!(shared.is_file(), "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/");
+    // The member table of the same rewrite: a static read of a member that One's object resolves is safe.
+    let resolves = ferrobase_build::one_members_resolves_for_tests(&shared);
     let names_one = |code: &str| {
         let quotes = ['\'', '"', '`'];
         quotes.iter().any(|a| quotes.iter().any(|b| code.contains(&format!("{a}one{b}"))))
@@ -47,7 +49,7 @@ fn each_vector_gives_the_result_of_ones_analysis() {
             let id = format!("/app/{}", module["file"].as_str().unwrap());
             let code = module["code"].as_str().unwrap();
             if catalog.might_use_groups(code) {
-                catalog.analyze_module(code, &id, &mut usage);
+                catalog.analyze_module(code, &id, &resolves, &mut usage);
             }
             if names_one(code) && !ferrobase_build::one_members_rewrite_for_tests(&shared, code, &id).1.is_empty() {
                 usage.all = true;
