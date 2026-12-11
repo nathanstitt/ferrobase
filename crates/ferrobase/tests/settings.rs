@@ -420,3 +420,122 @@ async fn log_format_json_writes_one_object_for_each_event_with_its_spans() {
     }
     assert_eq!(event["span"]["name"], "ferrobase.before", "{event}");
 }
+
+/// A held timer that only the test moves.
+struct MovedTimer {
+    base: std::time::Instant,
+    offset: std::sync::Mutex<Duration>,
+}
+
+impl ferrobase_data::HookTimer for MovedTimer {
+    fn now(&self) -> std::time::Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+
+    fn held(&self) -> bool {
+        true
+    }
+}
+
+/// A layer of the log that sends one message when an event with the field `context` = `notes.create` comes: the
+/// `before` hook of `example_with_looping_hook` runs.
+struct HookRuns(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HookRuns {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Context(bool);
+        impl tracing::field::Visit for Context {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0 |= field.name() == "context" && value == "notes.create";
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut context = Context(false);
+        event.record(&mut context);
+        if context.0 {
+            let _ = self.0.lock().unwrap().send(());
+        }
+    }
+}
+
+/// The ruling after review 5 of 3a: a behaviour test proves that the writer gets `--hook-limit-ms`. The server runs in
+/// this process on a held timer that the test moves: after the hook started its endless loop, the test moves the
+/// timer by the limit of the flag (20 ms), and the write ends with `hook_timeout`. The default limit (100 ms) is not
+/// reached by that move, so no time-out could come from it.
+///
+/// Mutation: `Options::hook_limits` gets `HookLimits::default()` in place of `server_code.hooks()` → the hook is not
+/// ended by the move, and the test fails at its hang guard.
+#[cfg(unix)]
+#[test]
+fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let timer = std::sync::Arc::new(MovedTimer { base: std::time::Instant::now(), offset: std::sync::Mutex::new(Duration::ZERO) });
+    let (runs, hook_ran) = std::sync::mpsc::channel();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(HookRuns(std::sync::Mutex::new(runs))));
+    // Each thread of the runtime (also its blocking threads, where the pool starts) logs to the layer of the test: the
+    // threads of the pool take the dispatcher of the thread that starts them.
+    let thread_dispatch = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&thread_dispatch)))
+        .build()
+        .unwrap();
+    let (sent, url) = tokio::sync::oneshot::channel::<String>();
+    let settings = ferrobase::Settings {
+        server_code: settings_of(&["--hook-limit-ms", "20"]),
+        test: ferrobase::TestSeams { timer: Some(timer.clone()), ..ferrobase::TestSeams::default() },
+        ..ferrobase::Settings::default()
+    };
+    let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = runtime.spawn(async move {
+        let users: Vec<ferrobase::dev_users::DevUser> =
+            ["alice", "bob"].iter().map(|name| ferrobase::dev_users::DevUser::parse(&test_id(name)).unwrap()).collect();
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            dev_users: &users,
+            source_maps: false,
+            prebuilt: None,
+            settings,
+        };
+        let ends = ferrobase::Ends {
+            stop: async move {
+                let _ = stopped.await;
+                "SIGTERM"
+            },
+            kept: std::future::pending::<()>(),
+            ready: Box::new(move |line: &serde_json::Value| {
+                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    let looped = runtime.block_on(async {
+        let url = tokio::time::timeout(HANG_GUARD, url).await.expect("the server is ready").unwrap();
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut alice = Client::connect(port, &test_id("alice")).await;
+        let write = tokio::spawn(async move { alice.write("w1", note("n1", "loop")).await });
+        // The hook logs before its loop: the writer has set the deadline of the hook from the timer.
+        let ran = tokio::task::spawn_blocking(move || hook_ran.recv_timeout(HANG_GUARD)).await.unwrap();
+        assert!(ran.is_ok(), "the hook did not run in {HANG_GUARD:?}");
+        *timer.offset.lock().unwrap() += Duration::from_millis(20);
+        let ended = tokio::time::timeout(HANG_GUARD, write).await;
+        if ended.is_err() {
+            // The failure path: the hook still loops. The timer moves past each limit so that the server can stop.
+            *timer.offset.lock().unwrap() += Duration::from_secs(3600);
+        }
+        ended.map(Result::unwrap)
+    });
+    let _ = stop.send(());
+    let ended = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, server).await.expect("serve did not stop").unwrap() });
+    let Ok(looped) = looped else { panic!("the hook did not end at the limit of the flag (20 ms) after a move of the timer by 20 ms") };
+    assert_eq!(looped["error"]["code"], "hook_timeout", "{looped}");
+    assert!(ended.is_ok(), "{ended:?}");
+    drop(dispatch);
+}

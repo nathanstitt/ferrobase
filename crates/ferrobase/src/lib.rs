@@ -121,7 +121,7 @@ pub struct Settings {
 
 /// The seams of the tests of `serve` (feature `test-support`; a release build has none).
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct TestSeams {
     /// `--test-hold-start`: after the database opened, the start waits for a line on stdin (or its end), so that a
     /// test can send a signal while the start waits.
@@ -132,6 +132,21 @@ pub struct TestSeams {
     /// limit, turn limit or wait of the queue comes by real time, and a test of the server does not depend on the
     /// speed of the machine.
     pub held_limits: bool,
+    /// The timer of the limits of the pool and of the writer, for a test that runs `serve_until` in its own process
+    /// and moves the timer. It wins over `held_limits`.
+    pub timer: Option<Arc<dyn HookTimer>>,
+}
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for TestSeams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestSeams")
+            .field("hold_start", &self.hold_start)
+            .field("kill_writer", &self.kill_writer)
+            .field("held_limits", &self.held_limits)
+            .field("timer", &self.timer.is_some())
+            .finish()
+    }
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
@@ -491,7 +506,11 @@ async fn start(
     let Settings { retention, sync, storage, server_code } = settings;
     // The timer of the limits of the pool and of the writer: one frozen timer for `--test-held-limits`.
     #[cfg(feature = "test-support")]
-    let timer: Arc<dyn HookTimer> = if test.held_limits { Arc::new(ferrobase_data::FrozenTimer::new()) } else { Arc::new(SystemTimer) };
+    let timer: Arc<dyn HookTimer> = match (&test.timer, test.held_limits) {
+        (Some(timer), _) => timer.clone(),
+        (None, true) => Arc::new(ferrobase_data::FrozenTimer::new()),
+        (None, false) => Arc::new(SystemTimer),
+    };
     #[cfg(not(feature = "test-support"))]
     let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
     // First, before anything reads or writes the data directory; held until the process ends.

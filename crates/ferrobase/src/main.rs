@@ -587,7 +587,12 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 storage: storage_settings(wal_ceiling_mb),
                 server_code: server_code.settings()?,
                 #[cfg(feature = "test-support")]
-                test: ferrobase::TestSeams { hold_start: test_hold_start, kill_writer: test_kill_writer, held_limits: test_held_limits },
+                test: ferrobase::TestSeams {
+                    hold_start: test_hold_start,
+                    kill_writer: test_kill_writer,
+                    held_limits: test_held_limits,
+                    timer: None,
+                },
             };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
