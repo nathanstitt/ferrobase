@@ -243,6 +243,22 @@ impl<S: Send + Sync> FromRequestParts<S> for UlidId {
     }
 }
 
+/// A session id of the path (`/sessions/{id}`): 22 characters of base64url (16 random bytes, spec 5.2). Another text
+/// is `invalid_request`.
+#[derive(Debug, Clone)]
+pub struct SessionIdPath(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for SessionIdPath {
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let refused = || invalid_request("the id of the path is not a session id");
+        let Path(id) = Path::<String>::from_request_parts(parts, state).await.map_err(|_| refused())?;
+        let fits = id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if fits { Ok(SessionIdPath(id)) } else { Err(refused()) }
+    }
+}
+
 /// `invalid_request` when `value` of `field` has more than `max_bytes` bytes. The message names the field and the
 /// limit, not the value.
 ///

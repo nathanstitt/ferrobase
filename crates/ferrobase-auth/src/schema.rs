@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS "_sessions" (
     "id" TEXT PRIMARY KEY NOT NULL, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "actor" TEXT, "actor_session" TEXT,
     "method" TEXT NOT NULL, "created_at" INTEGER NOT NULL, "last_used_at" INTEGER NOT NULL, "proved_at" INTEGER NOT NULL,
     "mfa_at" INTEGER, "refresh_hash" BLOB, "prev_hash" BLOB, "prev_until" INTEGER, "expires_at" INTEGER NOT NULL,
-    "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB
+    "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB,
+    "tokens_until" INTEGER NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_sessions_refresh_hash" ON "_sessions" ("refresh_hash");
 CREATE INDEX IF NOT EXISTS "_sessions_prev_hash" ON "_sessions" ("prev_hash");

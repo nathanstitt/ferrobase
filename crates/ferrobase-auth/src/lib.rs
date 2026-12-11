@@ -7,8 +7,10 @@ compile_error!(
     "ferrobase-auth builds on Unix systems only (Linux, macOS): the key and .env files are checked by their Unix mode and owner"
 );
 
+pub mod account;
 pub mod envfile;
 pub mod error;
+pub mod events;
 pub mod http;
 pub mod keys;
 pub mod mail;
@@ -21,10 +23,12 @@ pub mod secrets;
 pub mod service;
 pub mod sessions;
 pub mod settings;
+pub mod stepup;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod throttle;
 pub mod token;
+pub mod trim;
 
 pub use error::{AuthError, AuthResult};
 pub use service::{Actor, Auth, AuthParts, Caller, ConfigView, Request, SessionAnswer, SignedIn};

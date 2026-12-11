@@ -47,6 +47,15 @@ pub fn sign_access(keys: &SigningKeys, claims: &AccessClaims) -> String {
     format!("{input}.{}", BASE64URL_NOPAD.encode(&signature))
 }
 
+/// The `kid` of the header of `token`, when the header is the one header text that this server writes. The signature
+/// is not checked: the caller uses the `kid` only to load the keys again (spec 10).
+#[must_use]
+pub fn kid_of(token: &str) -> Option<String> {
+    let header = token.split('.').next()?;
+    let text = String::from_utf8(BASE64URL_NOPAD.decode(header.as_bytes()).ok()?).ok()?;
+    text.strip_prefix(HEADER_START).and_then(|rest| rest.strip_suffix(HEADER_END)).filter(|kid| is_kid(kid)).map(str::to_string)
+}
+
 /// The claims of `token` when it is an access token of this server: the header is the one header text with a `kid`
 /// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, `sub` and `sid` are not empty,
 /// `exp` is not before `iat` and at most `max_life_s` seconds after it, and `exp` is after `now_ms`.

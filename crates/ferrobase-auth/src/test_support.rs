@@ -125,6 +125,31 @@ pub struct TestUser {
     pub password: String,
 }
 
+/// A row of `_auth_events`, as [`TestAuth::events`] reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestEvent {
+    /// The row id.
+    pub id: i64,
+    /// The time, in milliseconds.
+    pub at: i64,
+    /// The event name.
+    pub event: String,
+    /// The user.
+    pub user: Option<String>,
+    /// The actor.
+    pub actor: Option<String>,
+    /// The session.
+    pub session: Option<String>,
+    /// The API token.
+    pub api_token: Option<String>,
+    /// The cut address.
+    pub ip: String,
+    /// The user agent.
+    pub user_agent: String,
+    /// The detail.
+    pub detail: Value,
+}
+
 /// A session of a test sign-in (R2 with no `Origin`).
 #[derive(Debug, Clone)]
 pub struct Signed {
@@ -350,6 +375,36 @@ impl TestAuth {
     #[must_use]
     pub fn database(&self) -> &Arc<Database> {
         &self.database
+    }
+
+    /// Each row of `_auth_events`, the oldest first.
+    ///
+    /// # Panics
+    ///
+    /// When the database cannot be read.
+    #[must_use]
+    pub fn events(&self) -> Vec<TestEvent> {
+        self.database
+            .auth_read(|conn| {
+                conn.prepare("SELECT id, at, event, user, actor, session, api_token, ip, user_agent, detail FROM _auth_events ORDER BY id")?
+                    .query_map([], |row| {
+                        let detail: String = row.get(9)?;
+                        Ok(TestEvent {
+                            id: row.get(0)?,
+                            at: row.get(1)?,
+                            event: row.get(2)?,
+                            user: row.get(3)?,
+                            actor: row.get(4)?,
+                            session: row.get(5)?,
+                            api_token: row.get(6)?,
+                            ip: row.get(7)?,
+                            user_agent: row.get(8)?,
+                            detail: serde_json::from_str(&detail).unwrap_or(Value::Null),
+                        })
+                    })?
+                    .collect()
+            })
+            .expect("the events")
     }
 
     /// The `users` changes that the writer gave so far (ruling R-f).
@@ -581,7 +636,20 @@ mod echo {
 
     /// The two paths of the test route, and the route that calls `Auth::bearer`.
     pub(super) fn routes() -> Router<HttpState> {
-        Router::new().route("/_test/echo", post(echo)).route("/_test/echo/{id}", post(echo_id)).route("/_test/whoami", post(whoami))
+        Router::new()
+            .route("/_test/echo", post(echo))
+            .route("/_test/echo/{id}", post(echo_id))
+            .route("/_test/whoami", post(whoami))
+            .route("/_test/step", post(step))
+    }
+
+    /// `POST /api/auth/_test/step`: a `step` route (spec 19.3) for the tests of step-up: `Auth::bearer`, then
+    /// `Auth::require_step_up`.
+    async fn step(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Json<Value>> {
+        let caller = state.auth.bearer(bearer.0.as_ref().map(crate::http::guard::BearerToken::expose))?;
+        let session = caller.session.clone();
+        state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
+        Ok(Json(json!({"session": session})))
     }
 
     /// `POST /api/auth/_test/whoami`: the caller of the bearer token, as `Auth::bearer` finds it.

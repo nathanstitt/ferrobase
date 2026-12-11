@@ -10,6 +10,7 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
+    keys::SigningKeys,
     mail::{CaptureMailer, Mail, MailKind, Mailer},
     test_support::{Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth},
     token::{AccessClaims, sign_access},
@@ -85,6 +86,12 @@ async fn refresh_reuse_ends_session() {
     assert_eq!((current.status, code(&current).as_str()), (401, "invalid_refresh"), "the thief's token is refused too");
     let used = whoami(&auth, &access).await;
     assert_eq!((used.status, code(&used).as_str()), (401, "session_ended"));
+    // The event `session.reuse` names the session; it is written in the transaction of the end.
+    let reuses: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.reuse").collect();
+    assert_eq!(reuses.len(), 1, "{reuses:?}");
+    assert_eq!(reuses[0].session.as_deref(), Some(first.session.as_str()));
+    assert_eq!(reuses[0].user.as_deref(), Some(user.id.as_str()));
+    assert_eq!(reuses[0].detail["session"], first.session.as_str());
     // Another session of the same user is not touched.
     let other = auth.sign_in(&user).await;
     assert_eq!(whoami(&auth, &other.access_token).await.status, 200);
@@ -107,6 +114,7 @@ async fn refresh_grace() {
     assert_eq!(retry.json()["accessToken"], lost.json()["accessToken"], "the same access token");
     assert_eq!(retry.json()["expiresAt"], lost.json()["expiresAt"]);
     assert_eq!(whoami(&auth, retry.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
+    assert!(auth.events().iter().all(|event| event.event != "session.reuse"), "no event for a replay");
     // The session goes on with B.
     let third = refresh_token_of(&refresh(&auth, &second).await);
     assert!(![first.refresh_token.as_str(), second.as_str()].contains(&third.as_str()), "a new rotation");
@@ -172,6 +180,8 @@ async fn grace_allows_one_replay() {
     assert_eq!((second.status, code(&second).as_str()), (401, "invalid_refresh"), "the second post is reuse");
     let after = refresh(&auth, &owner_b).await;
     assert_eq!((after.status, code(&after).as_str()), (401, "invalid_refresh"), "the session ended");
+    let reuses: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.reuse").collect();
+    assert_eq!(reuses.len(), 1, "one event, for the second post: {reuses:?}");
 }
 
 /// Review 9, item 6: R4 ends each session whose credential it gets: the bearer's session and the session of a refresh
@@ -326,6 +336,40 @@ async fn access_token_claims() {
     auth.clock().advance(Duration::from_secs(600));
     let expired = whoami(&auth, &signed.access_token).await;
     assert_eq!((expired.status, code(&expired).as_str()), (401, "token_expired"));
+}
+
+/// Spec 10: a token that names a `kid` that the server does not hold loads the keys again, at most one time in 10 s.
+/// The keys come from another connection, as another server process would add them.
+#[tokio::test]
+async fn unknown_kid_reloads_keys() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let clock: Arc<dyn ferrobase_data::Clock> = Arc::new(auth.clock().clone());
+    let other = SigningKeys::load(auth.database(), auth.auth().master(), clock).expect("the keys");
+    let now = auth.clock().now_ms() / 1000;
+    let database_id = auth.database().database_id().expect("the id").to_string();
+    let claims = AccessClaims {
+        iss: TEST_PUBLIC_URL.to_string(),
+        aud: database_id,
+        sub: user.id.clone(),
+        sid: signed.session.clone(),
+        iat: now,
+        exp: now + 600,
+    };
+    let second = other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    assert!(auth.auth().keys().public_key(&second).is_none(), "not loaded yet");
+    let token = sign_access(&other, &claims);
+    assert_eq!(whoami(&auth, &token).await.status, 200, "the unknown kid loads the keys");
+    assert_eq!(auth.auth().keys().signer_kid(), second);
+    // A third key within 10 s: no second load.
+    auth.clock().advance(Duration::from_secs(9));
+    other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    let third = sign_access(&other, &claims);
+    let refused = whoami(&auth, &third).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_token"), "at most one load in 10 s");
+    auth.clock().advance(Duration::from_secs(1));
+    assert_eq!(whoami(&auth, &third).await.status, 200, "10 s after the first load");
 }
 
 /// Spec 7.1 and spec 28: after `ferrobase data new-id` (a new database id) and a restart, an old access token is

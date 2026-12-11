@@ -1,18 +1,22 @@
 //! [`Auth`]: the one value of the auth service. [`Auth::open`] is its one constructor (decision P9): it checks the
 //! master key against the database, loads the signing keys, makes the password hasher and the throttle, and fills the
-//! ended-session set from `_sessions` (spec 9.4) before the server listens.
+//! ended-session set from `_sessions` (spec 9.4) before the server listens. It starts the three timers of a session
+//! (spec 8, 10): the trim, the write of `last_used_at`, and the reload of the keys.
 use std::{
     collections::HashMap,
     fmt,
     net::IpAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ferrobase_data::{Clock, Database, UserId};
 use ferrobase_sync::{
     auth::{SessionKind, Sockets},
-    time::Timer,
+    time::{Every, Timer},
 };
 use serde::Serialize;
 
@@ -24,7 +28,11 @@ use crate::{
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
     throttle::Throttle,
+    trim::TimerReport,
 };
+
+/// The reports that the channel of the timers keeps for a slow receiver.
+const REPORTS: usize = 64;
 
 /// What [`Auth::open`] takes.
 pub struct AuthParts {
@@ -250,6 +258,16 @@ pub struct Auth {
     pub(crate) issuer: String,
     /// The `aud` of the access tokens: the database id as decimal text.
     pub(crate) audience: String,
+    /// The uses of access tokens that the timer did not write yet: the session id and the latest time (spec 8, D8).
+    pub(crate) pending_use: Mutex<HashMap<String, i64>>,
+    /// The statements that wrote `last_used_at` from [`Auth::pending_use`] so far.
+    pub(crate) last_used_statements: AtomicU64,
+    /// When the keys were last loaded for an unknown `kid` (spec 10).
+    pub(crate) kid_reload: Mutex<Option<i64>>,
+    /// The reports of the timers.
+    pub(crate) reports: tokio::sync::broadcast::Sender<TimerReport>,
+    /// The timers of [`Auth::open`]; they stop when the service is dropped.
+    pub(crate) timers: Mutex<Vec<Every>>,
     data: PathBuf,
 }
 
@@ -290,10 +308,41 @@ impl Auth {
             ended: EndedSet::default(),
             issuer,
             audience,
+            pending_use: Mutex::default(),
+            last_used_statements: AtomicU64::new(0),
+            kid_reload: Mutex::new(None),
+            reports: tokio::sync::broadcast::channel(REPORTS).0,
+            timers: Mutex::default(),
             data,
         });
         auth.fill_ended_set()?;
+        auth.start_timers()?;
         Ok(auth)
+    }
+
+    /// The reports of the three timers of [`Auth::open`]: the trim, the write of `last_used_at`, and the reload of
+    /// the keys. A direct call of [`Auth::trim`] or [`Auth::flush_last_used`] sends no report.
+    #[must_use]
+    pub fn timer_reports(&self) -> tokio::sync::broadcast::Receiver<TimerReport> {
+        self.reports.subscribe()
+    }
+
+    /// How many statements wrote `last_used_at` from the uses kept in memory (spec 8, D8).
+    #[must_use]
+    pub fn last_used_writes(&self) -> u64 {
+        self.last_used_statements.load(Ordering::SeqCst)
+    }
+
+    /// Counts a use of an access token of `session` at `now`, for the timer of `last_used_at`.
+    pub(crate) fn note_use(&self, session: &str, now: i64) {
+        let mut pending = self.pending_use.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = pending.entry(session.to_string()).or_insert(now);
+        *at = (*at).max(now);
+    }
+
+    /// The latest use of an access token of `session` that the timer did not write yet.
+    pub(crate) fn pending_use_of(&self, session: &str) -> Option<i64> {
+        self.pending_use.lock().unwrap_or_else(PoisonError::into_inner).get(session).copied()
     }
 
     /// This value as an `Arc`, for work on a blocking thread.
@@ -363,11 +412,6 @@ impl Auth {
         &self.data
     }
 
-    /// The life of an access token, in milliseconds.
-    pub(crate) fn access_ms(&self) -> i64 {
-        i64::from(self.settings.access_token_seconds) * 1000
-    }
-
     /// The longest life of a token that this server gives, in seconds: that of a session's access token, or that of an
     /// impersonation token (spec 7). A token whose `exp - iat` is longer is refused (review 9, item 5).
     pub(crate) fn longest_life_s(&self) -> i64 {
@@ -403,34 +447,33 @@ impl Auth {
         })
     }
 
-    /// Fills the ended-session set from `_sessions` (spec 9.4): each session that ended less than an access lifetime
-    /// ago, and each ended impersonation session whose `expires_at` is still ahead.
+    /// Fills the ended-session set from `_sessions` (spec 9.4) with the rule of [`Auth::forget_after`]: each ended
+    /// session that still has an access token before its `exp`, or that ended less than the longest token life ago.
     fn fill_ended_set(&self) -> AuthResult<()> {
         let now = self.timer.now_ms();
-        let access = self.access_ms();
-        let since = now.saturating_sub(access);
-        let rows: Vec<(String, i64, String, i64)> = self
+        let since = now.saturating_sub(self.longest_life_s().saturating_mul(1000));
+        let rows: Vec<(String, i64, i64)> = self
             .db
             .auth_read(move |conn| {
                 conn.prepare(
-                    "SELECT id, ended_at, kind, expires_at FROM _sessions WHERE ended_at >= ?1 \
-                     UNION SELECT id, ended_at, kind, expires_at FROM _sessions \
-                     WHERE ended_at IS NOT NULL AND kind = 'impersonation' AND expires_at > ?2",
+                    "SELECT id, ended_at, tokens_until FROM _sessions \
+                     WHERE ended_at IS NOT NULL AND (tokens_until > ?1 OR ended_at > ?2)",
                 )?
-                .query_map([since, now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .query_map([now, since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()
             })
             .map_err(|error| AuthError::storage(format!("the ended sessions cannot be read: {error}")))?;
         let count = rows.len();
-        self.ended.add(rows.into_iter().map(|(id, ended_at, kind, expires_at)| (id, self.forget_after(ended_at, &kind, expires_at))), now);
+        self.ended.add(rows.into_iter().map(|(id, ended_at, tokens_until)| (id, self.forget_after(ended_at, tokens_until))), now);
         tracing::info!(count, "ended sessions loaded");
         Ok(())
     }
 
-    /// When an ended session can leave the ended-session set: an access lifetime after its end, or its `expires_at`
-    /// for an impersonation session.
-    pub(crate) fn forget_after(&self, ended_at: i64, kind: &str, expires_at: i64) -> i64 {
-        let after = ended_at.saturating_add(self.access_ms());
-        if kind == SessionKind::Impersonation.as_str() { after.max(expires_at) } else { after }
+    /// When an ended session can leave the ended-session set: after the latest `exp` of an access token that the
+    /// session got (`tokens_until`: the life that the database saw, not the current setting), and not before the
+    /// longest token life after the end. Both are times of the clock that checks a token's `exp`, so a clock that goes
+    /// back keeps an entry longer, never shorter (the ruling after Task 9; review 9, item 4).
+    pub(crate) fn forget_after(&self, ended_at: i64, tokens_until: i64) -> i64 {
+        tokens_until.max(ended_at.saturating_add(self.longest_life_s().saturating_mul(1000)))
     }
 }

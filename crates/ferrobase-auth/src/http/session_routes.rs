@@ -1,12 +1,13 @@
-//! The routes of spec 12.1 that Task 9 makes: R1 (`GET /config`), R2 (`POST /sign-in`), R3 (`POST /refresh`) and R4
-//! (`POST /sign-out`). The refresh token goes in the cookie of spec 7.2 for a browser (a request with an `Origin`), and
-//! in the body for a native app or a script.
+//! The routes of spec 12.1: R1 (`GET /config`), R2 (`POST /sign-in`), R3 (`POST /refresh`), R4 (`POST /sign-out`),
+//! R5 (`POST /sign-out-all`), R6 and R7 (`GET` and `PATCH /me`), R8 (`POST /reauth`), R9 (`GET /sessions`), R10
+//! (`DELETE /sessions/{id}`) and R11 (`GET /events`). The refresh token goes in the cookie of spec 7.2 for a browser (a
+//! request with an `Origin`), and in the body for a native app or a script.
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{RawQuery, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -15,12 +16,13 @@ use zeroize::Zeroizing;
 use super::{
     HttpState,
     address::limit_key,
-    guard::{Bearer, ClientInfo, JsonBody, cookie_needs_origin, limit_text},
+    guard::{Bearer, ClientInfo, JsonBody, SessionIdPath, cookie_needs_origin, limit_text},
 };
 use crate::{
     AuthError, AuthResult,
+    account::EVENTS_PAGE,
     password::MAX_PASSWORD_BYTES,
-    service::{Actor, Auth, Request, SessionAnswer, SignedIn},
+    service::{Actor, Auth, Caller, Request, SessionAnswer, SignedIn},
     throttle::{LimitClass, ThrottleKey},
 };
 
@@ -33,13 +35,145 @@ const NAME_BYTES: usize = 1024;
 /// The most bytes of a refresh token in a body.
 const TOKEN_BYTES: usize = 256;
 
-/// The routes R1 to R4.
+/// The routes R1 to R11.
 pub(crate) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/config", get(config))
         .route("/sign-in", post(sign_in))
         .route("/refresh", post(refresh))
         .route("/sign-out", post(sign_out))
+        .route("/sign-out-all", post(sign_out_all))
+        .route("/me", get(me).patch(rename))
+        .route("/reauth", post(reauth))
+        .route("/sessions", get(sessions))
+        .route("/sessions/{id}", delete(end_session))
+        .route("/events", get(events))
+}
+
+/// The caller of a bearer route.
+fn caller(state: &HttpState, bearer: &Bearer) -> AuthResult<Caller> {
+    state.auth.bearer(bearer.0.as_ref().map(super::guard::BearerToken::expose))
+}
+
+/// The request of a route, as the service takes it.
+fn request_of(client: &ClientInfo) -> Request<'_> {
+    Request { ip: client.ip, user_agent: &client.user_agent, browser: client.browser }
+}
+
+/// The body of R5.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignOutAllBody {
+    #[serde(default)]
+    api_tokens: Option<bool>,
+}
+
+/// R5: sign-out everywhere.
+async fn sign_out_all(
+    State(state): State<HttpState>,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(body): JsonBody<SignOutAllBody>,
+) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    let api_tokens = body.api_tokens.unwrap_or(false);
+    state.auth.blocking(move |auth| auth.sign_out_all(&caller, api_tokens, &request_of(&client))).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// R6: the own profile.
+async fn me(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    let view = state.auth.blocking(move |auth| auth.me(&caller)).await?;
+    Ok(Json(view).into_response())
+}
+
+/// The body of R7.
+#[derive(Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+/// R7: a new shown name.
+async fn rename(
+    State(state): State<HttpState>,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(body): JsonBody<RenameBody>,
+) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    let user = state.auth.blocking(move |auth| auth.rename(&caller, &body.name, &request_of(&client))).await?;
+    Ok(Json(json!({"user": user})).into_response())
+}
+
+/// The body of R8 (Tasks 26 and 27 add the other factors).
+#[derive(Deserialize)]
+struct ReauthBody {
+    password: String,
+}
+
+/// R8: a new proof of the user.
+async fn reauth(
+    State(state): State<HttpState>,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(body): JsonBody<ReauthBody>,
+) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    let password = Zeroizing::new(body.password);
+    limit_text("password", &password, MAX_PASSWORD_BYTES)?;
+    let proof = state.auth.reauth_password(&caller, &password, &request_of(&client)).await?;
+    Ok(Json(proof).into_response())
+}
+
+/// R9: the own live sessions.
+async fn sessions(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    let sessions = state.auth.blocking(move |auth| auth.sessions_of(&caller)).await?;
+    Ok(Json(json!({"sessions": sessions})).into_response())
+}
+
+/// R10: the end of one own session.
+async fn end_session(
+    State(state): State<HttpState>,
+    SessionIdPath(id): SessionIdPath,
+    bearer: Bearer,
+    client: ClientInfo,
+) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    state.auth.blocking(move |auth| auth.end_own_session(&caller, &id, &request_of(&client))).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The query of R11: `before` (an event id) and `limit` (1 to 100). Another parameter, a value that is not a
+/// positive whole number, or a parameter given two times is `invalid_request`.
+fn events_query(query: Option<&str>) -> AuthResult<(Option<i64>, u32)> {
+    let invalid = |what: &str| AuthError::new("invalid_request", 400, format!("the query of /events {what}"));
+    let (mut before, mut limit) = (None, None);
+    for pair in query.unwrap_or("").split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let number = (!value.is_empty() && value.len() <= 19 && value.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse::<i64>().ok())
+            .flatten()
+            .filter(|number| *number > 0);
+        match key {
+            "before" if before.is_none() => before = Some(number.ok_or_else(|| invalid("has a before that is not an event id"))?),
+            "limit" if limit.is_none() => {
+                let number = number.and_then(|number| u32::try_from(number).ok()).filter(|number| *number <= EVENTS_PAGE);
+                limit = Some(number.ok_or_else(|| invalid(&format!("has a limit that is not 1 to {EVENTS_PAGE}")))?);
+            }
+            _ => return Err(invalid("takes only before and limit, each one time")),
+        }
+    }
+    Ok((before, limit.unwrap_or(EVENTS_PAGE)))
+}
+
+/// R11: a page of the own events.
+async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
+    let caller = caller(&state, &bearer)?;
+    let (before, limit) = events_query(query.as_deref())?;
+    let page = state.auth.blocking(move |auth| auth.own_events(&caller, before, limit)).await?;
+    Ok(Json(page).into_response())
 }
 
 /// The value of the refresh cookie in the request, if any.
@@ -177,13 +311,21 @@ async fn sign_out(
     }
     let mut ended = false;
     for token in tokens {
-        ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &Actor::System)).await?;
+        let client = client.clone();
+        ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
     }
     if let Some(bearer) = bearer {
         match state.auth.bearer(Some(bearer.expose())) {
             Ok(caller) => {
-                let actor = Actor::User { id: caller.user.clone(), session: caller.session.clone(), superuser: false, role: String::new() };
-                state.auth.blocking(move |auth| auth.sign_out_session(&caller.session, &actor)).await?;
+                let client = client.clone();
+                state
+                    .auth
+                    .blocking(move |auth| {
+                        // The actor is read from the session row: the user's superuser flag and role (decision P5).
+                        let actor = auth.actor_of(&caller.session)?.unwrap_or(Actor::System);
+                        auth.sign_out_session(&caller.session, &actor, &request_of(&client))
+                    })
+                    .await?;
             }
             // A bearer that does not verify gives its error, unless another credential ended a session: a client must
             // not think that it signed out while its session goes on.

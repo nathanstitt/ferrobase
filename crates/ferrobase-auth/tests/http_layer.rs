@@ -455,6 +455,13 @@ async fn odd_inputs_get_a_code() {
         ("R2", "POST".to_string(), "/sign-in", RouteAuth::None, LimitClass::A),
         ("R3", "POST".to_string(), "/refresh", RouteAuth::Refresh, LimitClass::T),
         ("R4", "POST".to_string(), "/sign-out", RouteAuth::Refresh, LimitClass::G),
+        ("R5", "POST".to_string(), "/sign-out-all", RouteAuth::Bearer, LimitClass::G),
+        ("R6", "GET".to_string(), "/me", RouteAuth::Bearer, LimitClass::G),
+        ("R7", "PATCH".to_string(), "/me", RouteAuth::Bearer, LimitClass::G),
+        ("R8", "POST".to_string(), "/reauth", RouteAuth::Bearer, LimitClass::A),
+        ("R9", "GET".to_string(), "/sessions", RouteAuth::Bearer, LimitClass::G),
+        ("R10", "DELETE".to_string(), "/sessions/{id}", RouteAuth::Bearer, LimitClass::G),
+        ("R11", "GET".to_string(), "/events", RouteAuth::Bearer, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -627,6 +634,149 @@ async fn odd_inputs_get_a_code() {
             }
         }
     }
+    // The routes of Task 10 (R5 to R11), with their own method; a row with `signed` has the access token of a user, so
+    // that the body or the path is what fails.
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let bad_bearer = vec![("Authorization", b"Bearer hunter2-secret".to_vec())];
+    /// A row: what, the method, the path, the body, with the user's token, more headers, the status and the code.
+    type AccountRow = (&'static str, &'static str, String, Vec<u8>, bool, Vec<(&'static str, Vec<u8>)>, (u16, &'static str));
+    let account_rows: Vec<AccountRow> = vec![
+        ("R5: a JSON array", "POST", "/api/auth/sign-out-all".into(), json_body(json!([1])), true, vec![], (400, "invalid_request")),
+        (
+            "R5: apiTokens that is text",
+            "POST",
+            "/api/auth/sign-out-all".into(),
+            json_body(json!({"apiTokens": "yes"})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        ("R5: no bearer", "POST", "/api/auth/sign-out-all".into(), json_body(json!({})), false, vec![], (401, "invalid_token")),
+        ("R6: a bearer that is no JWT", "GET", "/api/auth/me".into(), Vec::new(), false, bad_bearer.clone(), (401, "invalid_token")),
+        ("R6: no bearer", "GET", "/api/auth/me".into(), Vec::new(), false, vec![], (401, "invalid_token")),
+        (
+            "R7: a name of 10 000 characters",
+            "PATCH",
+            "/api/auth/me".into(),
+            json_body(json!({"name": "n".repeat(10_000)})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R7: a name that is a number",
+            "PATCH",
+            "/api/auth/me".into(),
+            json_body(json!({"name": 5})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        ("R7: a JSON array", "PATCH", "/api/auth/me".into(), json_body(json!(["a"])), true, vec![], (400, "invalid_request")),
+        (
+            "R8: a password of 257 bytes",
+            "POST",
+            "/api/auth/reauth".into(),
+            json_body(json!({"password": "p".repeat(257)})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R8: a password that is a number",
+            "POST",
+            "/api/auth/reauth".into(),
+            json_body(json!({"password": 5})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R8: no bearer",
+            "POST",
+            "/api/auth/reauth".into(),
+            json_body(json!({"password": "hunter2-secret"})),
+            false,
+            vec![],
+            (401, "invalid_token"),
+        ),
+        ("R9: a bearer that is no JWT", "GET", "/api/auth/sessions".into(), Vec::new(), false, bad_bearer.clone(), (401, "invalid_token")),
+        (
+            "R10: an id that is no session id",
+            "DELETE",
+            "/api/auth/sessions/not-a-session".into(),
+            Vec::new(),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        ("R10: an id that is not UTF-8", "DELETE", "/api/auth/sessions/%ff%fe".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        (
+            "R10: an id of 10 000 characters",
+            "DELETE",
+            format!("/api/auth/sessions/{}", "A".repeat(10_000)),
+            Vec::new(),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R10: an unknown session",
+            "DELETE",
+            "/api/auth/sessions/AAAAAAAAAAAAAAAAAAAAAA".into(),
+            Vec::new(),
+            true,
+            vec![],
+            (404, "not_found"),
+        ),
+        ("R10: no bearer", "DELETE", format!("/api/auth/sessions/{}", signed.session), Vec::new(), false, vec![], (401, "invalid_token")),
+        ("R11: a limit that is text", "GET", "/api/auth/events?limit=abc".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        ("R11: a limit over 100", "GET", "/api/auth/events?limit=101".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        ("R11: a limit of 0", "GET", "/api/auth/events?limit=0".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        (
+            "R11: a huge limit",
+            "GET",
+            format!("/api/auth/events?limit={}", "9".repeat(40)),
+            Vec::new(),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        ("R11: a negative before", "GET", "/api/auth/events?before=-1".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        ("R11: an unknown parameter", "GET", "/api/auth/events?after=1".into(), Vec::new(), true, vec![], (400, "invalid_request")),
+        ("R11: no bearer", "GET", "/api/auth/events".into(), Vec::new(), false, vec![], (401, "invalid_token")),
+    ];
+    assert!(!account_rows.is_empty());
+    for (what, method, path, body, with_token, headers, (status, expected)) in account_rows {
+        let mut client = auth.http();
+        if with_token {
+            client = client.with_bearer(&signed.access_token);
+        }
+        for (name, value) in &headers {
+            client = client.with_header(name, value);
+        }
+        let reply = client.send(method, &path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // The positive controls of the rows above: each route with right input.
+    let bearer = auth.http().with_bearer(&signed.access_token);
+    for (method, path, body) in [
+        ("GET", "/api/auth/me", Vec::new()),
+        ("PATCH", "/api/auth/me", json_body(json!({"name": "Alice"}))),
+        ("POST", "/api/auth/reauth", json_body(json!({"password": user.password}))),
+        ("GET", "/api/auth/sessions", Vec::new()),
+        ("GET", "/api/auth/events?limit=100&before=1000", Vec::new()),
+    ] {
+        let reply = bearer.send(method, path, Some("application/json"), body).await;
+        assert_eq!(reply.status, 200, "{method} {path}: {reply:?}");
+    }
+    let path = format!("/api/auth/sessions/{}", signed.session);
+    assert_eq!(bearer.send("DELETE", &path, Some("application/json"), Vec::new()).await.status, 204);
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
