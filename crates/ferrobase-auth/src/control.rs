@@ -335,8 +335,11 @@ fn take_reserve(auth: &Auth, reserve: &mut Option<std::fs::File>) -> Option<std:
     reserve.take()
 }
 
-/// Answers `busy` on a connection that the loop took with its reserve descriptor, and closes it.
-async fn refuse_busy(mut stream: UnixStream) {
+/// Answers `busy` on a connection that the loop took with its reserve descriptor, and closes it. The request is read
+/// first (in [`REQUEST_TIME`], as each request): a close with unread bytes resets the connection on Linux, and the
+/// client would get no answer.
+async fn refuse_busy(auth: &Auth, mut stream: UnixStream) {
+    let _ = read_request(auth, &mut stream).await;
     let answer = failure(&AuthError::new("busy", 503, "the server has no free file descriptor: try again"));
     let mut line = answer.to_string().into_bytes();
     line.push(b'\n');
@@ -397,9 +400,10 @@ pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = 
                         taken = accept(&auth, &listener) => taken,
                     };
                     if let Ok(stream) = taken {
+                        let auth = auth.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            refuse_busy(stream).await;
+                            refuse_busy(&auth, stream).await;
                         });
                     }
                     reserve = open_reserve(&auth);

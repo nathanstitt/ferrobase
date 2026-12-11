@@ -1013,6 +1013,15 @@ fn compiler_app_in(app: &Path) {
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
 }
 
+/// A data directory with mode 0700, as `serve` wants it (auth spec 1, review 11 item 2): a temporary directory can
+/// have another mode under some umask, and `serve` then sets 0700 with one more warning.
+fn private_data_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    data
+}
+
 /// The `WARN` lines of a log, except the warning of each start that mail is captured (auth spec 15.1), which the
 /// function checks is there one time.
 fn warnings_of(log: &str) -> Vec<&str> {
@@ -1039,7 +1048,7 @@ fn assert_one_cache_warning(log: &str, reason: &str) {
 fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
     let app = tempfile::tempdir().unwrap();
     compiler_app_in(app.path());
-    let data = tempfile::tempdir().unwrap();
+    let data = private_data_dir();
     std::fs::write(data.path().join("cache"), "a file").unwrap();
     let log = log_of_a_start(app.path(), data.path());
     assert_one_cache_warning(&log, "it is a file, not a directory");
@@ -1052,7 +1061,7 @@ fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
 /// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
 #[test]
 fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
-    let data = tempfile::tempdir().unwrap();
+    let data = private_data_dir();
     let app = data.path().join("cache");
     compiler_app_in(&app);
     let log = log_of_a_start(&app, data.path());
