@@ -2,8 +2,9 @@
 # The host proof of the launcher patch of One (design 5c, section 10), on macOS with Xcode, a JDK, the
 # Kotlin compiler of a Gradle distribution, org.json and an Android SDK platform.
 #
-# 1. The installed files of the patch in e2e-native/fixture (the two launcher files and the three files of One's
-#    iOS link-set analysis, change 11) are the patched files of the lock (crates/ferrobase/src/ota/one-ota-patch.lock);
+# 1. The installed files of the patch in e2e-native/fixture (the two launcher files, and the three files of One's
+#    iOS link-set analysis and the three of its link-set plugin, change 11) are the patched files of the lock
+#    (crates/ferrobase/src/ota/one-ota-patch.lock);
 #    each launcher file has the marker line and one pair of pure markers.
 # 2. Swift: `swiftc -parse` of the whole file; a type check of the whole file against the stubs in
 #    tools/ota-patch-check/stubs (Nitro, React, the generated types), with warnings as errors; the pure
@@ -78,7 +79,7 @@ cmp -s "$patch_file" "$root/e2e-native/fixture/patches/one@2.24.0.patch" ||
 version=$(sed -n 's/^one //p' "$lock" | head -n 1)
 installed=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$one/package.json")
 [ "$installed" = "$version" ] || fail "the installed one is $installed, the lock is for $version"
-[ "$(awk 'NR > 1' "$lock" | wc -l | tr -d ' ')" = 5 ] || fail "$lock must list five files"
+[ "$(awk 'NR > 1' "$lock" | wc -l | tr -d ' ')" = 8 ] || fail "$lock must list eight files"
 for path in "$swift_path" "$kotlin_path"; do
     file="$one/$path"
     [ "$(count_lines "$file" "$marker")" = 1 ] || fail "$file has no line \"$marker\""

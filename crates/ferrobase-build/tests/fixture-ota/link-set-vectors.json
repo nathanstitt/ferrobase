@@ -857,7 +857,7 @@
           "code": "import { One as O } from 'one'\nexport const c = O.iOS.Camera\nexport default function R() { return null }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "iOS"
@@ -865,7 +865,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -876,7 +899,7 @@
           "code": "import * as N from 'one'\nexport const c = N.One.Camera\nexport default function R() { return null }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "One"
@@ -884,7 +907,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -895,7 +941,7 @@
           "code": "export async function f() { const m = await import('one'); return m.One.Camera }\nexport default function R() { return null }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "One"
@@ -903,7 +949,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -1188,14 +1257,37 @@
           "code": "import { lazy } from 'react'\nexport const L = lazy(() => import('../src/cam'))\nexport default function R() { return null }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera"
       ],
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -1272,7 +1364,7 @@
           "code": "import { One } from 'one'\nconst { Link, /* x */ Camera } = One as any\nexport const c = [Link, Camera]\nexport default function R() { return null }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Link"
@@ -1280,7 +1372,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -1291,14 +1406,37 @@
           "code": "import { One } from 'one'\nexport const c = One./* x */Camera\nexport default function R() { return null }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera"
       ],
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -2775,9 +2913,7 @@
         }
       ],
       "all": true,
-      "names": [
-        "x"
-      ],
+      "names": [],
       "keys": [],
       "dom": false,
       "groups": [
@@ -3166,11 +3302,36 @@
           "code": "import { One } from 'one'\nOne\n;(One)\nrequire('one')\nrequire?.('one/native')\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [],
       "keys": [],
       "dom": false,
-      "groups": []
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
     },
     {
       "name": "an awaited import as a statement",
@@ -3180,11 +3341,36 @@
           "code": "export async function f() { await import('one') }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [],
       "keys": [],
       "dom": false,
-      "groups": []
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
     },
     {
       "name": "a binding in a sequence",
@@ -3345,7 +3531,7 @@
           "code": "import { One } from 'one'\nexport const a = One.iOS?.Camera?.()\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "iOS"
@@ -3353,7 +3539,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3461,7 +3670,7 @@
           "code": "const { One } = require('one')\nexport const c = One.iOS.Map\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Map",
         "One",
@@ -3470,7 +3679,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "maps"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3542,7 +3774,7 @@
           "code": "export async function f() { const { One: { Camera } } = await import('one'); return Camera }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "One"
@@ -3550,7 +3782,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3561,7 +3816,7 @@
           "code": "import { One } from 'one'\nexport function f() { return a.iOS.Map }\nconst a = One\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Map",
         "iOS"
@@ -3569,7 +3824,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "maps"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3580,7 +3858,7 @@
           "code": "import { One } from 'one'\nconst a = One\nconst b = a\nexport const m = b.UI.Map\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Map",
         "UI"
@@ -3588,7 +3866,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "maps"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3599,7 +3900,7 @@
           "code": "import { One } from 'one'\nlet a: any\na = One\nexport const m = a.Android.Location\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Android",
         "Location"
@@ -3607,7 +3908,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "maps"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3659,7 +3983,7 @@
           "code": "import { One } from 'one'\nexport const c = One?.iOS?.Camera\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "iOS"
@@ -3667,7 +3991,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3678,19 +4025,40 @@
           "code": "import { One } from 'one'\nexport const a = (One as any).Camera\nexport const b = (One satisfies object).iOS.Map\nexport const d = One!.Location\nexport const e = (<any>One).Video\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Location",
         "Map",
-        "Video",
         "iOS"
       ],
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3701,7 +4069,7 @@
           "code": "import { One } from 'one'\nexport const a = One['Camera']\nexport const b = One[`Map`]\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Map"
@@ -3709,8 +4077,30 @@
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3760,7 +4150,7 @@
           "code": "import { One } from 'one'\nexport default function R() { return <One.iOS.Map><One.UI.Camera /></One.iOS.Map> }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Map",
@@ -3770,8 +4160,30 @@
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -3782,14 +4194,39 @@
           "code": "import * as N from 'one'\nexport default function R() { return <N.One.Video /> }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "One",
         "Video"
       ],
       "keys": [],
       "dom": false,
-      "groups": []
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
     },
     {
       "name": "JSX of the binding alone is all (patch)",
@@ -4032,7 +4469,7 @@
           "code": "import { One } from 'one'\nexport class A { c = One.iOS.Camera; static m = One.iOS.Map }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Map",
@@ -4041,8 +4478,30 @@
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -4611,7 +5070,7 @@
           "code": "import { One } from 'one'\nexport const c = (One satisfies object).iOS.Camera\nexport const d = One.Location satisfies unknown\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Location",
@@ -4620,8 +5079,30 @@
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -4671,13 +5152,36 @@
           "code": "import { One } from 'one'\n@One.Print\nexport class X {}\n"
         }
       ],
-      "all": false,
-      "names": [
-        "Print"
-      ],
+      "all": true,
+      "names": [],
       "keys": [],
       "dom": false,
-      "groups": []
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
     },
     {
       "name": "X decorator call on member",
@@ -5138,7 +5642,7 @@
           "code": "import { One } from 'one'\nconst { iOS: { Map } } = One\nexport { Map }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Map",
         "iOS"
@@ -5146,7 +5650,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "maps"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -5198,14 +5725,37 @@
           "code": "import { One } from 'one'\nlet a\nexport const c = (a = One, a.Camera)\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera"
       ],
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -5255,14 +5805,37 @@
           "code": "import { One } from 'one'\nvar a = One\nvar a = {}\nexport const c = a.Camera\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera"
       ],
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -5314,11 +5887,36 @@
           "code": "export const p = require.resolve('one')\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [],
       "keys": [],
       "dom": false,
-      "groups": []
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
     },
     {
       "name": "X require one/package",
@@ -6201,14 +6799,39 @@
           "code": "import { One } from 'one'\nOne.iOS = {};\n[One.UI] = [];\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "UI",
         "iOS"
       ],
       "keys": [],
       "dom": false,
-      "groups": []
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
     },
     {
       "name": "not a hand-off: reads and aliases",
@@ -6218,7 +6841,7 @@
           "code": "import { One } from 'one'\nconst S = One.iOS\nexport const a = [S.Map, (One.iOS).Camera, One.iOS!.Map]\nexport async function f() { const m = await import('one'); return m.One.Location }\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "Location",
@@ -6229,8 +6852,30 @@
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -6401,7 +7046,7 @@
           "code": "import { One } from 'one'\nexport const { Camera } = One.iOS\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
         "Camera",
         "iOS"
@@ -6409,7 +7054,30 @@
       "keys": [],
       "dom": false,
       "groups": [
-        "media"
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     },
     {
@@ -7133,28 +7801,2592 @@
       ]
     },
     {
-      "name": "closed: still safe: a static read, a local alias and a local destructure",
+      "name": "closed: reads, aliases and a destructure (all by the rewrite guard, review 13)",
       "modules": [
         {
           "file": "src/x.ts",
-          "code": "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.VStack, One.iOS.Camera, One['Print']]\n"
+          "code": "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.UiMap, One.iOS.Camera, One['Audio']]\n"
         }
       ],
-      "all": false,
+      "all": true,
       "names": [
+        "Audio",
         "Camera",
         "Location",
         "Map",
-        "Print",
         "UI",
-        "VStack",
+        "UiMap",
         "iOS"
       ],
       "keys": [],
       "dom": false,
       "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
         "maps",
-        "media"
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "tight: a static read of a name that is no group",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const a = [One.UI.VStack, One.Print]\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "UI"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "tight: a JSX member that is no group",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport default function R() { return <One.UI.VStack /> }\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "UI",
+        "VStack"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "tight: a member of a namespace import that is no group",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import * as N from 'one'\nexport const l = N.Link\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "tight: an assignment as a statement is an alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\na = One\nexport const c = a.iOS.Camera\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "tight: an awaited import is safe",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export async function f() { const m = await import('one'); return m.One.iOS.Camera }\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "Camera",
+        "One",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "tight: require called directly is safe",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const o = require('one')\nexport const c = o.One.iOS.Camera\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "Camera",
+        "One",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias reassigned then exported fn",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any = 1\na = One\nexport const f = () => a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias reassigned to other then read",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any = One\na = {}\nexport const f = () => a.iOS.Camera\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias captured in exported closure",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport const f = () => a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias in object",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport const o = { a }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias in array",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport const o = [a]\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias in Map",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport const m = new Map([['k', a]])\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias passed to fn",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport const r = String(a)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 this via call",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nfunction f(this: any) { return this.iOS.Camera }\nexport const r = f.call(One)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 this via bind of alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One.iOS\nfunction f(this: any) { return this.Camera }\nexport const g = f.bind(a)\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 with",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\nwith (One) { iOS }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 globalThis assign",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\n(globalThis as any).o = One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 globalThis assign alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\n;(globalThis as any).o = a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 exported getter",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const o = { get x() { return One } }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 default export object",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport default { One }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 default export object alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport default { a }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 dynamic prop on alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a: any = One\nconst k = 'iOS'\nexport const x = a[k]\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assignment as value in declarator",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\nexport const b = (a = One)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assignment as call argument",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\nexport const r = String(a = One)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assignment as value, platform",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\nexport const b = (a = One.iOS)\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 chained assignment",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any, b: any\nb = a = One\nexport const f = () => b\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assignment returned",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\nexport function f() { return (a = One) }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 await of namespace exported",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = await One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 await of namespace as argument",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const r = String(await One)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 await of platform",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = await One.iOS\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 await alias then read",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst b: any = await One\nexport const f = () => b.iOS.Camera\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 valueOf on platform",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const p = One.iOS.valueOf()\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 valueOf then read",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const p = (One.valueOf() as any).iOS.Camera\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 constructor read",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const k = One.constructor\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 template dynamic import",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export const f = () => import(`one`).then((m) => m.One.iOS.Camera)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 template dynamic import awaited",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export async function f() { const m = await import(`one`); return m }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 require alias",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const r = require\nexport const m = r('one')\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 module.require",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export const m = module.require('one')\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 require.call",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export const m = require.call(null, 'one')\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 sloppy global assign in script",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const o = require('one')\nleaked = o.One\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "One"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 sloppy global read",
+      "modules": [
+        {
+          "file": "src/y.js",
+          "code": "export const c = () => globalThis.leaked.iOS.Camera\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "R13 yield",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport function* g() { yield One }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 comma in declarator",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = (0, One)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 logical or",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = One || null\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 ternary",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = true ? One : null\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 for of over alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nfor (const x of [One]) {}\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 for in",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nfor (const k in One) {}\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 instanceof",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = {} instanceof (One as any)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 optional call of alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a: any = One\nexport const r = a?.()\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 import meta hot accept",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const r = One.iOS.Camera\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 class static block",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport class K { static { (globalThis as any).x = One } }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assignment pattern default",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const f = ({ a = One }: any) => a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 param default",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const f = (a = One) => a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 for declarator init",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nfor (let a = One; ; ) { (globalThis as any).x = a; break }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 for declarator init, member",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport let y: any\nfor (let a = One; ; ) { y = a; break }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assign to exported let after alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport let y: any\nconst a = One\ny = a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assign to other local then export list",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet y: any\nconst a = One\ny = a\nexport { y }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 export function reassigned",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport function f() {}\n// @ts-ignore\nf = One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 export class reassigned",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport class K {}\n// @ts-ignore\nK = One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 logical assign",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\na ??= One\nexport const f = () => a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 assignment in seq stmt",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any, b: any\n;(a = One), (b = 1)\nexport const f = () => a\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 alias then await in arg",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nexport const r = String(await a)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 paren await",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = (await (One))\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 satisfies await",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const b = (await One) as any\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "R13 namespace default member",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import * as N from 'one'\nexport const d = (N as any).default\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
       ]
     }
   ],

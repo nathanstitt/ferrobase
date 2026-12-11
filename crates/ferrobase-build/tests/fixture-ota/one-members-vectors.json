@@ -2579,16 +2579,642 @@
       ]
     },
     {
-      "name": "closed: still safe: a static read, a local alias and a local destructure: src/x.ts",
+      "name": "closed: reads, aliases and a destructure (all by the rewrite guard, review 13): src/x.ts",
       "file": "src/x.ts",
-      "code": "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.VStack, One.iOS.Camera, One['Print']]\n",
-      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [__one_member_0, Location, U.VStack, One.iOS.Camera, One['Print']]\n",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.UiMap, One.iOS.Camera, One['Audio']]\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [__one_member_0, Location, U.UiMap, One.iOS.Camera, One['Audio']]\n",
       "escapes": [
         "One read at 65",
         "One.UI",
         "One.iOS",
         "One.iOS.Camera",
-        "One read at 161",
+        "One read at 160",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: a static read of a name that is no group: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = [One.UI.VStack, One.Print]\n",
+      "output": "import { One } from 'one'\nimport { Print as __one_member_0 } from \"<one>/dist/esm/platform/print/index.native.js\";\n\nexport const a = [One.UI.VStack, __one_member_0]\n",
+      "escapes": [
+        "One.UI.VStack",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: a JSX member that is no group: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One.UI.VStack /> }\n",
+      "output": null,
+      "escapes": [
+        "One.UI.VStack",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: a member of a namespace import that is no group: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport const l = N.Link\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: an assignment as a statement is an alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\na = One\nexport const c = a.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "tight: an awaited import is safe: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export async function f() { const m = await import('one'); return m.One.iOS.Camera }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "tight: require called directly is safe: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require('one')\nexport const c = o.One.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 alias reassigned then exported fn: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any = 1\na = One\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 45",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias reassigned to other then read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any = One\na = {}\nexport const f = () => a.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 39",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias captured in exported closure: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias in object: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const o = { a }\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias in array: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const o = [a]\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias in Map: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const m = new Map([['k', a]])\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias passed to fn: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const r = String(a)\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 this via call: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfunction f(this: any) { return this.iOS.Camera }\nexport const r = f.call(One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 99",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 this via bind of alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One.iOS\nfunction f(this: any) { return this.Camera }\nexport const g = f.bind(a)\n",
+      "output": "import { One } from 'one'\n\nconst a = One.iOS\nfunction f(this: any) { return this.Camera }\nexport const g = f.bind(a)\n",
+      "escapes": [
+        "One read at 113",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 with: src/x.js",
+      "file": "src/x.js",
+      "code": "import { One } from 'one'\nwith (One) { iOS }\n",
+      "output": null,
+      "escapes": [
+        "parse error"
+      ]
+    },
+    {
+      "name": "R13 globalThis assign: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n(globalThis as any).o = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 globalThis assign alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\n;(globalThis as any).o = a\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 exported getter: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const o = { get x() { return One } }\n",
+      "output": null,
+      "escapes": [
+        "One read at 62",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 default export object: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport default { One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 default export object alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport default { a }\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 dynamic prop on alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a: any = One\nconst k = 'iOS'\nexport const x = a[k]\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment as value in declarator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport const b = (a = One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment as call argument: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport const r = String(a = One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 65",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment as value, platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport const b = (a = One.iOS)\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 chained assignment: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any, b: any\nb = a = One\nexport const f = () => b\n",
+      "output": null,
+      "escapes": [
+        "One read at 53",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment returned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\nexport function f() { return (a = One) }\n",
+      "output": null,
+      "escapes": [
+        "One read at 71",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await of namespace exported: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = await One\n",
+      "output": null,
+      "escapes": [
+        "One read at 49",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await of namespace as argument: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const r = String(await One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 56",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await of platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = await One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 await alias then read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst b: any = await One\nexport const f = () => b.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 valueOf on platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const p = One.iOS.valueOf()\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.valueOf",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 valueOf then read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const p = (One.valueOf() as any).iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One.valueOf",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 constructor read: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const k = One.constructor\n",
+      "output": null,
+      "escapes": [
+        "One.constructor",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 template dynamic import: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export const f = () => import(`one`).then((m) => m.One.iOS.Camera)\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 template dynamic import awaited: src/x.ts",
+      "file": "src/x.ts",
+      "code": "export async function f() { const m = await import(`one`); return m }\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 require alias: src/x.js",
+      "file": "src/x.js",
+      "code": "const r = require\nexport const m = r('one')\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "R13 module.require: src/x.js",
+      "file": "src/x.js",
+      "code": "export const m = module.require('one')\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 require.call: src/x.js",
+      "file": "src/x.js",
+      "code": "export const m = require.call(null, 'one')\n",
+      "output": null,
+      "escapes": []
+    },
+    {
+      "name": "R13 sloppy global assign in script: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require('one')\nleaked = o.One\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "R13 yield: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function* g() { yield One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 55",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 comma in declarator: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = (0, One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 logical or: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = One || null\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 ternary: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = true ? One : null\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for of over alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfor (const x of [One]) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for in: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfor (const k in One) {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 instanceof: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = {} instanceof (One as any)\n",
+      "output": null,
+      "escapes": [
+        "One read at 58",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 optional call of alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a: any = One\nexport const r = a?.()\n",
+      "output": null,
+      "escapes": [
+        "One read at 41",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 import meta hot accept: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const r = One.iOS.Camera\n",
+      "output": null,
+      "escapes": [
+        "One.iOS.Camera",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 class static block: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class K { static { (globalThis as any).x = One } }\n",
+      "output": null,
+      "escapes": [
+        "One read at 76",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment pattern default: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = ({ a = One }: any) => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 param default: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = (a = One) => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 48",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for declarator init: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nfor (let a = One; ; ) { (globalThis as any).x = a; break }\n",
+      "output": null,
+      "escapes": [
+        "One read at 39",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 for declarator init, member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport let y: any\nfor (let a = One; ; ) { y = a; break }\n",
+      "output": null,
+      "escapes": [
+        "One read at 57",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assign to exported let after alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport let y: any\nconst a = One\ny = a\n",
+      "output": null,
+      "escapes": [
+        "One read at 54",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assign to other local then export list: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet y: any\nconst a = One\ny = a\nexport { y }\n",
+      "output": null,
+      "escapes": [
+        "One read at 47",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 export function reassigned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function f() {}\n// @ts-ignore\nf = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 67",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 export class reassigned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class K {}\n// @ts-ignore\nK = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 62",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 logical assign: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any\na ??= One\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 assignment in seq stmt: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nlet a: any, b: any\n;(a = One), (b = 1)\nexport const f = () => a\n",
+      "output": null,
+      "escapes": [
+        "One read at 51",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 alias then await in arg: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst a = One\nexport const r = String(await a)\n",
+      "output": null,
+      "escapes": [
+        "One read at 36",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 paren await: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = (await (One))\n",
+      "output": null,
+      "escapes": [
+        "One read at 51",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 satisfies await: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const b = (await One) as any\n",
+      "output": null,
+      "escapes": [
+        "One read at 50",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "R13 namespace default member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport const d = (N as any).default\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
         "One reference left unrewritten"
       ]
     }

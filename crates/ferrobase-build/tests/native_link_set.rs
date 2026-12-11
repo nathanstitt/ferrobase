@@ -31,6 +31,13 @@ fn each_vector_gives_the_result_of_ones_analysis() {
     let catalog = LinkCatalog::parse(&vectors["catalog"].to_string()).unwrap();
     let cases = vectors["cases"].as_array().unwrap();
     assert!(cases.len() >= 100, "the vectors file has {} cases", cases.len());
+    // The guard of the patched plugin: a module whose member rewrite reports an escape counts every group.
+    let shared = repo_root().join("e2e-native/fixture/node_modules/one/dist/esm/one-shared.native.js");
+    assert!(shared.is_file(), "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/");
+    let names_one = |code: &str| {
+        let quotes = ['\'', '"', '`'];
+        quotes.iter().any(|a| quotes.iter().any(|b| code.contains(&format!("{a}one{b}"))))
+    };
     let mut failed = Vec::new();
     for case in cases {
         let name = case["name"].as_str().unwrap();
@@ -41,6 +48,9 @@ fn each_vector_gives_the_result_of_ones_analysis() {
             let code = module["code"].as_str().unwrap();
             if catalog.might_use_groups(code) {
                 catalog.analyze_module(code, &id, &mut usage);
+            }
+            if names_one(code) && !ferrobase_build::one_members_rewrite_for_tests(&shared, code, &id).1.is_empty() {
+                usage.all = true;
             }
             dom |= is_dom_component(code, &id);
         }

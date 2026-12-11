@@ -14,8 +14,9 @@
 //   frameworks         for each case: a text of a bundle and the SDK frameworks that One's scan finds in it
 //
 // The fixture's One has the ferrobase patch (e2e-native/fixture/patches/one@2.24.0.patch): its analysis counts more
-// hand-offs of the namespace as `all` and reads decorators (spec section 10, change 11). The vectors are those of the
-// patched One.
+// hand-offs of the namespace as `all` and reads decorators (spec section 10, change 11), takes the names of the
+// catalog, and its plugin counts every group for a module whose member rewrite reports an escape. The vectors are
+// those of the patched One, with the plugin's guard.
 //
 // Each module goes through the steps of One's plugin (`src/vite/plugins/iosLinkSetPlugin.ts`, `transform`): when
 // `mightUseGroups` is true, `analyzeModule` reads it into the usage of its case. Then `groupsForUsage` gives the groups,
@@ -330,18 +331,88 @@ const cases = [
     ['closed: an object value', one1('src/x.ts', "import { One } from 'one'\nexport const a = { s: One.iOS }\n")],
     ['closed: a template element', one1('src/x.ts', "import { One } from 'one'\nexport const a = `${One}`\n")],
     ['closed: a namespace in a sequence', one1('src/x.ts', "import { One } from 'one'\nexport const a = (0, One.iOS)\n")],
-    ['closed: still safe: a static read, a local alias and a local destructure', one1('src/x.ts', "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.VStack, One.iOS.Camera, One['Print']]\n")],
+    ['closed: reads, aliases and a destructure (all by the rewrite guard, review 13)', one1('src/x.ts', "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.UiMap, One.iOS.Camera, One['Audio']]\n")],
+    // Review of Task 13, finding 1: the safe parents are tightened; the probes of the review.
+    ['tight: a static read of a name that is no group', one1('src/x.ts', "import { One } from 'one'\nexport const a = [One.UI.VStack, One.Print]\n")],
+    ['tight: a JSX member that is no group', one1('app/r.tsx', `import { One } from 'one'\nexport default function R() { return <One.UI.VStack /> }\n`)],
+    ['tight: a member of a namespace import that is no group', one1('src/x.ts', "import * as N from 'one'\nexport const l = N.Link\n")],
+    ['tight: an assignment as a statement is an alias', one1('src/x.ts', "import { One } from 'one'\nlet a: any\na = One\nexport const c = a.iOS.Camera\n")],
+    ['tight: an awaited import is safe', one1('src/x.ts', "export async function f() { const m = await import('one'); return m.One.iOS.Camera }\n")],
+    ['tight: require called directly is safe', one1('src/x.js', "const o = require('one')\nexport const c = o.One.iOS.Camera\n")],
+    ['R13 alias reassigned then exported fn', one1('src/x.ts', "import { One } from 'one'\nlet a: any = 1\na = One\nexport const f = () => a\n")],
+    ['R13 alias reassigned to other then read', one1('src/x.ts', "import { One } from 'one'\nlet a: any = One\na = {}\nexport const f = () => a.iOS.Camera\n")],
+    ['R13 alias captured in exported closure', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport const f = () => a\n")],
+    ['R13 alias in object', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport const o = { a }\n")],
+    ['R13 alias in array', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport const o = [a]\n")],
+    ['R13 alias in Map', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport const m = new Map([['k', a]])\n")],
+    ['R13 alias passed to fn', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport const r = String(a)\n")],
+    ['R13 this via call', one1('src/x.ts', "import { One } from 'one'\nfunction f(this: any) { return this.iOS.Camera }\nexport const r = f.call(One)\n")],
+    ['R13 this via bind of alias', one1('src/x.ts', "import { One } from 'one'\nconst a = One.iOS\nfunction f(this: any) { return this.Camera }\nexport const g = f.bind(a)\n")],
+    ['R13 with', one1('src/x.js', "import { One } from 'one'\nwith (One) { iOS }\n")],
+    ['R13 globalThis assign', one1('src/x.ts', "import { One } from 'one'\n(globalThis as any).o = One\n")],
+    ['R13 globalThis assign alias', one1('src/x.ts', "import { One } from 'one'\nconst a = One\n;(globalThis as any).o = a\n")],
+    ['R13 exported getter', one1('src/x.ts', "import { One } from 'one'\nexport const o = { get x() { return One } }\n")],
+    ['R13 default export object', one1('src/x.ts', "import { One } from 'one'\nexport default { One }\n")],
+    ['R13 default export object alias', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport default { a }\n")],
+    ['R13 dynamic prop on alias', one1('src/x.ts', "import { One } from 'one'\nconst a: any = One\nconst k = 'iOS'\nexport const x = a[k]\n")],
+    ['R13 assignment as value in declarator', one1('src/x.ts', "import { One } from 'one'\nlet a: any\nexport const b = (a = One)\n")],
+    ['R13 assignment as call argument', one1('src/x.ts', "import { One } from 'one'\nlet a: any\nexport const r = String(a = One)\n")],
+    ['R13 assignment as value, platform', one1('src/x.ts', "import { One } from 'one'\nlet a: any\nexport const b = (a = One.iOS)\n")],
+    ['R13 chained assignment', one1('src/x.ts', "import { One } from 'one'\nlet a: any, b: any\nb = a = One\nexport const f = () => b\n")],
+    ['R13 assignment returned', one1('src/x.ts', "import { One } from 'one'\nlet a: any\nexport function f() { return (a = One) }\n")],
+    ['R13 await of namespace exported', one1('src/x.ts', "import { One } from 'one'\nexport const b = await One\n")],
+    ['R13 await of namespace as argument', one1('src/x.ts', "import { One } from 'one'\nexport const r = String(await One)\n")],
+    ['R13 await of platform', one1('src/x.ts', "import { One } from 'one'\nexport const b = await One.iOS\n")],
+    ['R13 await alias then read', one1('src/x.ts', "import { One } from 'one'\nconst b: any = await One\nexport const f = () => b.iOS.Camera\n")],
+    ['R13 valueOf on platform', one1('src/x.ts', "import { One } from 'one'\nexport const p = One.iOS.valueOf()\n")],
+    ['R13 valueOf then read', one1('src/x.ts', "import { One } from 'one'\nexport const p = (One.valueOf() as any).iOS.Camera\n")],
+    ['R13 constructor read', one1('src/x.ts', "import { One } from 'one'\nexport const k = One.constructor\n")],
+    ['R13 template dynamic import', one1('src/x.ts', "export const f = () => import(`one`).then((m) => m.One.iOS.Camera)\n")],
+    ['R13 template dynamic import awaited', one1('src/x.ts', "export async function f() { const m = await import(`one`); return m }\n")],
+    ['R13 require alias', one1('src/x.js', "const r = require\nexport const m = r('one')\n")],
+    ['R13 module.require', one1('src/x.js', "export const m = module.require('one')\n")],
+    ['R13 require.call', one1('src/x.js', "export const m = require.call(null, 'one')\n")],
+    ['R13 sloppy global assign in script', one1('src/x.js', "const o = require('one')\nleaked = o.One\n")],
+    ['R13 sloppy global read', one1('src/y.js', "export const c = () => globalThis.leaked.iOS.Camera\n")],
+    ['R13 yield', one1('src/x.ts', "import { One } from 'one'\nexport function* g() { yield One }\n")],
+    ['R13 comma in declarator', one1('src/x.ts', "import { One } from 'one'\nexport const b = (0, One)\n")],
+    ['R13 logical or', one1('src/x.ts', "import { One } from 'one'\nexport const b = One || null\n")],
+    ['R13 ternary', one1('src/x.ts', "import { One } from 'one'\nexport const b = true ? One : null\n")],
+    ['R13 for of over alias', one1('src/x.ts', "import { One } from 'one'\nfor (const x of [One]) {}\n")],
+    ['R13 for in', one1('src/x.ts', "import { One } from 'one'\nfor (const k in One) {}\n")],
+    ['R13 instanceof', one1('src/x.ts', "import { One } from 'one'\nexport const b = {} instanceof (One as any)\n")],
+    ['R13 optional call of alias', one1('src/x.ts', "import { One } from 'one'\nconst a: any = One\nexport const r = a?.()\n")],
+    ['R13 import meta hot accept', one1('src/x.ts', "import { One } from 'one'\nexport const r = One.iOS.Camera\n")],
+    ['R13 class static block', one1('src/x.ts', "import { One } from 'one'\nexport class K { static { (globalThis as any).x = One } }\n")],
+    ['R13 assignment pattern default', one1('src/x.ts', "import { One } from 'one'\nexport const f = ({ a = One }: any) => a\n")],
+    ['R13 param default', one1('src/x.ts', "import { One } from 'one'\nexport const f = (a = One) => a\n")],
+    ['R13 for declarator init', one1('src/x.ts', "import { One } from 'one'\nfor (let a = One; ; ) { (globalThis as any).x = a; break }\n")],
+    ['R13 for declarator init, member', one1('src/x.ts', "import { One } from 'one'\nexport let y: any\nfor (let a = One; ; ) { y = a; break }\n")],
+    ['R13 assign to exported let after alias', one1('src/x.ts', "import { One } from 'one'\nexport let y: any\nconst a = One\ny = a\n")],
+    ['R13 assign to other local then export list', one1('src/x.ts', "import { One } from 'one'\nlet y: any\nconst a = One\ny = a\nexport { y }\n")],
+    ['R13 export function reassigned', one1('src/x.ts', "import { One } from 'one'\nexport function f() {}\n// @ts-ignore\nf = One\n")],
+    ['R13 export class reassigned', one1('src/x.ts', "import { One } from 'one'\nexport class K {}\n// @ts-ignore\nK = One\n")],
+    ['R13 logical assign', one1('src/x.ts', "import { One } from 'one'\nlet a: any\na ??= One\nexport const f = () => a\n")],
+    ['R13 assignment in seq stmt', one1('src/x.ts', "import { One } from 'one'\nlet a: any, b: any\n;(a = One), (b = 1)\nexport const f = () => a\n")],
+    ['R13 alias then await in arg', one1('src/x.ts', "import { One } from 'one'\nconst a = One\nexport const r = String(await a)\n")],
+    ['R13 paren await', one1('src/x.ts', "import { One } from 'one'\nexport const b = (await (One))\n")],
+    ['R13 satisfies await', one1('src/x.ts', "import { One } from 'one'\nexport const b = (await One) as any\n")],
+    ['R13 namespace default member', one1('src/x.ts', "import * as N from 'one'\nexport const d = (N as any).default\n")],
 ]
 
 const keySet = new Set(analysis.catalogNames(catalog).keys.keys())
+const nameSet = new Set(analysis.catalogNames(catalog).names.keys())
 const pattern = analysis.keyPattern(keySet)
 const sorted = (set) => [...set].sort()
+// The member rewrite of the plugin: an escape that it reports for a module counts every group (the patch).
+const guardRewrite = nativeOneMembers(join(one, 'dist/esm/one-shared.native.js'))
 const results = cases.map(([name, modules]) => {
     const usage = analysis.emptyUsage()
     let dom = false
     for (const { file, code } of modules) {
         const id = `${ROOT}/${file}`
-        if (analysis.mightUseGroups(code, keySet, pattern)) analysis.analyzeModule(code, id, keySet, usage)
+        if (analysis.mightUseGroups(code, keySet, pattern)) analysis.analyzeModule(code, id, keySet, usage, nameSet)
+        if (/["'`]one["'`]/.test(code)) guardRewrite(code, id, () => (usage.all = true))
         if (readDOMDirective(code, id, { root: ROOT, routerRoot: 'app' })) dom = true
     }
     const groups = analysis.groupsForUsage(usage, catalog)

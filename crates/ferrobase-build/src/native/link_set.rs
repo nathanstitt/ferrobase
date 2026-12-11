@@ -169,7 +169,7 @@ impl LinkCatalog {
         }
         let mut collect = Collect::default();
         collect.visit_program(&parsed.program);
-        let mut analysis = Analysis { keys: &self.keys, bindings: HashMap::new(), usage };
+        let mut analysis = Analysis { keys: &self.keys, names: &self.names, bindings: HashMap::new(), usage };
         analysis.collect(&collect);
         analysis.visit_program(&parsed.program);
     }
@@ -475,6 +475,11 @@ impl LinkScan {
             return None;
         }
         let rewritten = self.files.members.rewrite(code, file);
+        // The patch of One: a read of One that the member rewrite cannot follow counts every group, so the two
+        // analyses never disagree in the unsafe direction.
+        if !rewritten.escapes.is_empty() {
+            self.usage.lock().unwrap_or_else(PoisonError::into_inner).all = true;
+        }
         self.escapes.lock().unwrap_or_else(PoisonError::into_inner).extend(rewritten.escapes);
         self.imports.lock().unwrap_or_else(PoisonError::into_inner).extend(rewritten.imports);
         rewritten.code
@@ -770,6 +775,8 @@ enum Parent {
 /// The second pass (One's `visit`).
 struct Analysis<'c, 'u> {
     keys: &'c HashMap<String, Vec<String>>,
+    /// The names of the catalog: a static read of another name (not a step into a namespace) is `all` (the patch).
+    names: &'c HashMap<String, Vec<String>>,
     bindings: HashMap<String, Held>,
     usage: &'u mut LinkUsage,
 }
@@ -943,22 +950,50 @@ impl Analysis<'_, '_> {
         if parent == Parent::Other && self.bindings.contains_key(name) {
             self.all();
         }
+        // The patch of One: `require` that is not a direct call of the global name (`call` does not come here for the
+        // callee of a direct call).
+        if name == "require" {
+            self.all();
+        }
     }
 
-    /// A member read (One's `MemberExpression` case, before the walk).
+    /// A member read (One's `MemberExpression` case, before the walk). The patch of One: a static read is safe only
+    /// for a step into a namespace or a name of the catalog, and a member `require` is `all`.
     fn member(&mut self, object: &Expression<'_>, name: Option<String>) {
-        if held_by(&self.bindings, object).is_some() {
-            match name {
-                Some(name) => {
-                    self.usage.names.insert(name);
+        if let Some(held) = held_by(&self.bindings, object) {
+            match name.as_deref() {
+                Some(read) if step(held, read).is_none() && !self.names.contains_key(read) => self.all(),
+                Some(read) => {
+                    self.usage.names.insert(read.to_string());
                 }
                 None => self.all(),
             }
+        }
+        if name.as_deref() == Some("require") {
+            self.all();
         }
     }
 }
 
 impl<'a> Analysis<'_, '_> {
+    /// An assignment; `statement`: it is the whole expression of an expression statement. The patch of One: an
+    /// assignment of a namespace is an alias only as a whole statement; as a value (`(a = One)`, `b = a = One`) it
+    /// hands the namespace on.
+    fn assignment(&mut self, it: &AssignmentExpression<'a>, statement: bool) {
+        let held = held_by(&self.bindings, &it.right);
+        if held.is_some() && !statement {
+            self.all();
+        }
+        let assign = it.operator == AssignmentOperator::Assign;
+        let pattern = !matches!(it.left, AssignmentTarget::AssignmentTargetIdentifier(_)) && it.left.as_member_expression().is_none();
+        match held {
+            Some(held) if assign && pattern => self.bind_target(&it.left, held, true),
+            _ => self.pattern_target(&it.left),
+        }
+        let parent = if assign && target_is_identifier(&it.left) { Parent::Safe } else { Parent::Other };
+        self.expression(&it.right, parent);
+    }
+
     /// The property case of One (`Property`, `PropertyDefinition`, `MethodDefinition`): a non-computed name is a key;
     /// a computed key is read.
     fn property_key(&mut self, key: &PropertyKey<'a>, computed: bool) {
@@ -1010,7 +1045,15 @@ impl<'a> Analysis<'_, '_> {
         if require && template {
             self.all();
         }
-        walk::walk_call_expression(self, call);
+        // The patch of One: a direct call of the global name `require` is the one safe use of `require` (each other
+        // reaches `identifier`, which counts it as `all`).
+        if matches!(&call.callee, Expression::Identifier(id) if id.name == "require") {
+            for argument in &call.arguments {
+                self.visit_argument(argument);
+            }
+        } else {
+            walk::walk_call_expression(self, call);
+        }
     }
 
     fn import(&mut self, import: &ImportExpression<'a>, parent: Parent) {
@@ -1205,15 +1248,7 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
     }
 
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
-        let held = held_by(&self.bindings, &it.right);
-        let assign = it.operator == AssignmentOperator::Assign;
-        let pattern = !matches!(it.left, AssignmentTarget::AssignmentTargetIdentifier(_)) && it.left.as_member_expression().is_none();
-        match held {
-            Some(held) if assign && pattern => self.bind_target(&it.left, held, true),
-            _ => self.pattern_target(&it.left),
-        }
-        let parent = if assign && target_is_identifier(&it.left) { Parent::Safe } else { Parent::Other };
-        self.expression(&it.right, parent);
+        self.assignment(it, false);
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
@@ -1252,8 +1287,10 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
         self.expression(&it.expression, Parent::Safe);
     }
 
+    // The patch of One: `await` is a safe place only for `import('one')`; `await One` hands the namespace on.
     fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
-        self.expression(&it.argument, Parent::Await);
+        let parent = if matches!(it.argument, Expression::ImportExpression(_)) { Parent::Await } else { Parent::Other };
+        self.expression(&it.argument, parent);
     }
 
     fn visit_chain_expression(&mut self, it: &ChainExpression<'a>) {
@@ -1269,7 +1306,11 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
     }
 
     fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
-        self.expression(&it.expression, Parent::Safe);
+        if let Expression::AssignmentExpression(assignment) = &it.expression {
+            self.assignment(assignment, true);
+        } else {
+            self.expression(&it.expression, Parent::Safe);
+        }
     }
 
     fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
@@ -1329,6 +1370,10 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
         let mut held = base.and_then(|name| self.bindings.get(name).copied());
         for part in path {
             let Some(now) = held else { break };
+            // The patch of One: as a member read, a JSX member is a step or a name of the catalog.
+            if step(now, part).is_none() && !self.names.contains_key(part) {
+                self.all();
+            }
             self.usage.names.insert(part.to_string());
             held = step(now, part);
         }
@@ -1504,8 +1549,33 @@ mod tests {
         scan.module("\0virtual", "export const a = { mapStyle: 1 }");
         scan.module("virtual:x", "export const a = { mapStyle: 1 }");
         assert_eq!(scan.finish(""), IosLinkSet::default());
-        scan.module(&dir.path().join("app/app/a.tsx").display().to_string(), "import { One } from 'one'\nOne.Camera");
-        assert_eq!(scan.finish("callSDK('AVKit_0123456789abcdef')"), IosLinkSet::new(["media".into()], ["AVKit".into()]));
+        // An app module is read; the rewrite of the fixture's One follows `One.iOS.Map` (no escape, so no guard).
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture/node_modules/one");
+        let mut app_files = files(one);
+        app_files.members = Arc::new(OneMembers::new(&fixture.join("dist/esm/one-shared.native.js")));
+        let scan = LinkScan::new(app_files);
+        scan.module(&dir.path().join("app/app/a.tsx").display().to_string(), "import { One } from 'one'\nexport const m = One.iOS.Map\n");
+        assert!(scan.escapes.lock().unwrap().is_empty(), "{:?}", scan.escapes.lock().unwrap());
+        assert_eq!(scan.finish("callSDK('AVKit_0123456789abcdef')"), IosLinkSet::new(["maps".into()], ["AVKit".into()]));
+    }
+
+    /// Review of Task 13, finding 1 (the second guard): a module whose member rewrite reports an escape counts every
+    /// group, also when the analysis found it safe.
+    #[test]
+    fn a_module_that_the_rewrite_cannot_follow_counts_every_group() {
+        let one = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture/node_modules/one");
+        assert!(one.join("dist/esm/one-shared.native.js").is_file(), "run pnpm install --frozen-lockfile in e2e-native/fixture");
+        // `Camera` is a name of the catalog, but not a member of One's object: the rewrite cannot follow the read.
+        let code = "import { One } from 'one'\nexport const c = One.Camera\n";
+        let catalog = LinkCatalog::parse(CATALOG).unwrap();
+        let mut usage = LinkUsage::default();
+        catalog.analyze_module(code, "/app/src/x.ts", &mut usage);
+        assert!(!usage.all, "the analysis alone finds the module safe");
+        let scan = LinkScan::new(files(one));
+        scan.module("/app/src/x.ts", code);
+        assert!(!scan.escapes.lock().unwrap().is_empty(), "the rewrite reports an escape");
+        let every: Vec<String> = LinkCatalog::parse(CATALOG).unwrap().groups;
+        assert_eq!(scan.finish("").groups, every);
     }
 
     #[test]
