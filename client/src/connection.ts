@@ -1911,6 +1911,10 @@ export function connect(options: ConnectOptions): Connection {
         isReady = false
         epoch += 1
         refusal = null
+        // Dev mode only: the dev runtime reloads the page when an update opens a second connection (Ferrobase part 5d).
+        // In production the global does not exist.
+        const devGlobal = globalThis as { __ferrobase_dev_connection__?: () => void }
+        devGlobal.__ferrobase_dev_connection__?.()
         const ws = (options.webSocketFactory ?? ((url) => new WebSocket(url)))(options.url)
         socket = ws
         ws.addEventListener('open', () => {
