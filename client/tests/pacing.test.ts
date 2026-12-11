@@ -81,7 +81,7 @@ describe('pacing and rate_limited', () => {
         }
         const asked = connection.requestToken?.()
         if (asked === undefined) throw new Error('a connection has requestToken')
-        const isToken = (frame: { t: string }) => frame.t === 'token'
+        const isToken = (frame: { t?: unknown }) => frame.t === 'token'
         expect(socket(0).frames().filter(isToken)).toHaveLength(0)
         vi.advanceTimersByTime(10_000)
         const frame = await socket(0).sentFrame(isToken)

@@ -101,6 +101,24 @@ describe('auth.fetch', () => {
 })
 
 describe('sign-out', () => {
+    it('a failed R4 still signs out locally, and the result says that the server did not end the session', async () => {
+        const failing = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+            if (url.endsWith('/api/auth/sign-out')) throw new TypeError('network down')
+            return fetch(input, init)
+        }) as typeof fetch
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: failing })
+        await auth.signIn('alice@example.test', PASSWORD)
+        const result = await auth.signOut().catch((error: unknown) => ({ thrown: error }))
+        expect(result).toEqual({ serverEnded: false, error: expect.any(FerrobaseError) })
+        expect(auth.state).toBe('signedOut')
+        expect(auth.lastUserId).toBeNull()
+        // Positive control: an R4 that answers ends the session on the server.
+        const other = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        await other.signIn('alice@example.test', PASSWORD)
+        expect(await other.signOut()).toEqual({ serverEnded: true, error: null })
+    })
+
     it('calls each onSignOut listener before the tokens go, and clears lastUserId', async () => {
         const storage = memoryStorage()
         const plainStorage = memoryStorage()

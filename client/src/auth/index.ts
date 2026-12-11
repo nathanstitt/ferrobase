@@ -51,6 +51,13 @@ export type { TokenStorage } from './storage.ts'
 /** `auth.accessToken()` gives a token that is valid for at least this many ms more (1c spec section 25). */
 export const ACCESS_TOKEN_MARGIN_MS = 60_000
 
+/**
+ * The result of `signOut()` and `signOutAll()`. The local sign-out is always done. `serverEnded` is false when the server
+ * did not end the session (no network, or an error answer, in `error`): on web the refresh cookie can then stay live on
+ * the server until a later sign-out succeeds or the session ends.
+ */
+export type SignOutResult = { serverEnded: true; error: null } | { serverEnded: false; error: FerrobaseError }
+
 export interface CreateAuthOptions {
     /** The server's URL: `https://app.example.com`. */
     url: string
@@ -105,10 +112,13 @@ export interface Auth {
     config(): Promise<AuthConfig>
     /** R2: a session (the state is then `signedIn`), or a pending step (`pending`). */
     signIn(name: string, password: string): Promise<SignedIn>
-    /** The `onSignOut` listeners, then R4, then the tokens and `lastUserId` go. A failed R4 throws after that. */
-    signOut(): Promise<void>
+    /**
+     * The `onSignOut` listeners, then R4, then the tokens and `lastUserId` go. It does not throw after the local sign-out:
+     * the result tells whether R4 ended the session on the server.
+     */
+    signOut(): Promise<SignOutResult>
     /** As `signOut()`, with R5: each session of the user ends (with `apiTokens`, also each API token). */
-    signOutAll(options?: { apiTokens?: boolean }): Promise<void>
+    signOutAll(options?: { apiTokens?: boolean }): Promise<SignOutResult>
     /** R8: a new proof of the user (step-up). */
     reauth(proof: ReauthProof): Promise<Proof>
     /** R7: a new shown name. */
@@ -299,18 +309,22 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     // The end of a sign-out: the listeners ran and the server was asked; the tokens and `lastUserId` go.
-    async function signedOut(serverCall: () => Promise<unknown>): Promise<void> {
+    // The result tells whether the server ended the session; the local sign-out is done in each case.
+    async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
         await runSignOutListeners()
-        let failure: unknown = null
+        let failure: FerrobaseError | null = null
         try {
             await serverCall()
         } catch (error) {
-            failure = error
+            failure =
+                error instanceof FerrobaseError
+                    ? error
+                    : new FerrobaseError('offline', `The server could not be asked to end the session: ${error instanceof Error ? error.message : String(error)}`)
         }
         await dropTokens()
         await rememberUser(null)
         store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
-        if (failure !== null) throw failure
+        return failure === null ? { serverEnded: true, error: null } : { serverEnded: false, error: failure }
     }
 
     const made: Auth = {
@@ -391,10 +405,10 @@ export function createAuth(options: CreateAuthOptions): Auth {
         async signOut() {
             const bearer = access?.token
             const token = await storage.get(keys.refresh)
-            await signedOut(() => route({ method: 'POST', path: '/sign-out', body: token === null ? {} : { refreshToken: token }, ...(bearer === undefined ? {} : { bearer }) }))
+            return signedOut(() => route({ method: 'POST', path: '/sign-out', body: token === null ? {} : { refreshToken: token }, ...(bearer === undefined ? {} : { bearer }) }))
         },
-        async signOutAll(options = {}) {
-            await signedOut(() => authed({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true } }))
+        signOutAll(options = {}) {
+            return signedOut(() => authed({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true } }))
         },
         async reauth(proof) {
             return (await authed({ method: 'POST', path: '/reauth', body: proof })) as Proof
