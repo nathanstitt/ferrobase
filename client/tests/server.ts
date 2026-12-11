@@ -169,7 +169,26 @@ export async function startServer(options: ServerOptions = {}): Promise<TestServ
     // The `auth token` commands that run: a stop waits for them, so that none takes the direct path into a data
     // directory that the stop removes.
     const commands = new Set<Promise<unknown>>()
-    const settled = () => Promise.allSettled([...commands])
+    // While a restart or a stop runs, a new `auth token` command waits for its end: between the stop of the old server
+    // and the start of the new one, a command finds no socket, takes the direct path and holds the lock of the data
+    // directory, and the new server then cannot start ("in use by another ferrobase server").
+    let pause: Promise<void> = Promise.resolve()
+    const paused = async (work: () => Promise<void>): Promise<void> => {
+        let resume: () => void = () => undefined
+        // The commands that started before this pause; a later one waits for its end, so it is not waited for here.
+        const started = [...commands]
+        const before = pause
+        pause = new Promise((resolve) => {
+            resume = resolve
+        })
+        try {
+            await before
+            await Promise.allSettled(started)
+            await work()
+        } finally {
+            resume()
+        }
+    }
     return {
         url: `http://127.0.0.1:${port}`,
         wsUrl: `ws://127.0.0.1:${port}/ws`,
@@ -179,7 +198,7 @@ export async function startServer(options: ServerOptions = {}): Promise<TestServ
                 return known
             }
             // Through the control socket of the running server.
-            const command = run(['auth', 'token', '--user', userId, '--data', dataDir, '--json'])
+            const command = pause.then(() => run(['auth', 'token', '--user', userId, '--data', dataDir, '--json']))
             commands.add(command)
             command.then(
                 () => commands.delete(command),
@@ -200,22 +219,25 @@ export async function startServer(options: ServerOptions = {}): Promise<TestServ
             return made
         },
         async stop() {
-            await settled()
-            await terminate(current.child)
-            rmSync(dataDir, { recursive: true, force: true })
+            await paused(async () => {
+                await terminate(current.child)
+                rmSync(dataDir, { recursive: true, force: true })
+            })
         },
         async restart(options) {
             currentOptions = options ?? currentOptions
-            await settled()
-            await terminate(current.child)
-            await setRoles(dataDir, currentOptions)
-            current = await launch(dataDir, port, currentOptions)
+            await paused(async () => {
+                await terminate(current.child)
+                await setRoles(dataDir, currentOptions)
+                current = await launch(dataDir, port, currentOptions)
+            })
         },
         async restartWithNewId() {
-            await settled()
-            await terminate(current.child)
-            await run(['data', 'new-id', '--data', dataDir])
-            current = await launch(dataDir, port, currentOptions)
+            await paused(async () => {
+                await terminate(current.child)
+                await run(['data', 'new-id', '--data', dataDir])
+                current = await launch(dataDir, port, currentOptions)
+            })
         },
     }
 }
