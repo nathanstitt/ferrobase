@@ -427,3 +427,119 @@ async fn before_a_bundle_request_a_reload_by_message_goes_only_to_the_app() {
     assert_eq!(own.close_and_read().await, [RELOAD_FRAME]);
     h.stop().await;
 }
+
+/// A session with the iOS engine and Fast Refresh on (the web engine is engine 1, the iOS engine is engine 2).
+async fn ios_with_fast_refresh() -> Harness {
+    let mut h = Harness::start_native(&[Platform::Ios], &[], |options| options.fast_refresh = true).await;
+    h.web_only = true;
+    h
+}
+
+/// The home page with `marker`, and a loop whose closures read their own turn (the lowering step makes the copy per turn
+/// that Hermes needs). The loop is not exported, so the module stays a component boundary.
+fn change_home_with_loop(h: &Harness, marker: &str) -> ferrobase::dev::change::FileChange {
+    let text = h.read("app/index.tsx").replace("MARKER_HOME", marker);
+    let looped = format!(
+        "{text}\nconst loopValues: (() => number)[] = []\nfor (let i = 0; i < 3; i++) {{\n    loopValues.push(() => i)\n}}\n(globalThis as Record<string, unknown>).__loopValues = loopValues.length\n"
+    );
+    h.write("app/index.tsx", &looped)
+}
+
+/// The status and the text of a GET of `url`, with the secret header when given.
+async fn payload(h: &Harness, url: &str, secret: Option<&str>) -> (StatusCode, String) {
+    let mut request = axum::http::Request::get(url);
+    if let Some(secret) = secret {
+        request = request.header("x-ferrobase-dev-secret", secret);
+    }
+    let response = h.request(request.body(axum::body::Body::empty()).unwrap()).await;
+    (response.status(), dev::body(response).await)
+}
+
+/// The payload file name of an `update` frame of the engine `engine`.
+fn file_of(frame: &Value, engine: u64) -> String {
+    let url = frame["js"]["url"].as_str().unwrap_or_else(|| panic!("no js part: {frame}"));
+    url.strip_prefix(&format!("/__ferrobase/dev/payload/{engine}/")).unwrap_or_else(|| panic!("{frame}")).to_string()
+}
+
+#[tokio::test]
+async fn a_component_change_gives_a_native_client_an_update_with_a_payload_url() {
+    let mut h = ios_with_fast_refresh().await;
+    let (mut phone, head, _) = h.phone("ios").await;
+    let secret = head["secret"].as_str().unwrap().to_string();
+    h.send_one(change_home_with_loop(&h, "MARKER_NATIVE_UPDATE"));
+    let events = h.engine_events(2).await;
+    let action = events.iter().find_map(|event| match event {
+        Event::Built { platform: ClientPlatform::Ios, action, .. } => Some(*action),
+        _ => None,
+    });
+    assert_eq!(action, Some(Action::Refresh), "{events:?}");
+    let (frame, before) = phone.next_of("update").await;
+    assert_eq!(before.len(), 0, "{before:?}");
+    let file = file_of(&frame, 2);
+    assert_eq!((frame["build"].as_u64(), frame["js"]["seq"].as_u64(), frame.get("css")), (Some(2), Some(1), None), "{frame}");
+    let url = frame["js"]["url"].as_str().unwrap();
+    assert_eq!(payload(&h, url, None).await.0, StatusCode::FORBIDDEN, "no secret");
+    let (status, code) = payload(&h, url, Some(&secret)).await;
+    assert_eq!(status, StatusCode::OK, "{code}");
+    assert!(code.contains("MARKER_NATIVE_UPDATE"), "{code}");
+    assert!(!code.contains("let i"), "the loop of the patch keeps its let binding:\n{code}");
+    let statement = format!("__rolldown_runtime__.payloadDelivered(\"{file}\");");
+    assert!(code.lines().any(|line| line == statement), "no delivery statement:\n{code}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn with_no_fast_refresh_a_native_client_gets_reload() {
+    let h = ios().await;
+    let (mut phone, _, _) = h.phone("ios").await;
+    h.send_one(change_home(&h, "MARKER_NATIVE_NO_REFRESH"));
+    let (frame, before) = phone.next_of("reload").await;
+    assert_eq!((frame["build"].as_u64(), frame["reason"].as_str(), before.len()), (Some(2), Some("no fast refresh"), 0), "{frame}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_native_client_and_a_web_page_get_their_own_updates_for_one_change() {
+    let mut h = ios_with_fast_refresh().await;
+    let (mut web, _) = h.socket().await;
+    h.visit(&mut web, "app/index.tsx").await;
+    let (mut phone, _, _) = h.phone("ios").await;
+    h.send_one(change_home(&h, "MARKER_BOTH"));
+    h.engine_events(2).await;
+    let (web_frame, _) = web.next_of("update").await;
+    let (phone_frame, _) = phone.next_of("update").await;
+    let (web_file, phone_file) = (file_of(&web_frame, 1), file_of(&phone_frame, 2));
+    assert_eq!((web_frame["js"]["seq"].as_u64(), phone_frame["js"]["seq"].as_u64()), (Some(1), Some(1)));
+    assert!(web_file.ends_with(".js") && phone_file.ends_with(".js"), "{web_file} {phone_file}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_web_patch_and_a_native_patch_both_stay_served() {
+    let mut h = ios_with_fast_refresh().await;
+    let (mut web, _) = h.socket().await;
+    h.visit(&mut web, "app/index.tsx").await;
+    let (mut phone, head, _) = h.phone("ios").await;
+    let secret = head["secret"].as_str().unwrap().to_string();
+    let mut urls = Vec::new();
+    for marker in ["MARKER_STAYS_1", "MARKER_STAYS_2"] {
+        let home = h.read("app/index.tsx");
+        let previous = if marker == "MARKER_STAYS_1" { "MARKER_HOME" } else { "MARKER_STAYS_1" };
+        h.send_one(h.write("app/index.tsx", &home.replace(previous, marker)));
+        h.engine_events(2).await;
+        let (web_frame, _) = web.next_of("update").await;
+        let (phone_frame, _) = phone.next_of("update").await;
+        for (frame, engine, socket) in [(&web_frame, 1, &mut web), (&phone_frame, 2, &mut phone)] {
+            let file = file_of(frame, engine);
+            socket.send(json!({"t": "delivered", "file": file})).await;
+            socket.send(json!({"t": "applied", "build": frame["build"], "result": "refresh"})).await;
+            urls.push((frame["js"]["url"].as_str().unwrap().to_string(), engine == 2));
+        }
+    }
+    assert_eq!(urls.len(), 4);
+    for (url, native) in &urls {
+        let (status, code) = payload(&h, url, native.then_some(secret.as_str())).await;
+        assert_eq!(status, StatusCode::OK, "{url}: {code}");
+    }
+    h.stop().await;
+}

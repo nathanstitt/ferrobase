@@ -5,6 +5,7 @@
 #[path = "support/native_app.rs"]
 mod native_app;
 
+use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, payload_url};
 use ferrobase_build::{DevNative, NativeDevOptions, Platform, lower};
 use native_app::{App, options};
 use rquickjs::{CatchResultExt, Context, Module, Runtime};
@@ -136,6 +137,21 @@ impl Phone {
     /// Phase 1, then phase 2 (the module, with React Native's modules as stand-ins).
     fn started() -> Self {
         let phone = Self::head();
+        phone.connect();
+        phone
+    }
+
+    /// The chunk of a dev build (its own phase 1 and its dev runtime; `lowered` is the text for Hermes), then phase 2.
+    fn with_chunk(lowered: &str) -> Self {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>(HEAD_LINE).catch(&ctx).unwrap();
+            ctx.eval::<(), _>(STAND_INS).catch(&ctx).unwrap();
+            ctx.eval::<(), _>(lowered).catch(&ctx).unwrap();
+            ctx.drain_jobs().unwrap();
+        });
+        let phone = Self { _runtime: runtime, context };
         phone.connect();
         phone
     }
@@ -416,7 +432,7 @@ fn a_close_with_4003_reloads_one_time() {
 }
 
 #[test]
-fn an_update_frame_reloads_in_stage_1() {
+fn an_update_with_a_patch_and_no_runtime_reloads() {
     let phone = Phone::started();
     phone.open(0);
     let update = serde_json::json!({ "t": "update", "build": 5, "js": { "url": "/p.js", "seq": 1, "changedIds": ["a"] } });
@@ -893,4 +909,137 @@ async fn the_real_preamble_reaches_the_runtime() {
     });
     assert_eq!(result, r#"{"hasRuntime":true,"registered":true,"byId":true,"hook":true}"#);
     dev.close().await.unwrap();
+}
+
+/// The component file of the update tests: one component and, at the top level, a loop whose closures read their own turn.
+fn widget(turns: u32, extra: &str) -> String {
+    format!(
+        "export function Widget() {{ return <view />; }}\nconst values = [];\nfor (let i = 0; i < {turns}; i++) {{ values.push(() => i); }}\n\
+         globalThis.__loop = values.map((value) => value()).join(',');\n{extra}\n"
+    )
+}
+
+/// A phone that runs the real chunk of a plain app (its entry imports `widget.jsx`) with the real shell and the real
+/// dev runtime; the refresh runtime counts `performReactRefresh` in `__refreshes`. The dev engine knows the phone's
+/// client id `c-1`, so a change gives it a patch.
+struct Live {
+    phone: Phone,
+    app: App,
+    dev: DevNative,
+}
+
+impl Live {
+    async fn start(first: &str) -> Self {
+        let (app, dev, lowered) = refresh_app(&[("widget.jsx", first), ("entry.js", "import './widget.jsx';\n")], "entry.js").await;
+        dev.register_client("c-1").await;
+        let phone = Phone::with_chunk(&lowered);
+        phone.run(
+            "globalThis.__refreshes = 0; globalThis.__ferrobase_refresh__.performReactRefresh = () => { __refreshes += 1; };\
+             globalThis.__mark = 7; globalThis.order.length = 0;",
+        );
+        phone.open(0);
+        Self { phone, app, dev }
+    }
+
+    /// Changes `widget.jsx`, answers its payload with `status` (the text of the patch with 200), and gives the `update`
+    /// frame for it with `seq` (the patch's own when `None`).
+    async fn update(&self, widget: &str, build: u64, status: u16, seq: Option<u32>) -> serde_json::Value {
+        let file = self.app.write("widget.jsx", widget);
+        let task = self.dev.change(&[FileChange { path: file, kind: ChangeKind::Update }]).await;
+        let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("one patch: {:#?}", task.updates) };
+        let url = payload_url(1, &patch.file);
+        let text = if status == 200 { patch.code.as_str() } else { "no" };
+        self.phone.run(&format!(
+            "answers['http://127.0.0.1:8081{url}'] = {{ status: {status}, text: {} }}",
+            serde_json::Value::String(text.to_string())
+        ));
+        serde_json::json!({ "t": "update", "build": build, "js": { "url": url, "seq": seq.unwrap_or(patch.seq), "changedIds": patch.changed_ids } })
+    }
+
+    fn last_applied(&self) -> serde_json::Value {
+        self.phone.sent(0).into_iter().rfind(|frame| frame["t"] == "applied").expect("no applied frame")
+    }
+}
+
+#[tokio::test]
+async fn an_update_runs_the_patch_and_refreshes_one_time() {
+    let live = Live::start(&widget(2, "")).await;
+    assert_eq!(live.phone.json("__loop"), "0,1");
+    let frame = live.update(&widget(3, ""), 5, 200, None).await;
+    live.phone.frame(0, &frame);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "refresh" }));
+    assert_eq!(live.phone.json("__refreshes"), 1);
+    assert_eq!(live.phone.json("__mark"), 7, "the app started again");
+    assert_eq!(live.phone.json("reloads.length"), 0);
+    assert_eq!(live.phone.json("__loop"), "0,1,2");
+    live.dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_seq_gap_reloads() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, ""), 5, 200, Some(4)).await;
+    live.phone.frame(0, &frame);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "reload" }));
+    assert_eq!(live.phone.json("reloads"), serde_json::json!(["the update 4 does not follow the update 0"]));
+    assert_eq!(live.phone.json("__refreshes"), 0);
+    assert_eq!(live.phone.json("__loop"), "0,1", "a patch ran after a gap");
+    live.dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_patch_that_does_not_load_reloads() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, ""), 5, 403, None).await;
+    live.phone.frame(0, &frame);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "reload" }));
+    let reloads = live.phone.json("reloads");
+    assert!(reloads[0].as_str().unwrap().contains("did not load: load 403"), "{reloads}");
+    assert_eq!(reloads.as_array().unwrap().len(), 1);
+    assert_eq!(live.phone.json("__refreshes"), 0);
+    live.dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_module_that_throws_is_a_logbox_error_and_the_app_stays() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, "throw new Error('boom in the module');"), 5, 200, None).await;
+    live.phone.frame(0, &frame);
+    assert_eq!(live.phone.json("reloads.length"), 0, "a module that throws reloads the app");
+    assert_eq!(live.phone.json("exceptions.length"), 1);
+    assert_eq!(live.phone.json("exceptions[0].isFatal"), false);
+    assert!(
+        live.phone.json("exceptions[0].message").as_str().unwrap().contains("boom in the module"),
+        "{:?}",
+        live.phone.json("exceptions")
+    );
+    assert_eq!(live.phone.json("exceptions[0].extraData.ferrobaseDev.kind"), "update");
+    assert_eq!(live.phone.json("__mark"), 7);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "none" }));
+    live.dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_update_during_which_a_sync_connection_opens_reloads() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, "globalThis.__ferrobase_dev_connection__?.();"), 5, 200, None).await;
+    live.phone.frame(0, &frame);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "reload" }));
+    assert_eq!(live.phone.json("reloads"), serde_json::json!(["the update opened a sync connection"]));
+    assert_eq!(live.phone.json("__refreshes"), 0);
+    live.dev.close().await.unwrap();
+}
+
+/// The patch text is the lowered one: Hermes gives a loop one binding for all its turns, and the patch has the copy per
+/// turn that makes each closure read its own value.
+#[tokio::test]
+async fn a_patch_with_a_loop_closure_runs_as_lowered_text() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, ""), 5, 200, None).await;
+    let url = frame["js"]["url"].as_str().unwrap().to_string();
+    let served = live.phone.json(&format!("answers['http://127.0.0.1:8081{url}'].text")).as_str().unwrap().to_string();
+    assert!(!served.contains("let i"), "the loop of the patch keeps its let binding:\n{served}");
+    live.phone.frame(0, &frame);
+    assert_eq!(live.phone.json("__loop"), "0,1,2");
+    live.dev.close().await.unwrap();
 }

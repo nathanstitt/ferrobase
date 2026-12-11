@@ -24,7 +24,7 @@ use axum::{
 };
 use ferrobase_build::{
     BundleError, CompileWatch, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeTask, Platform, ReactCompiler,
-    dev::{ChangeKind, ClientUpdate, FileChange, PageChange},
+    dev::{ChangeKind, ClientUpdate, FileChange, PageChange, payload_url},
     head_line, process_environment,
 };
 use futures_util::{Stream, StreamExt};
@@ -35,7 +35,7 @@ use crate::build_command::printable;
 use crate::dev::classify::Classes;
 use crate::dev::clients::{Clients, PageState};
 use crate::dev::events::{BuildState, CompilerCounts, Event, NativeReady, NativeState};
-use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, ServerFrame, page_errors};
+use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use crate::dev::multipart::{PROGRESS_INTERVAL, boundary, multipart};
 use crate::dev::native::{BundleAnswer, BundleErrorBody, STATUS_BODY, is_bundle_path, is_refused_path, plain, query_platform};
 use crate::dev::native_sockets::StockSockets;
@@ -96,6 +96,8 @@ impl NativeGate {
 pub(super) struct NativeEngine {
     pub(super) gate: Arc<NativeGate>,
     platform: Platform,
+    /// The number of the engine that runs in the session (`payload_url` of its patches has it).
+    number: u64,
     /// The good builds of the engine that runs.
     good: u64,
     /// The offset of the build number (as in [`GateState::offset`]).
@@ -477,6 +479,8 @@ pub(super) struct NativeWorker {
     stock: Arc<StockSockets>,
     events: broadcast::Sender<Event>,
     modules: Arc<Mutex<BTreeMap<ClientPlatform, BTreeSet<PathBuf>>>>,
+    /// The Fast Refresh option of the session, for each new native engine.
+    fast_refresh: bool,
     #[cfg(feature = "test-support")]
     hooks: NativeHooks,
 }
@@ -510,13 +514,13 @@ impl NativeWorker {
         }
     }
 
-    /// The options of a new native engine of `platform` with the number `number`. Fast Refresh is off for a native
-    /// engine in stage 1 (Task 23 turns it on).
+    /// The options of a new native engine of `platform` with the number `number`. Fast Refresh is the option of the
+    /// session (`--no-fast-refresh`); the engine can turn it off for itself (two copies of `react-refresh`).
     fn native_options(&self, platform: Platform, number: u64) -> NativeDevOptions {
         NativeDevOptions {
             platform,
             env: process_environment(),
-            fast_refresh: false,
+            fast_refresh: self.fast_refresh,
             react_compiler: ReactCompiler::FromApp,
             cache: Some(self.data.join("cache")),
             maps: false,
@@ -542,6 +546,7 @@ impl NativeWorker {
             let mut record = NativeEngine {
                 gate: gate.clone(),
                 platform,
+                number,
                 good: 0,
                 offset: 0,
                 first: BuildState::Ok,
@@ -663,6 +668,7 @@ impl NativeWorker {
             // The new engine counts its good builds from 0: its numbers come after those of the old one.
             engine.offset = engine.build();
             engine.good = 0;
+            engine.number = number;
         }
         match DevNative::start(&self.app, options).await {
             Ok((dev, task)) => {
@@ -766,15 +772,13 @@ impl NativeWorker {
         let build = engine.build();
         let gate = engine.gate.clone();
         let was_error = std::mem::take(&mut engine.error_shown);
-        let facts = Facts {
-            failed: false,
-            reload_class: classes.config || classes.routes || engine.first_good,
-            schema_changed,
-            fast_refresh: false,
-            css_changed: false,
-        };
+        let (number, reload_class) = (engine.number, classes.config || classes.routes || engine.first_good);
+        // The engine answers for itself: it turns Fast Refresh off after its first build when the bundle has two copies
+        // of `react-refresh`.
+        let fast_refresh = gate.state.read().await.engine.as_ref().is_some_and(DevNative::fast_refresh);
+        let facts = Facts { failed: false, reload_class, schema_changed, fast_refresh, css_changed: false };
         let open = self.clients.ids_of(platform);
-        let decisions: Vec<(String, Decision)> = open
+        let decisions: Vec<(String, Decision, Option<&ClientUpdate>)> = open
             .iter()
             .map(|client| {
                 let update = task.updates.iter().find(|update| update.client() == client.as_str());
@@ -783,7 +787,7 @@ impl NativeWorker {
                     None if task.page_change == PageChange::Code && !facts.reload_class => Decision::Reload(JOINED_DURING_A_BUILD),
                     None => decide(facts, PageUpdate::Noop),
                 };
-                (client.clone(), decision)
+                (client.clone(), decision, update)
             })
             .collect();
         let action = if decisions.is_empty() {
@@ -794,15 +798,31 @@ impl NativeWorker {
             };
             decide(facts, page).action().unwrap_or(Action::None)
         } else {
-            decisions.iter().filter_map(|(_, decision)| decision.action()).max().unwrap_or(Action::None)
+            decisions.iter().filter_map(|(_, decision, _)| decision.action()).max().unwrap_or(Action::None)
         };
-        for (client, decision) in &decisions {
+        // The patches of this engine go into the site before the frames that name them (each in the ring of its own
+        // engine, so a web patch and a native patch of one change both stay served).
+        {
+            let mut site = write_site(&self.site);
+            for update in &task.updates {
+                if let ClientUpdate::Patch { patch, .. } = update {
+                    site.add_patch(platform, &patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
+                }
+            }
+        }
+        for (client, decision, update) in &decisions {
             if was_error {
                 self.clients.send(client, ServerFrame::Clear { kind: ErrorKind::Build });
             }
-            // Stage 1 has no Fast Refresh on native, so a decision is a reload or nothing (Task 23 adds the update).
-            if let Decision::Reload(reason) = decision {
-                self.clients.send(client, ServerFrame::Reload { build, reason: (*reason).to_string() });
+            match (decision, update) {
+                (Decision::Reload(reason), _) => {
+                    self.clients.send(client, ServerFrame::Reload { build, reason: (*reason).to_string() });
+                }
+                (Decision::Update { js: true, .. }, Some(ClientUpdate::Patch { patch, .. })) => {
+                    let js = JsUpdate { url: payload_url(number, &patch.file), seq: patch.seq, changed_ids: patch.changed_ids.clone() };
+                    self.clients.send(client, ServerFrame::Update { build, js: Some(js), css: None });
+                }
+                _ => {}
             }
         }
         if open.is_empty() && action == Action::Reload {
@@ -851,6 +871,7 @@ impl DevSession {
             stock: self.shared.native.stock.clone(),
             events: self.events.clone(),
             modules: self.natives.modules.clone(),
+            fast_refresh: self.fast_refresh,
             #[cfg(feature = "test-support")]
             hooks: self.native_hooks.clone(),
         };

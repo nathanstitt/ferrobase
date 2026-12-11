@@ -204,6 +204,14 @@ function start(parts) {
     let sending = false;
     /** @type {Set<number>} The builds for which the shell reloaded. */
     const reloaded = new Set();
+    /** The frames run one after the other: an `update` waits for its patch before the next frame runs. */
+    let frames = Promise.resolve();
+    /**
+     * While `applyJs` runs, a reload that the runtime asks for waits here: the shell sends `applied` first, then
+     * reloads (as the web shell). `undefined`: no update runs; `null`: an update runs and asked for no reload.
+     * @type {string | null | undefined}
+     */
+    let heldReload = undefined;
     /** The origin of the bundle: `load` fetches from it only, so the secret goes nowhere else. */
     const ownOrigin = originOf(parts, origin + '/');
     /** The console's own `warn`, before the shell wraps it: a line of the shell is no `log` frame. */
@@ -377,6 +385,48 @@ function start(parts) {
             });
     }
 
+    /**
+     * The `js` part of an `update`: the runtime loads the patch and runs the rules of spec 11. The runtime asks for each
+     * reload with `shell.reload`, which is held until `applied` is sent, so the server hears the result before the app goes.
+     * @param {Extract<FerrobaseNativeServerFrame, { t: 'update' }>} frame
+     * @returns {Promise<void>}
+     */
+    async function applyUpdate(frame) {
+        /** @type {'refresh' | 'none' | 'reload'} */
+        let result = 'none';
+        /** @type {string | null} */
+        let reason = null;
+        if (frame.js) {
+            const apply = shell.applyJs;
+            if (apply) {
+                heldReload = null;
+                try {
+                    result = await apply(frame.js);
+                    reason = heldReload;
+                } catch (error) {
+                    // A runtime that failed keeps the reload that it asked for; with none, the failure is the reason: the app
+                    // must not stay with a half applied update.
+                    const message = error instanceof Error ? error.message : String(error);
+                    reason = heldReload ?? 'the update failed: ' + message;
+                } finally {
+                    heldReload = undefined;
+                }
+            } else {
+                reason = 'the app has no runtime that applies JavaScript';
+            }
+        }
+        if (reason !== null) {
+            result = 'reload';
+        } else if (result === 'reload') {
+            reason = 'the runtime gave the result reload';
+        }
+        shell.build = frame.build;
+        send({ t: 'applied', build: frame.build, result });
+        if (reason !== null) {
+            reloadFor(frame.build, reason);
+        }
+    }
+
     /** @param {FerrobaseNativeServerFrame} frame */
     function run(frame) {
         switch (frame.t) {
@@ -393,13 +443,10 @@ function start(parts) {
                 reloadFor(frame.build, frame.reason);
                 return;
             case 'update':
-                // A good build: its errors are gone. Stage 1: each update is a reload.
+                // A good build: its errors are gone.
                 clear('build');
                 clear('backend');
-                send({ t: 'applied', build: frame.build, result: 'reload' });
-                shell.build = frame.build;
-                reloadFor(frame.build, 'update');
-                return;
+                return applyUpdate(frame);
             case 'error':
                 showError(frame.kind, frame.errors);
                 return;
@@ -445,7 +492,9 @@ function start(parts) {
                 warn.call(parts.console, '[ferrobase dev] a frame of the server is not JSON:', String(event.data).slice(0, 200), String(error));
                 return;
             }
-            run(frame);
+            frames = frames.then(() => run(frame)).catch((error) => {
+                warn.call(parts.console, '[ferrobase dev] a frame failed:', String(error));
+            });
         };
         opened.onclose = (event) => {
             if (socket !== opened || stopped) {
@@ -473,7 +522,13 @@ function start(parts) {
     shell.send = send;
     shell.load = load;
     shell.showError = showError;
-    shell.reload = (reason) => reloadFor(shell.build, reason);
+    shell.reload = (reason) => {
+        if (heldReload === null) {
+            heldReload = reason;
+        } else if (heldReload === undefined) {
+            reloadFor(shell.build, reason);
+        }
+    };
     for (const level of LEVELS) {
         const first = parts.console[level];
         parts.console[level] = (...args) => {

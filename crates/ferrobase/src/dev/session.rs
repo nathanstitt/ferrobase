@@ -711,8 +711,11 @@ pub struct DevSession {
     /// The state of React Compiler in the engine (`on`, `off (…)`), from its first task: a `built` event with no task
     /// gives it.
     compiler_state: String,
-    /// The number of the engine: each `DevWeb::start` adds 1.
+    /// The last number of an engine of the session: each `DevWeb::start` and each native engine adds 1.
     engine: u64,
+    /// The number of the web engine that runs (the `payload_url` of its patches has it; native engines take numbers of
+    /// the same sequence, so `engine` is not it).
+    web_engine: u64,
     external: ExternalIds,
     /// The errors of the last start of an engine that failed; the batches give them again until a config change.
     start_errors: Vec<Diagnostic>,
@@ -1015,6 +1018,7 @@ impl DevSession {
             web: None,
             compiler_state: String::new(),
             engine: 0,
+            web_engine: 0,
             external: ExternalIds::default(),
             start_errors: Vec::new(),
             styles: DevStyles::default(),
@@ -1419,6 +1423,7 @@ impl DevSession {
             tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
         }
         self.engine += 1;
+        self.web_engine = self.engine;
         write_site(&self.shared.site).set_engine(ClientPlatform::Web, self.engine);
         let pages = std::mem::take(&mut self.pages);
         match DevWeb::start(&self.app, self.dev_options()).await {
@@ -1980,7 +1985,7 @@ impl DevSession {
             decisions.iter().filter(|(client, ..)| self.lazy_failed.remove(client).is_some()).map(|(client, ..)| client.clone()).collect();
         self.drop_away_pages(task, bumped).await;
         self.publish();
-        let engine = self.engine;
+        let engine = self.web_engine;
         if let Some(task) = task {
             let mut site = write_site(&self.shared.site);
             for update in &task.updates {
