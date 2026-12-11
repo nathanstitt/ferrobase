@@ -152,10 +152,7 @@ fn xcode_bundle_id(app: &Path) -> Option<String> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "xcodeproj"))
         .collect();
     paths.sort();
-    paths
-        .iter()
-        .filter_map(|project| read(&project.join("project.pbxproj")))
-        .find_map(|text| app_target_bundle_id(&text))
+    paths.iter().filter_map(|project| read(&project.join("project.pbxproj"))).find_map(|text| app_target_bundle_id(&text))
 }
 
 /// The first literal `PRODUCT_BUNDLE_IDENTIFIER` in `text`.
