@@ -1,8 +1,9 @@
 # Patched: `rolldown-notify` 11.0.1
 
 This directory is the crates.io package `rolldown-notify` 11.0.1 (Rolldown's fork of `notify`, which
-`rolldown_fs_watcher` 1.3.2 uses), with two local fixes: the inotify race in two parts (a new directory, and a directory made
-again), and the order of a late FSEvents removal (macOS). The workspace uses it in place of the crates.io package
+`rolldown_fs_watcher` 1.3.2 uses), with three local fixes: the inotify race in two parts (a new directory, and a directory
+made again), the order of a late FSEvents removal (macOS), and a race of the poll watcher (a file that goes during a
+scan). The workspace uses it in place of the crates.io package
 through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 
 ## Source
@@ -16,10 +17,11 @@ through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 ## The fix
 
 `LOCAL-CHANGES.patch` is the whole change (`patch -R -p1` in a copy of this directory, then the removal of the
-patch file and of this file, gives the package byte for byte). It changes three files:
+patch file and of this file, gives the package byte for byte). It changes four files:
 
 - `src/inotify.rs`: the fix below, in its two parts.
 - `src/fsevent.rs`: the fix of a late removal ("A removal of a path that exists", below).
+- `src/poll.rs`: the fix of a hash that cannot be read ("A file that goes during a scan", below).
 - `Cargo.toml`: `[lints.rust] warnings = "allow"`. Cargo caps the lints of a crates.io dependency but not of a path
   dependency, and the workspace builds with `CARGO_BUILD_WARNINGS=deny`: rustc 1.100 warns on this package's macOS
   code (a deprecated `fetch_update`, unused `upgrade_with`/`upgraded_with`). The table does for the copy what Cargo
@@ -87,10 +89,31 @@ Proof: `fsevent::tests::a_removal_of_a_path_that_exists_is_followed_by_a_create`
 `cargo test --manifest-path Cargo.toml --lib fsevent` and a scratch `CARGO_TARGET_DIR`: the copy is not a member of
 the workspace), and `w1_a_directory_removed_and_made_again_is_watched` (`crates/ferrobase/tests/dev_watcher.rs`).
 
+The two flags can also be flushed by the debouncer in two batches (`Remove` in one, `Create` in the next). The
+debouncer is not patched for that: the watcher of `ferrobase dev` checks the path of each `Delete`, and for a path that
+exists it gives the differences with the files that it knows below it (review of Task 24, `crates/ferrobase/src/dev/
+watcher.rs`, `a_delete_of_a_path_that_exists_again_gives_the_differences_below_it`).
+
+### A file that goes during a scan (the poll watcher)
+
+With `compare_contents`, a scan of the poll watcher reads the metadata of each file in its walk, and then reads its
+bytes for a hash. A file that is renamed or removed between the two reads has no hash (`None`), and upstream compares
+that with the old hash: `Modify(Data(Any))` for a file that is gone. The test `poll::tests::rename_file` of the package
+failed on macOS in this way (one run of the suite, 2026-12-10: `Modify(Data(Any))` of `entry` in place of its
+`Remove`). The fix: a hash of `None` is no change of the data; the next scan gives the removal. A file that was not
+readable and is now readable still gives the change. The changed place has a comment that starts with "ferrobase patch
+(a hash that cannot be read)". `ferrobase dev` (`--watch-poll`) does not turn `compare_contents` on, but the fix is in
+the copy so that the package's own tests pass.
+
+Proof: `poll::data::hash_tests::a_hash_that_cannot_be_read_is_no_change_of_the_data` (red before the fix:
+`left: Some(Modify(Data(Any))) right: None`).
+
 `LOCAL-CHANGES.patch` is the output of `diff -ruN a b`, with `a` the files of the crates.io package and `b` the files
-of this copy that the change touches (the patch file is written by the command, not by an editor).
+of this copy that the change touches. The section of `src/poll.rs` is the text of that output, added to the file with
+an editor (the rule of the repository: no shell redirection onto a tracked file); `patch -R` still gives the package
+byte for byte.
 
 ## When to remove it
 
-When a release of `rolldown_fs_watcher` depends on a `rolldown-notify` (or `notify`) with both fixes: remove this
+When a release of `rolldown_fs_watcher` depends on a `rolldown-notify` (or `notify`) with these fixes: remove this
 directory, the `[patch.crates-io]` entry and `third-party` from the `exclude` list, and keep the tests.

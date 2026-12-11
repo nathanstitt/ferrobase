@@ -497,7 +497,10 @@ mod data {
                         Some(EventKind::Modify(ModifyKind::Metadata(
                             MetadataKind::WriteTime,
                         )))
-                    } else if new.hash != old.hash {
+                    // ferrobase patch (a hash that cannot be read): a file that went between the read of its metadata
+                    // and the read of its bytes has no hash; that is no change of its data (the next scan gives the
+                    // removal).
+                    } else if new.hash.is_some() && new.hash != old.hash {
                         Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
                     } else {
                         None
@@ -578,6 +581,30 @@ mod data {
             } else {
                 self.emit(Err(e));
             }
+        }
+    }
+
+    // ferrobase patch (a hash that cannot be read): the test of the fix in `compare_to_kind`.
+    #[cfg(test)]
+    mod hash_tests {
+        use super::*;
+
+        /// A scan reads the metadata of a file, and the file goes (a rename, a removal) before the scan reads its bytes:
+        /// its hash is `None`. That is no change of its data: the next scan gives the removal.
+        #[test]
+        fn a_hash_that_cannot_be_read_is_no_change_of_the_data() {
+            let file_type = std::fs::metadata(env!("CARGO_MANIFEST_DIR")).expect("metadata").file_type();
+            let data = |hash: Option<u64>| PathData { mtime: SystemTime::UNIX_EPOCH, file_type, hash, last_check: Instant::now() };
+            let (read, unread) = (data(Some(1)), data(None));
+            assert_eq!(PathData::compare_to_kind(Some(&read), Some(&unread)), None);
+            assert_eq!(
+                PathData::compare_to_kind(Some(&read), Some(&data(Some(2)))),
+                Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            );
+            assert_eq!(
+                PathData::compare_to_kind(Some(&unread), Some(&read)),
+                Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+            );
         }
     }
 }
