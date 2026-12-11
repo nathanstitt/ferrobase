@@ -29,6 +29,8 @@ globalThis.fetch = function (url, init) {
     return Promise.resolve({ ok: answer.status === 200, status: answer.status, text: () => Promise.resolve(answer.text) });
 };
 globalThis.reloads = [];
+// The order of the calls that matter at a reload: `hide` of the native LogBox and `reload` of DevSettings.
+globalThis.order = [];
 globalThis.exceptions = [];
 globalThis.cleared = 0;
 globalThis.selected = [];
@@ -55,7 +57,9 @@ for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
 
 /// React Native's modules that phase 2 imports, as stand-ins.
 const REACT_NATIVE: &str = r"
-export const DevSettings = { reload(reason) { reloads.push(reason === undefined ? null : reason); } };
+export const DevSettings = { reload(reason) { order.push('reload'); reloads.push(reason === undefined ? null : reason); } };
+// Android's native LogBox: a dialog of its own, which `hide` closes. iOS has no such module (`get` gives null).
+export const TurboModuleRegistry = { get(name) { return name === 'LogBox' ? { hide() { order.push('hide'); } } : null; } };
 export const LogBox = {
     addException(error) {
         exceptions.push(error);
@@ -75,7 +79,8 @@ export function setSelectedLog(index) { selected.push(index); }
 /// observer that keeps the last state in `box`.
 const REACT_NATIVE_REAL_LOGBOX: &str = r"
 import * as LogBoxData from 'react-native/Libraries/LogBox/Data/LogBoxData';
-export const DevSettings = { reload(reason) { reloads.push(reason === undefined ? null : reason); } };
+export const DevSettings = { reload(reason) { order.push('reload'); reloads.push(reason === undefined ? null : reason); } };
+export const TurboModuleRegistry = { get(name) { return name === 'LogBox' ? { hide() { order.push('hide'); } } : null; } };
 export const LogBox = {
     addException(error) { exceptions.push(error); LogBoxData.addException(error); },
     clearAllLogs() { cleared += 1; LogBoxData.clear(); },
@@ -413,6 +418,21 @@ fn an_update_frame_reloads_in_stage_1() {
     phone.frame(0, &update);
     assert_eq!(phone.json("reloads.length"), 1);
     assert_eq!(phone.sent(0).last().unwrap(), &serde_json::json!({ "t": "applied", "build": 5, "result": "reload" }));
+}
+
+/// On Android the LogBox screen of an error is a dialog of its own. LogBox closes it in a `setTimeout`, which a reload in
+/// the same turn never lets run, so the dialog stayed over the app that loaded again (a black screen, found by
+/// `e2e-native/run-dev.sh android error`). The shell closes the dialog itself, just before it reloads.
+#[test]
+fn a_reload_closes_the_native_logbox_before_it_reloads() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    phone.frame(0, &build_error());
+    phone.run("flush()");
+    phone.frame(0, &serde_json::json!({ "t": "update", "build": 5, "js": { "url": "/p.js", "seq": 1, "changedIds": ["a"] } }));
+    assert_eq!(phone.json("order"), serde_json::json!(["hide", "reload"]));
+    phone.frame(0, &serde_json::json!({ "t": "reload", "build": 6, "reason": "r" }));
+    assert_eq!(phone.json("order"), serde_json::json!(["hide", "reload", "hide", "reload"]));
 }
 
 #[test]

@@ -14,7 +14,7 @@ export default function Home() {
     const [lazy, setLazy] = useState('')
     const load = async () => {
         const mod = await import('../lib/lazy')
-        // The dev runner (e2e-native/spike/dev-spike.sh) reads this line: import() works on the device.
+        // The dev runner (e2e-native/run-dev.sh, flow start) reads this line: import() works on the device.
         log(`dynamic-import ${mod.lazyResult}`)
         setLazy(mod.lazyResult)
     }

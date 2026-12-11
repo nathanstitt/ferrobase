@@ -646,11 +646,12 @@ fn native_with_an_unknown_platform_is_a_usage_error() {
 }
 
 #[test]
-fn the_help_of_native_starts_with_experimental() {
+fn the_help_of_native_says_what_it_does_and_has_no_experimental_label() {
     let output = finished(ferrobase(&["dev", "--help"]));
     let help = String::from_utf8_lossy(&output.stdout).to_string();
     let line = help.lines().skip_while(|line| !line.contains("--native")).nth(1).unwrap_or_default();
-    assert!(line.trim_start().starts_with("Experimental:"), "{help}");
+    assert!(line.trim_start().starts_with("Serve a native bundle"), "{help}");
+    assert!(!help.contains("Experimental"), "{help}");
 }
 
 #[test]

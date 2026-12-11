@@ -1,0 +1,20 @@
+# The flow class of e2e-native/run-dev.sh, in two parts.
+# before: open the dev lab (its padding box logs its width).
+# after: the class of the box changed (the app loads again): the box logged its new width; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - runFlow: mark.yaml

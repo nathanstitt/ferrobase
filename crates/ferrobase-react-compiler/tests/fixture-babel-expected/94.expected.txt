@@ -10,9 +10,11 @@ import { open } from '@op-engineering/op-sqlite';
 import { useEffect, useRef, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { log } from '../lib/app-log';
+import { serverUrl } from '../lib/server-url';
 
-// e2e-native/run.sh gives each build the address of the server that it starts (a public env value, inlined).
-const SERVER = String(process.env.FERROBASE_PUBLIC_E2E_SERVER);
+// A debug bundle takes its server from its origin; e2e-native/run.sh gives each other build the address of the server
+// that it starts (lib/server-url.ts).
+const SERVER = serverUrl();
 // Alice of the example app (`--dev-user` of the runner's server).
 const USER_ID = '0616C696365000000000000000';
 

@@ -1,0 +1,27 @@
+# The flow error of e2e-native/run-dev.sh, in three parts.
+# before: open the dev lab.
+# red: the app shows the build error (the name of the file is in its text); a screenshot.
+# fixed: the file is right again (the app loads again): the lab, and the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+- runFlow:
+    when:
+      true: ${STEP == "red"}
+    commands:
+      - assertVisible: ".*dev\\.tsx.*"
+      - takeScreenshot: error-red
+- runFlow:
+    when:
+      true: ${STEP == "fixed"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - runFlow: mark.yaml

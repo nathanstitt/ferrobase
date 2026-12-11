@@ -181,6 +181,27 @@ fn each_json_condition_of_the_readme_is_read_by_the_server() {
 
 /// The README names each code, flag, key and directive of React Compiler that a user reads in a message or writes.
 #[test]
+fn the_readme_names_each_flag_of_dev_and_of_dev_device() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    for args in [vec!["dev", "--help"], vec!["dev", "device", "--help"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ferrobase")).args(&args).output().unwrap();
+        assert!(output.status.success(), "{args:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        // An option line of clap's help: two spaces, an optional short flag, then the long flag.
+        let flags: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.split_whitespace().find(|word| word.starts_with("--")))
+            .map(|word| word.trim_end_matches(','))
+            .filter(|flag| *flag != "--help")
+            .collect();
+        assert!(!flags.is_empty(), "no flag in the help of {args:?}");
+        for flag in flags {
+            assert!(readme.contains(&format!("`{flag}")), "the README does not name {flag} of `ferrobase {}`", args.join(" "));
+        }
+    }
+}
+
+#[test]
 fn the_readme_names_each_react_compiler_code_and_option() {
     let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
     for text in [

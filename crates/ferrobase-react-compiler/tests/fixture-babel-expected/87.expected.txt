@@ -1,48 +1,23 @@
 import { c as _c } from "react/compiler-runtime";
-// The dev lab of the native dev runner (e2e-native/spike/dev-spike.sh, mode refresh; fact N3 and the device half of
-// fact N4). The runner changes DEV_LAB_TEXT_A in this file; the button dev-apply asks the scratch server for the last
-// update and gives it to the dev runtime (applyJs). A hot update keeps the count; a remount logs `mounted 2`.
+// The dev lab of the native dev runner (e2e-native/run-dev.sh). The runner changes the files of its copy of this app
+// while the app runs, and checks the log lines below and the text on the screen:
+//  - DEV_LAB_TEXT_A, the count of the counter and the line `dev-lab mounted <n>`: a hot update keeps the count and
+//    makes no new mount; a reload makes a new mount;
+//  - the helper value (lib/dev-helper.ts), which a component that imports it shows;
+//  - the padding box: its class changes the size that onLayout reports (`dev-pad w=<n>`);
+//  - the routes of the app, from the sitemap (the flow route adds one);
+//  - the notes of the dev server (package notes), and a button that adds one.
+import { newId } from '@ferrobase/client';
+import { useSitemap } from 'one';
 import { useEffect, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
+import { type LayoutChangeEvent, Pressable, Text, View } from 'react-native';
 import { log } from '../lib/app-log';
+import { helperValue } from '../lib/dev-helper';
+import { useDevNotes } from '../lib/dev-notes';
 type DevGlobal = {
   __devLabMounts?: number;
-  __FERROBASE_DEV__?: {
-    origin?: string;
-  };
-  __ferrobase_dev__?: {
-    applyJs?: (js: {
-      url: string;
-      seq: number;
-      changedIds: string[];
-    }) => Promise<'refresh' | 'none' | 'reload'>;
-  };
-  __ferrobase_refresh_hook?: unknown;
-  __REACT_DEVTOOLS_GLOBAL_HOOK__?: {
-    renderers?: {
-      size: number;
-    };
-    onCommitFiberRoot?: (id: number, ...rest: unknown[]) => unknown;
-  };
 };
 const dev = globalThis as DevGlobal;
-type Next = {
-  url: string;
-  seq: number;
-  changedIds: string[];
-};
-function apply() {
-  const origin = dev.__FERROBASE_DEV__?.origin ?? '';
-  fetch(`${origin}/spike/next`).then(answer => answer.json() as Promise<Next>).then(js => {
-    const applyJs = dev.__ferrobase_dev__?.applyJs;
-    if (applyJs === undefined) throw new Error('applyJs is not a function');
-    return applyJs({
-      url: js.url,
-      seq: js.seq,
-      changedIds: js.changedIds
-    });
-  }).then(result => log(`spike-apply ${result}`), (error: Error) => log(`spike-apply-failed ${error.message}`));
-}
 function Counter() {
   const $ = _c(4);
   const [count, setCount] = useState(0);
@@ -80,26 +55,136 @@ function mounted() {
   // A global count: a patch runs this module again, so a module-level count would start again at 0.
   dev.__devLabMounts = (dev.__devLabMounts ?? 0) + 1;
   log(`dev-lab mounted ${dev.__devLabMounts}`);
-  // Which eval the shell's `load` uses on this device (spec 9).
-  log(`eval globalEvalWithSourceUrl=${typeof (globalThis as {
-    globalEvalWithSourceUrl?: unknown;
-  }).globalEvalWithSourceUrl}`);
-  const hook = dev.__REACT_DEVTOOLS_GLOBAL_HOOK__;
-  // `renderers` is empty when react-refresh made the hook (its own hook's `inject` keeps no renderer), so it does not
-  // say if React Native's renderer uses the hook. A commit does: the next commit through the hook's
-  // `onCommitFiberRoot` logs the renderer's id one time.
-  log(`refresh-hook same=${String(dev.__ferrobase_refresh_hook === hook)} renderers=${String(hook?.renderers?.size)}`);
-  const commit = hook?.onCommitFiberRoot;
-  if (hook !== undefined && commit !== undefined) {
-    hook.onCommitFiberRoot = function (id, ...rest) {
-      hook.onCommitFiberRoot = commit;
-      log(`refresh-hook commit renderer=${String(id)}`);
-      return commit.call(this, id, ...rest);
-    };
+}
+function logPad(event: LayoutChangeEvent) {
+  log(`dev-pad w=${Math.round(event.nativeEvent.layout.width)}`);
+}
+function Pad() {
+  const $ = _c(1);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <View testID="dev-pad" className="p-4 bg-amber-300" onLayout={logPad}><View style={{
+        width: 40,
+        height: 8
+      }} /></View>;
+    $[0] = t0;
+  } else {
+    t0 = $[0];
   }
+  return t0;
+}
+function Routes() {
+  const $ = _c(10);
+  const sitemap = useSitemap();
+  let t0;
+  if ($[0] !== sitemap?.children) {
+    t0 = sitemap?.children ?? [];
+    $[0] = sitemap?.children;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  let T0;
+  let t1;
+  let t2;
+  if ($[2] !== t0) {
+    const paths = t0.map(_temp2);
+    T0 = Text;
+    t2 = "dev-routes";
+    t1 = paths.join(",");
+    $[2] = t0;
+    $[3] = T0;
+    $[4] = t1;
+    $[5] = t2;
+  } else {
+    T0 = $[3];
+    t1 = $[4];
+    t2 = $[5];
+  }
+  const t3 = `routes:${t1}`;
+  let t4;
+  if ($[6] !== T0 || $[7] !== t2 || $[8] !== t3) {
+    t4 = <T0 testID={t2}>{t3}</T0>;
+    $[6] = T0;
+    $[7] = t2;
+    $[8] = t3;
+    $[9] = t4;
+  } else {
+    t4 = $[9];
+  }
+  return t4;
+}
+function _temp2(child) {
+  return String(child.href);
+}
+function Notes() {
+  const $ = _c(12);
+  const {
+    rows,
+    add
+  } = useDevNotes();
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
+      alignItems: "center",
+      gap: 4
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const t1 = `notes:${rows}`;
+  let t2;
+  if ($[1] !== t1) {
+    t2 = <Text testID="dev-notes">{t1}</Text>;
+    $[1] = t1;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  let t3;
+  if ($[3] !== add) {
+    t3 = () => add(`native ${newId()}`);
+    $[3] = add;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  let t4;
+  let t5;
+  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = {
+      padding: 8,
+      backgroundColor: "#e5e7eb"
+    };
+    t5 = <Text>Add a note</Text>;
+    $[5] = t4;
+    $[6] = t5;
+  } else {
+    t4 = $[5];
+    t5 = $[6];
+  }
+  let t6;
+  if ($[7] !== t3) {
+    t6 = <Pressable testID="dev-add-note" role="button" onPress={t3} style={t4}>{t5}</Pressable>;
+    $[7] = t3;
+    $[8] = t6;
+  } else {
+    t6 = $[8];
+  }
+  let t7;
+  if ($[9] !== t2 || $[10] !== t6) {
+    t7 = <View style={t0}>{t2}{t6}</View>;
+    $[9] = t2;
+    $[10] = t6;
+    $[11] = t7;
+  } else {
+    t7 = $[11];
+  }
+  return t7;
 }
 export default function DevLab() {
-  const $ = _c(6);
+  const $ = _c(2);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = [];
@@ -109,38 +194,16 @@ export default function DevLab() {
   }
   useEffect(mounted, t0);
   let t1;
-  let t2;
-  let t3;
-  let t4;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
+    t1 = <View nativeID="MARKER_DEV" style={{
       flex: 1,
       alignItems: "center",
-      paddingTop: 140,
-      gap: 16
-    };
-    t2 = <Text>Dev lab</Text>;
-    t3 = <Counter />;
-    t4 = <Text testID="dev-text">DEV_LAB_TEXT_A</Text>;
+      paddingTop: 100,
+      gap: 10
+    }}><Text>Dev lab</Text><Counter /><Text testID="dev-text">DEV_LAB_TEXT_A</Text><Text testID="dev-helper">{`helper:${helperValue}`}</Text><Pad /><Routes /><Notes /></View>;
     $[1] = t1;
-    $[2] = t2;
-    $[3] = t3;
-    $[4] = t4;
   } else {
     t1 = $[1];
-    t2 = $[2];
-    t3 = $[3];
-    t4 = $[4];
   }
-  let t5;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = <View nativeID="MARKER_DEV" style={t1}>{t2}{t3}{t4}<Pressable testID="dev-apply" role="button" onPress={apply} style={{
-        padding: 8,
-        backgroundColor: "#e5e7eb"
-      }}><Text>Apply</Text></Pressable></View>;
-    $[5] = t5;
-  } else {
-    t5 = $[5];
-  }
-  return t5;
+  return t1;
 }

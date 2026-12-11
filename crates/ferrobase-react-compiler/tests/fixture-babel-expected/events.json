@@ -1145,7 +1145,7 @@
         {
             "kind": "compiled",
             "function": [
-                39,
+                20,
                 1
             ],
             "name": "Counter",
@@ -1154,11 +1154,38 @@
         {
             "kind": "compiled",
             "function": [
-                70,
+                40,
+                1
+            ],
+            "name": "Pad",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                48,
+                1
+            ],
+            "name": "Routes",
+            "memoSlots": 10
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                54,
+                1
+            ],
+            "name": "Notes",
+            "memoSlots": 12
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                66,
                 16
             ],
             "name": "DevLab",
-            "memoSlots": 6
+            "memoSlots": 2
         }
     ],
     "e2e-native/fixture/app/gesture.tsx": [
@@ -1341,7 +1368,7 @@
         {
             "kind": "compiled",
             "function": [
-                63,
+                65,
                 1
             ],
             "name": "useQueuePage",
@@ -1350,7 +1377,7 @@
         {
             "kind": "compiled",
             "function": [
-                172,
+                174,
                 16
             ],
             "name": "QueueScreen",
@@ -1423,10 +1450,23 @@
     "e2e-native/fixture/lib/build-label.ts": [],
     "e2e-native/fixture/lib/cycle-a.ts": [],
     "e2e-native/fixture/lib/cycle-b.ts": [],
+    "e2e-native/fixture/lib/dev-helper.ts": [],
+    "e2e-native/fixture/lib/dev-notes.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                8
+            ],
+            "name": "useDevNotes",
+            "memoSlots": 5
+        }
+    ],
     "e2e-native/fixture/lib/lazy.ts": [],
     "e2e-native/fixture/lib/platform.native.ts": [],
     "e2e-native/fixture/lib/platform.web.ts": [],
     "e2e-native/fixture/lib/render-log.ts": [],
+    "e2e-native/fixture/lib/server-url.ts": [],
     "example/app/_layout.tsx": [
         {
             "kind": "compiled",

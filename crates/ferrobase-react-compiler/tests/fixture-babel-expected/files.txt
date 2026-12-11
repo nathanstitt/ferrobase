@@ -100,10 +100,13 @@ e2e-native/fixture/lib/app-log.ts
 e2e-native/fixture/lib/build-label.ts
 e2e-native/fixture/lib/cycle-a.ts
 e2e-native/fixture/lib/cycle-b.ts
+e2e-native/fixture/lib/dev-helper.ts
+e2e-native/fixture/lib/dev-notes.ts
 e2e-native/fixture/lib/lazy.ts
 e2e-native/fixture/lib/platform.native.ts
 e2e-native/fixture/lib/platform.web.ts
 e2e-native/fixture/lib/render-log.ts
+e2e-native/fixture/lib/server-url.ts
 example/app/_layout.tsx
 example/app/index.tsx
 example/app/memo.tsx

@@ -57,11 +57,13 @@ Then open http://127.0.0.1:8080/. The dev server watches the files of the app an
 | `--dev-user <ID[:ROLE]>` | As for `serve`. Give it once for each user. |
 | `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
 | `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
-| `--native <ios\|android>` | Experimental. One native engine for the platform. Give it once for each platform; the same platform two times is a usage error. See "Native dev mode". |
+| `--native <ios\|android>` | One native engine for the platform. Give it once for each platform; the same platform two times is a usage error. See "Native dev mode". |
 
-### Native dev mode (experimental)
+### Native dev mode
 
 `--native` makes the dev server serve a React Native debug binary beside the web page. The binary loads its bundle from the dev server, and a file change shows on the device with no manual step. A stock debug binary asks for the server on port 8081, so start with `--port 8081`.
+
+Each change of the app's files reloads the app on the device (there is no Fast Refresh on native yet: the state of the app starts again). A build error shows on the device as a red screen with the message and the place of the error, and the next good build loads the app again. A change of a schema or of server code starts the backend again, and the app loads again. A client that the app makes with `connect` takes its server from the dev server that the bundle came from: `devServerUrl()` of `@ferrobase/client` gives `{ http, ws }` in a debug bundle, and `null` in a production bundle.
 
 ```bash
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --port 8081 --native ios --native android
@@ -88,7 +90,7 @@ The `ready` line has an `addresses` list. Each device uses the address of its ki
 - Android: for each device that `adb devices` gives in the state `device`, `adb -s <serial> reverse tcp:<port> tcp:<port>`.
 - iOS: for each booted simulator, `xcrun simctl spawn <udid> defaults write <bundle id> RCT_jsLocation localhost:<port>`. The bundle id is `--ios-bundle-id`, else the key `"ferrobase": { "iosBundleId": "…" }` of the `package.json` of `--app`. With neither, the simulators are skipped and the output says why.
 - `--platform <ios|android>` limits the work to one platform. `--port <n>` is the port of the running dev server (8080 by default).
-- Stdout has one line for each device, or with `--json` one object `{"devices": [{"platform", "id", "name", "action", "ok", "message"}]}`. A program that is not installed gives a line with a message and no error for the other platform. Exit 0: each action passed, also with no device. Exit 1: an action failed. Exit 2: a usage error, for example a bundle id with a character outside `A-Z a-z 0-9 . -`.
+- Stdout has one line for each device, or with `--json` one object `{"devices": [{"platform", "id", "name", "action", "ok", "message"}]}`. A program that is not installed gives a line with a message and no error for the other platform. Exit 0: each action passed, also with no device. Exit 1: an action failed. Exit 2: a usage error, for example a bundle id with a character outside `A-Z a-z 0-9 . -`, with no dot, or with an empty label. A device that `adb` lists as `unauthorized` or `offline` is listed with a message, and gets no action.
 
 There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
 
@@ -105,6 +107,11 @@ Stdout has one JSON line for each event; the log goes to stderr. A test or a too
 | `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
 | `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
 | `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
+| `bundle` | `platform`, `build`, `bytes`, `durationMs`, `multipart` | A bundle answer to a phone ended (`--native`). |
+| `native` | `client`, `platform`, `state` (`connected`, `gone`), `fingerprint?`, `warning?` | A native client opened its dev socket, or left it. |
+| `log` | `client`, `platform`, `level`, `message` | The app on a phone wrote a line with `console` (`--native`). |
+
+With `--native`, `built`, `failed` and `applied` also have a `platform` (`web`, `ios` or `android`), and `ready` has `native` (the build number and first state of each native engine) and `addresses`.
 
 `build` is the number of the last good build that a page can see: 1 after a good first build, 0 when the first build failed. A good build whose `action` is not `none` adds 1. A build error has the codes of `ferrobase build` (see "Error codes"). Each error is also one `error:` line on stderr, and each warning one `warning:` line.
 
@@ -319,7 +326,7 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
 - For React Compiler: an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5) and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
+- OTA updates (part 5c of sub-project 5), and Fast Refresh on native (native dev mode reloads the app). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -570,7 +577,8 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
-- The header comments of the two scripts give the tools, the environment variables and each step.
+- The header comments of the scripts give the tools, the environment variables and each step.
+- `run-dev.sh` proves native dev mode (`ferrobase dev --native`) with the stock debug binary (`build-binaries.sh <platform> debug`): `JAVA_HOME=<JDK 17> [ANDROID_HOME=<Android SDK>] e2e-native/run-dev.sh <ios|android> [flow ...]`. Each flow has its own dev server and data directory, and it changes the fixture's files while the app runs (the runner puts them back). The flows are `start` (the binary loads its bundle from the dev server), `reload` (a changed module reloads the app), `error` (a syntax error shows on the screen, and the fix loads the app), `route` (a new route file), `class` (a changed class) and `server` (a changed rule starts the backend again; a second client writes a row that the app shows). Its reads wait on the dev server's events and never on a time.
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
 - The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for that local `ws://` server. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 

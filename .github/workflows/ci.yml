@@ -87,9 +87,10 @@ jobs:
               with:
                   node-version: 26
             # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
-            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). Only the native
-            # bundle test of crates/ferrobase-build/tests/native.rs reads the native e2e fixture (CI builds no native
-            # binary).
+            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native bundle
+            # test of crates/ferrobase-build/tests/native.rs (part `build`) and the native dev tests of the ferrobase
+            # crate (part `rest`) read the native e2e fixture (CI builds no native binary and runs no device:
+            # e2e-native/run-dev.sh is a local command).
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: client
@@ -100,7 +101,7 @@ jobs:
               if: matrix.part != 'sync'
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'build'
+              if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
             # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
             # part fails, so no part can pass with no tests.

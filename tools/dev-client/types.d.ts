@@ -148,6 +148,8 @@ interface FerrobaseLogBoxEntry {
 /** The parts of React Native that the native shell's `start` takes (stand-ins in a test). */
 interface FerrobaseNativeParts {
     DevSettings: { reload(reason?: string): void }
+    /** `get('LogBox')` is Android's native LogBox (a dialog that `hide` closes), and null on iOS. */
+    TurboModuleRegistry: { get(name: 'LogBox'): { hide(): void } | null }
     LogBox: { addException(error: FerrobaseLogBoxException): void; clearAllLogs(): void }
     /** LogBox's entries (`LogBoxData`): the shell dismisses only its own. */
     LogBoxData: {
@@ -197,6 +199,7 @@ declare var globalEvalWithSourceUrl: ((code: string, url: string) => unknown) | 
 
 declare module 'react-native' {
     export const DevSettings: FerrobaseNativeParts['DevSettings']
+    export const TurboModuleRegistry: FerrobaseNativeParts['TurboModuleRegistry']
     export const LogBox: FerrobaseNativeParts['LogBox']
 }
 

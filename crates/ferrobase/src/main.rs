@@ -268,7 +268,7 @@ struct DevRunArgs {
     /// Read the file system at an interval, for a file system that gives no change events.
     #[arg(long)]
     watch_poll: bool,
-    /// Experimental: serve a native bundle of this platform (ios or android) to a React Native debug binary, beside
+    /// Serve a native bundle of this platform (ios or android) to a React Native debug binary, beside
     /// the web page. Give it once for each platform. A stock binary asks on port 8081: start with `--port 8081`,
     /// or run `ferrobase dev device` for the running devices.
     #[arg(long, value_name = "ios|android", value_parser = parse_platform)]

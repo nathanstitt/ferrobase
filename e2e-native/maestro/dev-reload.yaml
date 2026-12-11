@@ -1,0 +1,30 @@
+# The flow reload of e2e-native/run-dev.sh, in two parts. Stage 1 of native dev has no Fast Refresh: a change of a
+# module of the app is a reload, and the state of the app starts again.
+# before: open the dev lab, tap the counter two times.
+# after: the helper changed (a reload): the lab shows the new helper text and the count is 0 again; the step's mark.
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - repeat:
+          times: 2
+          commands:
+            - tapOn:
+                id: "dev-count"
+      - assertVisible: "count:2"
+      - assertVisible: "helper:HELPER_A"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - assertVisible: "helper:HELPER_B"
+      - assertVisible: "count:0"
+      - runFlow: mark.yaml

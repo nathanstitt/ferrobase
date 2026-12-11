@@ -4,7 +4,7 @@
 // Native's `WebSocket`, sends `hello` and the frames that waited (phase 1, `dev_shell_head.js`), sends each `console`
 // call as a `log` frame, loads a payload with the session secret, shows an error in LogBox, and reloads with
 // `DevSettings.reload()`. `start` takes React Native's parts as one argument, so a test gives stand-ins.
-import { DevSettings, LogBox } from 'react-native';
+import { DevSettings, LogBox, TurboModuleRegistry } from 'react-native';
 import getDevServer from 'react-native/Libraries/Core/Devtools/getDevServer';
 import * as LogBoxData from 'react-native/Libraries/LogBox/Data/LogBoxData';
 import * as One from 'one';
@@ -264,6 +264,17 @@ function start(parts) {
             return;
         }
         reloaded.add(build);
+        reloadNow(reason);
+    }
+
+    /**
+     * Reloads the app. Android shows the LogBox screen in a dialog of its own, and LogBox closes it in a `setTimeout`,
+     * which a reload in this turn never lets run: the dialog would stay over the app that loads again (a black screen).
+     * So the shell closes it first. iOS has no such module.
+     * @param {string} reason
+     */
+    function reloadNow(reason) {
+        parts.TurboModuleRegistry.get('LogBox')?.hide();
         parts.DevSettings.reload(reason);
     }
 
@@ -446,7 +457,7 @@ function start(parts) {
             if (event.code === CLOSE_BEHIND) {
                 // The client fell behind the frames of the server and cannot know what it missed (as the 5d shell).
                 stopped = true;
-                parts.DevSettings.reload('behind');
+                reloadNow('behind');
                 return;
             }
             // The same client id (5d ruling D34).
@@ -482,6 +493,7 @@ globalThis.__ferrobase_dev_server__ = { url: server.url, bundleLoadedFromServer:
 start({
     DevSettings,
     LogBox,
+    TurboModuleRegistry,
     LogBoxData,
     URL: /** @type {FerrobaseNativeParts['URL']} */ (/** @type {unknown} */ (globalThis.URL)),
     WebSocket: /** @type {FerrobaseNativeParts['WebSocket']} */ (/** @type {unknown} */ (globalThis.WebSocket)),

@@ -1,0 +1,119 @@
+import { c as _c } from "react/compiler-runtime";
+// The notes of the dev server for the dev lab (app/dev.tsx): the count of the rows of `notes/notes`, and a write.
+// Its own module: a hot update of the lab does not run it again, so the one sync socket stays (the client's `connect`
+// is in this module, which a component change never reaches).
+import { type Connection, connect, newId, type Row } from '@ferrobase/client';
+import { useEffect, useRef, useState } from 'react';
+import { log } from './app-log';
+import { serverUrl } from './server-url';
+
+// Alice of the dev server (`--dev-user` of the runner).
+const USER_ID = '0616C696365000000000000000';
+export function useDevNotes() {
+  const $ = _c(5);
+  const connection = useRef(null);
+  const [rows, setRows] = useState(0);
+  let t0;
+  let t1;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = () => {
+      const made = connect({
+        url: serverUrl(),
+        userId: USER_ID,
+        onProtocolError: _temp
+      });
+      connection.current = made;
+      const ids = new Set();
+      const show = () => {
+        log(`dev-notes rows=${ids.size}`);
+        setRows(ids.size);
+      };
+      const put = row => ids.add(String(row.id));
+      const stop = made.subscribe("notes/notes", {
+        where: null
+      }, {
+        onSnapshot(all) {
+          ids.clear();
+          for (const row_0 of all) {
+            put(row_0);
+          }
+          show();
+        },
+        onDelta(changed, deleted) {
+          for (const row_1 of changed) {
+            put(row_1);
+          }
+          for (const id of deleted) {
+            ids.delete(id);
+          }
+          show();
+        },
+        onInsert(row_2) {
+          put(row_2);
+          show();
+        },
+        onUpdate(row_3) {
+          put(row_3);
+          show();
+        },
+        onDelete(id_0) {
+          ids.delete(id_0);
+          show();
+        },
+        onError: _temp2
+      });
+      return () => {
+        stop();
+        connection.current = null;
+        made.close();
+      };
+    };
+    t1 = [];
+    $[0] = t0;
+    $[1] = t1;
+  } else {
+    t0 = $[0];
+    t1 = $[1];
+  }
+  useEffect(t0, t1);
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = title => {
+      connection.current?.write([{
+        op: "insert",
+        collection: "notes/notes",
+        row: {
+          id: newId(),
+          title,
+          private: false,
+          owner: USER_ID
+        }
+      }]).catch(_temp3);
+    };
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  const add = t2;
+  let t3;
+  if ($[3] !== rows) {
+    t3 = {
+      rows,
+      add
+    };
+    $[3] = rows;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  return t3;
+}
+function _temp3(error_1) {
+  return log(`dev-notes error write ${String(error_1)}`);
+}
+function _temp2(error_0) {
+  return log(`dev-notes error subscription ${error_0.code} ${error_0.message}`);
+}
+function _temp(error) {
+  return log(`dev-notes error ${error.code} ${error.message}`);
+}

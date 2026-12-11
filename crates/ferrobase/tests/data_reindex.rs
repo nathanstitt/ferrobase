@@ -217,6 +217,11 @@ fn each_dropped_shadow_table_differs_and_the_repair_makes_the_index_again() {
     }
 }
 
+/// 40 fixed bytes that are not the engine's (the text "garbage" repeated). Random bytes (`randomblob(40)`) made the
+/// test depend on the draw: for some bytes FTS5 reads a huge size in the structure record and answers "out of memory"
+/// where the test wants the check to say "differs".
+const GARBAGE: &str = "x'67617262616765676172626167656761726261676567617262616765676172626167656761726261'";
+
 /// Bytes that are not the engine's: the blocks of the index, and the record that describes their structure (the
 /// block with id 10 in FTS5's data table).
 #[test]
@@ -224,7 +229,7 @@ fn garbage_blocks_and_a_garbage_structure_record_differ_and_the_repair_makes_the
     let data = &engine().names(NOTES).shadow_tables[0];
     for (case, condition) in [("blocks", r#""id" > 10"#), ("structure", r#""id" = 10"#)] {
         let fixture = fixture();
-        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = randomblob(40) WHERE {condition};"#));
+        fixture.sql(&format!(r#"UPDATE "{data}" SET "block" = {GARBAGE} WHERE {condition};"#));
         let check = fixture.reindex(&["--check"]);
         assert_eq!(
             (check.code, check.stdout.as_str()),
@@ -479,7 +484,7 @@ fn check_writes_nothing_beside_a_crash_image_with_its_wal_index() {
 
     let garbage = fixture();
     let data = &engine().names(NOTES).shadow_tables[0];
-    let crashed = image(&garbage, &format!(r#"UPDATE "{data}" SET "block" = randomblob(40) WHERE "id" > 10;"#));
+    let crashed = image(&garbage, &format!(r#"UPDATE "{data}" SET "block" = {GARBAGE} WHERE "id" > 10;"#));
     let before = files(crashed.path());
     reindex(garbage.app(), crashed.path(), &["--check"]).assert(1, "differs notes_notes: the index differs from the rows\n");
     assert!(files(crashed.path()) == before, "the check of a damaged index changed the data directory");
