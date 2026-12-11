@@ -1,0 +1,145 @@
+//! What the sync server knows of auth (part 1c, spec 9): an identity for a token ([`Authenticator`]), and the way a
+//! revoke reaches the sockets ([`Sockets`]). The sync crate has no dependency on the auth tables; the auth crate
+//! implements [`Authenticator`], and the hub implements [`Sockets`] (part 1c, Task 15). Until then [`NoSockets`]
+//! stands in.
+use ferrobase_data::{User, UserId};
+
+/// The kind of a session (spec 22a, `session.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    /// A person signed in.
+    User,
+    /// A script with an API token.
+    ApiToken,
+    /// A superuser who acts as another user.
+    Impersonation,
+}
+
+impl SessionKind {
+    /// The text of the kind: `user`, `api_token` or `impersonation` (the `kind` column of `_sessions` and the rule
+    /// value).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::User => "user",
+            SessionKind::ApiToken => "api_token",
+            SessionKind::Impersonation => "impersonation",
+        }
+    }
+}
+
+/// The scopes of an API token (spec 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scopes {
+    /// Subscribe and query.
+    pub read: bool,
+    /// Write.
+    pub write: bool,
+    /// The admin routes.
+    pub admin: bool,
+}
+
+/// What a connection is bound to: the end of it closes the connection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Binding {
+    /// A session id.
+    Session(String),
+    /// An API token id.
+    ApiToken(String),
+}
+
+/// Who a token is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Identity {
+    /// The user and the role.
+    pub user: User,
+    /// The kind of the session.
+    pub kind: SessionKind,
+    /// True when the session used a second factor.
+    pub mfa: bool,
+    /// The scopes of an API token; `None` for a session.
+    pub scopes: Option<Scopes>,
+    /// What the connection is bound to.
+    pub binding: Binding,
+    /// When the token stops working, in milliseconds; `None` for no end.
+    pub expires_at: Option<i64>,
+}
+
+/// Why a token is refused. Each maps to a code of spec 11.3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthRefusal {
+    /// The token does not verify (`invalid_token`).
+    InvalidToken,
+    /// The access token is past `exp` (`token_expired`).
+    TokenExpired,
+    /// The session ended (`session_ended`).
+    SessionEnded,
+    /// The user is disabled (`user_disabled`).
+    UserDisabled,
+    /// A database error (`storage`).
+    Storage(String),
+}
+
+impl AuthRefusal {
+    /// The code of spec 11.3.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            AuthRefusal::InvalidToken => "invalid_token",
+            AuthRefusal::TokenExpired => "token_expired",
+            AuthRefusal::SessionEnded => "session_ended",
+            AuthRefusal::UserDisabled => "user_disabled",
+            AuthRefusal::Storage(_) => "storage",
+        }
+    }
+}
+
+/// A token in, an identity out (spec 9). The hub calls it at `hello` and for the `token` frame (from Task 13).
+pub trait Authenticator: Send + Sync {
+    /// The identity of `token`.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the token.
+    fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal>;
+
+    /// A new access token for the connection of `binding`, and its expiry in milliseconds (for the `token` frame).
+    ///
+    /// # Errors
+    ///
+    /// The refusal: the session or the token ended.
+    fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal>;
+}
+
+/// How a revoke reaches the sockets (spec 9.4; decision P2).
+pub trait Sockets: Send + Sync {
+    /// Closes the connections of these sessions with 4003.
+    fn end_sessions(&self, sessions: &[String]);
+    /// Closes each connection of the user with 4003, API tokens included.
+    fn end_user(&self, user: &UserId);
+    /// Closes the connections of the API token with 4003.
+    fn end_api_token(&self, id: &str);
+    /// Closes each connection of the user with 4004: the client connects again with a current token.
+    fn refresh_user(&self, user: &UserId);
+    /// Closes the connections of these sessions with 4004.
+    fn refresh_sessions(&self, sessions: &[String]);
+}
+
+/// [`Sockets`] that does nothing: the CLI with no server, and the server until the hub implements it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoSockets;
+
+impl Sockets for NoSockets {
+    fn end_sessions(&self, _sessions: &[String]) {}
+    fn end_user(&self, _user: &UserId) {}
+    fn end_api_token(&self, _id: &str) {}
+    fn refresh_user(&self, _user: &UserId) {}
+    fn refresh_sessions(&self, _sessions: &[String]) {}
+}
+
+/// The close code of a refused `hello` token (was `CLOSE_UNKNOWN_USER`; the hub uses it from Task 13).
+pub const CLOSE_AUTH: u16 = 4002;
+/// The close code of an ended session, a disabled or a deleted user.
+pub const CLOSE_SESSION_ENDED: u16 = 4003;
+/// The close code of a changed role or MFA state: the client connects again at once.
+pub const CLOSE_SESSION_CHANGED: u16 = 4004;

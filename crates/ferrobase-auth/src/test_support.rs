@@ -4,23 +4,30 @@
 use std::{
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
-use ferrobase_data::{Database, Options, PackageName, Schema, UserChange};
+use ferrobase_data::{CollectionName, Database, Op, Options, PackageName, Row, Schema, UserChange, Value as DataValue, test_id};
 use ferrobase_sync::{
+    auth::NoSockets,
     limits::{AllowedOrigin, HubConfig},
     server::Hub,
     test_support::{CORE_SCHEMA, TestClock},
 };
-use serde_json::Value;
+use rusqlite::OptionalExtension as _;
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     http::{HttpState, api_with},
-    secrets::EnvValues,
+    mail::{CaptureMailer, Mail},
+    names,
+    secrets::{EnvValues, MasterKey},
+    service::{Auth, AuthParts},
     settings::{AuthSettings, Sources},
-    throttle::Throttle,
 };
 
 /// The public URL of a test server when the patch gives none.
@@ -51,26 +58,98 @@ impl SettingsPatch {
     }
 }
 
+/// The running server of a [`TestAuth`]: its task and the signal that stops it.
+struct Running {
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
 /// A server of `/api/auth` for a test. Dropping it stops the server.
 pub struct TestAuth {
     address: SocketAddr,
     clock: TestClock,
+    patch: SettingsPatch,
+    with_test_routes: bool,
     database: Arc<Database>,
+    auth: Arc<Auth>,
+    mailer: Arc<CaptureMailer>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
-    server: tokio::task::JoinHandle<()>,
-    _dir: tempfile::TempDir,
+    users_made: AtomicUsize,
+    server: Option<Running>,
+    dir: Option<tempfile::TempDir>,
+}
+
+/// A user that [`TestAuth::make_user_with`] makes. `None` takes the default.
+#[derive(Debug, Clone)]
+pub struct NewTestUser {
+    /// The role.
+    pub role: String,
+    /// The email; `None` makes `user<n>@example.test`.
+    pub email: Option<String>,
+    /// The username.
+    pub username: Option<String>,
+    /// The password; `None` for a user with no password.
+    pub password: Option<String>,
+    /// A stored PHC text in place of the hash of the password.
+    pub phc: Option<String>,
+    /// True for a disabled user.
+    pub disabled: bool,
+    /// True for a superuser.
+    pub superuser: bool,
+}
+
+impl Default for NewTestUser {
+    fn default() -> NewTestUser {
+        NewTestUser {
+            role: "member".to_string(),
+            email: None,
+            username: None,
+            password: Some("a long test password of this user".to_string()),
+            phc: None,
+            disabled: false,
+            superuser: false,
+        }
+    }
+}
+
+/// A user of a test: its id, its email (the normal form), its username and its password (empty for none).
+#[derive(Debug, Clone)]
+pub struct TestUser {
+    /// The id.
+    pub id: String,
+    /// The email.
+    pub email: String,
+    /// The username.
+    pub username: Option<String>,
+    /// The password.
+    pub password: String,
+}
+
+/// A session of a test sign-in (R2 with no `Origin`).
+#[derive(Debug, Clone)]
+pub struct Signed {
+    /// The access token.
+    pub access_token: String,
+    /// The refresh token.
+    pub refresh_token: String,
+    /// The session id.
+    pub session: String,
+    /// The whole answer.
+    pub body: Value,
 }
 
 impl TestAuth {
-    /// Starts the database (core `users`, the auth tables and the guard) in a temporary directory, the hub, and the
-    /// router of [`api`](crate::http::api) on a free port of 127.0.0.1, with a [`TestClock`] at a fixed time. With the feature
-    /// `test-routes`, the router also has the test route `POST /api/auth/_test/echo`.
+    /// Starts the database (core `users`, the auth tables and the guard) in a temporary directory, the auth service
+    /// (a master key file in the directory, the capture mailer, no sockets), the hub, and the router of
+    /// [`api`](crate::http::api) on a free port of 127.0.0.1, with a [`TestClock`] at a fixed time. With the feature
+    /// `test-routes`, the router also has the test routes (`POST /api/auth/_test/echo` and `/_test/whoami`).
     ///
     /// # Panics
     ///
     /// When a part does not start: this is a test helper.
     pub async fn start(patch: SettingsPatch) -> TestAuth {
-        TestAuth::start_with(patch, test_routes()).await
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true).await
     }
 
     /// As [`TestAuth::start`], with the router of [`api`](crate::http::api) alone, as the binary serves it: never the test route.
@@ -79,26 +158,180 @@ impl TestAuth {
     ///
     /// As [`TestAuth::start`].
     pub async fn start_without_test_routes(patch: SettingsPatch) -> TestAuth {
-        TestAuth::start_with(patch, axum::Router::new()).await
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false).await
     }
 
-    async fn start_with(patch: SettingsPatch, extra: axum::Router<HttpState>) -> TestAuth {
+    async fn start_in(dir: tempfile::TempDir, clock: TestClock, patch: SettingsPatch, with_test_routes: bool) -> TestAuth {
         let settings = patch.settings();
-        let dir = tempfile::tempdir().expect("a temporary directory");
-        let clock = TestClock::at(1_700_000_000_000);
         let user_changes: Arc<Mutex<Vec<UserChange>>> = Arc::default();
         let database = Arc::new(open_database(dir.path(), &clock, user_changes.clone()));
         let origin = AllowedOrigin::parse(&settings.public_origin()).expect("the public origin");
         let hub = Hub::with_config(HubConfig { allowed_origins: vec![origin], ..HubConfig::default() });
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(clock.clone());
-        let state = HttpState { throttle: Arc::new(Throttle::new(&settings, timer.clone())), settings: Arc::new(settings), timer, hub };
+        let (master, _) = MasterKey::load(dir.path(), &EnvValues::default()).expect("the master key");
+        let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
+        let auth = Auth::open(AuthParts {
+            db: database.clone(),
+            data: dir.path().to_path_buf(),
+            settings,
+            master,
+            timer,
+            mailer: mailer.clone(),
+            sockets: Arc::new(NoSockets),
+        })
+        .unwrap_or_else(|error| panic!("auth does not open: {error}"));
+        let state = HttpState::new(auth.clone(), hub);
+        let extra = if with_test_routes { test_routes() } else { axum::Router::new() };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
         let address = listener.local_addr().expect("the address");
         let service = api_with(state, extra).into_make_service_with_connect_info::<SocketAddr>();
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, service).await;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, service)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.await;
+                })
+                .await;
         });
-        TestAuth { address, clock, database, user_changes, server, _dir: dir }
+        TestAuth {
+            address,
+            clock,
+            patch,
+            with_test_routes,
+            database,
+            auth,
+            mailer,
+            user_changes,
+            users_made: AtomicUsize::new(0),
+            server: Some(Running { task, stop }),
+            dir: Some(dir),
+        }
+    }
+
+    /// Stops the server, closes the database, and starts again on the same directory with the same clock and
+    /// settings: the throttle and the in-memory state start again; the database, the key file and the capture file
+    /// stay.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::start`].
+    pub async fn restart(mut self) -> TestAuth {
+        if let Some(Running { task, stop }) = self.server.take() {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
+        let dir = self.dir.take().expect("the directory");
+        let (clock, patch, with_test_routes) = (self.clock.clone(), self.patch.clone(), self.with_test_routes);
+        let users_made = self.users_made.load(Ordering::SeqCst);
+        // The database closes when its last holder goes: this value and the auth service.
+        drop(self);
+        let restarted = TestAuth::start_in(dir, clock, patch, with_test_routes).await;
+        restarted.users_made.store(users_made, Ordering::SeqCst);
+        restarted
+    }
+
+    /// The auth service.
+    #[must_use]
+    pub fn auth(&self) -> &Arc<Auth> {
+        &self.auth
+    }
+
+    /// The mails that the capture mailer kept (the last 100).
+    #[must_use]
+    pub fn mails(&self) -> Vec<Mail> {
+        self.mailer.last()
+    }
+
+    /// A user with the role `role` and a password.
+    ///
+    /// # Panics
+    ///
+    /// When the user cannot be written.
+    pub async fn make_user(&self, role: &str) -> TestUser {
+        self.make_user_with(NewTestUser { role: role.to_string(), ..NewTestUser::default() }).await
+    }
+
+    /// A superuser with a password.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::make_user`].
+    pub async fn make_superuser(&self) -> TestUser {
+        self.make_user_with(NewTestUser { superuser: true, ..NewTestUser::default() }).await
+    }
+
+    /// A user of `new`, written by a system write (the ops come in Task 11): the `users` row and its credentials.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::make_user`].
+    pub async fn make_user_with(&self, new: NewTestUser) -> TestUser {
+        let n = self.users_made.fetch_add(1, Ordering::SeqCst);
+        let id = test_id(&format!("test user {n}"));
+        let email = names::email(&new.email.clone().unwrap_or_else(|| format!("user{n}@example.test"))).expect("a valid email");
+        let username = new.username.as_deref().map(|name| names::username(name).expect("a valid username"));
+        let phc = match (&new.phc, &new.password) {
+            (Some(phc), _) => Some(phc.clone()),
+            (None, Some(password)) => Some(self.auth.hasher().hash(password).await.expect("a hash")),
+            (None, None) => None,
+        };
+        let row: Row = [
+            ("id".to_string(), DataValue::Text(id.clone())),
+            ("role".to_string(), DataValue::Text(new.role.clone())),
+            ("email".to_string(), DataValue::Text(email.clone())),
+            ("username".to_string(), username.clone().map_or(DataValue::Null, DataValue::Text)),
+            ("disabled".to_string(), DataValue::Bool(new.disabled)),
+            ("superuser".to_string(), DataValue::Bool(new.superuser)),
+        ]
+        .into_iter()
+        .collect();
+        let users = CollectionName::parse("users").expect("users");
+        let database = self.database.clone();
+        let (credential_id, credential_email, credential_username) = (id.clone(), email.clone(), username.clone());
+        tokio::task::spawn_blocking(move || {
+            database.system_write(vec![Op::Insert { collection: users, row }], move |tx| {
+                tx.execute(
+                    "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, 0)",
+                    rusqlite::params![credential_id, credential_email, credential_username, phc],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .expect("the write ends")
+        .expect("the user is written");
+        TestUser { id, email, username, password: new.password.unwrap_or_default() }
+    }
+
+    /// A sign-in of `user` with its email and password, as a native app (no `Origin`).
+    ///
+    /// # Panics
+    ///
+    /// When the sign-in does not answer a session.
+    pub async fn sign_in(&self, user: &TestUser) -> Signed {
+        let reply = self.http().post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+        assert_eq!(reply.status, 200, "the sign-in of the test user: {reply:?}");
+        let body = reply.json();
+        let text = |field: &str| body.pointer(field).and_then(Value::as_str).unwrap_or_else(|| panic!("no {field}: {body}")).to_string();
+        Signed { access_token: text("/accessToken"), refresh_token: text("/refreshToken"), session: text("/session/id"), body }
+    }
+
+    /// The stored password text of `user`, if any.
+    ///
+    /// # Panics
+    ///
+    /// When the database cannot be read.
+    #[must_use]
+    pub fn stored_password(&self, user: &str) -> Option<String> {
+        let user = user.to_string();
+        self.database
+            .auth_read(move |conn| {
+                conn.query_row("SELECT password FROM _credentials WHERE user = ?1", [user], |row| row.get::<_, Option<String>>(0))
+                    .optional()
+            })
+            .expect("the credentials")
+            .flatten()
     }
 
     /// A client of this server with no header of its own.
@@ -134,7 +367,9 @@ impl TestAuth {
 
 impl Drop for TestAuth {
     fn drop(&mut self) {
-        self.server.abort();
+        if let Some(running) = &self.server {
+            running.task.abort();
+        }
     }
 }
 
@@ -155,7 +390,14 @@ fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<User
     let statements = ferrobase_migrate::create_statements(&schema, "users").expect("the DDL of users");
     // Before the guard: the test stands for the migrations of `serve`.
     database
-        .with_writer(move |conn| statements.iter().try_for_each(|statement| conn.execute_batch(statement)))
+        .with_writer(move |conn| -> rusqlite::Result<()> {
+            // A restart finds the table.
+            let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |row| row.get(0))?;
+            if made {
+                return Ok(());
+            }
+            statements.iter().try_for_each(|statement| conn.execute_batch(statement))
+        })
         .expect("the writer")
         .expect("the users table");
     crate::schema::install(&database).expect("the auth tables");
@@ -324,7 +566,7 @@ fn test_routes() -> axum::Router<HttpState> {
 /// The test route `POST /api/auth/_test/echo` (feature `test-routes`).
 #[cfg(feature = "test-routes")]
 mod echo {
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, extract::State, routing::post};
     use serde::Deserialize;
     use serde_json::{Value, json};
 
@@ -337,9 +579,15 @@ mod echo {
         },
     };
 
-    /// The two paths of the test route.
+    /// The two paths of the test route, and the route that calls `Auth::bearer`.
     pub(super) fn routes() -> Router<HttpState> {
-        Router::new().route("/_test/echo", post(echo)).route("/_test/echo/{id}", post(echo_id))
+        Router::new().route("/_test/echo", post(echo)).route("/_test/echo/{id}", post(echo_id)).route("/_test/whoami", post(whoami))
+    }
+
+    /// `POST /api/auth/_test/whoami`: the caller of the bearer token, as `Auth::bearer` finds it.
+    async fn whoami(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Json<Value>> {
+        let caller = state.auth.bearer(bearer.0.as_ref().map(crate::http::guard::BearerToken::expose))?;
+        Ok(Json(json!({"user": caller.user.as_str(), "session": caller.session, "kind": caller.kind.as_str()})))
     }
 
     /// The body of the test route.

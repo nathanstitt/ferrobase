@@ -31,16 +31,18 @@ use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_auth::{
+    Auth, AuthParts,
     http::HttpState,
-    secrets::EnvValues,
+    mail::CaptureMailer,
+    secrets::{EnvValues, MasterKey},
     settings::{AuthSettings, Sources},
-    throttle::Throttle,
 };
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
+    auth::NoSockets,
     limits::{AllowedOrigin, HubConfig, Limits},
     server::Hub,
     time::{SystemTimer, Timer},
@@ -146,8 +148,8 @@ fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 /// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
-/// (spec section 24.1).
-fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<AuthSettings> {
+/// (spec section 24.1), and the `FERROBASE_` values of the env and the `.env` file (the master key reads them).
+fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<(AuthSettings, EnvValues)> {
     let process = ferrobase_environment()?;
     let default_file = data.join(".env");
     let env_file = match &start.env_file {
@@ -165,7 +167,8 @@ fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &
         Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
     };
     let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
-    AuthSettings::load(&sources).map_err(|error| anyhow::anyhow!(error.message))
+    let settings = AuthSettings::load(&sources).map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok((settings, sources.env))
 }
 
 /// The web build of `serve` of the app in `app`, with the React Compiler cache in `cache`. Each warning of the build
@@ -360,7 +363,11 @@ pub async fn serve(
         tracing::info!(count = stale, "removed temporary key files that an earlier start left");
     }
     // The start-time settings stop a wrong start before anything is built.
-    let auth_settings = load_auth_settings(app_dir, data, prebuilt, &auth)?;
+    let (auth_settings, env) = load_auth_settings(app_dir, data, prebuilt, &auth)?;
+    // The master key (spec 10): a wrong key source stops the start here, before anything is built.
+    let (master, key_source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    drop(env);
+    tracing::info!(source = ?key_source, "master key loaded");
     for range in auth_settings.open_trusted_proxies() {
         tracing::warn!(
             %range,
@@ -471,14 +478,23 @@ pub async fn serve(
     let version = schema_version::schema_version(&app.compiled, &ledger);
     tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
-    hub.attach(Arc::new(database), version);
+    let database = Arc::new(database);
+    hub.attach(database.clone(), version);
     let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
-    let auth_http = HttpState {
-        throttle: Arc::new(Throttle::new(&auth_settings, timer.clone())),
-        settings: Arc::new(auth_settings),
+    // Before the listener opens: the key check, the signing keys, and the ended-session set (spec 9.4). The hub
+    // implements `Sockets` from Task 15; until then an end reaches no socket.
+    let mailer = Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?);
+    let auth = Auth::open(AuthParts {
+        db: database,
+        data: data.to_path_buf(),
+        settings: auth_settings,
+        master,
         timer,
-        hub: hub.clone(),
-    };
+        mailer,
+        sockets: Arc::new(NoSockets),
+    })
+    .map_err(|error| anyhow::anyhow!(error.message))?;
+    let auth_http = HttpState::new(auth, hub.clone());
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;

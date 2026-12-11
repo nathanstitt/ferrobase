@@ -60,6 +60,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 # `test_id`: the fixed ULIDs of the test users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
+# The log lines of a test (the warning of the capture mailer).
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

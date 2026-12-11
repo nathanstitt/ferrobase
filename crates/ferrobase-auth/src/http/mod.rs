@@ -3,13 +3,19 @@
 pub mod address;
 pub mod error;
 pub mod guard;
+pub mod session_routes;
 
 use std::sync::Arc;
 
 use axum::{Router, http::Method, middleware, routing::any};
 use ferrobase_sync::{server::Hub, time::Timer};
 
-use crate::{AuthError, settings::AuthSettings, throttle::Throttle};
+use crate::{
+    AuthError,
+    service::Auth,
+    settings::AuthSettings,
+    throttle::{LimitClass, Throttle},
+};
 
 /// Who may call a route (spec 12, the column "Auth").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,9 +68,46 @@ pub struct RouteInfo {
 
 /// The routes of spec 12 that the server has. Each route task adds its rows; the test route of `test-routes` is not
 /// one of them.
-pub static ROUTES: &[RouteInfo] = &[];
+pub static ROUTES: &[RouteInfo] = &[
+    RouteInfo {
+        id: "R1",
+        method: Method::GET,
+        path: "/config",
+        auth: RouteAuth::None,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R2",
+        method: Method::POST,
+        path: "/sign-in",
+        auth: RouteAuth::None,
+        limit: LimitClass::A,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R3",
+        method: Method::POST,
+        path: "/refresh",
+        auth: RouteAuth::Refresh,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R4",
+        method: Method::POST,
+        path: "/sign-out",
+        auth: RouteAuth::Refresh,
+        limit: LimitClass::G,
+        impersonation: true,
+        api_token: ApiTokenUse::No,
+    },
+];
 
-/// What the routes share.
+/// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].
 #[derive(Clone)]
 pub struct HttpState {
     /// The start-time settings.
@@ -75,6 +118,16 @@ pub struct HttpState {
     pub timer: Arc<dyn Timer>,
     /// The hub: its allowed origins are the list of spec 11.1, check 2.
     pub hub: Arc<Hub>,
+    /// The auth service.
+    pub auth: Arc<Auth>,
+}
+
+impl HttpState {
+    /// The state of `auth` and `hub`.
+    #[must_use]
+    pub fn new(auth: Arc<Auth>, hub: Arc<Hub>) -> HttpState {
+        HttpState { settings: auth.settings().clone(), throttle: auth.throttle().clone(), timer: auth.timer().clone(), hub, auth }
+    }
 }
 
 /// The router of `/api/auth`, for [`api`] to nest. Each route runs behind [`guard::guard`]; a path that no route
@@ -86,7 +139,11 @@ pub fn router(state: HttpState) -> Router {
 /// [`router`] with more routes behind the same guard. Only the test helpers give more routes (the test route of the
 /// feature `test-routes`), so that the router of the binary never has them, whatever the features of the build.
 pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router {
-    extra.fallback(not_found).layer(middleware::from_fn_with_state(state.clone(), guard::guard)).with_state(state)
+    session_routes::routes()
+        .merge(extra)
+        .fallback(not_found)
+        .layer(middleware::from_fn_with_state(state.clone(), guard::guard))
+        .with_state(state)
 }
 
 /// `/api/auth` and each other path below `/api/`, which answers 404 `not_found` as JSON and not the page of the web app

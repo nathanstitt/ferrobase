@@ -11,14 +11,20 @@ pub mod envfile;
 pub mod error;
 pub mod http;
 pub mod keys;
+pub mod mail;
+mod mfa;
 pub mod names;
 pub mod password;
 pub mod random;
 pub mod schema;
 pub mod secrets;
+pub mod service;
+pub mod sessions;
 pub mod settings;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 pub mod throttle;
+pub mod token;
 
 pub use error::{AuthError, AuthResult};
+pub use service::{Actor, Auth, AuthParts, Caller, ConfigView, Request, SessionAnswer, SignedIn};

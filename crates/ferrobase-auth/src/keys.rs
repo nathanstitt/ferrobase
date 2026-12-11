@@ -181,6 +181,27 @@ impl SigningKeys {
         (keys.signer_kid.clone(), keys.signer.sign(message).to_bytes())
     }
 
+    /// Signs the message that `build` makes from the `kid` of the signing key: the `kid` and the signature come from one
+    /// key also while a rotation runs. Returns the message and the signature.
+    pub fn sign_with(&self, build: impl FnOnce(&str) -> String) -> (String, [u8; 64]) {
+        let keys = self.read();
+        let message = build(&keys.signer_kid);
+        let signature = keys.signer.sign(message.as_bytes()).to_bytes();
+        (message, signature)
+    }
+
+    /// The `kid` of the key that signs now.
+    #[must_use]
+    pub fn signer_kid(&self) -> String {
+        self.read().signer_kid.clone()
+    }
+
+    /// The public key of `kid`, when this server holds it.
+    #[must_use]
+    pub fn public_key(&self, kid: &str) -> Option<[u8; 32]> {
+        self.read().verifiers.get(kid).map(|verifier| verifier.key.to_bytes())
+    }
+
     /// True when `signature` is a signature of `message` by the key `kid`, which this server holds and which was not
     /// retired [`RETIRED_LIFE_MS`] or more ago.
     #[must_use]

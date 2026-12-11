@@ -1013,9 +1013,13 @@ fn compiler_app_in(app: &Path) {
     std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
 }
 
-/// The `WARN` lines of a log.
+/// The `WARN` lines of a log, except the warning of each start that mail is captured (auth spec 15.1), which the
+/// function checks is there one time.
 fn warnings_of(log: &str) -> Vec<&str> {
-    log.lines().filter(|l| l.contains(" WARN ")).collect()
+    let (mail, others): (Vec<&str>, Vec<&str>) =
+        log.lines().filter(|l| l.contains(" WARN ")).partition(|l| l.contains("mail is captured, not sent"));
+    assert_eq!(mail.len(), 1, "one warning that mail is captured: {log}");
+    others
 }
 
 /// Asserts that `log` has one warning, the refused cache with its code and its reason, and that the build ran with

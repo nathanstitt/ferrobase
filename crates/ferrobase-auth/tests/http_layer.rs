@@ -10,7 +10,10 @@ use std::{
 use axum::response::IntoResponse as _;
 use ferrobase_auth::{
     AuthError,
-    http::address::{client_address, limit_key, stored},
+    http::{
+        ROUTES, RouteAuth,
+        address::{client_address, limit_key, stored},
+    },
     settings::{AuthSettings, Sources},
     test_support::{SettingsPatch, TestAuth},
     throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey},
@@ -444,6 +447,17 @@ fn unknown_names_cannot_drop_a_known_counter() {
 /// Review Focus 3: odd input gets a code of spec 11.3, never a 500. Each later route task adds its rows.
 #[tokio::test]
 async fn odd_inputs_get_a_code() {
+    // The table of routes has R1 to R4 (Task 9), with their method, path, auth and class.
+    let routes: Vec<(&str, String, &str, RouteAuth, LimitClass)> =
+        ROUTES.iter().map(|route| (route.id, route.method.to_string(), route.path, route.auth, route.limit)).collect();
+    for expected in [
+        ("R1", "GET".to_string(), "/config", RouteAuth::None, LimitClass::G),
+        ("R2", "POST".to_string(), "/sign-in", RouteAuth::None, LimitClass::A),
+        ("R3", "POST".to_string(), "/refresh", RouteAuth::Refresh, LimitClass::T),
+        ("R4", "POST".to_string(), "/sign-out", RouteAuth::Refresh, LimitClass::G),
+    ] {
+        assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
+    }
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
     struct Row {
@@ -524,6 +538,71 @@ async fn odd_inputs_get_a_code() {
             (403, Some("origin_refused")),
         ),
     ];
+    // The routes of Task 9 (R2 to R4; R1 is a GET with no body: `config_route`).
+    let route = |what, path: &str, body: Vec<u8>, headers: Vec<(&'static str, Vec<u8>)>, expected| Row {
+        what,
+        path: path.to_string(),
+        body,
+        headers,
+        expected,
+    };
+    let rows = rows.into_iter().chain([
+        route(
+            "R2: a password of 257 bytes",
+            "/api/auth/sign-in",
+            json_body(json!({"name": "a@b.c", "password": "p".repeat(257)})),
+            vec![],
+            (400, Some("invalid_request")),
+        ),
+        route(
+            "R2: a name of 10 000 characters",
+            "/api/auth/sign-in",
+            json_body(json!({"name": "n".repeat(10_000), "password": "hunter2-secret"})),
+            vec![],
+            (400, Some("invalid_request")),
+        ),
+        route("R2: a JSON array", "/api/auth/sign-in", json_body(json!(["a", "b"])), vec![], (400, Some("invalid_request"))),
+        route("R2: no password", "/api/auth/sign-in", json_body(json!({"name": "a@b.c"})), vec![], (400, Some("invalid_request"))),
+        route(
+            "R2: a password that is a number",
+            "/api/auth/sign-in",
+            json_body(json!({"name": "a@b.c", "password": 5})),
+            vec![],
+            (400, Some("invalid_request")),
+        ),
+        route("R3: a JSON array", "/api/auth/refresh", json_body(json!([1])), vec![], (400, Some("invalid_request"))),
+        route(
+            "R3: a refresh token that is a number",
+            "/api/auth/refresh",
+            json_body(json!({"refreshToken": 5})),
+            vec![],
+            (400, Some("invalid_request")),
+        ),
+        route(
+            "R3: a refresh token of 10 000 characters",
+            "/api/auth/refresh",
+            json_body(json!({"refreshToken": "t".repeat(10_000)})),
+            vec![],
+            (400, Some("invalid_request")),
+        ),
+        route("R3: no token at all", "/api/auth/refresh", json_body(json!({})), vec![], (401, Some("invalid_refresh"))),
+        route("R4: a body that is not JSON", "/api/auth/sign-out", b"{x".to_vec(), vec![], (400, Some("invalid_request"))),
+        route(
+            "R4: an Authorization header with no Bearer",
+            "/api/auth/sign-out",
+            json_body(json!({})),
+            vec![("Authorization", b"Basic YTpi".to_vec())],
+            (401, Some("invalid_token")),
+        ),
+        route(
+            "R4: a bearer that is no JWT",
+            "/api/auth/sign-out",
+            json_body(json!({})),
+            vec![("Authorization", b"Bearer hunter2-secret".to_vec())],
+            (401, Some("invalid_token")),
+        ),
+    ]);
+    let rows: Vec<Row> = rows.collect();
     assert!(rows.len() >= 7);
     for row in rows {
         let mut client = auth.http();
