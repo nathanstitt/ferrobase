@@ -451,6 +451,8 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     // The number of the server: connectUpdates and disconnectUpdates change it, and a check of an older number drops its
     // result (no write, no reload, no state).
     let generation = 0
+    // The URL write of connectUpdates while it runs.
+    let urlWrite: Promise<void> | undefined
 
     // True when a check of this start found the reload guard: this start follows a reload that the launcher did not
     // apply, so it reloads no more (at most one reload in each start sequence).
@@ -482,6 +484,10 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             return last
         }
         if (!native.isEnabled) return setState({ status: 'disabled' })
+        // A check that starts while connectUpdates writes the URL file reads the new URL (Task 19: the shell calls
+        // connectUpdates and then the gate with no wait); a failed write is the error of connectUpdates.
+        await urlWrite?.catch(() => undefined)
+        if (!live()) return dropped()
         const url = await readUrl()
         if (!live()) return dropped()
         deps.log(`url ${url === '' ? 'none' : url}`)
@@ -591,7 +597,13 @@ export function createUpdates(deps: UpdatesDeps): Updates {
         async connectUpdates({ server, channel }) {
             const url = updatesUrl(server, channel ?? DEFAULT_CHANNEL, deps.bytecodeVersion ?? 0)
             newServer()
-            await deps.writeFile(URL_FILE, url)
+            const write = deps.writeFile(URL_FILE, url)
+            urlWrite = write
+            try {
+                await write
+            } finally {
+                if (urlWrite === write) urlWrite = undefined
+            }
             return checkUpdates()
         },
         checkUpdates,

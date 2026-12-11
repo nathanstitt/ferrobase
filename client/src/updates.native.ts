@@ -43,7 +43,13 @@ const updatesApi = One.Updates
 // A release binary writes only errors to the system log (os_log, logcat), and the device steps read these lines
 // there. A binary with no updates (a debug build) logs at the plain level, so that its dev tools show no error.
 const write = updatesApi.isEnabled ? console.error : console.log
-const log = (line: string) => write(`[ferrobase-updates] ${line}`)
+let sink: ((line: string) => void) | undefined
+const log = (line: string) => (sink ? sink(line) : write(`[ferrobase-updates] ${line}`))
+
+/** Sends each line of the module to `writeLine` (the app's own log) in place of `[ferrobase-updates] <line>`; undefined restores that. */
+export function setUpdatesLog(writeLine: ((line: string) => void) | undefined): void {
+    sink = writeLine
+}
 
 const deps: UpdatesDeps = {
     native: updatesApi,

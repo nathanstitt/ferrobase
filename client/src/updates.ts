@@ -31,3 +31,4 @@ export const updateState = (): UpdateState => DISABLED
 export const subscribe = (_listener: (state: UpdateState) => void): (() => void) => () => {}
 export const watchForeground = (): (() => void) => () => {}
 export const running: Running = { updateId: '', embedded: false, fingerprint: '', bytecodeVersion: 0 }
+export const setUpdatesLog = (_writeLine: ((line: string) => void) | undefined): void => {}

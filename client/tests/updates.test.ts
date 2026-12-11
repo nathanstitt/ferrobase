@@ -596,6 +596,25 @@ describe('the start gate', () => {
         expect(fake.lines.some((line) => line.includes('E_UPDATES_GATE'))).toBe(false)
     })
 
+    // Task 19: the fixture calls connectUpdates for the server of its start link and then the gate, with no wait between
+    // them. The gate's check waits for the URL write of connectUpdates, and the two calls share one check.
+    it('a_gate_that_starts_during_connect_checks_the_new_url_one_time', async () => {
+        const fake = fakeUpdates()
+        const write = held<void>()
+        const writeFile = fake.deps.writeFile
+        fake.deps.writeFile = (name, text) => (name === URL_FILE ? write.promise.then(() => writeFile(name, text)) : writeFile(name, text))
+        fake.native.script.check = [{ type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        const connected = updates.connectUpdates({ server: 'https://a.example' })
+        const gate = updates.startGate()
+        write.resolve()
+        const current = { status: 'current', updateId: 'running-id' }
+        expect(await gate).toEqual(current)
+        expect(await connected).toEqual(current)
+        expect(fake.calls).toEqual(['check'])
+        expect(fake.lines).toContain(`url ${URL}`)
+    })
+
     it('the_gate_gives_offline_when_the_timer_fires_first', async () => {
         for (const [stored, usable] of [
             [stateText(URL, 'running-id', null), true],
@@ -829,6 +848,9 @@ describe('the web file', () => {
         web.subscribe(() => {})()
         await web.applyUpdate()
         await web.disconnectUpdates()
+        // Task 19: an app can send the module's lines to its own log (the native e2e fixture does).
+        web.setUpdatesLog(() => {})
+        web.setUpdatesLog(undefined)
     })
 })
 
