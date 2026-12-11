@@ -1582,6 +1582,14 @@ State of the runtime: `currentModule` (cleared by `registerModule(id)`, set by `
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase-build --test dev_runtime`, then the type check of the dev client. Expected: all pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the Fast Refresh rules in the runtime part of the dev client"`.
 
+**Corrections after Task 28 (as built; later tasks use these):**
+- The engine patches only the modules that a page holds: a change of `lazy.js`, which no page asked for, gives `Noop`. So `a_changed_id_that_did_not_run_is_skipped` first gives the page the lazy chunk of `lazy.js` on the server side (`DevWeb::lazy` and `delivered`), and the page does not run it. Then the change gives a real patch whose changed id the page did not run.
+- The fixture has no `throws.js`: the test of rule 9 changes `a.js` to code that throws.
+- `applyJs` asks for each reload with `shell.reload(reason)`. The shell does not reload a second time after a result `reload` of `applyJs`; it reloads by itself only when no runtime gave `applyJs`.
+- Rule 9 shows the error `{ code: 'update_threw', message }` (kind `update`). The modules whose run did not come to its end (no dev footer ran) get back their `accept` calls and their component mark, so the next update finds the same boundaries. A boundary that did not run because an earlier boundary threw stays out of the module cache.
+- Rule 8: the walk goes on from a component boundary that ran, without a second run of it; a module that already ran in the update stops the walk.
+- `refreshRegister` stays (the React test spies on it) and has its effect. `ferrobaseEnd()` sets the current module. The test's load function is JavaScript (`(0, eval)(code)` of the stored text), not a host function.
+
 ### Task 29: The client library tells the dev runtime when it opens a connection
 
 **Files:**
@@ -1596,6 +1604,12 @@ State of the runtime: `currentModule` (cleared by `registerModule(id)`, set by `
 - [ ] **Step 3: Implement** the one line, with the comment "Dev mode only: the dev runtime reloads the page when an update opens a second connection (Ferrobase part 5d). In production the global does not exist."
 - [ ] **Step 4: Run** the command of Step 2 and `$BURI sh -c 'cd client && pnpm exec tsc --noEmit'`. Expected: all pass.
 - [ ] **Step 5: Commit.** `git commit -m "Client: tell the dev runtime when a sync connection opens"`.
+
+**Corrections after Task 29 (as built; later tasks use these):**
+- Ruling 1 (after Task 28): when a boundary of an update throws, each module of that update's set that is not in the module cache after the throw (the boundaries that did not run, and the modules that only they would have run) is stale (`stale` of the runtime). A changed id that is stale, or a walk that meets a stale importer, reloads with the reason `<id> did not run again after an update that threw`. A new run of the module (`registerModule`) clears the mark. The module that threw stays in the cache (rule 9: the next update runs it again).
+- Ruling 2 (after Task 28): `shell.reload` called while `applyJs` runs is held; the shell sends `applied` with `reload` (and the `ferrobase:dev` event), then reloads. A reload asked during an update (for example `invalidate` in an `accept` function) makes the result `reload` though `applyJs` gave another one. The contract `applyJs({url, seq, changedIds})` and its use of `shell.reload` are unchanged.
+- The client calls the global in `open()` of `connection.ts` (not at line 1065: the file grew), before the socket is made.
+- Review 27 fix: `DevSession::run_until` waits for each backend start that the stop cancelled (a drop guard on the start's `JoinHandle`), with the data-dir lock held, and stops a backend that such a start gave as the final stop. Test hooks `BackendHooks::hold_start` and `until_cancelled_start_awaited`; the dev test harness runs `run_until` with a stop (`Harness::signal`, `until_listener_closed`). The first start (in `DevSession::start`, cancelled by `dev`) is not waited for.
 
 ### Task 30: The session sends hot updates
 

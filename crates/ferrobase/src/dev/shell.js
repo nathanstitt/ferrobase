@@ -35,6 +35,22 @@
     let socket = null;
     /** The frames run one after the other: a stylesheet loads before the next frame runs. */
     let queue = Promise.resolve();
+    /**
+     * While `applyJs` runs, a reload that the runtime asks for waits here: the shell sends `applied` first, then
+     * reloads (ruling after Task 28). `undefined`: no update runs; `null`: an update runs and asked for no reload.
+     * @type {string | null | undefined}
+     */
+    let heldReload = undefined;
+
+    /** @param {string} reason */
+    function reloadNow(reason) {
+        const shown = overlayKind();
+        if (shown !== null && covering.includes(shown)) {
+            return;
+        }
+        console.info('[ferrobase dev] reload: ' + reason);
+        location.reload();
+    }
 
     /** @type {FerrobaseDevShell} */
     const shell = {
@@ -49,12 +65,11 @@
             return import(url);
         },
         reload(reason) {
-            const shown = overlayKind();
-            if (shown !== null && covering.includes(shown)) {
-                return;
+            if (heldReload === null) {
+                heldReload = reason;
+            } else if (heldReload === undefined) {
+                reloadNow(reason);
             }
-            console.info('[ferrobase dev] reload: ' + reason);
-            location.reload();
         },
         showError(kind, errors) {
             showOverlay(kind, errors);
@@ -226,13 +241,38 @@
                     await swapStylesheet(frame.css.href);
                     result = 'css';
                 }
+                // The runtime asks for each reload with `shell.reload`; the shell holds it until `applied` is sent, so
+                // the server hears the result before the page goes.
+                /** @type {string | null} */
+                let reason = null;
                 if (frame.js) {
-                    result = shell.applyJs ? await shell.applyJs(frame.js) : 'reload';
+                    const apply = shell.applyJs;
+                    if (apply) {
+                        heldReload = null;
+                        try {
+                            result = await apply(frame.js);
+                            reason = heldReload;
+                        } catch (error) {
+                            // A runtime that failed keeps the reload that it asked for; with none, the failure is the
+                            // reason (review 29): the page must not stay with a half applied update.
+                            const message = error instanceof Error ? error.message : String(error);
+                            reason = heldReload ?? 'the update failed: ' + message;
+                        } finally {
+                            heldReload = undefined;
+                        }
+                    } else {
+                        reason = 'the page has no runtime that applies JavaScript';
+                    }
+                }
+                if (reason !== null) {
+                    result = 'reload';
+                } else if (result === 'reload') {
+                    reason = 'the runtime gave the result reload';
                 }
                 shell.build = frame.build;
                 applied(frame.build, result);
-                if (result === 'reload') {
-                    location.reload();
+                if (reason !== null) {
+                    reloadNow(reason);
                 }
                 return;
             }

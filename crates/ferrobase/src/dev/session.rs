@@ -41,7 +41,7 @@ use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page
 use super::guard;
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::site::DevSite;
-use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend};
+use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
@@ -64,6 +64,294 @@ pub struct SessionOptions {
     /// The port of the listener, which the caller bound before the start: the request checks need it
     /// (`guard::check`).
     pub port: u16,
+    /// The threads of the backend that a stop cancelled. A caller that cancels [`DevSession::start`] waits for them with
+    /// [`BackendThreads::end`]; [`DevSession::run_until`] waits for them itself.
+    pub threads: BackendThreads,
+}
+
+/// The threads of the backend of one session (rulings after Task 29): a start or a stop of a backend whose future a stop
+/// of the session dropped goes on, on its own thread. [`BackendThreads::end`] waits for each of them; until then each
+/// keeps the lock of the data directory, so a migration commits or rolls back, and a database stops, before the process
+/// can exit. A clone shares them.
+#[derive(Clone, Default)]
+pub struct BackendThreads {
+    cancelled: Arc<std::sync::Mutex<std::collections::VecDeque<Cancelled>>>,
+    /// The databases that the starts opened, as weak references: the last close of a second signal reaches a start that
+    /// still runs (review 29).
+    starting: Arc<std::sync::Mutex<Vec<std::sync::Weak<ferrobase_data::Database>>>>,
+    #[cfg(feature = "test-support")]
+    hooks: ThreadHooks,
+}
+
+/// A thread of the backend whose future was dropped, with the lock of the data directory.
+struct Cancelled {
+    thread: BackendThread,
+    _lock: Arc<std::fs::File>,
+}
+
+/// The handle of a thread of the backend.
+enum BackendThread {
+    Start(tokio::task::JoinHandle<Result<Backend, StartFailure>>),
+    Stop(tokio::task::JoinHandle<Result<(), StopError>>),
+}
+
+/// The test hooks of the starts of a backend: they exist before the first start.
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+struct ThreadHooks {
+    /// What the next starts of a backend do in place of a start.
+    starts: Arc<std::sync::Mutex<std::collections::VecDeque<StartHook>>>,
+    /// The number of the starts that a hook took, for their messages.
+    hooked_starts: Arc<std::sync::atomic::AtomicU64>,
+    /// The number of cancelled threads that an end waited for.
+    awaited: tokio::sync::watch::Sender<u64>,
+    /// A hold of the session before its first web build: the test is told, and the start waits for the release.
+    first_build: Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+}
+
+#[cfg(feature = "test-support")]
+impl Default for ThreadHooks {
+    fn default() -> ThreadHooks {
+        ThreadHooks {
+            starts: Arc::default(),
+            hooked_starts: Arc::default(),
+            awaited: tokio::sync::watch::Sender::new(0),
+            first_build: Arc::default(),
+        }
+    }
+}
+
+impl BackendThreads {
+    /// Waits for each thread of the backend that a stop cancelled, with no time limit; a start that gave a backend stops
+    /// it as the final stop, within [`STOP_LIMIT`]. The lock of the data directory is free after it (when the session
+    /// holds it no more).
+    ///
+    /// # Errors
+    ///
+    /// A cancelled stop failed, or a backend of a cancelled start did not stop.
+    pub async fn end(&self) -> anyhow::Result<()> {
+        self.end_until(&Limit::default()).await.context("a backend that the stop cancelled did not stop")
+    }
+
+    /// [`BackendThreads::end`] with the limit `limit` for each stop. The first error of a stop is the result.
+    async fn end_until(&self, limit: &Limit) -> Result<(), StopError> {
+        let mut result = Ok(());
+        loop {
+            let next = self.cancelled.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+            let Some(Cancelled { thread, _lock: lock }) = next else { return result };
+            #[cfg(feature = "test-support")]
+            self.hooks.awaited.send_modify(|awaited| *awaited += 1);
+            let ended = match thread {
+                BackendThread::Start(handle) => {
+                    tracing::info!("stopping: waiting for a start of the backend that the stop cancelled");
+                    match handle.await {
+                        Ok(Ok(backend)) => backend.stop_until(Stop::Final, limit.start()).await,
+                        Ok(Err(failure)) => {
+                            let text = format!("{:#}", failure.into_error());
+                            tracing::warn!(error = %printable(&text), "a cancelled start of the backend failed");
+                            Ok(())
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %printable(&start_panic_text(error)), "a cancelled start of the backend did not end");
+                            Ok(())
+                        }
+                    }
+                }
+                BackendThread::Stop(handle) => {
+                    tracing::info!("stopping: waiting for a stop of the backend that the stop cancelled");
+                    handle.await.unwrap_or(Err(StopError::Panicked))
+                }
+            };
+            if let Err(error) = ended
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
+            drop(lock);
+        }
+    }
+
+    /// The thread of the next start of a backend fails before its migrations (after the starts that hooks hold already).
+    #[cfg(feature = "test-support")]
+    pub fn fail_start(&self) {
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Fail);
+    }
+
+    /// The thread of the next start of a backend panics (after the starts that hooks hold already).
+    #[cfg(feature = "test-support")]
+    pub fn panic_start(&self) {
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Panic);
+    }
+
+    /// The thread of the next start of a backend (after the starts that hooks hold already) waits before
+    /// `start_backend`. The receiver ends when the thread waits; the start goes on when the test drops the sender.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_start(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, entered, release) = Held::new();
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Hold(held));
+        (entered, release)
+    }
+
+    /// As [`BackendThreads::hold_start`], after the database of the start opened, before its migrations.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_start_after_open(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, entered, release) = Held::new();
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::HoldAfterOpen(held));
+        (entered, release)
+    }
+
+    /// The last close of a second signal for the starts of a backend that run: the writer thread of each database that a
+    /// start opened and that is still alive stops, and its readers close (`Database::shutdown`), each on a thread of its
+    /// own; this waits for them at most `limit`. The number of the databases that closed within the limit.
+    pub async fn close_starting_within(&self, limit: std::time::Duration) -> usize {
+        let databases: Vec<_> =
+            self.starting.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(std::sync::Weak::upgrade).collect();
+        let closes: Vec<_> = databases
+            .into_iter()
+            .map(|database| {
+                let (closed, on_closed) = oneshot::channel();
+                std::thread::spawn(move || {
+                    // The writer thread can have panicked: the process exits all the same.
+                    let _ = database.shutdown();
+                    let _ = closed.send(());
+                });
+                on_closed
+            })
+            .collect();
+        let mut closed = 0;
+        // The closes run at the same time, each on its thread; at the limit they go on, with no one to wait for them.
+        let _ = tokio::time::timeout(limit, async {
+            for close in closes {
+                if close.await.is_ok() {
+                    closed += 1;
+                }
+            }
+        })
+        .await;
+        closed
+    }
+
+    /// The start of the session waits before its first web build, after the backend started. The receiver ends when it
+    /// waits; it goes on when the test drops the sender.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_first_build(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, on_entered) = oneshot::channel();
+        let (release, on_release) = oneshot::channel();
+        *self.hooks.first_build.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered, on_release));
+        (on_entered, release)
+    }
+
+    /// The hold of [`BackendThreads::hold_first_build`], when the test asked for one.
+    #[cfg(feature = "test-support")]
+    async fn before_first_build(&self) {
+        let hold = self.hooks.first_build.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((entered, release)) = hold {
+            // A test that is gone has no one to tell, and a dropped sender releases the start.
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    /// Ends when an end waits for a thread of the backend that a stop cancelled.
+    #[cfg(feature = "test-support")]
+    pub async fn until_cancelled_awaited(&self) {
+        // The sender lives as long as the threads.
+        let _ = self.hooks.awaited.subscribe().wait_for(|awaited| *awaited > 0).await;
+    }
+
+    /// What the next start does: `Ok` for a real start.
+    #[cfg(feature = "test-support")]
+    fn next_start(&self) -> Result<(), StartHookRun> {
+        let hook = self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+        match hook {
+            None => Ok(()),
+            Some(StartHook::Fail) => {
+                let number = self.hooks.hooked_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                Err(StartHookRun::Fail(number))
+            }
+            Some(StartHook::Panic) => Err(StartHookRun::Panic),
+            Some(StartHook::Hold(held)) => Err(StartHookRun::Hold(held)),
+            Some(StartHook::HoldAfterOpen(held)) => Err(StartHookRun::HoldAfterOpen(held)),
+        }
+    }
+}
+
+/// A thread of the backend that runs on when its future is dropped: the handle then goes to the cancelled threads, with
+/// the lock of the data directory.
+struct OnItsThread<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+    threads: BackendThreads,
+    lock: Arc<std::fs::File>,
+    kind: fn(tokio::task::JoinHandle<T>) -> BackendThread,
+}
+
+impl<T> OnItsThread<T> {
+    /// The end of the thread; `None` never happens (the handle is taken only here and in the drop).
+    async fn join(mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let joined = match self.handle.as_mut() {
+            Some(handle) => Some(handle.await),
+            None => None,
+        };
+        // The thread ended: nothing is left to wait for.
+        drop(self.handle.take());
+        joined
+    }
+}
+
+impl<T> Drop for OnItsThread<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let cancelled = Cancelled { thread: (self.kind)(handle), _lock: self.lock.clone() };
+            self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
+        }
+    }
+}
+
+/// The limit of a stop of a backend: [`STOP_LIMIT`] from the call of [`Limit::start`], or the test hook of the session.
+#[derive(Clone)]
+struct Limit {
+    #[cfg(feature = "test-support")]
+    hook: tokio::sync::watch::Sender<StopLimit>,
+}
+
+impl Default for Limit {
+    fn default() -> Limit {
+        Limit {
+            #[cfg(feature = "test-support")]
+            hook: tokio::sync::watch::Sender::new(StopLimit::Time),
+        }
+    }
+}
+
+impl Limit {
+    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// borrow (see `start_with`).
+    #[cfg(feature = "test-support")]
+    fn start(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut limit = self.hook.subscribe();
+        async move {
+            let timed = *limit.borrow() == StopLimit::Time;
+            let fired = async move {
+                // A sender that is gone (the session was dropped, and its stop runs on) fires nothing.
+                if limit.wait_for(|limit| *limit == StopLimit::Fired).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(STOP_LIMIT), if timed => {}
+                () = fired => {}
+            }
+        }
+    }
+
+    /// The end of [`STOP_LIMIT`] from now.
+    #[cfg(not(feature = "test-support"))]
+    fn start(&self) -> impl Future<Output = ()> + Send + 'static {
+        tokio::time::sleep(STOP_LIMIT)
+    }
 }
 
 /// The capacity of the event channel: a receiver that falls behind by more loses the oldest events.
@@ -100,22 +388,47 @@ pub struct BackendHooks {
     database: Arc<std::sync::Mutex<Option<Arc<ferrobase_data::Database>>>>,
     stop_limit: tokio::sync::watch::Sender<StopLimit>,
     layout: Arc<std::sync::Mutex<Layout>>,
-    /// What the next starts of a backend do in place of a start.
-    starts: Arc<std::sync::Mutex<std::collections::VecDeque<StartHook>>>,
-    /// The number of the starts that a hook took, for their messages.
-    hooked_starts: Arc<std::sync::atomic::AtomicU64>,
+    /// The threads of the backend: the start hooks, and the waits for cancelled threads.
+    threads: BackendThreads,
     /// The number of checks of the tables (step 3) that started.
     checks: tokio::sync::watch::Sender<u64>,
+    /// The number of stops of a running backend for a restart (step 4) that started.
+    stops: tokio::sync::watch::Sender<u64>,
 }
 
 /// What a start of a backend does under the test hooks.
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartHook {
     /// It fails before the migrations (`StartFailure::Unchanged`), with the message `test hook: start <n> failed`.
     Fail,
     /// Its thread panics with the message `test hook: the start panicked`.
     Panic,
+    /// Its thread tells the test that it runs, waits until the test releases it, then starts the backend (review 27).
+    Hold(Held),
+    /// As `Hold`, after the database of the start opened (review 29).
+    HoldAfterOpen(Held),
+}
+
+/// A start that a test holds: the thread tells the test, and waits until the test releases it.
+#[cfg(feature = "test-support")]
+struct Held {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Held {
+    fn new() -> (Held, oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, on_entered) = oneshot::channel();
+        let (release, on_release) = std::sync::mpsc::channel();
+        (Held { entered, release: on_release }, on_entered, release)
+    }
+
+    fn wait(self) {
+        // A test that is gone has no one to tell, and a dropped sender releases the start.
+        let _ = self.entered.send(());
+        let _ = self.release.recv();
+    }
 }
 
 /// A start hook that the next start runs on its thread.
@@ -124,15 +437,23 @@ enum StartHookRun {
     /// Fail as start number `n` of the hooks.
     Fail(u64),
     Panic,
+    Hold(Held),
+    HoldAfterOpen(Held),
 }
 
 #[cfg(feature = "test-support")]
 impl StartHookRun {
-    /// Runs on the thread of the start, in place of `start_backend`.
-    fn run(self) -> StartFailure {
+    /// Runs on the thread of the start, before `start_backend`: `Err` is the failure of the start in place of
+    /// `start_backend`; `Ok` goes on to `start_backend`, with the hold to run after the database opened.
+    fn run(self) -> Result<Option<Held>, StartFailure> {
         match self {
-            StartHookRun::Fail(number) => StartFailure::Unchanged(anyhow::anyhow!("test hook: start {number} failed")),
+            StartHookRun::Fail(number) => Err(StartFailure::Unchanged(anyhow::anyhow!("test hook: start {number} failed"))),
             StartHookRun::Panic => std::panic::panic_any("test hook: the start panicked"),
+            StartHookRun::Hold(held) => {
+                held.wait();
+                Ok(None)
+            }
+            StartHookRun::HoldAfterOpen(held) => Ok(Some(held)),
         }
     }
 }
@@ -151,25 +472,37 @@ enum StopLimit {
 
 #[cfg(feature = "test-support")]
 impl BackendHooks {
-    fn new(layout: Layout) -> BackendHooks {
+    fn new(layout: Layout, threads: BackendThreads, limit: &Limit) -> BackendHooks {
         BackendHooks {
             database: Arc::default(),
-            stop_limit: tokio::sync::watch::Sender::new(StopLimit::Time),
+            stop_limit: limit.hook.clone(),
             layout: Arc::new(std::sync::Mutex::new(layout)),
-            starts: Arc::default(),
-            hooked_starts: Arc::default(),
+            threads,
             checks: tokio::sync::watch::Sender::new(0),
+            stops: tokio::sync::watch::Sender::new(0),
         }
     }
 
     /// The next start of a backend fails before its migrations (after the starts that hooks hold already).
     pub fn fail_start(&self) {
-        self.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Fail);
+        self.threads.fail_start();
     }
 
     /// The thread of the next start of a backend panics (after the starts that hooks hold already).
     pub fn panic_start(&self) {
-        self.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Panic);
+        self.threads.panic_start();
+    }
+
+    /// The thread of the next start of a backend (after the starts that hooks hold already) waits before
+    /// `start_backend`. The receiver ends when the thread waits; the start goes on when the test drops the sender.
+    #[must_use]
+    pub fn hold_start(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        self.threads.hold_start()
+    }
+
+    /// Ends when the end of the loop waits for a start or a stop of a backend that the stop cancelled (review 27).
+    pub async fn until_cancelled_awaited(&self) {
+        self.threads.until_cancelled_awaited().await;
     }
 
     /// Ends when a check of the tables (step 3 of the backend procedure) has started.
@@ -178,17 +511,10 @@ impl BackendHooks {
         let _ = self.checks.subscribe().wait_for(|checks| *checks > 0).await;
     }
 
-    /// What the next start does: `Ok` for a real start.
-    fn next_start(&self) -> Result<(), StartHookRun> {
-        let hook = self.starts.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
-        match hook {
-            None => Ok(()),
-            Some(StartHook::Fail) => {
-                let number = self.hooked_starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                Err(StartHookRun::Fail(number))
-            }
-            Some(StartHook::Panic) => Err(StartHookRun::Panic),
-        }
+    /// Ends when a stop of the running backend for a restart (step 4 of the backend procedure) has started.
+    pub async fn until_stop_started(&self) {
+        // The sender lives as long as the hooks.
+        let _ = self.stops.subscribe().wait_for(|stops| *stops > 0).await;
     }
 
     /// Holds a write of the running database: the writer runs a job that ends when the returned sender is dropped.
@@ -312,8 +638,13 @@ pub struct DevSession {
     fast_refresh: bool,
     data: PathBuf,
     source: Box<dyn ChangeSource>,
-    /// The lock of the data directory, held until the session ends.
-    _lock: std::fs::File,
+    /// The lock of the data directory, held until the session ends; each thread of the backend that a stop cancelled
+    /// holds it too, until the end waited for it.
+    lock: Arc<std::fs::File>,
+    /// The starts and the stops of a backend that a stop cancelled (review 27, rulings after Task 29).
+    threads: BackendThreads,
+    /// The limit of each stop of a backend.
+    stop_limit: Limit,
     /// The database of the backend that runs, for a last close at a second signal.
     running_database: RunningDatabase,
     events: broadcast::Sender<Event>,
@@ -378,6 +709,22 @@ pub struct DevSession {
     hooks: BackendHooks,
 }
 
+impl Drop for DevSession {
+    /// A session that is dropped with a backend (a stop during the first web build of `DevSession::start`, which `dev`
+    /// cancels at the first signal) gives the backend its orderly stop on a task of its own; `BackendThreads::end` waits
+    /// for it with the lock of the data directory held. `run_until` stops the backend itself, so then there is none.
+    fn drop(&mut self) {
+        let Some(backend) = self.backend.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // No runtime to stop it on: the drop of the database shuts it down.
+            return;
+        };
+        let stop = runtime.spawn(backend.stop_until(Stop::Final, self.stop_limit.start()));
+        let cancelled = Cancelled { thread: BackendThread::Stop(stop), _lock: self.lock.clone() };
+        self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
+    }
+}
+
 fn write_site(site: &RwLock<DevSite>) -> std::sync::RwLockWriteGuard<'_, DevSite> {
     site.write().unwrap_or_else(PoisonError::into_inner)
 }
@@ -393,20 +740,49 @@ fn session_id() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// `start_backend` on a blocking thread (it opens the database, runs the migrations and waits for the writer).
-///
-/// # Errors
-///
-/// The blocking task did not end (it panicked, or the runtime ends).
-fn start_on_blocking_thread(
+/// `start_backend` with `inputs` on a blocking thread (it opens the database, runs the migrations and waits for the
+/// writer). When the future is dropped before the start ended, the thread goes on, and `threads` waits for it with
+/// `lock` held. A blocking task that did not end (a panic) is `Panicked`, with the text of the panic.
+fn spawn_start(
     inputs: Arc<BackendInputs>,
     data: &Path,
     dev_users: &[DevUser],
     settings: &Settings,
-) -> impl Future<Output = anyhow::Result<Result<Backend, StartFailure>>> + Send + 'static {
+    threads: &BackendThreads,
+    lock: &Arc<std::fs::File>,
+) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
+    #[cfg(feature = "test-support")]
+    let hook = threads.next_start();
     let (data, dev_users, settings) = (data.to_path_buf(), dev_users.to_vec(), settings.clone());
-    let started = tokio::task::spawn_blocking(move || start_backend(&inputs, &data, &dev_users, &settings));
-    async move { started.await.context("the start of the backend did not end") }
+    let starting = threads.starting.clone();
+    let started = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "test-support")]
+        let after_open = match hook {
+            Ok(()) => None,
+            Err(hook) => hook.run()?,
+        };
+        start_backend_with(&inputs, &data, &dev_users, &settings, |database| {
+            let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+            starting.retain(|known| known.strong_count() > 0);
+            starting.push(Arc::downgrade(database));
+            drop(starting);
+            #[cfg(feature = "test-support")]
+            if let Some(held) = after_open {
+                held.wait();
+            }
+        })
+    });
+    let thread = OnItsThread { handle: Some(started), threads: threads.clone(), lock: lock.clone(), kind: BackendThread::Start };
+    async move {
+        // A thread that panicked can have committed migrations, or left the database open and in any state: it is not
+        // `Unchanged` (whose answer starts the last inputs again) (review of Task 24), and the data directory does not
+        // open again in the process (ruling, Task 26).
+        match thread.join().await {
+            Some(Ok(started)) => started,
+            Some(Err(error)) => Err(StartFailure::Panicked(anyhow::anyhow!("{}", start_panic_text(error)))),
+            None => Err(StartFailure::Panicked(anyhow::anyhow!("the start of the backend has no thread"))),
+        }
+    }
 }
 
 /// The message of a start of a backend whose blocking task did not end: the text of its panic, when it has one.
@@ -464,12 +840,15 @@ impl DevSession {
     /// The app directory or the data directory cannot be used, the data directory is locked, the backend does not
     /// load or start, or no session id can be made.
     pub async fn start(options: SessionOptions, source: Box<dyn ChangeSource>) -> anyhow::Result<DevSession> {
-        let SessionOptions { app, data, dev_users, fast_refresh, settings, port } = options;
+        let SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads } = options;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
-        let lock = lock_data_dir(&data)?;
+        let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
         let inputs = Arc::new(BackendInputs::load(&app).await?);
-        let backend = start_on_blocking_thread(inputs.clone(), &data, &dev_users, &settings).await?.map_err(StartFailure::into_error)?;
+        // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
+        // Task 29): the thread keeps the lock.
+        let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
+        let stop_limit = Limit::default();
         let session = session_id()?;
         let (clients, client_events) = Clients::new(session.clone(), port);
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
@@ -487,7 +866,11 @@ impl DevSession {
             fast_refresh,
             data,
             source,
-            _lock: lock,
+            lock,
+            #[cfg(feature = "test-support")]
+            hooks: BackendHooks::new(Layout::default(), threads.clone(), &stop_limit),
+            threads,
+            stop_limit,
             running_database: RunningDatabase::default(),
             events: broadcast::channel(EVENTS).0,
             shared,
@@ -520,10 +903,10 @@ impl DevSession {
             lazy_failed: BTreeMap::new(),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
-            #[cfg(feature = "test-support")]
-            hooks: BackendHooks::new(Layout::default()),
         };
         dev.hooks_after_batch();
+        #[cfg(feature = "test-support")]
+        dev.threads.clone().before_first_build().await;
         match dev.first_build().await {
             Ok(()) => dev.publish(),
             Err(errors) => {
@@ -668,12 +1051,14 @@ impl DevSession {
     /// the dev sockets close, the engine closes, and the backend stops.
     ///
     /// A cancelled batch can leave a step half done; the stop that follows does not need it. A build of the engine that
-    /// the cancel left running ends before the engine closes. A backend start that was cancelled ends on its thread, and
-    /// its database closes when its value is dropped.
+    /// the cancel left running ends before the engine closes. A start or a stop of a backend that the stop cancelled goes
+    /// on, on its thread: the loop waits for it, with the lock of the data directory held, so a migration commits or
+    /// rolls back and a database stops before this returns; a backend that such a start gave stops as the final stop
+    /// (review 27, ruling 2 after Task 29). This wait has no time limit: a second signal of `ferrobase dev` exits at once.
     ///
     /// # Errors
     ///
-    /// The backend did not stop.
+    /// The backend did not stop, or a backend of a cancelled start did not stop.
     pub async fn run_until(mut self, stop: impl Future<Output = ()>, close_listener: impl Future<Output = ()>) -> anyhow::Result<()> {
         tokio::pin!(stop);
         if let Some(errors) = self.error.clone() {
@@ -724,11 +1109,16 @@ impl DevSession {
         }
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
-        if let Some(backend) = self.backend.take() {
-            self.stop_backend(backend, Stop::Final)
-                .await
-                .with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
-        }
+        let stopped = match self.backend.take() {
+            Some(backend) => self.stop_backend(backend, Stop::Final).await,
+            None => Ok(()),
+        };
+        // Also after a stop that failed: the lock stays held until the cancelled threads ended. Clones: the future must
+        // be `Send`, and the session is not `Sync`.
+        let (threads, limit) = (self.threads.clone(), self.stop_limit.clone());
+        let cancelled = threads.end_until(&limit).await;
+        stopped.with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
+        cancelled.with_context(|| format!("a backend that the stop cancelled on {} did not stop", self.data.display()))?;
         Ok(())
     }
 
@@ -738,8 +1128,10 @@ impl DevSession {
             Work::Client(event) => self.client_turn(event).await,
             Work::Lazy(request) => self.lazy_turn(request).await,
             Work::Batch(Some(waiting)) => {
-                self.batch(waiting).await;
+                // Recorded when the turn starts: the batch's events go out before it ends, and a test that reads the
+                // log at its `built` event must find the batch there.
                 self.record(Turn::Batch);
+                self.batch(waiting).await;
             }
             Work::Batch(None) => {}
         }
@@ -1046,7 +1438,21 @@ impl DevSession {
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
             self.hooks_after_batch();
-            if let Err(stop) = self.stop_backend(running, Stop::Restart).await {
+            // The stop runs in a task of its own: when the stop of the session cancels this turn, the stop goes on and
+            // the end of the loop waits for it, with the lock held (ruling 2 after Task 29).
+            let stopping = OnItsThread {
+                handle: Some(tokio::spawn(self.stop_backend(running, Stop::Restart))),
+                threads: self.threads.clone(),
+                lock: self.lock.clone(),
+                kind: BackendThread::Stop,
+            };
+            #[cfg(feature = "test-support")]
+            self.hooks.stops.send_modify(|stops| *stops += 1);
+            let stopped = match stopping.join().await {
+                Some(Ok(stopped)) => stopped,
+                Some(Err(_)) | None => Err(StopError::Panicked),
+            };
+            if let Err(stop) = stopped {
                 let message = format!("the backend did not stop: {stop}");
                 self.stop_failed = Some(message.clone());
                 self.backend_failed_with(message);
@@ -1112,20 +1518,7 @@ impl DevSession {
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
-        #[cfg(feature = "test-support")]
-        let hook = self.hooks.next_start();
-        let (data, dev_users, settings) = (self.data.clone(), self.dev_users.clone(), self.settings.clone());
-        let started = tokio::task::spawn_blocking(move || {
-            #[cfg(feature = "test-support")]
-            if let Err(hook) = hook {
-                return Err(hook.run());
-            }
-            start_backend(&inputs, &data, &dev_users, &settings)
-        });
-        // A thread that panicked can have committed migrations, or left the database open and in any state: it is not
-        // `Unchanged` (whose answer starts the last inputs again) (review of Task 24), and the data directory does not
-        // open again in the process (ruling, Task 26).
-        async move { started.await.unwrap_or_else(|error| Err(StartFailure::Panicked(anyhow::anyhow!("{}", start_panic_text(error))))) }
+        spawn_start(inputs, &self.data, &self.dev_users, &self.settings, &self.threads, &self.lock)
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router.
@@ -1145,23 +1538,8 @@ impl DevSession {
 
     /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
     /// borrow of the session (see `start_with`).
-    #[cfg(feature = "test-support")]
     fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut limit = self.hooks.stop_limit.subscribe();
-        async move {
-            let timed = *limit.borrow() == StopLimit::Time;
-            tokio::select! {
-                () = tokio::time::sleep(STOP_LIMIT), if timed => {}
-                // The sender lives as long as the hooks.
-                _ = limit.wait_for(|limit| *limit == StopLimit::Fired) => {}
-            }
-        }
-    }
-
-    /// The end of [`STOP_LIMIT`] from now.
-    #[cfg(not(feature = "test-support"))]
-    fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
-        tokio::time::sleep(STOP_LIMIT)
+        self.stop_limit.start()
     }
 
     /// `backend failed` with `message`: the event, an `error` of the kind `backend` to each page and in `ready`.

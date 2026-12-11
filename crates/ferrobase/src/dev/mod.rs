@@ -30,7 +30,7 @@ use tokio::sync::{
 use crate::{Settings, build_command::Interrupt, dev_users::DevUser};
 use change::ChangeSource;
 use events::Event;
-use session::{DevSession, RunningDatabase, SessionOptions};
+use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions};
 use watcher::{WatchRoots, WatcherSource};
 
 /// What `ferrobase dev` is made from (spec 5).
@@ -43,7 +43,7 @@ pub struct DevArgs {
     pub port: u16,
     /// The users that `--dev-user` adds.
     pub dev_users: Vec<DevUser>,
-    /// False with `--no-fast-refresh`. Stage 1 has no Fast Refresh: [`dev`] does not read it.
+    /// False with `--no-fast-refresh`.
     pub fast_refresh: bool,
     /// The watcher reads the file system at an interval (`--watch-poll`).
     pub watch_poll: bool,
@@ -117,13 +117,17 @@ where
 /// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
 /// once with the code of the first signal. A stop in order that cannot end (a held write, a build that does not end)
 /// then does not hold the developer (review 26).
-async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<RunningDatabase>>) {
+async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<RunningDatabase>>, threads: BackendThreads) {
     interrupt.second().await;
     let stopped = Stopped { signal: interrupt.received().unwrap_or("SIGINT") };
     tracing::warn!("a second signal: the server exits now, with no stop in order");
-    if let Some(database) = database.get() {
-        database.close_within(LAST_CLOSE_LIMIT).await;
-    }
+    let running = async {
+        if let Some(database) = database.get() {
+            database.close_within(LAST_CLOSE_LIMIT).await;
+        }
+    };
+    // Also the database of a start that still runs (review 29): the running database is not that one yet.
+    tokio::join!(running, threads.close_starting_within(LAST_CLOSE_LIMIT));
     let _ = std::io::stdout().flush();
     std::process::exit(i32::from(stopped.exit_code()));
 }
@@ -160,9 +164,12 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// server and the loop of the session run.
 ///
 /// The first signal starts the stop in order at once (review 26): during the start, the start is cancelled (what it
-/// opened closes as it is dropped); later, the listener closes, the running turn of the loop is cancelled, and the loop
-/// closes the dev sockets and the engine and stops the backend (the sync sockets close with 1001 and the database
-/// stops). A second signal exits at once, after a last close of the database.
+/// opened closes as it is dropped), and a start of the backend that runs goes on: `dev` waits for it with the lock of
+/// the data directory held, and stops the backend that it gave (ruling 1 after Task 29). Later, the listener closes,
+/// the running turn of the loop is cancelled, and the loop closes the dev sockets and the engine, stops the backend (the
+/// sync sockets close with 1001 and the database stops), and waits for a start or a stop of a restart that the stop
+/// cancelled, with the lock of the data directory held (review 27, ruling 2 after Task 29). These waits have no time
+/// limit: a second signal exits at once, after a last close of the database.
 ///
 /// # Errors
 ///
@@ -170,11 +177,12 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, dev_users, fast_refresh: _, watch_poll, settings } = args;
+    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, settings } = args;
     tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
-    tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone()));
+    let threads = BackendThreads::default();
+    tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone(), threads.clone()));
     let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
     let watcher = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
     let source: Box<dyn ChangeSource> = Box::new(watcher);
@@ -184,12 +192,13 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    // Stage 1: the session prepares no Fast Refresh, whatever `--no-fast-refresh` says (Task 30 gives the flag's value).
-    let options = SessionOptions { app, data, dev_users, fast_refresh: false, settings, port };
+    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone() };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {
             tracing::info!(signal, "stopped during the start");
+            // The start of the backend runs on with the lock held: wait for it (ruling 1 after Task 29).
+            threads.end().await?;
             return Ok(Stopped { signal });
         }
         session = DevSession::start(options, source) => session?,

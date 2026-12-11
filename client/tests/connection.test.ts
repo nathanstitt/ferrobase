@@ -506,6 +506,30 @@ describe('reconnect by sequence number on a fake socket', () => {
     // A row named `name`: its id is `testId(name)`.
     const row = (name: string) => ({ id: testId(name), title: name, private: false, owner: testId('alice'), _version: 1 })
 
+    // Ferrobase part 5d: the dev runtime reloads the page when an update opens a second connection.
+    it('the dev signal is called once for each socket', () => {
+        const dev = globalThis as { __ferrobase_dev_connection__?: () => void }
+        let calls = 0
+        dev.__ferrobase_dev_connection__ = () => {
+            calls += 1
+        }
+        try {
+            const { socket } = openFake()
+            expect(calls).toBe(1)
+            reconnect(socket, 0)
+            expect(calls).toBe(2)
+        } finally {
+            delete dev.__ferrobase_dev_connection__
+        }
+    })
+
+    it('no dev signal is no error', () => {
+        expect(typeof (globalThis as { __ferrobase_dev_connection__?: () => void }).__ferrobase_dev_connection__).toBe('undefined')
+        const { socket } = openFake()
+        const second = reconnect(socket, 0)
+        expect(second.frames().filter((frame) => frame.t === 'hello')).toHaveLength(1)
+    })
+
     it('appliedSeq follows the snapshot, then a delta, then each commit: the sub after a resumed ready sends it as since', () => {
         const { connection, socket } = openFake()
         const { sub } = plainSub(connection, socket(0))

@@ -3,9 +3,9 @@ import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import { type DevServer, nextApplied, nextLoad, nextReadyFrame, startDev, watchDevEvents } from './dev-server'
 
-// `ferrobase dev`, stage 1 (docs/specs/2026-12-07-build-5d-web-dev-design.md, section 18, browser tests; the numbers
-// are those of the spec). Stage 1 has no Fast Refresh: each JavaScript change reloads the page, and a CSS change swaps
-// the stylesheet with no reload. Each wait is made before the file changes: a page event (`ferrobase:dev`, `load`), a
+// `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, section 18, browser tests; the numbers are those
+// of the spec). Fast Refresh is on (Task 30): a JavaScript change that a boundary takes is a hot update, a route or
+// config change reloads the page, and a CSS change swaps the stylesheet with no reload. Task 31 adds the stage 2 tests. Each wait is made before the file changes: a page event (`ferrobase:dev`, `load`), a
 // line of the server, or an element that the change makes. One server serves the file on `base + 10`; test 7 has its
 // own on `base + 11`. The tests share the server and run one after the other (one worker): each test changes files
 // that no later test reads in their first form, or puts them back.
@@ -100,9 +100,12 @@ test('6 a syntax error shows the overlay and the fix removes it', async ({ page 
     await overlay.waitFor({ state: 'attached' })
     await expect(overlay).toContainText('app/Counter.tsx:6')
     await expect(overlay.locator('[data-line="5"]')).toContainText(BROKEN_LINE.trim())
-    const loaded = nextLoad(page)
+    await stay(page)
+    // Stage 2 (Task 30): the fix is a hot update, not a reload.
+    const applied = nextApplied(page)
     writeFileSync(join(server.app, 'app/Counter.tsx'), good)
-    await loaded
+    expect((await applied).result).toBe('refresh')
+    expect(await stayed(page)).toBe(1)
     await expect(page.getByTestId('count')).toHaveText('count:0')
     await expect(page.locator('#ferrobase-dev-overlay')).toHaveCount(0)
     expect(errors).toEqual([])
@@ -135,14 +138,15 @@ test('8 a new route file', async ({ page }) => {
     const errors = collectErrors(page)
     await open(page, server, '/')
     await expect(page.getByTestId('title')).toBeVisible()
-    // Two writes, each waited for: a write is one batch and one reload, and the page's new dev socket must be ready
-    // before a click opens a route (its lazy request names the page's client).
+    // Two writes, each waited for: the new route is one batch and one reload, and the page's new dev socket must be
+    // ready before a click opens a route (its lazy request names the page's client). The link is a hot update of the
+    // home page (stage 2, Task 30).
     const routes = Promise.all([nextLoad(page), nextReadyFrame(page)])
     writeFileSync(join(server.app, 'app/extra.tsx'), 'export default function Extra() {\n    return <p data-testid="extra">EXTRA_PAGE</p>\n}\n')
     await routes
-    const linked = Promise.all([nextLoad(page), nextReadyFrame(page)])
+    const linked = nextApplied(page)
     edit(server, 'app/index.tsx', (text) => text.replace('<Link href="/about">About</Link>', '<Link href="/about">About</Link>\n            <Link href="/extra">Extra</Link>'))
-    await linked
+    expect((await linked).result).toBe('refresh')
     const link = page.getByRole('link', { name: 'Extra' })
     await link.waitFor()
     await link.click()
@@ -203,9 +207,13 @@ test('14 two tabs get the same message', async ({ context }) => {
     const secondErrors = collectErrors(second)
     await open(first, server, '/')
     await open(second, server, '/')
-    const loads = [nextLoad(first), nextLoad(second)]
+    await expect(first.getByTestId('label')).toHaveText('LABEL_ONE')
+    await expect(second.getByTestId('label')).toHaveText('LABEL_ONE')
+    // Stage 2 (Task 30): each tab applies the same hot update.
+    const updates = [nextApplied(first), nextApplied(second)]
     edit(server, 'lib/label.ts', (text) => text.replace('LABEL_ONE', 'LABEL_TWO'))
-    await Promise.all(loads)
+    const results = await Promise.all(updates)
+    expect(results.map((each) => each.result)).toEqual(['refresh', 'refresh'])
     await expect(first.getByTestId('label')).toHaveText('LABEL_TWO')
     await expect(second.getByTestId('label')).toHaveText('LABEL_TWO')
     expect([...firstErrors, ...secondErrors]).toEqual([])
