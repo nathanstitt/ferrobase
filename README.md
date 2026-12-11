@@ -898,6 +898,8 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 - `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too. If the delete fails, `signOut()` rejects with `queue_storage` (also reported to `onProtocolError`) and the store stays: call `signOut()` again to try the delete again.
 - `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
+- With `connect({ auth })` (`@ferrobase/client/auth`), `auth.signOut()` calls `connection.signOut()` of each connection of that `auth`, and closes a connection with no queue. A sign-in of another user stops each connection of the user before (`other_user`); connect again for the new user.
+- `auth.signOut()` always signs out on this device, and does not throw. Its result `{ serverEnded, error }` tells whether the server ended the session (R4). When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
 
 ### The answers of the server
 

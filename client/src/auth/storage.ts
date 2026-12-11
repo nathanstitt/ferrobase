@@ -97,3 +97,11 @@ export function keysOf(url: string): { user: string; refresh: string } {
     const hash = sha256Hex(url).slice(0, 16)
     return { user: `ferrobase.user.${hash}`, refresh: `ferrobase.refresh.${hash}` }
 }
+
+/**
+ * The key of the local sign-out mark of one server in the plain store: `ferrobase.signedOut.<hash>`. A sign-out sets it,
+ * and a sign-in removes it; while it is there, the start makes no refresh (a cookie that R4 did not end stays unused).
+ */
+export function signedOutKeyOf(url: string): string {
+    return `ferrobase.signedOut.${sha256Hex(url).slice(0, 16)}`
+}

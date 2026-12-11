@@ -26,7 +26,7 @@ import {
 import { setAuthLink, type TokenReason } from './link.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
-import { keysOf, localStorageOf, memoryStorage, type TokenStorage } from './storage.ts'
+import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
 
 export type {
     AuthConfig,
@@ -157,6 +157,27 @@ function sessionAnswerOf(body: unknown): SessionAnswer {
     return body as unknown as SessionAnswer
 }
 
+/**
+ * The session id (`sid`) in the payload of an access token, or null when the text is not a JWT with one. The client
+ * does not verify the token (the server does); it only reads whose session the token is.
+ */
+function sessionOfToken(token: string): string | null {
+    const payload = token.split('.')[1]
+    if (payload === undefined) return null
+    try {
+        const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+        const claims: unknown = JSON.parse(atob(base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')))
+        return isObject(claims) && typeof claims.sid === 'string' ? claims.sid : null
+    } catch {
+        return null
+    }
+}
+
+/** True for a host name of the local machine: plain `http:` is allowed only there (`auth.fetch`). */
+function isLoopback(hostname: string): boolean {
+    return hostname === 'localhost' || hostname === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
 /** A failure of the network: `fetch` rejects with something that is not an answer of the server. */
 function isNetworkFailure(error: unknown): boolean {
     return !(error instanceof FerrobaseError)
@@ -180,6 +201,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
     let starting: Promise<void> | null = null
     // A sign-in or a sign-out set `lastUserId` already: the read at the start must not write over it.
     let lastUserSet = false
+    // Raised by each sign-in and sign-out: a refresh or a `token` frame answer that began before is dropped, so that it
+    // never signs a user in again after a sign-out, or mixes two users (review of Task 16).
+    let generation = 0
+    const signedOutKey = signedOutKeyOf(base)
+    const baseUrl = new URL(base)
 
     const route = (request: RouteRequest) => callRoute(fetcher, base, request)
 
@@ -226,8 +252,15 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     // R3, one at a time. A request that loses its answer (the network) is sent one time more with the same token: the
     // grace time of the server gives the same pair (plan Correction 13). Null when the session is gone.
+    // After a local sign-out no refresh runs until a new sign-in, also in a new process (review of Task 16): on web the
+    // cookie may still be live when R4 failed.
     const refresh = shared(() =>
         underRefreshLock(async () => {
+            const began = generation
+            if ((await plainStorage.get(signedOutKey)) !== null) {
+                if (began === generation) await ended()
+                return null
+            }
             const token = await storage.get(keys.refresh)
             const body = token === null ? {} : { refreshToken: token }
             let answer: unknown
@@ -240,25 +273,34 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 }
             } catch (error) {
                 if (error instanceof FerrobaseError && ENDED_CODES.has(error.code)) {
-                    await ended()
+                    if (began === generation) await ended()
                     return null
                 }
                 throw error
             }
             const session = sessionAnswerOf(answer)
+            if (began !== generation) {
+                // A sign-in or a sign-out came while the request ran: the answer is of the session before it.
+                return null
+            }
             await accept(session)
             return session.accessToken
         })
     )
 
-    // A new access token, never the one in memory: the `token` frame while a socket is open, else R3. One at a time.
+    // A new access token, never the one in memory: the `token` frame while a socket is open, else R3. One at a time. The
+    // answer of the frame is taken only when its token is of the current session (review of Task 16).
     const renew = shared(async (): Promise<string | null> => {
         const connection = attached
         if (store.fields.state === 'signedIn' && connection !== null && connection.status() === 'open' && connection.requestToken !== undefined) {
+            const began = generation
             try {
                 const answer = await connection.requestToken()
-                access = answer
-                return answer.token
+                const session = store.fields.session
+                if (began === generation && session !== null && sessionOfToken(answer.token) === session.id) {
+                    access = answer
+                    return answer.token
+                }
             } catch {
                 // The socket closed, or the session cannot use the frame: a refresh decides.
             }
@@ -310,7 +352,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     // The end of a sign-out: the listeners ran and the server was asked; the tokens and `lastUserId` go.
     // The result tells whether the server ended the session; the local sign-out is done in each case.
+    // `serverCall` gets its token before this runs: from here, the raised generation drops each refresh in flight.
     async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
+        generation += 1
         await runSignOutListeners()
         let failure: FerrobaseError | null = null
         try {
@@ -321,9 +365,15 @@ export function createAuth(options: CreateAuthOptions): Auth {
                     ? error
                     : new FerrobaseError('offline', `The server could not be asked to end the session: ${error instanceof Error ? error.message : String(error)}`)
         }
-        await dropTokens()
-        await rememberUser(null)
-        store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
+        // Under the refresh lock, so that no refresh of another tab rotates between; the raised generation drops each
+        // refresh of this process that is still in flight. The mark keeps the next start from a silent sign-in.
+        await underRefreshLock(async () => {
+            generation += 1
+            await plainStorage.set(signedOutKey, '1')
+            await dropTokens()
+            await rememberUser(null)
+            store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
+        })
         return failure === null ? { serverEnded: true, error: null } : { serverEnded: false, error: failure }
     }
 
@@ -366,6 +416,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
         accessToken,
         async fetch(input, init) {
             const url = input.startsWith('/') ? `${base}${input}` : input
+            // The bearer goes only to the server's own origin, and over plain http only to the local machine.
+            let target: URL
+            try {
+                target = new URL(url)
+            } catch {
+                throw new FerrobaseError('invalid_request', 'auth.fetch needs a path or an absolute URL')
+            }
+            if (target.origin !== baseUrl.origin) {
+                throw new FerrobaseError('not_allowed', `auth.fetch sends the bearer only to ${baseUrl.origin}`)
+            }
+            if (baseUrl.protocol !== 'https:' && !isLoopback(baseUrl.hostname)) {
+                throw new FerrobaseError('not_allowed', 'auth.fetch sends the bearer over plain http only to the local machine')
+            }
             const send = (token: string) => {
                 const headers = new Headers(init?.headers)
                 headers.set('authorization', `Bearer ${token}`)
@@ -399,6 +462,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
                 return { pending }
             }
             const session = sessionAnswerOf(answer)
+            // A refresh or a `token` frame answer of the session before this one is dropped.
+            generation += 1
+            await plainStorage.set(signedOutKey, null)
             await accept(session)
             return { session }
         },
@@ -407,8 +473,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
             const token = await storage.get(keys.refresh)
             return signedOut(() => route({ method: 'POST', path: '/sign-out', body: token === null ? {} : { refreshToken: token }, ...(bearer === undefined ? {} : { bearer }) }))
         },
-        signOutAll(options = {}) {
-            return signedOut(() => authed({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true } }))
+        async signOutAll(options = {}) {
+            // The token comes first: once the sign-out starts, no refresh is taken.
+            const bearer = await accessToken().catch((error: unknown) => (isNetworkFailure(error) ? null : Promise.reject(error)))
+            return signedOut(async () => {
+                if (bearer === null) throw new FerrobaseError('signed_out', 'No access token: the server could not be asked to end the sessions')
+                return route({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true }, bearer })
+            })
         },
         async reauth(proof) {
             return (await authed({ method: 'POST', path: '/reauth', body: proof })) as Proof

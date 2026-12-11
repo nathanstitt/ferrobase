@@ -139,7 +139,8 @@ describe('sign-out', () => {
         expect(auth.user).toBeNull()
         expect(auth.lastUserId).toBeNull()
         expect(storage.values.size).toBe(0)
-        expect(plainStorage.values.size).toBe(0)
+        // The plain store holds only the local sign-out mark (review of Task 16), no user id.
+        expect([...plainStorage.values.keys()].map((key) => key.split('.').slice(0, 2).join('.'))).toEqual(['ferrobase.signedOut'])
     })
 
     it('a new createAuth on the same plainStorage reads lastUserId before start() answers', async () => {

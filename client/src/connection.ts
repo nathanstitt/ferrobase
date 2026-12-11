@@ -688,8 +688,12 @@ export function connect(options: ConnectOptions): Connection {
     let tokenAttempt = 0
     // The end of the wait for a sign-in, while the token source has no token (an `Auth` that is signed out).
     let stopWaiting: (() => void) | null = null
-    // The removal of the `auth.onSignOut` hook of the queue.
+    // The removal of the `auth.onSignOut` hook of the connection.
     let stopSignOutHook: (() => void) | null = null
+    // The removal of the watch of `auth.user`.
+    let stopUserWatch: (() => void) | null = null
+    // The user of a connection with no queue: the signed-in user at `connect`, else the user of the first `ready`.
+    let boundUser: string | null = auth?.user?.id ?? null
     // The load of the queue is done: the loaded entries are in `writes`, before every write of the app.
     let loaded = core === null
     // The writes that the app made before the load ended, in call order: they run after it.
@@ -2256,6 +2260,7 @@ export function connect(options: ConnectOptions): Connection {
             case 'ready':
                 readyUser = message.user
                 readyAuth = message.auth
+                boundUser ??= message.user.id
                 refusedOnce = false
                 // The queue of one user never goes out under the token of another (plan Correction 4): the connection
                 // stops before any queued write, and the store keeps its entries. The dev mode's user id is the user
@@ -2477,6 +2482,8 @@ export function connect(options: ConnectOptions): Connection {
     // with the error, it is reported once, and the connection stays closed.
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
+        stopUserWatch?.()
+        stopUserWatch = null
         stopKeepalive()
         rejectTokenRequests()
         stopWaiting?.()
@@ -2929,6 +2936,8 @@ export function connect(options: ConnectOptions): Connection {
         stopWaiting = null
         stopSignOutHook?.()
         stopSignOutHook = null
+        stopUserWatch?.()
+        stopUserWatch = null
         // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
         // now: they end with `closed` (the app ended them; `offline` is for a call after the close), so that their
         // loads do not wait for ever. The adapters end such a load with no rows and no error. A subscription or an
@@ -3009,10 +3018,22 @@ export function connect(options: ConnectOptions): Connection {
     if (auth !== null) {
         // `auth.accessToken()` uses the `token` frame of this connection while its socket is open.
         auth.attach(made)
-        // A sign-out deletes the queue of the user (ruling R-d): `close()` removes the hook.
-        if (core !== null) {
-            stopSignOutHook = auth.onSignOut(() => made.signOut())
-        }
+        // A sign-out deletes the queue of the user (ruling R-d) and closes the connection, with a queue or without (review
+        // of Task 16): `close()` removes the hook.
+        stopSignOutHook = auth.onSignOut(() => made.signOut())
+        // A sign-in of another user stops the connection before any frame of the new token: the socket and the queue are
+        // of the user before (review of Task 16).
+        const signedIn = auth
+        stopUserWatch = signedIn.subscribe(() => {
+            const now = signedIn.user?.id
+            const mine = scopeUser ?? boundUser
+            if (!stopped && now !== undefined && mine !== null && now !== mine) {
+                stopEnded(
+                    new FerrobaseError('other_user', 'Another user signed in; the connection of the user before stopped'),
+                    'Another user signed in; the write stays in the queue of its own user'
+                )
+            }
+        })
     }
     return made
 }

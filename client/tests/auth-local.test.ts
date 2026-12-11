@@ -1,0 +1,288 @@
+// `@ferrobase/client/auth` with a fake `fetch` and fake sockets (the review of Task 16): the order of a sign-out and a
+// refresh in flight, a change of the user under an open connection, the origin of `auth.fetch`, the close of each
+// connection at a sign-out, and the local sign-out mark. Each wait is on an event.
+
+import { afterEach, describe, expect, it } from 'vitest'
+import { type Auth, createAuth } from '../src/auth/index.ts'
+import { type Connection, connect } from '../src/connection.ts'
+import { FerrobaseError, memoryQueue } from '../src/index.ts'
+import { memoryStorage } from './auth-server.ts'
+import { FakeSocket, ready } from './fake-socket.ts'
+import { insert, untilEntries, writeFrames } from './queue-kit.ts'
+
+const URL = 'https://srv.test'
+const WS_URL = 'wss://srv.test/ws'
+const HOUR = 3_600_000
+
+/** A fake access token: a JWT shape whose payload names the user and the session. */
+function jwt(user: string, session: string): string {
+    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+    return `${part({ alg: 'EdDSA' })}.${part({ sub: user, sid: session })}.c2ln`
+}
+
+/** A session answer of the server for `user`, in the session `session`. */
+function answer(user: string, session: string, expiresAt = Date.now() + HOUR) {
+    return {
+        accessToken: jwt(user, session),
+        expiresAt,
+        refreshToken: `fb_rt_${session}`,
+        user: { id: user, name: user, email: `${user}@example.test`, username: null, role: 'member', superuser: false, emailVerified: false },
+        session: { id: session, kind: 'user', mfa: false, provedAt: 0 },
+    }
+}
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+/** A promise and its resolve function. */
+function deferred<T>() {
+    let resolve: (value: T) => void = () => {}
+    const promise = new Promise<T>((done) => {
+        resolve = done
+    })
+    return { promise, resolve }
+}
+
+type Route = (path: string, init: RequestInit | undefined) => Response | Promise<Response>
+
+/** A `fetch` that answers each path with `routes` and records each request: the path and its bearer. */
+function fakeFetch(routes: Record<string, Route>) {
+    const seen: { url: string; bearer: string | null }[] = []
+    const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof globalThis.URL ? input.href : input.url
+        seen.push({ url, bearer: new Headers(init?.headers).get('authorization') })
+        const path = new globalThis.URL(url).pathname
+        const route = routes[path]
+        if (route === undefined) return json({})
+        return route(path, init)
+    }) as typeof fetch
+    return { fetcher, seen, count: (path: string) => seen.filter((request) => new globalThis.URL(request.url).pathname === path).length }
+}
+
+/** Fake sockets with a wait for the next one (the token of an `Auth` comes after an await). */
+function sockets() {
+    const made: FakeSocket[] = []
+    const waiters: { count: number; resolve: (socket: FakeSocket) => void }[] = []
+    return {
+        made,
+        factory: () => {
+            const socket = new FakeSocket()
+            made.push(socket)
+            for (const waiter of [...waiters]) {
+                if (made.length >= waiter.count) {
+                    waiters.splice(waiters.indexOf(waiter), 1)
+                    waiter.resolve(socket)
+                }
+            }
+            return socket as unknown as WebSocket
+        },
+        until(count: number): Promise<FakeSocket> {
+            const found = made[count - 1]
+            if (found !== undefined) return Promise.resolve(found)
+            return new Promise((resolve) => waiters.push({ count, resolve }))
+        },
+    }
+}
+
+/** Opens `socket` and gives the `ready` of `user`. */
+async function readyAs(socket: FakeSocket, user: string): Promise<void> {
+    socket.fireOpen()
+    await socket.sentFrame((frame) => frame.t === 'hello')
+    socket.receive({ ...ready(), user: { id: user, role: 'member' } })
+}
+
+const connections: Connection[] = []
+afterEach(() => {
+    for (const connection of connections.splice(0)) connection.close()
+})
+
+function opened(auth: Auth, extra: { queue?: ReturnType<typeof memoryQueue> } = {}) {
+    const fake = sockets()
+    const connection = connect({ url: WS_URL, auth, webSocketFactory: fake.factory, ...extra })
+    connections.push(connection)
+    return { connection, fake }
+}
+
+describe('a sign-out and a refresh in flight', () => {
+    it('a refresh that answers after the sign-out does not sign the user in again', async () => {
+        const held = deferred<Response>()
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1000)),
+            '/api/auth/refresh': () => held.promise,
+            '/api/auth/sign-out': () => {
+                throw new TypeError('network down')
+            },
+        })
+        const storage = memoryStorage()
+        const plainStorage = memoryStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage, fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        // The token is near its end: this starts a refresh.
+        const token = auth.accessToken()
+        // The sign-out waits for the refresh lock (Node has `navigator.locks`), which the refresh holds until it answers.
+        const signingOut = auth.signOut()
+        held.resolve(json(answer('A', 's1')))
+        await signingOut
+        expect(await token).toBeNull()
+        expect(auth.state).toBe('signedOut')
+        expect(auth.user).toBeNull()
+        expect(auth.lastUserId).toBeNull()
+        expect([...storage.values.values()]).toEqual([])
+        expect([...plainStorage.values.keys()].filter((key) => key.startsWith('ferrobase.user.'))).toEqual([])
+    })
+})
+
+describe('a change of the user under an open connection', () => {
+    it('a sign-in of another user stops each connection of the Auth before a write goes out', async () => {
+        let next = answer('A', 'sA')
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(next) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const plain = opened(auth)
+        const queued = opened(auth, { queue: memoryQueue() })
+        await readyAs(await plain.fake.until(1), 'A')
+        const socket = await queued.fake.until(1)
+        await readyAs(socket, 'A')
+        expect(plain.connection.status()).toBe('open')
+        next = answer('B', 'sB')
+        await auth.signIn('b', 'pw')
+        expect(plain.connection.status()).toBe('closed')
+        expect(queued.connection.status()).toBe('closed')
+        queued.connection.write(insert('n1', 'B')).catch(() => {})
+        expect(writeFrames(socket)).toEqual([])
+    })
+
+    it('a sign-in of the same user keeps the connection open (positive control)', async () => {
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 'sA')) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const { connection, fake: made } = opened(auth)
+        await readyAs(await made.until(1), 'A')
+        await auth.signIn('a', 'pw')
+        expect(connection.status()).toBe('open')
+    })
+
+    it('a token frame answer of another session is not taken: a refresh gives the token', async () => {
+        let next = answer('A', 's1')
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(next),
+            '/api/auth/refresh': () => json(answer('A', 's2')),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const { fake: made } = opened(auth)
+        const socket = await made.until(1)
+        await readyAs(socket, 'A')
+        // A new session of the same user, whose token is near its end; the socket still has the session s1.
+        next = answer('A', 's2', Date.now() + 1000)
+        await auth.signIn('a', 'pw')
+        const call = auth.fetch('/api/x')
+        const frame = await socket.sentFrame((sent) => sent.t === 'token')
+        socket.receive({ t: 'token', id: frame.id, token: jwt('A', 's1'), expiresAt: Date.now() + HOUR })
+        await call
+        const sent = fake.seen.filter((request) => request.url.endsWith('/api/x'))
+        expect(sent.map((request) => request.bearer)).toEqual([`Bearer ${jwt('A', 's2')}`])
+        expect(fake.count('/api/auth/refresh')).toBe(1)
+    })
+
+    it('a token frame answer of the same session is taken with no refresh (positive control)', async () => {
+        let next = answer('A', 's1')
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(next) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const { fake: made } = opened(auth)
+        const socket = await made.until(1)
+        await readyAs(socket, 'A')
+        // The same session, whose token is now near its end.
+        next = answer('A', 's1', Date.now() + 1000)
+        await auth.signIn('a', 'pw')
+        const call = auth.fetch('/api/x')
+        const frame = await socket.sentFrame((sent) => sent.t === 'token')
+        const renewed = `${jwt('A', 's1')}2`
+        socket.receive({ t: 'token', id: frame.id, token: renewed, expiresAt: Date.now() + HOUR })
+        await call
+        expect(fake.seen.filter((request) => request.url.endsWith('/api/x')).map((request) => request.bearer)).toEqual([`Bearer ${renewed}`])
+        expect(fake.count('/api/auth/refresh')).toBe(0)
+    })
+})
+
+describe('the origin of auth.fetch', () => {
+    async function signedIn(url: string) {
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 's1')) })
+        const auth = createAuth({ url, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        return { auth, fake }
+    }
+
+    const refusal = (error: unknown) => error instanceof FerrobaseError && error.code === 'not_allowed'
+
+    it('a request to another origin is refused and sends no bearer', async () => {
+        const { auth, fake } = await signedIn(URL)
+        await expect(auth.fetch('https://evil.test/x')).rejects.toSatisfy(refusal)
+        await expect(auth.fetch('http://srv.test/x')).rejects.toSatisfy(refusal)
+        expect(fake.seen.filter((request) => request.bearer !== null)).toEqual([])
+        // Positive control: the server's own origin gets the bearer.
+        await auth.fetch('/api/x')
+        await auth.fetch(`${URL}/api/y`)
+        expect(fake.seen.filter((request) => request.bearer !== null).map((request) => request.url)).toEqual([`${URL}/api/x`, `${URL}/api/y`])
+    })
+
+    it('plain http is refused unless the server is on loopback', async () => {
+        const remote = await signedIn('http://srv.test')
+        await expect(remote.auth.fetch('/api/x')).rejects.toSatisfy(refusal)
+        expect(remote.fake.seen.filter((request) => request.bearer !== null)).toEqual([])
+        const local = await signedIn('http://127.0.0.1:4000')
+        await local.auth.fetch('/api/x')
+        expect(local.fake.seen.filter((request) => request.bearer !== null).map((request) => request.url)).toEqual(['http://127.0.0.1:4000/api/x'])
+    })
+})
+
+describe('a sign-out and the connections', () => {
+    it('a sign-out closes each connection of the Auth, with a queue or without', async () => {
+        const fake = fakeFetch({ '/api/auth/sign-in': () => json(answer('A', 'sA')) })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const plain = opened(auth)
+        const queued = opened(auth, { queue: memoryQueue() })
+        await readyAs(await plain.fake.until(1), 'A')
+        const write = queued.connection.write(insert('n1', 'A'))
+        write.catch(() => {})
+        const queue = queued.connection.queue
+        if (queue === undefined) throw new Error('a connection with a queue has a queue')
+        await untilEntries(queue, 1)
+        expect(plain.connection.status()).toBe('open')
+        await auth.signOut()
+        expect(plain.connection.status()).toBe('closed')
+        expect(queued.connection.status()).toBe('closed')
+        // The queue signed out too (ruling R-d): its write with no answer was deleted.
+        await expect(write).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+    })
+})
+
+describe('the local sign-out mark', () => {
+    it('after a sign-out whose R4 failed, start() does not sign in with the cookie until a new sign-in', async () => {
+        // The server still knows the session: each refresh would answer (a cookie that R4 did not end).
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json({ ...answer('A', 's1'), refreshToken: undefined }),
+            '/api/auth/refresh': () => json({ ...answer('A', 's1'), refreshToken: undefined }),
+            '/api/auth/sign-out': () => {
+                throw new TypeError('network down')
+            },
+        })
+        const plainStorage = memoryStorage()
+        const first = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await first.signIn('a', 'pw')
+        const result = await first.signOut()
+        expect(result.serverEnded).toBe(false)
+        // A reload: a new Auth on the same plain storage.
+        const reloaded = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await reloaded.start()
+        expect(reloaded.state).toBe('signedOut')
+        expect(fake.count('/api/auth/refresh')).toBe(0)
+        // Positive control: after a new sign-in the next start refreshes.
+        await reloaded.signIn('a', 'pw')
+        const again = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await again.start()
+        expect(again.state).toBe('signedIn')
+        expect(fake.count('/api/auth/refresh')).toBe(1)
+    })
+})
