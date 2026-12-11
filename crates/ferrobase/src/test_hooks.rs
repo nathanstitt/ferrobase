@@ -14,6 +14,12 @@ const TIME_LIMIT_ON_STDIN: &str = "FERROBASE_TEST_TIME_LIMIT_ON_STDIN";
 /// The variable of [`dev_end_on_stdin`].
 const DEV_END_ON_STDIN: &str = "FERROBASE_TEST_DEV_END_ON_STDIN";
 
+/// The variable of [`dev_hold_write_on_stdin`].
+const DEV_HOLD_WRITE_ON_STDIN: &str = "FERROBASE_TEST_DEV_HOLD_WRITE_ON_STDIN";
+
+/// The text that a `schema.ts` holds to be held when the variable of [`hold_schema_evaluation`] is `marked`.
+const HOLD_MARK: &str = "ferrobase_test_hold";
+
 /// A change source that ends when the test hook of [`dev_end_on_stdin`] fires.
 struct EndingSource {
     inner: Box<dyn ChangeSource>,
@@ -66,10 +72,33 @@ pub(crate) fn dev_end_on_stdin(source: Box<dyn ChangeSource>) -> (Box<dyn Change
     (Box::new(EndingSource { inner: source, end, ended: false }), Some(hooks_sender))
 }
 
-/// Holds the evaluation of a `schema.ts` on its blocking thread, after its bundle, until the process ends. It logs
-/// `test hook: the schema evaluation is held` first.
-pub(crate) fn hold_schema_evaluation() {
-    if std::env::var_os(HOLD_SCHEMA_EVALUATION).is_none() {
+/// With the variable set: at a line on stdin, the hook holds a write of the running database until the process ends, and
+/// logs `test hook: a write is held`. A stop of the backend then waits for the write (up to its limit). The caller
+/// gives the hook the session's [`BackendHooks`] through the returned sender. Without the variable: no sender.
+pub(crate) fn dev_hold_write_on_stdin() -> Option<std::sync::mpsc::Sender<BackendHooks>> {
+    std::env::var_os(DEV_HOLD_WRITE_ON_STDIN)?;
+    let (hooks_sender, hooks) = std::sync::mpsc::channel::<BackendHooks>();
+    std::thread::spawn(move || {
+        let Ok(hooks) = hooks.recv() else { return };
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let release = hooks.hold_write();
+        tracing::info!("test hook: a write is held");
+        // The write stays held until the process ends.
+        let _release = release;
+        loop {
+            std::thread::park();
+        }
+    });
+    Some(hooks_sender)
+}
+
+/// Holds the evaluation of a `schema.ts` on its blocking thread, after its bundle `bundle`, until the process ends. It
+/// logs `test hook: the schema evaluation is held` first. With the value `marked`, only a bundle with the text
+/// `ferrobase_test_hold` is held (the schema of a batch after the start); with any other value, each one.
+pub(crate) fn hold_schema_evaluation(bundle: &str) {
+    let Some(value) = std::env::var_os(HOLD_SCHEMA_EVALUATION) else { return };
+    if value == "marked" && !bundle.contains(HOLD_MARK) {
         return;
     }
     tracing::info!("test hook: the schema evaluation is held");

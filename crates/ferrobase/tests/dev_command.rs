@@ -14,7 +14,7 @@ use std::{
 };
 
 use common::ferrobase;
-use dev_server::{DevServer, dev_command, dev_copy, start_dev, start_dev_command};
+use dev_server::{DevServer, dev_command, dev_copy, spawn_dev_command, start_dev, start_dev_command};
 use ferrobase_sync::test_support::HANG_GUARD;
 use serde_json::{Value, json};
 
@@ -400,6 +400,84 @@ async fn sigterm_stops_the_server_in_order() {
 #[tokio::test]
 async fn sigint_stops_the_server_in_order() {
     a_signal_stops_the_server_in_order("INT", 130).await;
+}
+
+/// Sends the signal `signal` (`INT` or `TERM`) to the process of `server`.
+fn signal(server: &DevServer, signal: &str) {
+    let killed = Command::new("kill").args([&format!("-{signal}"), &server.child.id().to_string()]).status().unwrap();
+    assert!(killed.success());
+}
+
+/// Review 26, item 3 (ruling): a signal during the first build stops the command at once. The hook holds the schema
+/// evaluation of the start for ever; with no cancel, the process would never end.
+#[test]
+fn a_signal_during_the_first_build_stops_at_once() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1");
+    let mut server = spawn_dev_command(command);
+    server.wait_stderr(|line| line.contains("test hook: the schema evaluation is held"));
+    signal(&server, "TERM");
+    let status = server.wait_exit();
+    assert_eq!(status.code(), Some(143), "{status:?}\n{}", server.stderr_now().join("\n"));
+}
+
+/// Review 26, items 3 and 4 (ruling): a signal during a batch that does not end cancels the batch and stops in order:
+/// the sync socket closes with 1001, the database closes cleanly, and the exit code is that of the signal. The hook
+/// holds the schema evaluation of the batch for ever (the schema has the mark of the hook).
+#[tokio::test]
+async fn a_signal_during_a_held_batch_stops_in_order() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "marked");
+    let server = start_dev_command(command);
+    let port = server.port();
+    let (mut sync, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+    let schema = app.join("packages/notes/schema.ts");
+    let text = std::fs::read_to_string(&schema).unwrap();
+    std::fs::write(&schema, format!("globalThis.ferrobase_test_hold = 1\n{text}")).unwrap();
+    server.wait_stderr(|line| line.contains("test hook: the schema evaluation is held"));
+    signal(&server, "INT");
+    let mut code = None;
+    while let Ok(Some(Ok(message))) = tokio::time::timeout(HANG_GUARD, sync.next()).await {
+        if let Message::Close(frame) = message {
+            code = Some(frame.map(|frame| u16::from(frame.code)));
+            break;
+        }
+    }
+    assert_eq!(code, Some(Some(1001)), "the close of the sync socket");
+    let mut server = server;
+    let status = server.wait_exit();
+    let stderr = server.stop();
+    assert_eq!(status.code(), Some(130), "{status:?}\n{}", stderr.join("\n"));
+    assert_eq!(write_ahead_logs(&data), Vec::<PathBuf>::new(), "{}", stderr.join("\n"));
+}
+
+/// Review 26, items 3 and 4 (ruling): the stop closes the listener first (no client gets in after the sockets
+/// closed), and a second signal during a stop that cannot end exits at once with the code of the signal. The hook holds
+/// a write of the running database, so the stop of the backend waits (up to its limit of 30 s, after which the exit
+/// code would be 1).
+#[test]
+fn a_second_signal_exits_at_once_and_the_stop_closes_the_listener_first() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_DEV_HOLD_WRITE_ON_STDIN", "1").stdin(Stdio::piped());
+    let mut server = start_dev_command(command);
+    let port = server.port();
+    server.child.stdin.take().unwrap().write_all(b"hold\n").unwrap();
+    server.wait_stderr(|line| line.contains("test hook: a write is held"));
+    signal(&server, "INT");
+    server.wait_stderr(|line| line.contains("stopping: the listener is closed"));
+    let refused = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.kind());
+    assert_eq!(refused.err(), Some(std::io::ErrorKind::ConnectionRefused), "a connection after the stop started");
+    signal(&server, "INT");
+    let status = server.wait_exit();
+    let stderr = server.stop();
+    assert_eq!(status.code(), Some(130), "{status:?}\n{}", stderr.join("\n"));
+    assert!(stderr.iter().any(|line| line.contains("a second signal")), "{}", stderr.join("\n"));
 }
 
 /// The plan's corrections after the review of Task 21: a stop of the backend that cannot end must not hold the exit of

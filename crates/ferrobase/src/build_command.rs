@@ -214,6 +214,8 @@ pub(crate) struct Limits {
 pub(crate) struct Interrupt {
     /// The name of the first signal that came (`SIGINT` or `SIGTERM`).
     received: tokio::sync::watch::Receiver<Option<&'static str>>,
+    /// The number of signals that came.
+    count: tokio::sync::watch::Receiver<u32>,
 }
 
 impl Interrupt {
@@ -228,16 +230,19 @@ impl Interrupt {
         let mut int = signal(SignalKind::interrupt())?;
         let mut term = signal(SignalKind::terminate())?;
         let (sender, received) = tokio::sync::watch::channel(None);
+        let (counter, count) = tokio::sync::watch::channel(0_u32);
         tokio::spawn(async move {
-            let name = tokio::select! {
-                _ = int.recv() => "SIGINT",
-                _ = term.recv() => "SIGTERM",
-            };
-            let _ = sender.send(Some(name));
-            // The process keeps the handlers; later signals are caught and do nothing.
-            std::future::pending::<()>().await;
+            // The process keeps the handlers: each later signal is counted, and a command can act on it.
+            loop {
+                let name = tokio::select! {
+                    _ = int.recv() => "SIGINT",
+                    _ = term.recv() => "SIGTERM",
+                };
+                sender.send_if_modified(|first| first.is_none() && first.replace(name).is_none());
+                counter.send_modify(|count| *count = count.saturating_add(1));
+            }
         });
-        Ok(Self { received })
+        Ok(Self { received, count })
     }
 
     /// No signal is caught on this platform.
@@ -255,7 +260,15 @@ impl Interrupt {
     pub(crate) fn never() -> Self {
         // With no sender, `wait` never ends.
         let (_, received) = tokio::sync::watch::channel(None);
-        Self { received }
+        let (_, count) = tokio::sync::watch::channel(0);
+        Self { received, count }
+    }
+
+    /// Ends when the second signal comes (a stop in order that takes too long: `ferrobase dev` then exits at once).
+    pub(crate) async fn second(&mut self) {
+        if self.count.wait_for(|count| *count >= 2).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// The name of the first signal that came, if one came.

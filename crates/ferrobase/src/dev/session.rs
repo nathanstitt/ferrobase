@@ -282,6 +282,30 @@ struct Shared {
     lazy: mpsc::Sender<LazyRequest>,
 }
 
+/// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
+#[derive(Debug, Clone, Default)]
+pub struct RunningDatabase(Arc<std::sync::Mutex<std::sync::Weak<ferrobase_data::Database>>>);
+
+impl RunningDatabase {
+    fn set(&self, database: Option<&Arc<ferrobase_data::Database>>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = database.map_or_else(std::sync::Weak::new, Arc::downgrade);
+    }
+
+    /// Stops the writer thread of the running database and closes its readers (`Database::shutdown`), on a thread of its
+    /// own, and waits for it at most `limit`: a last close when the process must exit at once. A database that is gone
+    /// has nothing to close. At the limit the thread goes on, with no one to wait for it.
+    pub async fn close_within(&self, limit: std::time::Duration) {
+        let Some(database) = self.0.lock().unwrap_or_else(PoisonError::into_inner).upgrade() else { return };
+        let (closed, on_closed) = oneshot::channel();
+        std::thread::spawn(move || {
+            // The writer thread can have panicked: the process exits all the same.
+            let _ = database.shutdown();
+            let _ = closed.send(());
+        });
+        let _ = tokio::time::timeout(limit, on_closed).await;
+    }
+}
+
 /// One dev session: the parts of spec 6.
 pub struct DevSession {
     app: PathBuf,
@@ -290,6 +314,8 @@ pub struct DevSession {
     source: Box<dyn ChangeSource>,
     /// The lock of the data directory, held until the session ends.
     _lock: std::fs::File,
+    /// The database of the backend that runs, for a last close at a second signal.
+    running_database: RunningDatabase,
     events: broadcast::Sender<Event>,
     shared: Shared,
     client_events: mpsc::Receiver<ClientEvent>,
@@ -459,6 +485,7 @@ impl DevSession {
             data,
             source,
             _lock: lock,
+            running_database: RunningDatabase::default(),
             events: broadcast::channel(EVENTS).0,
             shared,
             client_events,
@@ -530,8 +557,15 @@ impl DevSession {
         self.hooks.clone()
     }
 
-    /// Gives the test hooks the running database and the layout (nothing in the product).
+    /// The database of the backend that runs, for a last close when the process exits at once (a second signal).
+    #[must_use]
+    pub fn running_database(&self) -> RunningDatabase {
+        self.running_database.clone()
+    }
+
+    /// Gives the running database to [`RunningDatabase`], and the running database and the layout to the test hooks.
     fn hooks_after_batch(&self) {
+        self.running_database.set(self.backend.as_ref().map(|backend| &backend.database));
         #[cfg(feature = "test-support")]
         {
             *self.hooks.database.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -620,7 +654,24 @@ impl DevSession {
     /// # Errors
     ///
     /// The backend did not stop.
-    pub async fn run(mut self) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<()> {
+        self.run_until(std::future::pending(), async {}).await
+    }
+
+    /// The loop, until the change source ends or `stop` ends. `stop` cancels the turn that runs (a batch, a lazy
+    /// compile or an event of a socket, review 26): a build that does not end cannot hold the stop. Then
+    /// `close_listener` runs (the caller stops taking new connections, so no client gets in after the sockets closed),
+    /// the dev sockets close, the engine closes, and the backend stops.
+    ///
+    /// A cancelled batch can leave a step half done; the stop that follows does not need it. A build of the engine that
+    /// the cancel left running ends before the engine closes. A backend start that was cancelled ends on its thread, and
+    /// its database closes when its value is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The backend did not stop.
+    pub async fn run_until(mut self, stop: impl Future<Output = ()>, close_listener: impl Future<Output = ()>) -> anyhow::Result<()> {
+        tokio::pin!(stop);
         if let Some(errors) = self.error.clone() {
             // The `failed` event of the first build, after `ready`.
             self.emit(Event::failed(Vec::new(), errors));
@@ -632,6 +683,7 @@ impl DevSession {
             let next = if batch_first {
                 tokio::select! {
                     biased;
+                    () = &mut stop => break,
                     waiting = self.source.next() => Work::Batch(waiting),
                     Some(event) = self.client_events.recv() => Work::Client(event),
                     Some(request) = self.lazy_requests.recv() => Work::Lazy(request),
@@ -639,22 +691,27 @@ impl DevSession {
             } else {
                 tokio::select! {
                     biased;
+                    () = &mut stop => break,
                     Some(event) = self.client_events.recv() => Work::Client(event),
                     Some(request) = self.lazy_requests.recv() => Work::Lazy(request),
                     waiting = self.source.next() => Work::Batch(waiting),
                 }
             };
             batch_first = !matches!(next, Work::Batch(_));
-            match next {
-                Work::Client(event) => self.client_turn(event).await,
-                Work::Lazy(request) => self.lazy_turn(request).await,
-                Work::Batch(Some(waiting)) => {
-                    self.batch(waiting).await;
-                    self.record(Turn::Batch);
-                }
-                Work::Batch(None) => break,
+            if matches!(next, Work::Batch(None)) {
+                break;
+            }
+            let cancelled = tokio::select! {
+                biased;
+                () = &mut stop => true,
+                () = self.turn(next) => false,
+            };
+            if cancelled {
+                tracing::info!("the stop cancelled the running turn");
+                break;
             }
         }
+        close_listener.await;
         self.shared.clients.close_all();
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
@@ -669,6 +726,19 @@ impl DevSession {
                 .with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
         }
         Ok(())
+    }
+
+    /// One turn of the loop for `work` (never the end of the change source).
+    async fn turn(&mut self, work: Work) {
+        match work {
+            Work::Client(event) => self.client_turn(event).await,
+            Work::Lazy(request) => self.lazy_turn(request).await,
+            Work::Batch(Some(waiting)) => {
+                self.batch(waiting).await;
+                self.record(Turn::Batch);
+            }
+            Work::Batch(None) => {}
+        }
     }
 
     /// One turn for an event of a dev socket.
@@ -1058,6 +1128,7 @@ impl DevSession {
         *self.shared.hub.write().await = Some(backend.hub.clone());
         self.inputs = inputs;
         self.last_version.clone_from(&backend.schema_version);
+        self.running_database.set(Some(&backend.database));
         self.backend = Some(backend);
     }
 

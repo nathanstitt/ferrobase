@@ -118,7 +118,17 @@ impl Drop for DevServer {
 }
 
 /// Starts `command` (a `ferrobase dev`) and waits for its first line, which must be `ready`.
-pub fn start_dev_command(mut command: Command) -> DevServer {
+pub fn start_dev_command(command: Command) -> DevServer {
+    let mut server = spawn_dev_command(command);
+    let ready = server.next_event();
+    assert_eq!(ready["event"], "ready", "{ready}");
+    server.url = ready["url"].as_str().unwrap().to_string();
+    server.ready = ready;
+    server
+}
+
+/// Starts `command` (a `ferrobase dev`) and does not wait for a line: `url` is empty and `ready` is null.
+pub fn spawn_dev_command(mut command: Command) -> DevServer {
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (send, lines) = mpsc::channel();
@@ -138,12 +148,7 @@ pub fn start_dev_command(mut command: Command) -> DevServer {
             shared.1.notify_all();
         }
     });
-    let mut server = DevServer { child, url: String::new(), ready: Value::Null, lines, stderr, stderr_reader: Some(stderr_reader) };
-    let ready = server.next_event();
-    assert_eq!(ready["event"], "ready", "{ready}");
-    server.url = ready["url"].as_str().unwrap().to_string();
-    server.ready = ready;
-    server
+    DevServer { child, url: String::new(), ready: Value::Null, lines, stderr, stderr_reader: Some(stderr_reader) }
 }
 
 /// Starts `ferrobase dev` of `app` on `data` with the arguments `more`, and waits for its ready line.

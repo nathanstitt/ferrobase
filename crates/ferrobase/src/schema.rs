@@ -72,7 +72,7 @@ async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet
     // so it closes when the evaluation ends: a build that a limit stopped drops its wait, not the evaluation.
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
-        crate::test_hooks::hold_schema_evaluation();
+        crate::test_hooks::hold_schema_evaluation(&bundle);
         let started = Instant::now();
         let result = ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT);
         span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
