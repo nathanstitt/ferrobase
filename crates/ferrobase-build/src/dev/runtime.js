@@ -467,9 +467,10 @@ class FerrobaseDevRuntime extends DevRuntime {
             if (this.acceptsItself(id) || before.get(id)?.component !== true) {
                 return false;
             }
-            const now = Object.keys(this.exportsOf(id));
-            const was = names.get(id) ?? [];
-            return !this.isComponentBoundary(id) || now.length !== was.length || now.some((name, i) => name !== was[i]);
+            // The names are a set (ruling after Task 29): a new order of the same exports is no change.
+            const now = new Set(Object.keys(this.exportsOf(id)));
+            const was = new Set(names.get(id) ?? []);
+            return !this.isComponentBoundary(id) || now.size !== was.size || [...now].some((name) => !was.has(name));
         });
         return { walkOn };
     }

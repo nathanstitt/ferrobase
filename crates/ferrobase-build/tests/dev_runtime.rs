@@ -639,6 +639,46 @@ export const X = 1;
     assert_eq!(page.refreshes(), 0);
 }
 
+/// Ruling (after Task 29): rule 8 compares the names of the exports as a set. A component module whose exports change
+/// their order only stays a boundary.
+#[tokio::test]
+async fn a_boundary_whose_exports_change_their_order_only_stays_a_boundary() {
+    let (app, dev, page) = fast().await;
+    let two = "import { useLabel } from './hook.js';
+
+(globalThis.__runs ??= []).push('Comp.jsx');
+
+export function Comp() {
+    return useLabel();
+}
+
+export function Alpha() {
+    return 'alpha';
+}
+";
+    // A new name: the walk goes on to the entry (rule 8).
+    page.assert_reload(&page.apply(&patch(&app, &dev, "Comp.jsx", two).await), "the update of main.js reaches the entry");
+    let before = page.json("Object.keys(__rolldown_runtime__.loadExports('Comp.jsx'))");
+    let swapped = "import { useLabel } from './hook.js';
+
+(globalThis.__runs ??= []).push('Comp.jsx');
+
+export function Alpha() {
+    return 'alpha';
+}
+
+export function Comp() {
+    return useLabel();
+}
+";
+    let result = page.apply(&patch(&app, &dev, "Comp.jsx", swapped).await);
+    let after = page.json("Object.keys(__rolldown_runtime__.loadExports('Comp.jsx'))");
+    assert_ne!(before, after, "the order of the exports must change for this test");
+    assert_eq!(result, "refresh", "the same names in another order: {before} then {after}");
+    assert_eq!(page_len(&page, "__ferrobase_dev__.reloads"), 1, "only the first patch reloaded");
+    assert_eq!(page.refreshes(), 1);
+}
+
 #[tokio::test]
 async fn a_module_that_throws_shows_an_update_error_and_the_next_update_runs_it() {
     let (app, dev, page) = fast().await;
