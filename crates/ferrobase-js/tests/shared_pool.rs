@@ -353,6 +353,31 @@ jobs.define('read', () => typeof globalThis.x + ' ' + typeof [].leak)
     assert_eq!(job_result(&a, "A"), Ok("\"set\"".to_string()));
 }
 
+/// A source map larger than `MAX_MAP_BYTES` does not stop the start of the pool (the ruling after review 5 of 3a):
+/// the stacks stay unmapped, and one `warn` event names the size. Mutation: the size refuses the bundle again →
+/// `Pool::start` fails with `source_map`.
+#[test]
+fn a_source_map_over_the_limit_leaves_the_stacks_unmapped_with_one_warn_event() {
+    let events = collect_events();
+    let code = format!("{POOL_PRELUDE}jobs.define('throws', () => {{ throw new Error('boom') }})\n");
+    let map = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(ferrobase_js::MAX_MAP_BYTES));
+    let bytes = map.len();
+    let bundle = ferrobase_js::Bundle { code, map: Some(map), build_id: "large-map".to_string() };
+    let pool = match Pool::start_with_timer(bundle, Arc::new(pool_schema()), shared_settings(1, 2), TestTimer::held()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("a large source map stopped the start: {error}"),
+    };
+    let warned = events.named("source_map_too_large");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(warned[0].level, tracing::Level::WARN);
+    assert_eq!(warned[0].field("bytes"), Some(bytes.to_string().as_str()));
+    let runtime = tokio_runtime();
+    match runtime.block_on(pool.run_for_tests("throws", "null")) {
+        Err(CallError::Thrown { stack, .. }) => assert!(stack.contains("server/index.js"), "the stack is not the bundle's: {stack}"),
+        other => panic!("the job gave {other:?}"),
+    }
+}
+
 #[test]
 fn run_for_tests_of_an_unknown_job_is_an_error() {
     let runtime = tokio_runtime();

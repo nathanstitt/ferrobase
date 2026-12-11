@@ -484,7 +484,7 @@ impl RuntimeThread {
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        let stacks = bundle.map.as_deref().map(|map| StackMap::for_bundle(&bundle.code, map)).transpose()?.map(Arc::new);
+        let stacks = StackMap::of_bundle(bundle)?.map(Arc::new);
         RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks)
     }
 

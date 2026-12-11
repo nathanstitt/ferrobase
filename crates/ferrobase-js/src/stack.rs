@@ -35,6 +35,26 @@ pub struct StackMap {
 }
 
 impl StackMap {
+    /// The map of `bundle` for its runtimes: `None` for a bundle with no map, and for a map larger than
+    /// [`MAX_MAP_BYTES`]. A map that large does not stop the start: the stacks stay unmapped, and one `warn` event
+    /// `source_map_too_large` names its size (the ruling after review 5 of 3a).
+    ///
+    /// # Errors
+    ///
+    /// As [`StackMap::for_bundle`], for a map that is not too large.
+    pub fn of_bundle(bundle: &crate::Bundle) -> Result<Option<StackMap>, LoadError> {
+        let Some(map) = bundle.map.as_deref() else { return Ok(None) };
+        if map.len() > MAX_MAP_BYTES {
+            tracing::warn!(
+                bytes = map.len(),
+                limit = MAX_MAP_BYTES,
+                "source_map_too_large: the source map of the server bundle is larger than the limit; stack traces are not mapped"
+            );
+            return Ok(None);
+        }
+        StackMap::for_bundle(&bundle.code, map).map(Some)
+    }
+
     /// Reads the source map `map` of the bundle text `code`. QuickJS gives a column in bytes of UTF-8 and the map
     /// counts UTF-16 units: the text of each line converts one to the other.
     ///
