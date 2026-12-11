@@ -131,6 +131,58 @@ fn the_stored_error_of_a_failed_job_is_mapped() {
     holds_in_order(failed[0].field("stack").unwrap(), &["server/lib/b.ts:4:", "server/lib/a.ts:3:"]);
 }
 
+/// The stored error of the job `name` of the fixture `stack`, after its one run.
+fn stored_error_of(name: &str) -> String {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let jobs = JobSettings { attempts: 1, ..JobSettings::for_pool(&settings()) };
+        let built = start_built("stack", settings(), jobs).await;
+        let origin = Origin { request_id: "stack-test".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let job = NewJob { name: name.to_string(), payload: "null".to_string(), key: None, delay_ms: 0 };
+        built.server.database.enqueue_job(&origin, job, None).unwrap();
+        tokio::time::timeout(HANG_GUARD, built.jobs.idle()).await.expect("the jobs did not become idle");
+        let name = name.to_string();
+        built
+            .server
+            .database
+            .read_for_tests(move |conn| conn.query_row("SELECT error FROM _jobs WHERE name = ?1", [name], |row| row.get::<_, String>(0)))
+            .unwrap()
+    })
+}
+
+/// The position `server/lib/wide.ts:<line>:<column>` of the call of `made` on the line `line` of the fixture's
+/// `lib/wide.ts`, with the column in UTF-16 units from 1, as the source map counts it.
+fn position_of_made(line: usize) -> String {
+    let text = std::fs::read_to_string(fixture_dir("stack").join("server/lib/wide.ts")).unwrap();
+    let source = text.lines().nth(line - 1).unwrap();
+    let before = &source[..source.find("made()").unwrap()];
+    format!("server/lib/wide.ts:{line}:{}", before.encode_utf16().count() + 1)
+}
+
+/// Task 5 follow-up (a ruling): QuickJS counts the column of a frame in bytes of UTF-8, and the map counts UTF-16 units.
+/// The column is converted before the lookup, so that non-ASCII text before the throw on its line does not move the
+/// frame to a later token of the line. The twin with ASCII text proves the position that the assertion expects.
+/// Mutation: use the QuickJS column in the lookup with no conversion → the wide frame maps to a later token.
+#[test]
+fn a_column_after_non_ascii_text_on_its_line_maps_to_its_typescript_column() {
+    let narrow = stored_error_of("fails-narrow");
+    assert!(narrow.contains(&format!("at narrow ({})", position_of_made(7))), "{narrow}");
+    let wide = stored_error_of("fails-wide");
+    assert!(wide.contains(&format!("at wide ({})", position_of_made(6))), "{wide}");
+}
+
+#[test]
+fn the_bundle_keeps_the_non_ascii_text_on_the_line_of_the_throw() {
+    // The test above proves nothing when the bundle has the text as ASCII escapes, or on another line.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let code = runtime.block_on(async {
+        let app = server_code::fixture_copy("stack");
+        built_bundle(app.path()).await.code
+    });
+    let line = code.lines().find(|line| line.contains("made()") && line.contains('😀')).unwrap_or_else(|| panic!("{code}"));
+    assert!(line.find('😀') < line.find("made()"), "{line}");
+}
+
 /// The binary with an empty environment and an empty `PATH`: the build needs no program on the machine.
 fn ferrobase(args: &[&str]) -> Command {
     static EMPTY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();

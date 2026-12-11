@@ -14,3 +14,14 @@ hooks.before('notes/notes', 'create', ({ record }: { record: Note }): void => {
 jobs.define('fails-deep', async (): Promise<void> => {
     first('a job')
 })
+
+// A throw after non-ASCII text on its line (lib/wide.ts). The import is here so that the lines above stay as they are.
+import { narrow, wide } from './lib/wide'
+
+jobs.define('fails-wide', async (): Promise<void> => {
+    wide()
+})
+
+jobs.define('fails-narrow', async (): Promise<void> => {
+    narrow()
+})

@@ -19,10 +19,26 @@ pub struct StackMap {
     sources: Vec<String>,
     /// The tokens of each line of the bundle, in column order.
     lines: Vec<Vec<Token>>,
+    /// For each line of the bundle, its characters that are wider in UTF-8 than in UTF-16: (the byte offset after the
+    /// character, the excess of bytes over UTF-16 units up to that offset), in order. Empty with no bundle text.
+    wide: Vec<Vec<(u32, u32)>>,
 }
 
 impl StackMap {
-    /// Reads the source map `map` (JSON text, version 3).
+    /// Reads the source map `map` of the bundle text `code`. QuickJS gives a column in bytes of UTF-8 and the map
+    /// counts UTF-16 units: the text of each line converts one to the other.
+    ///
+    /// # Errors
+    ///
+    /// `LoadError::SourceMap` when the map does not parse.
+    pub fn for_bundle(code: &str, map: &str) -> Result<StackMap, LoadError> {
+        let mut parsed = StackMap::parse(map)?;
+        parsed.wide = code.split('\n').map(wide_characters).collect();
+        Ok(parsed)
+    }
+
+    /// Reads the source map `map` (JSON text, version 3) with no bundle text: a column of a frame is used as a UTF-16
+    /// column, which is correct only for a bundle of ASCII text ([`StackMap::for_bundle`] converts it).
     ///
     /// # Errors
     ///
@@ -42,7 +58,7 @@ impl StackMap {
         for tokens in &mut lines {
             tokens.sort_by_key(|token| token.column);
         }
-        Ok(StackMap { sources, lines })
+        Ok(StackMap { sources, lines, wide: Vec::new() })
     }
 
     /// Maps each frame of a QuickJS stack. A frame with no mapping stays as it is.
@@ -86,13 +102,37 @@ impl StackMap {
         if parts.next()? != ENTRY {
             return None;
         }
-        let tokens = self.lines.get(line.checked_sub(1)?)?;
-        let column = column.checked_sub(1)?;
+        let index = line.checked_sub(1)?;
+        let tokens = self.lines.get(index)?;
+        let column = self.utf16_column(index, column.checked_sub(1)?);
         let at = tokens.partition_point(|token| token.column <= column).checked_sub(1)?;
         let (source, source_line, source_column) = tokens[at].source?;
         let file = self.sources.get(usize::try_from(source).ok()?)?;
         Some(format!("{file}:{}:{}", u64::from(source_line) + 1, u64::from(source_column) + 1))
     }
+
+    /// The UTF-16 column (from 0) of the byte column `bytes` (from 0) of the line `line` (from 0) of the bundle.
+    fn utf16_column(&self, line: usize, bytes: u32) -> u32 {
+        let Some(wide) = self.wide.get(line) else { return bytes };
+        let before = wide.partition_point(|(end, _)| *end <= bytes);
+        before.checked_sub(1).map_or(bytes, |at| bytes.saturating_sub(wide[at].1))
+    }
+}
+
+/// The characters of `line` that take more bytes of UTF-8 than units of UTF-16, as (the byte offset after the
+/// character, the excess up to there).
+fn wide_characters(line: &str) -> Vec<(u32, u32)> {
+    let mut excess = 0_u32;
+    let mut wide = Vec::new();
+    for (at, character) in line.char_indices() {
+        let more = character.len_utf8().saturating_sub(character.len_utf16());
+        if more > 0 {
+            excess = excess.saturating_add(u32::try_from(more).unwrap_or(u32::MAX));
+            let end = u32::try_from(at + character.len_utf8()).unwrap_or(u32::MAX);
+            wide.push((end, excess));
+        }
+    }
+    wide
 }
 
 /// `stack` mapped by `map`, or as it is with no map (a bundle with no map, as in a test).

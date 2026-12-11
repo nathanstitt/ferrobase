@@ -290,7 +290,7 @@ impl Pool {
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         // The map is read one time for the generation; a bundle with no map (a test) maps nothing.
-        let stacks = bundle.map.as_deref().map(StackMap::parse).transpose()?;
+        let stacks = bundle.map.as_deref().map(|map| StackMap::for_bundle(&bundle.code, map)).transpose()?;
         // The first load of a shared thread runs under the limit of a call.
         let shared_start = ThreadStart {
             settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
