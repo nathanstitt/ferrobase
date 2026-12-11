@@ -217,11 +217,12 @@ async fn n5_the_end_of_a_build_the_style_module_and_the_hermes_check() {
     const CHANGES: usize = 10;
     let (_dir, root) = app();
     let entry = root.join("global.css");
+    let file = root.join(SHARED);
+    let original = std::fs::read_to_string(&file).unwrap();
     for platform in PLATFORMS {
+        std::fs::write(&file, &original).unwrap();
         let (dev, task) = DevNative::start(&root, options(platform)).await.unwrap();
         chunk(platform, &task);
-        let file = root.join(SHARED);
-        let original = std::fs::read_to_string(&file).unwrap();
         let (mut change, mut check, mut made, mut kept) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for n in 0..CHANGES {
             std::fs::write(&file, changed(&original, &format!("N5_END_{platform}_{n}"))).unwrap();
