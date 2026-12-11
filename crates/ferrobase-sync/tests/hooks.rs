@@ -69,9 +69,16 @@ fn author(id: &str) -> Value {
 }
 
 /// The settings of a test: `write_runtimes` write runtimes, one shared thread, and a wait of one hour for a write
-/// runtime (a test that wants `server_busy` sets `queue_limit` to 0, or holds the queue full).
+/// runtime (a test that wants `server_busy` sets `queue_limit` to 0, or holds the queue full). The server sessions are
+/// the default for the write runtimes: always fewer (review 7 of 3a, item 6).
 fn settings(write_runtimes: usize) -> PoolSettings {
-    PoolSettings { write_runtimes, shared_threads: 1, queue_wait: Duration::from_secs(3600), ..PoolSettings::default() }
+    PoolSettings {
+        write_runtimes,
+        server_sessions: ferrobase_js::default_server_sessions(write_runtimes),
+        shared_threads: 1,
+        queue_wait: Duration::from_secs(3600),
+        ..PoolSettings::default()
+    }
 }
 
 /// Blocks on the blocking pool until `done` is true for the counts of `pool`.
