@@ -191,6 +191,30 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
     triggers: PRIVATE_OBJECTS,
 };
 
+/// Drops each trigger on a private table: `install` makes none, so a migration made it, and it would run with the rights
+/// of each auth write (review 8, item 5). The log names each. A name that is not plain text (`[A-Za-z0-9_]`) is not
+/// put into SQL text: the start stops and names it.
+fn drop_unlisted_triggers(tx: &rusqlite::Transaction<'_>) -> Result<(), WriteError> {
+    let found: Vec<(String, String)> = tx
+        .prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, table) in found {
+        if !PRIVATE_TABLES.iter().any(|private| private.eq_ignore_ascii_case(&table)) {
+            continue;
+        }
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(WriteError::Storage(format!(
+                "the database has a trigger {name:?} on the private table {table}; drop it with a migration"
+            )));
+        }
+        tracing::warn!(trigger = %name, table = %table, "dropped a trigger on a private auth table: auth makes none");
+        // The name is plain text (checked above).
+        tx.execute_batch(&format!("DROP TRIGGER \"{name}\""))?;
+    }
+    Ok(())
+}
+
 /// Makes the private tables, their indexes and the triggers on `users`, makes again each trigger that is missing or
 /// changed, and then sets the guard. All of it is one system write with no op: it makes no commit number. A second call
 /// changes nothing.
@@ -214,6 +238,7 @@ pub fn install(db: &Database) -> AuthResult<()> {
         }
         drop(other);
         tx.execute_batch(TABLES)?;
+        drop_unlisted_triggers(tx)?;
         for (name, text) in TRIGGERS {
             let stored: Option<Option<String>> = tx
                 .query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1 COLLATE NOCASE", [name], |r| r.get(0))

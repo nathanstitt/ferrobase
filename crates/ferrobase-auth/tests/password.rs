@@ -1,17 +1,21 @@
 //! Passwords and sign-in names (spec 5.3, 13): the Argon2id hash and its PHC text, NFKC before the hash, the rehash,
 //! the dummy hash, the bounded queue, the password rules, the check of an imported hash, the normal form of a name and
 //! the name rules. No test waits on time: the queue test holds each hash at a gate that the test opens.
-use std::sync::{Arc, Condvar, Mutex};
+use std::{
+    net::IpAddr,
+    sync::{Arc, Condvar, Mutex},
+};
 
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
 use data_encoding::BASE64_NOPAD;
 use ferrobase_auth::{
     AuthError,
     names::{email, normal, username},
-    password::{Hasher, MAX_PASSWORD_BYTES, UserNames, Verified, common_passwords},
+    password::{Hasher, MAX_PASSWORD_BYTES, QueueKeys, Ticket, UserNames, Verified, common_passwords},
     secrets::EnvValues,
     settings::{AuthSettings, Sources},
 };
+use ipnet::IpNet;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
@@ -275,7 +279,128 @@ async fn check_phc_cases() {
     // The positive controls: a text of `hash`, and one with stronger parameters.
     let made = hasher.hash("correct horse battery staple").await.expect("a hash");
     hasher.check_phc(&made).expect("a text of hash");
-    hasher.check_phc(&argon2_text(Algorithm::Argon2id, 65536, 3, 2)).expect("stronger parameters");
+    hasher.check_phc(&argon2_text(Algorithm::Argon2id, 38912, 4, 2)).expect("stronger parameters");
+}
+
+/// Review 8, item 3: an imported text has each parameter at most 2 times its setting (and never above the largest
+/// value of the settings), so that an import cannot make each sign-in of its user cost much more than the settings.
+#[test]
+fn check_phc_upper_bound() {
+    let hasher = hasher();
+    // The defaults: m=19456, t=2, p=1. Twice each passes (the positive control).
+    hasher.check_phc(&argon2_text(Algorithm::Argon2id, 38912, 4, 2)).expect("2 times each setting");
+    for (label, m, t, p) in [("m", 38913, 2, 1), ("t", 19456, 5, 1), ("p", 19456, 2, 3), ("m=65536", 65536, 3, 2)] {
+        let error = hasher.check_phc(&argon2_text(Algorithm::Argon2id, m, t, p)).expect_err(label);
+        assert_eq!((error.code, error.status), ("invalid_request", 400), "{label}: {error}");
+    }
+}
+
+/// Review 8, item 1: a caller that goes away (a client that closes its connection) does not free the hash slot while
+/// its hash still runs on the blocking thread. The probe of the review: with `hashConcurrency` 1, five aborted calls
+/// had five hashes running at once.
+#[tokio::test]
+async fn a_cancelled_call_keeps_its_slot_until_the_hash_ends() {
+    let gate = Arc::new(Gate::default());
+    let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let hook = {
+        let gate = gate.clone();
+        Arc::new(move || {
+            let _ = started_tx.send(());
+            gate.wait();
+        })
+    };
+    let hasher = Arc::new(Hasher::new(&settings_with(&[("auth.hashConcurrency", "1")])).expect("a hasher").with_gate(hook));
+    let call = {
+        let hasher = hasher.clone();
+        tokio::spawn(async move { hasher.verify("a password of a caller who goes", None).await })
+    };
+    started.recv().await.expect("the hash starts");
+    call.abort();
+    let _ = call.await;
+    let held = (hasher.running(), hasher.waiting());
+    // Open the gate before the assert, so that a failure ends the test (the runtime waits for its blocking threads).
+    gate.open();
+    assert_eq!(held, (1, 0), "the hash still runs, so its slot is still taken");
+    // The next call waits for the slot, then runs: the slot comes back when the first hash ends.
+    assert_eq!(hasher.verify("the next password here", None).await.expect("the next call"), Verified::Wrong);
+    started.recv().await.expect("the next hash started");
+    assert_eq!((hasher.running(), hasher.waiting()), (0, 0));
+}
+
+/// Review 8, item 6: one name has at most 2 calls in the queue at a time, and one client address at most 4. The next
+/// call gets `rate_limited` (429) at once. Other names and addresses still get in.
+#[tokio::test]
+async fn the_queue_is_shared_by_name_and_by_address() {
+    let hasher = hasher();
+    let keys = |name: u8, last: u8| QueueKeys { name: Some([name; 32]), address: Some(IpNet::from(IpAddr::from([198, 51, 100, last]))) };
+    let refused = |result: Result<Ticket, AuthError>, label: &str| {
+        let error = result.err().unwrap_or_else(|| panic!("{label}: admitted"));
+        assert_eq!((error.code, error.status, error.retry_after), ("rate_limited", 429, Some(2)), "{label}: {error}");
+    };
+    // Name 1 from address 1, two times: both get in.
+    let first = hasher.admit(&keys(1, 1)).expect("the first call");
+    let second = hasher.admit(&keys(1, 1)).expect("the second call");
+    refused(hasher.admit(&keys(1, 2)), "a third call for one name, from another address");
+    // Address 1 has 2 calls; two more names from it get in; a fifth call from it is refused.
+    let third = hasher.admit(&keys(2, 1)).expect("name 2");
+    let fourth = hasher.admit(&keys(3, 1)).expect("name 3");
+    refused(hasher.admit(&keys(4, 1)), "a fifth call from one address");
+    // The positive control: another name from another address gets in, and its ticket runs a check.
+    let other = hasher.admit(&keys(5, 3)).expect("another name and address");
+    assert_eq!(hasher.verify_with(other, "a password to check", None).await.expect("a check"), Verified::Wrong);
+    // When the calls end, the same name and address pass again.
+    drop((first, second, third, fourth));
+    let again = hasher.admit(&keys(1, 1)).expect("the name passes again");
+    assert_eq!(hasher.verify_with(again, "a password to check", None).await.expect("a check"), Verified::Wrong);
+    hasher.admit(&keys(4, 1)).expect("the address passes again");
+}
+
+/// Review 8, item 4: a password of more than 256 bytes is refused before the NFKC form and before the queue: no hash
+/// runs. The positive control: 256 bytes run one hash.
+#[tokio::test]
+async fn a_long_password_is_refused_before_the_queue() {
+    let hasher = hasher();
+    let before = hasher.hashes_run();
+    let long = "x".repeat(MAX_PASSWORD_BYTES + 1);
+    for result in [hasher.verify(&long, None).await.map(|_| ()), hasher.hash(&long).await.map(|_| ())] {
+        let error = result.expect_err("a long password");
+        assert_eq!((error.code, error.status), ("invalid_request", 400), "{error}");
+    }
+    assert_eq!(hasher.hashes_run(), before, "no hash ran");
+    // 85 ligatures are 255 bytes in, and more than 256 bytes after NFKC: the limit is on the input.
+    hasher.verify(&"\u{FDFA}".repeat(85), None).await.expect("255 bytes pass");
+    hasher.verify(&"x".repeat(MAX_PASSWORD_BYTES), None).await.expect("256 bytes pass");
+    assert_eq!(hasher.hashes_run(), before + 2);
+}
+
+/// Review 8, item 2: no format character, bidi control or other non-printing character in an email; the domain in its
+/// ASCII form (IDNA), lower case, with no trailing dot. The local part keeps its NFKC form; `+` tags stay.
+#[test]
+fn email_forms() {
+    assert_eq!(email("alice@b\u{FC}cher.de").expect("an email"), "alice@xn--bcher-kva.de");
+    assert_eq!(email("alice@b\u{FC}cher.de").expect("an email"), email("alice@xn--bcher-kva.de").expect("an email"));
+    assert_eq!(email("Alice@B\u{DC}CHER.DE").expect("an email"), "alice@xn--bcher-kva.de");
+    assert_eq!(email("a@c.d.").expect("an email"), email("a@c.d").expect("an email"));
+    assert_eq!(email("a@c.d").expect("an email"), "a@c.d");
+    assert_ne!(email("a+tag@c.d").expect("an email"), email("a@c.d").expect("an email"));
+    // A homoglyph local part is another mailbox (spec 5.3, an accepted risk).
+    assert_ne!(email("\u{430}lice@example.com").expect("an email"), email("alice@example.com").expect("an email"));
+    for bad in [
+        "alice\u{200B}@example.com",
+        "\u{202E}moc.x@a",
+        "a\u{AD}b@c.d",
+        "a\u{FEFF}b@c.d",
+        "\u{2060}ab@c.d",
+        "a\u{2066}b@c.d",
+        "a\u{E000}b@c.d",
+        "a\u{2028}b@c.d",
+        "a\u{FDD0}b@c.d",
+        "a@c\u{200D}.d",
+        "a@.",
+        "a@c..d",
+    ] {
+        assert_eq!(code(email(bad)), "invalid_email", "{bad:?}");
+    }
 }
 
 /// Review Focus 2, the unit part: one person, many spellings of a name.

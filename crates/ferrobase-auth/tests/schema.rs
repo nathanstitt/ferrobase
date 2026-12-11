@@ -206,6 +206,32 @@ fn install_repairs_its_objects() {
     assert_eq!(texts(&db), wanted);
 }
 
+/// Review 8, item 5: a trigger on a private table that `install` does not list (a migration made it before the guard,
+/// probe T2 of the review) is dropped at the next `install`: it would run with the rights of each auth write. A
+/// trigger on an app table stays (the positive control).
+#[test]
+fn install_drops_unlisted_triggers_on_private_tables() {
+    let dir = tempfile::tempdir().expect("dir");
+    drop(open(dir.path()));
+    let (db, _) = open_bare(dir.path());
+    raw(&db, "CREATE TABLE leak (e TEXT)".into()).expect("an app table");
+    raw(
+        &db,
+        "CREATE TRIGGER app_on_changes AFTER INSERT ON _auth_changes BEGIN INSERT INTO leak SELECT password FROM _credentials; END".into(),
+    )
+    .expect("a migration");
+    raw(&db, "CREATE TRIGGER App_On_Sessions AFTER DELETE ON \"_SESSIONS\" BEGIN SELECT 1; END".into()).expect("a migration");
+    raw(&db, "CREATE TRIGGER app_on_leak AFTER INSERT ON leak BEGIN SELECT 1; END".into()).expect("a migration");
+    install(&db).expect("install");
+    let found = triggers(&db);
+    assert!(!found.contains("app_on_changes") && !found.contains("App_On_Sessions"), "{found:?}");
+    assert!(found.contains("app_on_leak"), "a trigger on an app table stays: {found:?}");
+    // The listed triggers still work: a role change reaches `_auth_changes`, and nothing reaches `leak`.
+    system(&db, vec![user("ann", false, false)]).expect("a user");
+    system(&db, vec![update("ann", "role", Value::Text("admin".into()))]).expect("a role change");
+    assert_eq!(count(&db, "SELECT count(*) FROM leak"), 0);
+}
+
 #[test]
 fn auth_changes_on_each_path() {
     let dir = tempfile::tempdir().expect("dir");

@@ -4,14 +4,21 @@
 //!
 //! A hash runs on a blocking thread. At most `auth.hashConcurrency` hashes run at a time; at most [`QUEUE`] calls wait
 //! for one; the next call gets 503 `busy` with `retryAfter` [`BUSY_RETRY_SECONDS`]. A check and a hash share the queue.
-use std::sync::{
-    Arc, LazyLock,
-    atomic::{AtomicU64, Ordering},
+//! A call holds its place (its [`Ticket`] and its hash slot) until its hash ends on the blocking thread, also when the
+//! caller goes away first (review 8, item 1). One name has at most [`QUEUE_PER_NAME`] calls in the queue at a time,
+//! and one client address at most [`QUEUE_PER_ADDRESS`] (review 8, item 6): one client cannot fill the queue alone.
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use argon2::{ARGON2ID_IDENT, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, Version};
+use ipnet::IpNet;
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
@@ -22,6 +29,12 @@ pub const QUEUE: usize = 32;
 
 /// The `retryAfter` of `busy`, in seconds (spec 13).
 pub const BUSY_RETRY_SECONDS: u64 = 2;
+
+/// The most calls of one name in the queue (running or waiting) at a time (review 8, item 6).
+pub const QUEUE_PER_NAME: usize = 2;
+
+/// The most calls of one client address in the queue (running or waiting) at a time (review 8, item 6).
+pub const QUEUE_PER_ADDRESS: usize = 4;
 
 /// The most bytes of a password (spec 13).
 pub const MAX_PASSWORD_BYTES: usize = 256;
@@ -95,9 +108,67 @@ pub enum Verified {
 #[cfg(feature = "test-support")]
 pub type Gate = Arc<dyn Fn() + Send + Sync>;
 
+/// Who a call is for, to share the queue (review 8, item 6): the keyed hash of the normal form of the name (as the
+/// throttle has it), and the client address as [`crate::http::address::limit_key`] gives it. `None` counts nowhere.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueKeys {
+    /// The keyed hash of the name.
+    pub name: Option<[u8; 32]>,
+    /// The client address.
+    pub address: Option<IpNet>,
+}
+
+/// The calls in the queue for each name and each address.
+#[derive(Default)]
+struct Shares {
+    names: HashMap<[u8; 32], usize>,
+    addresses: HashMap<IpNet, usize>,
+}
+
+/// The count of one call in [`Shares`]; dropping it takes the call out.
+struct Share {
+    shares: Arc<Mutex<Shares>>,
+    keys: QueueKeys,
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(name) = self.keys.name {
+            leave(&mut shares.names, name);
+        }
+        if let Some(address) = self.keys.address {
+            leave(&mut shares.addresses, address);
+        }
+    }
+}
+
+fn leave<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: K) {
+    if let Some(count) = map.get_mut(&key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&key);
+        }
+    }
+}
+
+/// A place in the queue: [`Hasher::admit`] gives it, and a check or a hash with it keeps it until its hash ends.
+pub struct Ticket {
+    _admitted: OwnedSemaphorePermit,
+    _share: Share,
+}
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ticket(..)")
+    }
+}
+
 /// The password hash of the server: the parameters of the settings, the dummy hash, and the queue.
 pub struct Hasher {
     params: Params,
+    /// The largest parameters of an imported text: 2 times each setting, at most the largest value (review 8, item 3).
+    import_max: (u32, u32, u32),
     min_length: usize,
     concurrency: usize,
     dummy: String,
@@ -105,6 +176,7 @@ pub struct Hasher {
     running: Arc<Semaphore>,
     /// One permit for each call that runs or waits: `concurrency + QUEUE`.
     admitted: Arc<Semaphore>,
+    shares: Arc<Mutex<Shares>>,
     runs: Arc<AtomicU64>,
     #[cfg(feature = "test-support")]
     gate: Option<Gate>,
@@ -138,13 +210,16 @@ impl Hasher {
             .map_err(|error| AuthError::storage(format!("the Argon2 parameters are not valid: {error}")))?;
         let dummy = hash_now(&params, DUMMY_TEXT)?;
         let concurrency = usize::try_from(settings.hash_concurrency).unwrap_or(1).max(1);
+        let twice = |value: u32, max: u32| value.saturating_mul(2).min(max);
         Ok(Hasher {
+            import_max: (twice(params.m_cost(), MAX_MEMORY_KIB), twice(params.t_cost(), MAX_ITERATIONS), twice(params.p_cost(), MAX_LANES)),
             params,
             min_length: usize::try_from(settings.password_min_length).unwrap_or(usize::MAX),
             concurrency,
             dummy: dummy.to_string(),
             running: Arc::new(Semaphore::new(concurrency)),
             admitted: Arc::new(Semaphore::new(concurrency + QUEUE)),
+            shares: Arc::default(),
             runs: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-support")]
             gate: None,
@@ -159,15 +234,66 @@ impl Hasher {
         self
     }
 
+    /// A place in the queue for a call of `keys`. Take it before other work that the call does, so that a full queue
+    /// answers at once.
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited` (429, `retryAfter` 2) when the name has [`QUEUE_PER_NAME`] calls in the queue or the address
+    /// has [`QUEUE_PER_ADDRESS`]; `busy` (503, `retryAfter` 2) when the queue is full.
+    pub fn admit(&self, keys: &QueueKeys) -> AuthResult<Ticket> {
+        let share = {
+            let mut shares = self.shares.lock().unwrap_or_else(PoisonError::into_inner);
+            let name_full = keys.name.is_some_and(|name| shares.names.get(&name).copied().unwrap_or(0) >= QUEUE_PER_NAME);
+            let address_full =
+                keys.address.is_some_and(|address| shares.addresses.get(&address).copied().unwrap_or(0) >= QUEUE_PER_ADDRESS);
+            if name_full || address_full {
+                let mut error = AuthError::new(
+                    "rate_limited",
+                    429,
+                    format!("too many attempts; try again in {BUSY_RETRY_SECONDS} seconds: this sign-in waits for its earlier tries"),
+                );
+                error.retry_after = Some(BUSY_RETRY_SECONDS);
+                return Err(error);
+            }
+            if let Some(name) = keys.name {
+                *shares.names.entry(name).or_default() += 1;
+            }
+            if let Some(address) = keys.address {
+                *shares.addresses.entry(address).or_default() += 1;
+            }
+            Share { shares: self.shares.clone(), keys: keys.clone() }
+        };
+        let Ok(admitted) = self.admitted.clone().try_acquire_owned() else {
+            let mut error = AuthError::new("busy", 503, "the server is busy with password checks; try again");
+            error.retry_after = Some(BUSY_RETRY_SECONDS);
+            return Err(error);
+        };
+        Ok(Ticket { _admitted: admitted, _share: share })
+    }
+
     /// The PHC text of `password` (made NFKC first), with a new salt.
     ///
     /// # Errors
     ///
-    /// `busy` (503, `retryAfter` 2) when the queue is full; `storage` when the hash fails.
+    /// `invalid_request` (400) for a password of more than [`MAX_PASSWORD_BYTES`] bytes, before the queue; `busy` (503,
+    /// `retryAfter` 2) when the queue is full; `storage` when the hash fails.
     pub async fn hash(&self, password: &str) -> AuthResult<String> {
+        long_password(password)?;
+        let ticket = self.admit(&QueueKeys::default())?;
+        self.hash_with(ticket, password).await
+    }
+
+    /// As [`Hasher::hash`], on the place `ticket` of [`Hasher::admit`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Hasher::hash`].
+    pub async fn hash_with(&self, ticket: Ticket, password: &str) -> AuthResult<String> {
+        long_password(password)?;
         let input = nfkc(password);
         let params = self.params.clone();
-        self.run(move || hash_now(&params, input.as_bytes()).map(|phc| phc.to_string())).await
+        self.run(ticket, move || hash_now(&params, input.as_bytes()).map(|phc| phc.to_string())).await
     }
 
     /// Checks `password` (made NFKC first) against the stored text `phc`. With no stored text, it checks against the
@@ -176,8 +302,21 @@ impl Hasher {
     ///
     /// # Errors
     ///
-    /// `busy` (503, `retryAfter` 2) when the queue is full; `storage` when the hash fails.
+    /// `invalid_request` (400) for a password of more than [`MAX_PASSWORD_BYTES`] bytes, before the queue; `busy` (503,
+    /// `retryAfter` 2) when the queue is full; `storage` when the hash fails.
     pub async fn verify(&self, password: &str, phc: Option<&str>) -> AuthResult<Verified> {
+        long_password(password)?;
+        let ticket = self.admit(&QueueKeys::default())?;
+        self.verify_with(ticket, password, phc).await
+    }
+
+    /// As [`Hasher::verify`], on the place `ticket` of [`Hasher::admit`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Hasher::verify`].
+    pub async fn verify_with(&self, ticket: Ticket, password: &str, phc: Option<&str>) -> AuthResult<Verified> {
+        long_password(password)?;
         let input = nfkc(password);
         let stored = match phc.map(parse) {
             Some(Ok(stored)) => Some(stored),
@@ -192,7 +331,7 @@ impl Hasher {
             None => (parse(&self.dummy).map_err(|problem| AuthError::storage(format!("the dummy hash: {problem}")))?, false),
         };
         let current = self.params.clone();
-        self.run(move || {
+        self.run(ticket, move || {
             let mut output = Zeroizing::new(vec![0_u8; target.output.len()]);
             Argon2::new(Algorithm::Argon2id, Version::V0x13, target.params.clone())
                 .hash_password_into(input.as_bytes(), &target.salt, &mut output)
@@ -254,7 +393,8 @@ impl Hasher {
     }
 
     /// Checks an imported hash (`passwordHash`): an Argon2id PHC text, version 0x13, whose parameters are at or above
-    /// the settings and at or below the largest values that the settings allow, with a salt of at least
+    /// the settings and at most 2 times each setting (never above the largest values that the settings allow; review
+    /// 8, item 3), with a salt of at least
     /// [`SALT_BYTES`] bytes and an output of 32 to 64 bytes. The message never quotes the text.
     ///
     /// # Errors
@@ -272,6 +412,10 @@ impl Hasher {
                 min.p_cost()
             )));
         }
+        let (m, t, p) = self.import_max;
+        if got.m_cost() > m || got.t_cost() > t || got.p_cost() > p {
+            return Err(refused(&format!("the parameters must be at most m={m}, t={t}, p={p} (2 times the settings)")));
+        }
         if stored.salt.len() < SALT_BYTES {
             return Err(refused(&format!("the salt must have at least {SALT_BYTES} bytes")));
         }
@@ -282,17 +426,15 @@ impl Hasher {
     }
 
     /// Runs `work` on a blocking thread behind the queue.
-    async fn run<T: Send + 'static>(&self, work: impl FnOnce() -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
-        let Ok(_admitted) = self.admitted.clone().try_acquire_owned() else {
-            let mut error = AuthError::new("busy", 503, "the server is busy with password checks; try again");
-            error.retry_after = Some(BUSY_RETRY_SECONDS);
-            return Err(error);
-        };
-        let _running = self.running.clone().acquire_owned().await.map_err(|_| AuthError::storage("the password hash queue is closed"))?;
+    /// The ticket and the hash slot move into the blocking closure: they stay taken until the hash ends, also when the
+    /// caller drops this future first (review 8, item 1).
+    async fn run<T: Send + 'static>(&self, ticket: Ticket, work: impl FnOnce() -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
+        let running = self.running.clone().acquire_owned().await.map_err(|_| AuthError::storage("the password hash queue is closed"))?;
         let runs = self.runs.clone();
         #[cfg(feature = "test-support")]
         let gate = self.gate.clone();
         tokio::task::spawn_blocking(move || {
+            let _held = (ticket, running);
             #[cfg(feature = "test-support")]
             if let Some(gate) = gate {
                 gate();
@@ -303,6 +445,14 @@ impl Hasher {
         .await
         .map_err(|error| AuthError::storage(format!("the password hash did not end: {error}")))?
     }
+}
+
+/// `invalid_request` for a password of more than [`MAX_PASSWORD_BYTES`] bytes (of the input, before NFKC).
+fn long_password(password: &str) -> AuthResult<()> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AuthError::new("invalid_request", 400, format!("a password has at most {MAX_PASSWORD_BYTES} bytes")));
+    }
+    Ok(())
 }
 
 /// The NFKC form of a password, erased on drop.

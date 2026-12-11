@@ -41,6 +41,8 @@ argon2.workspace = true
 unicode-normalization.workspace = true
 # The embedded list of common passwords is zlib data (spec 13; NOTICE has its source).
 miniz_oxide.workspace = true
+# The ASCII form of the domain of an email (spec 5.3).
+idna.workspace = true
 tempfile = { workspace = true, optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 
