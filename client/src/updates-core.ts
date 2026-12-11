@@ -327,10 +327,17 @@ function errorMessage(error: unknown): string {
     return typeof message === 'string' ? message : String(error)
 }
 
-/** The state of a rejection of check() or fetch(); `usable` is the pair rule. */
+/**
+ * The state of a rejection of check() or fetch(); `usable` is the pair rule. Final review, S1: a refused update
+ * (`E_UPDATES_BAD_UPDATE`) follows the pair rule too: with the last current pair the bundle that runs was current with
+ * this server, so the state is `offline` with `usable: true` and the app opens on it; with no pair it is `refused` with
+ * `bad_update`.
+ */
 export function stateOfError(error: unknown, usable: boolean): UpdateState {
     const code = errorCode(error)
-    if (code === 'E_UPDATES_BAD_UPDATE') return { status: 'refused', reason: 'bad_update', message: BAD_UPDATE_MESSAGE }
+    if (code === 'E_UPDATES_BAD_UPDATE') {
+        return usable ? { status: 'offline', code, usable } : { status: 'refused', reason: 'bad_update', message: BAD_UPDATE_MESSAGE }
+    }
     if (code === 'E_UPDATES_REFUSED') {
         const refused = refusalState(errorMessage(error))
         if (refused) return refused

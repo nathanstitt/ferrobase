@@ -105,7 +105,7 @@ guard let parsed = try? JSONSerialization.jsonObject(with: raw) else { fail("\(p
 let root = object(parsed, "the vectors file")
 let groupNames = [
   "updateId", "manifest", "refusal", "badUpdate", "bytecodeVersion", "prune", "utf8", "updatesUrl",
-  "state", "selection", "answer", "staging",
+  "state", "selection", "answer", "staging", "served", "fields", "launch", "bytecodeFits", "finish",
 ]
 for name in root.keys where !groupNames.contains(name) { fail("unknown group \"\(name)\"") }
 var count = 0
@@ -257,6 +257,56 @@ for (name, v) in vectors("answer") {
 for (name, v) in vectors("staging") {
   let keep = FerrobaseOta.keepsFetch(fetchedFrom: text(v["fetchedFrom"], name), now: optionalText(v["now"], name))
   check("staging", "\(name) keep", String(keep), String(flag(v["keep"], name)))
+}
+
+// the verdict of the body of a 2xx manifest answer for the runtime version of the binary (final review, S2).
+for (name, v) in vectors("served") {
+  let got = FerrobaseOta.servedVerdict(
+    body: parts(v["body"], "\(name).body"), binaryRuntimeVersion: text(v["binaryRuntimeVersion"], name))
+  check("served", name, got, text(v["verdict"], name))
+}
+
+// the fields of a manifest that pass the content checks (the gate of contentVerdict), and its
+// metadata.bytecodeVersion when it is a number (final review, S2 and S5).
+for (name, v) in vectors("fields") {
+  let fields = FerrobaseOta.usableFields(json: text(v["json"], name))
+  check("fields", "\(name) usable", String(fields != nil), String(flag(v["usable"], name)))
+  let expected = v["bytecodeVersion"] is NSNull ? nil : number(v["bytecodeVersion"], name)
+  check("fields", "\(name) bytecodeVersion", fields?.bytecodeVersion.map { "\($0)" }, expected.map { "\($0)" })
+}
+
+// the place of a downloaded update at a launch, and whether it is refused (final review, S1).
+for (name, v) in vectors("launch") {
+  let (place, refuse) = FerrobaseOta.launchPlace(
+    runtimeMatches: flag(v["runtimeMatches"], name), skipped: flag(v["skipped"], name),
+    failed: flag(v["failed"], name), successes: Int(number(v["successes"], name)),
+    intact: { flag(v["intact"], name) })
+  check("launch", "\(name) place", place, text(v["place"], name))
+  check("launch", "\(name) refuse", String(refuse), String(flag(v["refuse"], name)))
+}
+
+// whether the launch file fits the bytecode version of the manifest and of the binary (final review, S5).
+for (name, v) in vectors("bytecodeFits") {
+  let version = v["version"] is NSNull ? nil : number(v["version"], name)
+  let embedded = v["embeddedHex"] is NSNull ? nil : bytes(hex: text(v["embeddedHex"], name), name)
+  let fits = FerrobaseOta.bytecodeFits(
+    bytecodeVersion: version, launchHead: bytes(hex: text(v["launchHex"], name), name), embeddedHead: embedded)
+  check("bytecodeFits", name, String(fits), String(flag(v["fits"], name)))
+}
+
+// the end of a download: the manifest URL first, then a copy that another fetch staged, then the hashes
+// (final review, S2). "hashed": whether the hashes were read.
+for (name, v) in vectors("finish") {
+  var hashed = false
+  let action = FerrobaseOta.finishAction(
+    fetchedFrom: text(v["fetchedFrom"], name), now: optionalText(v["now"], name),
+    stagedComplete: { flag(v["stagedComplete"], name) },
+    intact: {
+      hashed = true
+      return flag(v["intact"], name)
+    })
+  check("finish", "\(name) action", action, text(v["action"], name))
+  check("finish", "\(name) hashed", String(hashed), String(flag(v["hashed"], name)))
 }
 
 if count == 0 { fail("no vector ran") }

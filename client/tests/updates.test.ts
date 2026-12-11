@@ -280,6 +280,30 @@ describe('checkUpdates at start', () => {
         expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'u1', reloadedFor: null, reloadedFrom: null })
     })
 
+    // Final review, S1: the launcher drops the staged update of a reload at its select (a hash that fails on the device,
+    // another runtime version) and refuses it, so each later check gives E_UPDATES_BAD_UPDATE for that id. The guard
+    // takes the refusal, and the state follows the pair rule: the bundle that runs was current with this server, so the
+    // app opens its screens. No start reloads again, and no error screen stays.
+    it('a_staged_update_that_the_launcher_drops_follows_the_pair_rule', async () => {
+        const fake = fakeUpdates({ updateId: 'A', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'current', updateId: 'A' })
+        fake.native.script.check = [available('X')]
+        fake.native.script.fetch = [fetched('X')]
+        await createUpdates(fake.deps).checkUpdates()
+        expect(storedState(fake.files)).toMatchObject({ url: URL, updateId: 'A', reloadedFor: 'X' })
+        // The reload gives a start that still runs A: the launcher refused X at its select.
+        const bad = nativeError('E_UPDATES_BAD_UPDATE', JSON.stringify({ id: 'X', reason: 'the files of the update on the device do not have their hashes' }))
+        for (let start = 0; start < 3; start += 1) {
+            fake.native.script.check = [bad]
+            const state = await createUpdates(fake.deps).checkUpdates()
+            expect(state).toEqual({ status: 'offline', code: 'E_UPDATES_BAD_UPDATE', usable: true })
+            expect(opensScreens(state)).toBe(true)
+        }
+        expect(fake.calls.filter((call) => call === 'reload')).toHaveLength(1)
+        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'A', reloadedFor: null, reloadedFrom: null })
+    })
+
     it('a_bad_update_is_tried_again_when_the_launcher_lets_it', async () => {
         const fake = fakeUpdates({ files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'u1', 'x') } })
         const updates = createUpdates(fake.deps)

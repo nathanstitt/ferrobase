@@ -409,19 +409,21 @@ ota_steps() {
     [ -z "$STOPPED" ] || return 0
 
     # T throws before the root layout: the launcher refuses it and starts `previous` (E) in the same session. No
-    # check of error lines: the update fails on purpose.
+    # check of error lines: the update fails on purpose. E and S1 are the last current pair (ota-embedded), so the
+    # refusal follows the pair rule: offline and usable (final review, S1).
     ota_begin ota-throws
     ota_cmd "ota publish --bundle T" publish --data "$d1" --bundle "${DIR[T]}"
-    ota_flow ota-start ota:refused:bad_update
+    ota_flow ota-start ota:offline
     ota_app_checks "order:$(start_of E)|$(start_of T)|$(start_of E)" "count:3:$START" \
-        "error:E_UPDATES_BAD_UPDATE:\"id\":\"${ID[T]}\"" "$(state_is 'refused reason=bad_update')"
+        "error:E_UPDATES_BAD_UPDATE:\"id\":\"${ID[T]}\"" "$(state_is 'offline code=E_UPDATES_BAD_UPDATE usable=true')"
     ota_server_checks 1 "count:1:200:${LAUNCH[T]}"
     ota_end
     [ -z "$STOPPED" ] || return 0
 
     ota_begin ota-again
-    ota_flow ota-start ota:refused:bad_update
-    ota_app_checks "count:1:$START" "line:$(start_of E)" "$(state_is 'refused reason=bad_update')" "noline:$START.* label=T\$" "$NO_ERROR"
+    ota_flow ota-start ota:offline
+    ota_app_checks "count:1:$START" "line:$(start_of E)" "$(state_is 'offline code=E_UPDATES_BAD_UPDATE usable=true')" \
+        "noline:$START.* label=T\$" "$NO_ERROR"
     ota_server_checks 1 'none:/assets/'
     ota_end
     [ -z "$STOPPED" ] || return 0
@@ -526,9 +528,10 @@ ota_killed_step() {
     fi
     app_stop > /dev/null 2>&1 || true
     log_wait_stop
-    ota_flow ota-start ota:refused:bad_update
+    # E and S1 are still the last current pair: the refusal of H follows the pair rule (final review, S1).
+    ota_flow ota-start ota:offline
     ota_app_checks 'count:1:^\[fixture\] hang$' "order:$(start_of E)|$(start_of H)|$(start_of E)" "count:3:$START" \
-        "$(state_is 'refused reason=bad_update')"
+        "$(state_is 'offline code=E_UPDATES_BAD_UPDATE usable=true')"
     ota_server_checks 1 "count:1:200:${LAUNCH[H]}"
     ota_end
 }

@@ -668,7 +668,7 @@ An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `
 | `current` (`updateId`) | The server names the running update. |
 | `staged` (`updateId`) | An update was downloaded at run time; it runs at the next start, or at `applyUpdate()`. |
 | `offline` (`code`, `usable`) | The check failed (no network, a slow server, a hash that failed). `usable` is true only when the server and the running update are the last pair that was `current`. |
-| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device). |
+| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). |
 
 - Open the app's screens only for `current`, and for `offline` with `usable: true`. For each other state show a screen with the message and a way to change the server (`opensScreens(state)`). So a bundle of one server never works on the data of another server.
 - At start, call `startGate()`: it gives the state of the check, or after `CHECK_GATE_MS` (3000) the state `offline` with the code `E_UPDATES_GATE` (the check goes on). A check that gives a new update fetches it and reloads one time. The module reloads at most one time for one update id: when the launcher did not start it, the state is `offline` with `E_UPDATES_NOT_APPLIED`.
@@ -733,7 +733,7 @@ The manifest answer comes from memory: no build and no database read. Update fil
 | `ios_link_set_mismatch` | `ota embed` | The set that the Release pod compiled is not the set of `ios/one-link-set.json`, or the bundle's set is not the compiled set. |
 | `fingerprint_mismatch` | `build-native --platform ios --fingerprint` | The value is not the fingerprint of the app with the bundle's link set. |
 | `E_UPDATES_REFUSED` | launcher, to JavaScript | The manifest answer was not 2xx: `{"status", "body"}`. The module reads the refusal; another body (a proxy's 502) is `offline`. |
-| `E_UPDATES_BAD_UPDATE` | launcher, to JavaScript | The update failed before its first screen on this device. State `refused` with `bad_update`; no download for 24 hours. |
+| `E_UPDATES_BAD_UPDATE` | launcher, to JavaScript | The update failed before its first screen on this device, or its files on the device did not pass the launcher's checks at a start. No download for 24 hours. With the last `current` pair the state is `offline` with `usable: true` (the app opens on the update that runs); else `refused` with `bad_update`. |
 | `E_UPDATES_CHECK`, `E_UPDATES_FETCH` | launcher, to JavaScript | The check or the download failed, or the manifest is not usable (another id, another `runtimeVersion`, another bytecode version, the server changed during the download). State `offline`. |
 | `E_UPDATES_DISABLED` | launcher, to JavaScript | No update URL. |
 | `E_UPDATES_NOT_APPLIED` | client module | The launcher did not start the update of the last reload. State `offline`, `usable: false`. |
