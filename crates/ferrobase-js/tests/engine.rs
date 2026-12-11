@@ -311,8 +311,9 @@ fn a_load_of_a_call_runtime_that_throws_fails_only_its_call() {
     assert_eq!(thread.kept(), 0);
 }
 
-/// A map of `server/index.js` that maps the start of each of its first 8 lines to the same line of `server/load.ts`.
-const LINE_MAP: &str = r#"{"version":3,"sources":["server/load.ts"],"names":[],"mappings":"AAAA;AACA;AACA;AACA;AACA;AACA;AACA;AACA"}"#;
+/// A map of `server/index.js` that maps the start of each of its first 3 lines to the same line of `server/load.ts` (a
+/// map may not name a line that its bundle does not have: the bundles of these tests have 3 lines and a line feed).
+const LINE_MAP: &str = r#"{"version":3,"sources":["server/load.ts"],"names":[],"mappings":"AAAA;AACA;AACA"}"#;
 
 /// Starts a runtime thread of `kind` for `code` with the source map `LINE_MAP`.
 fn start_mapped(code: &str, kind: RuntimeKind, timer: Arc<TestTimer>) -> ferrobase_js::RuntimeThread {
