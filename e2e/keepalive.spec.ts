@@ -32,6 +32,8 @@ test.beforeAll(async () => {
         join(work, 'data'),
         '--port',
         String(port),
+        '--public-url',
+        `http://localhost:${port}`,
         '--insecure-dev-auth',
         '--dev-user',
         testId('alice'),

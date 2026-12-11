@@ -89,6 +89,14 @@ impl EnvValues {
             .map(|value| (value.as_str(), EnvSource::Process))
             .or_else(|| self.file.get(name).map(|value| (value.as_str(), EnvSource::File)))
     }
+
+    /// Each name with its source: the names of the process environment, then those of the `.env` file.
+    pub fn names(&self) -> impl Iterator<Item = (&str, EnvSource)> {
+        self.process
+            .keys()
+            .map(|name| (name.as_str(), EnvSource::Process))
+            .chain(self.file.keys().map(|name| (name.as_str(), EnvSource::File)))
+    }
 }
 
 /// The names only: a value can be a secret.

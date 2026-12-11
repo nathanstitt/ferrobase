@@ -157,6 +157,9 @@ impl StaticSite {
         let Some(key) = lookup_key(url_path) else {
             return not_found();
         };
+        if is_dot_path(&key) {
+            return not_found();
+        }
         if let Some(entry) = self.entries.get(&key) {
             return send(entry, headers, head).await;
         }
@@ -260,6 +263,12 @@ fn lookup_key(url_path: &str) -> Option<String> {
         key.push_str(&decoded);
     }
     Some(key)
+}
+
+/// True when a part of the key starts with `.`, except `.well-known` as the first part (spec 24.1): such a path is
+/// 404, with no page fallback, so a file such as `.env` or `.git/config` is never a route of the app.
+fn is_dot_path(key: &str) -> bool {
+    key.split('/').enumerate().any(|(index, part)| part.starts_with('.') && !(index == 0 && part == ".well-known"))
 }
 
 fn percent_decode(part: &str) -> Option<String> {

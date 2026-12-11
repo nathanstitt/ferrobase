@@ -64,6 +64,10 @@ subtle = "2.6"
 zeroize = { version = "1.9", features = ["derive"] }
 getrandom = "0.4"
 data-encoding = "2.11"
+# The settings of the auth crate (part 1c, spec section 24): the CIDR ranges of `--trusted-proxy`, and the public URL
+# and the URL templates.
+ipnet = "2.12"
+url = "2.5"
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock
 # has them.

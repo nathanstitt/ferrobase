@@ -24,6 +24,6 @@ fi
 # Not `exec`: when the server stops, its exit status goes to stderr, which Playwright prints. A server that the kernel
 # kills at its start (a damaged binary) writes nothing itself, and "exited early" alone does not tell why.
 status=0
-env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth $USERS "$@" || status=$?
+env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" --insecure-dev-auth $USERS "$@" || status=$?
 echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
 exit "$status"

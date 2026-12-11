@@ -19,10 +19,12 @@ The internal tables have no upgrade path between versions of the slice. The serv
 <!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --public-url http://localhost:4200 --insecure-dev-auth --dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin
 ```
 
 Run these commands in the root of the repository.
+
+`serve` needs the public URL: the origin that users type, with no path (`--public-url`, or the variable `FERROBASE_HTTP_PUBLIC_URL`). A start without it stops. A browser or a React Native app at that origin may open a socket. Other start-time settings come from a flag (`--set <key>=<value>`), the process environment, the file `<data>/.env` (or `--env-file <path>`; mode 0600, outside the app directory), and the key `"ferrobase"` of the app's `package.json`, in that order.
 
 The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
 
@@ -284,7 +286,7 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 ## Serve a prebuilt build
 
 ```bash
-./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
+./target/release/ferrobase serve --app example --data ./data --port 8080 --public-url http://localhost:8080 --insecure-dev-auth --prebuilt dist-web
 ```
 
 `--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.

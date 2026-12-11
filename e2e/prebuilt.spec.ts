@@ -27,7 +27,7 @@ test.beforeAll(async () => {
     const example = join(root, 'example')
     const web = join(work, 'web')
     execFileSync(binary, ['build', '--app', example, '--out', web], { env, stdio: 'pipe' })
-    const args = ['serve', '--app', example, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob'), '--prebuilt', web]
+    const args = ['serve', '--app', example, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob'), '--prebuilt', web]
     server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     // The log goes to the error message if the server stops before it listens.
     let log = ''

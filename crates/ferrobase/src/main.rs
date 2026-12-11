@@ -148,6 +148,22 @@ enum Command {
         data: PathBuf,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// The public URL: the origin that users type, with no path, such as https://app.example.com. Required
+        /// (here or as FERROBASE_HTTP_PUBLIC_URL). Mail links, the cookie rule and the token issuer use it, and a
+        /// socket from this origin is let in.
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// A proxy whose X-Forwarded-For the server reads, as a CIDR range (10.0.0.0/8). Any number of times.
+        #[arg(long = "trusted-proxy", value_name = "CIDR")]
+        trusted_proxy: Vec<String>,
+        /// The .env file of the start-time settings; the default is <data>/.env when it exists. Its mode must be
+        /// 0600, and it must be outside the app and the prebuilt directory.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// A start-time setting, such as --set auth.otp.enabled=true. Any number of times. A flag wins over the
+        /// environment, the .env file and package.json. No secret here.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
         /// Accept an unverified user id from each client.
         #[arg(long)]
         insecure_dev_auth: bool,
@@ -392,6 +408,14 @@ fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
     AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
 }
 
+/// The value of `--set`: `KEY=VALUE`, with a key that is not empty. The value can be empty and can hold `=`.
+fn parse_set(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.trim().is_empty() => Ok((key.trim().to_string(), value.to_string())),
+        _ => Err("must be KEY=VALUE, such as auth.otp.enabled=true".to_string()),
+    }
+}
+
 /// The value of `--platform`: `ios` or `android`; the error lists the platforms.
 fn parse_platform(text: &str) -> Result<ferrobase_build::Platform, String> {
     text.parse()
@@ -503,6 +527,10 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             app,
             data,
             port,
+            public_url,
+            trusted_proxy,
+            env_file,
+            set,
             insecure_dev_auth,
             dev_user,
             source_maps,
@@ -537,7 +565,11 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
-            let settings = ferrobase::Settings { retention, sync };
+            let mut flags: Vec<(String, String)> = Vec::new();
+            flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
+            flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
+            flags.extend(set);
+            let settings = ferrobase::Settings { retention, sync, auth: ferrobase::AuthStart { flags, env_file } };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {

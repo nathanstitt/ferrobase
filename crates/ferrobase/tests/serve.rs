@@ -8,7 +8,10 @@ use std::{
 };
 
 use common::dev_users;
-use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
+use common::{
+    EXAMPLE, PUBLIC_URL, Server, copy_dir, example_copy, ferrobase, serve_command, serve_command_public, start_app, start_app_with,
+    start_command,
+};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -73,7 +76,18 @@ fn fails_with(args: &[&str], needle: &str) {
 fn serve_names_a_missing_app_directory() {
     let data = tempfile::tempdir().unwrap();
     fails_with(
-        &["serve", "--app", "/no/such/app", "--data", data.path().to_str().unwrap(), "--port", "0", "--insecure-dev-auth"],
+        &[
+            "serve",
+            "--app",
+            "/no/such/app",
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            "0",
+            "--public-url",
+            PUBLIC_URL,
+            "--insecure-dev-auth",
+        ],
         "/no/such/app",
     );
 }
@@ -109,6 +123,8 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
         data.path().to_str().unwrap(),
         "--port",
         &port,
+        "--public-url",
+        PUBLIC_URL,
         "--insecure-dev-auth",
     ])
     .args(dev_users())
@@ -855,7 +871,7 @@ fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
     std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
     let data = tempfile::tempdir().unwrap();
     let output = ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
-        .arg("--insecure-dev-auth")
+        .args(["--public-url", PUBLIC_URL, "--insecure-dev-auth"])
         .args(dev_users())
         .output()
         .unwrap();
@@ -1069,6 +1085,100 @@ async fn allow_origin_lets_that_origin_in_and_refuses_a_look_alike_and_the_local
     assert_eq!(status(Some("https://evil.example")).await, Err(403));
     assert_eq!(status(Some("http://localhost:4200")).await, Ok(()));
     assert_eq!(status(None).await, Ok(()), "a client that is not a browser sends no Origin");
+}
+
+/// A public URL that is not local, so that the rule for local origins cannot let its origin in.
+const REMOTE_PUBLIC_URL: &str = "https://app.example.test:8443";
+
+/// The owner's decision of 2026-12-10: React Native on Android sends the endpoint's own origin, so the origin of the
+/// public URL may open a socket.
+#[tokio::test]
+async fn public_url_origin_is_accepted() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_command(&mut serve_command_public(Path::new(EXAMPLE), data.path(), REMOTE_PUBLIC_URL));
+    assert_eq!(Client::try_connect_raw(server.port(), Some("https://app.example.test:8443")).await.map(|_| ()), Ok(()));
+}
+
+/// Only the exact origin of the public URL: another host, port or scheme, or a host that starts with it, is refused.
+#[tokio::test]
+async fn other_origin_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let server = start_command(&mut serve_command_public(Path::new(EXAMPLE), data.path(), REMOTE_PUBLIC_URL));
+    let port = server.port();
+    for origin in
+        ["https://evil.example.test", "https://app.example.test", "http://app.example.test:8443", "https://app.example.test:8443.evil.test"]
+    {
+        assert_eq!(Client::try_connect_raw(port, Some(origin)).await.map(|_| ()), Err(403), "{origin}");
+    }
+    // The positive control on the same server.
+    assert_eq!(Client::try_connect_raw(port, Some("https://app.example.test:8443")).await.map(|_| ()), Ok(()));
+}
+
+/// `serve` with the example, the insecure flag and the dev users, but no `--public-url`.
+fn serve_without_public_url(data: &Path) -> std::process::Command {
+    let mut command = ferrobase(&["serve", "--app", EXAMPLE, "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
+    command.args(dev_users());
+    command
+}
+
+#[test]
+fn serve_needs_public_url() {
+    let data = tempfile::tempdir().unwrap();
+    let output = serve_without_public_url(data.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--public-url") && stderr.contains("FERROBASE_HTTP_PUBLIC_URL"), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+    // The positive control: the variable in the process env gives it.
+    let _server = start_command(serve_without_public_url(data.path()).env("FERROBASE_HTTP_PUBLIC_URL", PUBLIC_URL));
+}
+
+fn write_env_file(path: &Path, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn start_fails(command: &mut std::process::Command, needles: &[&str]) {
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for needle in needles {
+        assert!(stderr.contains(needle), "missing {needle:?} in: {stderr}");
+    }
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// The server-start part of the rules of the `.env` file (spec 24.1).
+#[test]
+fn env_file_at_start() {
+    // `<data>/.env` gives a setting: here the public URL, so that the start needs no flag.
+    let data = tempfile::tempdir().unwrap();
+    write_env_file(&data.path().join(".env"), &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
+    drop(start_command(&mut serve_without_public_url(data.path())));
+    // `--env-file` wins over `<data>/.env`, which is then not read: its wrong value stops nothing.
+    let data = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    write_env_file(&data.path().join(".env"), "FERROBASE_AUTH_OTP_MINUTES=99\n", 0o600);
+    let chosen = other.path().join("chosen.env");
+    write_env_file(&chosen, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
+    drop(start_command(serve_without_public_url(data.path()).args(["--env-file", chosen.to_str().unwrap()])));
+    // The proof that the wrong value would stop the start: `<data>/.env` alone.
+    start_fails(&mut serve_command(Path::new(EXAMPLE), data.path()), &["FERROBASE_AUTH_OTP_MINUTES", ".env file"]);
+    // A `.env` in the app directory stops the start.
+    let app = example_copy();
+    let inside = app.path().join(".env");
+    write_env_file(&inside, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o600);
+    let data = tempfile::tempdir().unwrap();
+    start_fails(
+        serve_command(app.path(), data.path()).args(["--env-file", inside.to_str().unwrap()]),
+        &[inside.to_str().unwrap(), "app directory"],
+    );
+    // A `.env` that another user can read stops the start.
+    let data = tempfile::tempdir().unwrap();
+    let open = data.path().join(".env");
+    write_env_file(&open, &format!("FERROBASE_HTTP_PUBLIC_URL={PUBLIC_URL}\n"), 0o644);
+    start_fails(&mut serve_command(Path::new(EXAMPLE), data.path()), &[open.to_str().unwrap(), "0600"]);
 }
 
 #[tokio::test]

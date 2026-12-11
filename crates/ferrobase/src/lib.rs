@@ -20,6 +20,7 @@ pub mod schema_version;
 mod static_files;
 
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,6 +30,10 @@ use std::{
 use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
+use ferrobase_auth::{
+    secrets::EnvValues,
+    settings::{AuthSettings, Sources},
+};
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
@@ -94,14 +99,49 @@ impl Default for SyncSettings {
     }
 }
 
-/// The settings of `serve` that have a default: how long the database keeps its records, and what the
-/// sync server limits.
+/// The settings of `serve` that have a default: how long the database keeps its records, what the sync server
+/// limits, and the inputs of the start-time settings of auth.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     /// Tombstones and write keys.
     pub retention: Retention,
     /// Connections, origins and times.
     pub sync: SyncSettings,
+    /// The flags of the start-time settings and the `.env` file.
+    pub auth: AuthStart,
+}
+
+/// What the command line gives to the start-time settings (spec section 24): the flags as (key, value) pairs
+/// (`--public-url`, `--trusted-proxy`, `--set`), and `--env-file`.
+#[derive(Debug, Clone, Default)]
+pub struct AuthStart {
+    /// `http.publicUrl` from `--public-url`, `http.trustedProxy` from each `--trusted-proxy`, and each `--set`.
+    pub flags: Vec<(String, String)>,
+    /// `--env-file`; else `<data>/.env` when it exists.
+    pub env_file: Option<PathBuf>,
+}
+
+/// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
+/// (spec section 24.1).
+fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<AuthSettings> {
+    let process: BTreeMap<String, String> = std::env::vars().collect();
+    let default_file = data.join(".env");
+    let env_file = match &start.env_file {
+        Some(path) => Some(path.clone()),
+        None => std::fs::symlink_metadata(&default_file).is_ok().then_some(default_file),
+    };
+    let file = match env_file {
+        Some(path) => ferrobase_auth::envfile::read(&path, app, prebuilt).map_err(|error| anyhow::anyhow!(error.message))?,
+        None => BTreeMap::new(),
+    };
+    let package_path = app.join("package.json");
+    let package_json = match std::fs::read_to_string(&package_path) {
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+        Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+    };
+    let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
+    AuthSettings::load(&sources).map_err(|error| anyhow::anyhow!(error.message))
 }
 
 /// The web build of `serve` of the app in `app`, with the React Compiler cache in `cache`. Each warning of the build
@@ -281,10 +321,19 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let Settings { retention, sync } = settings;
+    let Settings { retention, mut sync, auth } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
+    // The start-time settings stop a wrong start before anything is built.
+    let auth_settings = load_auth_settings(app_dir, data, prebuilt, &auth)?;
+    // The owner's decision of 2026-12-10: the origin of the public URL may open a socket (React Native on Android
+    // sends the endpoint's own origin).
+    let public_origin = auth_settings.public_origin();
+    sync.allowed_origins.push(
+        AllowedOrigin::parse(&public_origin).map_err(|error| anyhow::anyhow!("the origin {public_origin} of the public URL: {error}"))?,
+    );
+    tracing::info!(public_url = %public_origin, "start-time settings loaded");
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
     let prebuilt_web = match prebuilt {
         Some(dir) => Some(load_web(dir).await?),

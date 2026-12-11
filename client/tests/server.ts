@@ -70,7 +70,9 @@ function launch(dataDir: string, port: number, options: ServerOptions): Promise<
         return ['--dev-user', role === undefined ? testId(name) : `${testId(name)}:${role}`]
     })
     const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...interval, ...devUsers], {
+    // The first start is on port 0, so the URL has no port. The origin is local, which the sync server lets in anyway.
+    const publicUrl = ['--public-url', 'http://localhost']
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), ...publicUrl, '--insecure-dev-auth', ...interval, ...devUsers], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)

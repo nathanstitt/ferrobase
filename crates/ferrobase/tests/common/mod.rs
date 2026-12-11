@@ -52,12 +52,31 @@ pub fn dev_users() -> [String; 4] {
     ["--dev-user".into(), test_id("alice"), "--dev-user".into(), test_id("bob")]
 }
 
-/// `serve` of `app` on `data`, port 0, with the insecure flag and the dev users.
-pub fn serve_command(app: &Path, data: &Path) -> Command {
-    let mut command =
-        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
+/// The public URL of the test servers: the port is 0, so the URL has none. A local origin, which the sync server
+/// lets in anyway.
+pub const PUBLIC_URL: &str = "http://localhost";
+
+/// `serve` of `app` on `data`, port 0, with the public URL `public_url`, the insecure flag and the dev users.
+pub fn serve_command_public(app: &Path, data: &Path, public_url: &str) -> Command {
+    let mut command = ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        "0",
+        "--public-url",
+        public_url,
+        "--insecure-dev-auth",
+    ]);
     command.args(dev_users());
     command
+}
+
+/// `serve` of `app` on `data`, port 0, with [`PUBLIC_URL`], the insecure flag and the dev users.
+pub fn serve_command(app: &Path, data: &Path) -> Command {
+    serve_command_public(app, data, PUBLIC_URL)
 }
 
 /// Starts `serve` of `app` on `data` and waits for its ready line.
@@ -67,7 +86,12 @@ pub fn start_app(app: &Path, data: &Path) -> Server {
 
 /// Like `start_app`, with more arguments after the dev users (more `--dev-user` flags, for example).
 pub fn start_app_with(app: &Path, data: &Path, more: &[&str]) -> Server {
-    let mut child = serve_command(app, data).args(more).stdout(Stdio::piped()).spawn().unwrap();
+    start_command(serve_command(app, data).args(more))
+}
+
+/// Starts a `serve` command and waits for its ready line.
+pub fn start_command(command: &mut Command) -> Server {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));

@@ -18,6 +18,7 @@ ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }
 ferrobase-migrate = { path = "../ferrobase-migrate" }
+ferrobase-auth = { path = "../ferrobase-auth" }
 rusqlite.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

@@ -308,7 +308,7 @@ fn a_path_that_is_not_in_the_manifest_never_reads_the_directory() {
 fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     let started = start_prebuilt(prebuilt());
     let index = get(&started.server, "/").body;
-    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com", "/.env"] {
+    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com", "/.well-known/x"] {
         let reply = navigate(&started.server, path);
         assert_eq!(reply.status, 200, "{path}");
         assert_eq!(reply.body, index, "{path}");
@@ -326,6 +326,58 @@ fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     }
     // The fallback is for GET and HEAD of a page.
     assert_eq!(request(&started.server, "HEAD", "/some/route", &[("Accept", "text/html")]).status, 200);
+}
+
+/// Spec 24.1: each path with a part that starts with `.` is 404, with no page fallback, except `.well-known/` in the
+/// root, which keeps its answer.
+#[test]
+fn dot_paths_are_not_found() {
+    let started = start_prebuilt(prebuilt());
+    let index = get(&started.server, "/").body;
+    for path in ["/.env", "/x/.env", "/.git/config", "/.git", "/x/.hidden/y", "/.env/"] {
+        for reply in [
+            navigate(&started.server, path),
+            get(&started.server, path),
+            request(&started.server, "HEAD", path, &[("Accept", "text/html")]),
+        ] {
+            assert_eq!(reply.status, 404, "{path}");
+            assert_ne!(reply.body, index, "{path}");
+        }
+    }
+    // The positive controls: `.well-known/` in the root keeps the page fallback, and a part with a dot that is not
+    // its first character is a route.
+    for path in ["/.well-known/x", "/x/env", "/x/a.env"] {
+        let reply = navigate(&started.server, path);
+        assert_eq!((reply.status, reply.body == index), (200, true), "{path}");
+    }
+}
+
+/// The build copies no `.env` of the app directory and none of `public/`.
+#[test]
+fn build_does_not_copy_env() {
+    let app = example_copy();
+    std::fs::write(app.path().join(".env"), "FERROBASE_X=1\n").unwrap();
+    let public = app.path().join("public");
+    std::fs::create_dir_all(public.join(".well-known")).unwrap();
+    std::fs::write(public.join(".env"), "FERROBASE_Y=1\n").unwrap();
+    std::fs::write(public.join(".well-known/ok.txt"), "ok\n").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut files = Vec::new();
+    let mut dirs = vec![out.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path.strip_prefix(out.path()).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(files.iter().any(|file| file == ".well-known/ok.txt"), "the walk does not see the output: {files:?}");
+    assert!(!files.iter().any(|file| file.rsplit('/').next().is_some_and(|name| name.starts_with(".env"))), "{files:?}");
 }
 
 #[test]

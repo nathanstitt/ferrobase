@@ -310,7 +310,7 @@ test.describe('a sync problem after the first load', () => {
         work = mkdtempSync(join(tmpdir(), 'ferrobase-reconnect-'))
         const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
         const root = join(import.meta.dirname, '..')
-        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob')]
+        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--public-url', `http://localhost:${ownPort}`, '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob')]
         server = spawn(join(root, 'target/release/ferrobase'), args, { env: { HOME: process.env.HOME, PATH: emptyPath }, stdio: ['ignore', 'pipe', 'pipe'] })
         let log = ''
         server.stderr!.on('data', (chunk) => (log += chunk))
