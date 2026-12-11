@@ -6,9 +6,9 @@
 //! nothing there.
 //!
 //! Review 5 of 3a, item 1: each other field whose value is not a number or a bool is quoted and escaped too, also when
-//! its call site records it with `%` (Display) or `?` (Debug), so that no call site can forget it. A value recorded
-//! with `?` that is text is quoted two times (`"\"w1\""`): call sites record text with `%`. Only the fixed message of
-//! an event stays bare.
+//! its call site records it with `%` (Display) or `?` (Debug), so that no call site can forget it. A value whose text is
+//! one quoted text already (the `?` form of a string) is written as it is: a value is quoted one time (the ruling after
+//! review 5 of 3a). Only the fixed message of an event stays bare.
 use std::fmt;
 
 use tracing::field::{Field, Visit};
@@ -83,11 +83,39 @@ impl Visit for LogVisitor<'_> {
             // The fixed message of an event of the runtime: bare, as the line's text.
             self.0.record_debug(field, value);
         } else {
-            // A value recorded with `%` or `?`: whatever its text, it is one quoted field (review 5 of 3a, item 1).
+            // A value recorded with `%` or `?`: whatever its text, it is one quoted field (review 5 of 3a, item 1). A
+            // text that is one quoted field already (the `?` form of a string) is not quoted again.
             let text = format!("{value:?}");
-            self.0.record_debug(field, &format_args!("{text:?}"));
+            if is_one_quoted_text(&text) {
+                self.0.record_debug(field, &format_args!("{text}"));
+            } else {
+                self.0.record_debug(field, &format_args!("{text:?}"));
+            }
         }
     }
+}
+
+/// True when `text` is one quoted text with its escapes, as the `Debug` form of a string writes it: a quote at each
+/// end, and between them no quote and no control character that a backslash does not escape. Such a text cannot end
+/// its field early or start a line.
+fn is_one_quoted_text(text: &str) -> bool {
+    let Some(inner) = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) else { return false };
+    let mut characters = inner.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => {
+                // The escaped character is part of the escape; a backslash at the end would escape the last quote, and
+                // a control character is never written raw.
+                if characters.next().is_none_or(char::is_control) {
+                    return false;
+                }
+            }
+            '"' => return false,
+            other if other.is_control() => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 impl VisitOutput<fmt::Result> for LogVisitor<'_> {
@@ -167,6 +195,24 @@ mod tests {
         let line: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(line["fields"]["message"], message, "{line}");
         assert_eq!(line["fields"]["context"], "ctx", "{line}");
+    }
+
+    /// The ruling after review 5 of 3a: a text recorded with `?` is quoted one time, not two. Mutation: each value of
+    /// `record_debug` is quoted again (the code before the fix) → `id="\"w1\""`. The twins: a `%` text with quotes in it
+    /// is still one quoted and escaped field, and a `?` text that only looks quoted at its ends is quoted again.
+    #[test]
+    fn a_text_recorded_with_debug_is_quoted_one_time() {
+        let id = "w1".to_string();
+        let text = lines(|| tracing::info!(id = ?id, "write"));
+        assert!(text.contains(r#"write id="w1""#), "{text}");
+        let forged = r#""a" forged="b""#;
+        let text = lines(|| tracing::info!(value = %forged, "write"));
+        assert!(text.contains(r#"value="\"a\" forged=\"b\"""#), "{text}");
+        for (raw, written) in [("\"a\nb\"", r#"value="\"a\nb\"""#), ("\"a\\\nb\"", r#"value="\"a\\\nb\"""#)] {
+            let text = lines(|| tracing::info!(value = %raw, "write"));
+            assert!(text.contains(written), "{text}");
+            assert_eq!(text.lines().count(), 1, "{text}");
+        }
     }
 
     #[test]
