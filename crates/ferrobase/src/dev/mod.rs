@@ -13,14 +13,13 @@ pub mod session;
 pub mod site;
 pub mod watcher;
 
-use std::{io::Write, path::PathBuf};
+use std::{io::Write, path::PathBuf, pin::Pin};
 
 use anyhow::{Context, bail};
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::{Settings, dev_users::DevUser};
-#[cfg(not(feature = "test-support"))]
-use change::ChangeSource;
+use crate::{Settings, build_command::Interrupt, dev_users::DevUser};
+use change::{ChangeSource, Waiting};
 use events::Event;
 use session::{DevSession, SessionOptions};
 use watcher::{WatchRoots, WatcherSource};
@@ -41,6 +40,45 @@ pub struct DevArgs {
     pub watch_poll: bool,
     /// The settings of the backend.
     pub settings: Settings,
+}
+
+/// How `ferrobase dev` stopped in order: a signal came (SIGINT or SIGTERM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped {
+    /// The name of the signal.
+    pub signal: &'static str,
+}
+
+impl Stopped {
+    /// The exit code: 128 and the number of the signal, as a shell gives for a process that the signal ended (130 for
+    /// SIGINT, 143 for SIGTERM). Never 0 (spec 5).
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self.signal == "SIGINT" { 130 } else { 143 }
+    }
+}
+
+/// The change source of the product until SIGINT or SIGTERM: then it ends, so that the loop of the session ends and
+/// stops in order (the sockets close, the backend and its database stop).
+struct UntilSignal {
+    inner: Box<dyn ChangeSource>,
+    interrupt: Interrupt,
+}
+
+impl ChangeSource for UntilSignal {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Waiting>> + Send + '_>> {
+        Box::pin(async move {
+            if self.interrupt.received().is_some() {
+                return None;
+            }
+            // Either future can be dropped with no loss: the inner source is cancel-safe (review of Task 23).
+            tokio::select! {
+                biased;
+                _ = self.interrupt.wait() => None,
+                waiting = self.inner.next() => waiting,
+            }
+        })
+    }
 }
 
 /// Writes `line` to stdout and flushes it.
@@ -67,26 +105,28 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
     }
 }
 
-/// Runs the dev server until the process ends. Prints each event as one JSON line on stdout.
+/// Runs the dev server until SIGINT or SIGTERM. Prints each event as one JSON line on stdout.
 ///
-/// The order: the file watcher starts (so that a change during the first build is not lost), the listener binds
-/// `127.0.0.1:<port>`, the session starts (the lock of the data directory, the backend, the first web build), the
-/// `ready` line goes to stdout, and then the server and the loop of the session run.
+/// The order: SIGINT and SIGTERM are caught (from here on a signal stops the server in order), the file watcher starts
+/// (so that a change during the first build is not lost), the listener binds `127.0.0.1:<port>`, the session starts
+/// (the lock of the data directory, the backend, the first web build), the `ready` line goes to stdout, and then the
+/// server and the loop of the session run. A signal ends the change source: the loop ends its batch, closes the dev
+/// sockets and the engine, and stops the backend (the sync sockets close and the database stops).
 ///
 /// # Errors
 ///
-/// A failure at start that is no build error of the app (the app directory, the watcher, a port in use, a locked data
-/// directory, a backend that does not start), a server that stops, a watcher that ends, or a backend that does not stop
-/// at the end of the loop.
-pub async fn dev(args: DevArgs) -> anyhow::Result<()> {
+/// A failure at start that is no build error of the app (the signal handlers, the app directory, the watcher, a port in
+/// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
+/// that does not stop at the end of the loop.
+pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let DevArgs { app, data, port, dev_users, fast_refresh: _, watch_poll, settings } = args;
     tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
+    let interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
     let watcher = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
+    let source: Box<dyn ChangeSource> = Box::new(UntilSignal { inner: Box::new(watcher), interrupt: interrupt.clone() });
     #[cfg(feature = "test-support")]
-    let (source, end_hook) = crate::test_hooks::dev_end_on_stdin(Box::new(watcher));
-    #[cfg(not(feature = "test-support"))]
-    let source: Box<dyn ChangeSource> = Box::new(watcher);
+    let (source, end_hook) = crate::test_hooks::dev_end_on_stdin(source);
     let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let port = tcp.local_addr().context("the address of the listener")?.port();
     let url = format!("http://127.0.0.1:{port}");
@@ -111,7 +151,13 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<()> {
         }
         ran = session.run() => {
             ran?;
-            bail!("the file watcher stopped: start ferrobase dev again")
+            match interrupt.received() {
+                Some(signal) => {
+                    tracing::info!(signal, "stopped");
+                    Ok(Stopped { signal })
+                }
+                None => bail!("the file watcher stopped: start ferrobase dev again"),
+            }
         }
     }
 }

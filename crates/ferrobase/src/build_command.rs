@@ -258,11 +258,19 @@ impl Interrupt {
         Self { received }
     }
 
+    /// The name of the first signal that came, if one came.
+    pub(crate) fn received(&self) -> Option<&'static str> {
+        *self.received.borrow()
+    }
+
     /// The name of the first signal, when it comes.
-    async fn wait(&mut self) -> &'static str {
-        match self.received.wait_for(Option::is_some).await {
-            Ok(name) => name.unwrap_or("a signal"),
-            Err(_) => std::future::pending().await,
+    pub(crate) async fn wait(&mut self) -> &'static str {
+        // The name is copied out of the guard first: the guard of the channel must not live across the next await (the
+        // future of `dev`'s change source is `Send`).
+        let name = self.received.wait_for(Option::is_some).await.ok().map(|name| name.unwrap_or("a signal"));
+        match name {
+            Some(name) => name,
+            None => std::future::pending().await,
         }
     }
 }

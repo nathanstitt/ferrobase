@@ -306,6 +306,64 @@ fn a_locked_data_directory_is_exit_1_and_no_flag_is_exit_1_with_the_text_and_a_b
     assert_eq!(host.status.code(), Some(2), "{host:?}");
 }
 
+/// The files of the database directory whose name ends with `-wal`: SQLite deletes the write-ahead log when the last
+/// connection closes, so a log that stays after the process ended is the mark of a stop that did not close the
+/// database.
+fn write_ahead_logs(data: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(data)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with("-wal"))
+        .map(walkdir::DirEntry::into_path)
+        .collect()
+}
+
+/// Ruling (Task 26): `ferrobase dev` stops in order on SIGINT and SIGTERM. The dev socket and the sync socket get a
+/// close frame, the backend stops (the database closes: no write-ahead log stays), and the exit code is that of the
+/// signal (128 + its number), never 0 (spec 5). The child process gets the signal from `kill`.
+async fn a_signal_stops_the_server_in_order(signal: &str, code: i32) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    let mut server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    let (mut page, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": "00000001-0000-4000-8000-000000000002", "session": server.ready["session"], "build": server.ready["build"]});
+    page.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, page.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
+    let (mut sync, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+    assert!(!write_ahead_logs(&data).is_empty(), "the running database has a write-ahead log");
+    let killed = Command::new("kill").args([&format!("-{signal}"), &server.child.id().to_string()]).status().unwrap();
+    assert!(killed.success());
+    // Each socket gets a close frame before the process ends (an end of the process alone gives no frame).
+    for (name, socket) in [("the dev socket", &mut page), ("the sync socket", &mut sync)] {
+        let mut closed = false;
+        while let Ok(Some(Ok(message))) = tokio::time::timeout(HANG_GUARD, socket.next()).await {
+            if let Message::Close(_) = message {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed, "{name} got no close frame");
+    }
+    let status = server.wait_exit();
+    let stderr = server.stop();
+    assert_eq!(status.code(), Some(code), "{status:?}\n{}", stderr.join("\n"));
+    assert_eq!(write_ahead_logs(&data), Vec::<PathBuf>::new(), "{}", stderr.join("\n"));
+}
+
+#[tokio::test]
+async fn sigterm_stops_the_server_in_order() {
+    a_signal_stops_the_server_in_order("TERM", 143).await;
+}
+
+#[tokio::test]
+async fn sigint_stops_the_server_in_order() {
+    a_signal_stops_the_server_in_order("INT", 130).await;
+}
+
 /// The plan's corrections after the review of Task 21: a stop of the backend that cannot end must not hold the exit of
 /// the process (the runtime's drop would wait for the blocking task that waits for the database). The proof is by
 /// events, with the test hook `FERROBASE_TEST_DEV_END_ON_STDIN` of the binary (feature `test-support`): at a line on

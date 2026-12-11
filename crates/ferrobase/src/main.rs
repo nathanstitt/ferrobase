@@ -597,7 +597,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 watch_poll,
                 settings: ferrobase::Settings::default(),
             };
-            ferrobase::dev::dev(args).await.map(done)
+            // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
+            ferrobase::dev::dev(args).await.map(|stopped| Outcome { code: stopped.exit_code(), stdout: String::new(), stderr: String::new() })
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {
