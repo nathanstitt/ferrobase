@@ -188,7 +188,12 @@ impl Timer for TestClock {
             return Box::pin(std::future::ready(()));
         }
         let (wake, woken) = oneshot::channel();
-        self.sleepers().push(Reverse(Sleeper { at: at_ms, wake }));
+        {
+            let mut sleepers = self.sleepers();
+            // The waits whose future was dropped go, so the heap does not grow with them.
+            sleepers.retain(|Reverse(sleeper)| !sleeper.wake.is_closed());
+            sleepers.push(Reverse(Sleeper { at: at_ms, wake }));
+        }
         // The clock can have moved between the check and the push.
         self.wake_due();
         self.0.added.notify_waiters();
@@ -198,6 +203,12 @@ impl Timer for TestClock {
                 std::future::pending::<()>().await;
             }
         })
+    }
+
+    /// A relative wait on the test clock ends at `now + length`: the test moves the clock to end it.
+    fn sleep(&self, length: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        let length = i64::try_from(length.as_millis()).unwrap_or(i64::MAX);
+        self.sleep_until(self.now_ms().saturating_add(length))
     }
 }
 

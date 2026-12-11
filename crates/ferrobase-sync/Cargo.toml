@@ -29,6 +29,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 ferrobase-sync = { path = ".", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 proptest.workspace = true
+# `start_paused` and `time::advance`: the tests of `time` move tokio's clock with no real wait.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

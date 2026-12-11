@@ -14,7 +14,7 @@ use std::{
 use ferrobase_data::Clock;
 use ferrobase_sync::{
     test_support::{HANG_GUARD, TestClock},
-    time::{SystemTimer, Timer, every, until},
+    time::{SystemTimer, Timer, WallTimer, every, until},
 };
 use tokio::sync::mpsc;
 
@@ -59,14 +59,14 @@ async fn sleepers_wake_in_time_order() {
     let sleepers: Vec<_> = [1_000, 2_000, 3_000].into_iter().map(|after| tokio::spawn(clock.sleep_until(START + after))).collect();
     guarded("three sleepers register", clock.sleeping(3)).await;
     clock.advance(ms(2_000));
-    let_tasks_run().await;
-    let ended: Vec<bool> = sleepers.iter().map(tokio::task::JoinHandle::is_finished).collect();
-    assert_eq!(ended, [true, true, false]);
+    let mut sleepers = sleepers.into_iter();
+    let (first, second, third) = (sleepers.next().expect("1 s"), sleepers.next().expect("2 s"), sleepers.next().expect("3 s"));
+    guarded("the sleeper at 1 s ends", first).await.expect("a sleeper task");
+    guarded("the sleeper at 2 s ends", second).await.expect("a sleeper task");
+    assert!(!third.is_finished(), "the sleeper at 3 s ended at 2 s");
     // The positive control of the third: it ends at its own time.
     clock.advance(ms(1_000));
-    for sleeper in sleepers {
-        guarded("each sleeper ends", sleeper).await.expect("a sleeper task");
-    }
+    guarded("the sleeper at 3 s ends", third).await.expect("a sleeper task");
 }
 
 #[tokio::test]
@@ -96,7 +96,7 @@ async fn every_runs_once_for_each_period() {
     let clock = TestClock::at(START);
     let count = Arc::new(AtomicUsize::new(0));
     let (sender, mut runs) = mpsc::unbounded_channel();
-    let task = every(Arc::new(clock.clone()), 60_000, counting_work(&count, sender));
+    let task = every("count", Arc::new(clock.clone()), ms(60_000), counting_work(&count, sender)).expect("a period above 0");
     for round in 1..=3 {
         guarded("the task of every sleeps", clock.sleeping(1)).await;
         clock.advance(ms(60_000));
@@ -134,7 +134,7 @@ async fn timer_clock_goes_back() {
     let sleeper = tokio::spawn(clock.sleep_until(START + HOUR));
     let count = Arc::new(AtomicUsize::new(0));
     let (sender, mut runs) = mpsc::unbounded_channel();
-    let task = every(Arc::new(clock.clone()), HOUR, counting_work(&count, sender));
+    let task = every("count", Arc::new(clock.clone()), ms(HOUR), counting_work(&count, sender)).expect("a period above 0");
     guarded("the sleeper and every sleep", clock.sleeping(2)).await;
     clock.set(START - 2 * HOUR);
     let_tasks_run().await;
@@ -156,4 +156,99 @@ async fn timer_clock_goes_back() {
 async fn system_timer_ends() {
     let timer = SystemTimer;
     guarded("a past time on the system timer", timer.sleep_until(timer.now_ms() - 1)).await;
+    guarded("a relative wait of 0 on the system timer", timer.sleep(Duration::ZERO)).await;
+}
+
+#[tokio::test]
+async fn every_refuses_a_period_of_zero() {
+    let clock = TestClock::at(START);
+    let count = Arc::new(AtomicUsize::new(0));
+    let (sender, _runs) = mpsc::unbounded_channel();
+    let refused = every("the trim", Arc::new(clock.clone()), Duration::ZERO, counting_work(&count, sender.clone()));
+    let message = refused.expect_err("a period of 0 was taken").to_string();
+    assert!(message.contains("the trim") && message.contains('0'), "{message}");
+    // The positive control: 1 ms is a period.
+    let started = every("the trim", Arc::new(clock), ms(1), counting_work(&count, sender));
+    assert!(started.is_ok());
+}
+
+#[tokio::test]
+async fn every_counts_its_first_period_from_the_call() {
+    let clock = TestClock::at(START);
+    let count = Arc::new(AtomicUsize::new(0));
+    let (sender, mut runs) = mpsc::unbounded_channel();
+    let task = every("count", Arc::new(clock.clone()), ms(60_000), counting_work(&count, sender)).expect("a period above 0");
+    // No await between the call and the move of the clock: the task has not run yet. A first period that the task
+    // computed when it first ran would end at START + 120 s, and the work would not run here.
+    clock.advance(ms(60_000));
+    guarded("the first run, one period after the call", runs.recv()).await.expect("a run");
+    drop(task);
+}
+
+#[tokio::test]
+async fn every_goes_on_after_a_panic_of_its_work() {
+    let clock = TestClock::at(START);
+    let runs_so_far = Arc::new(AtomicUsize::new(0));
+    let (sender, mut runs) = mpsc::unbounded_channel();
+    let work = {
+        let runs_so_far = runs_so_far.clone();
+        move || -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let (runs_so_far, sender) = (runs_so_far.clone(), sender.clone());
+            Box::pin(async move {
+                if runs_so_far.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("the first run of the work fails");
+                }
+                let _ = sender.send(());
+            })
+        }
+    };
+    let task = every("the flush", Arc::new(clock.clone()), ms(60_000), work).expect("a period above 0");
+    guarded("the first wait", clock.sleeping(1)).await;
+    clock.advance(ms(60_000));
+    // The schedule goes on: the task sleeps again after the panic, and the next run sends.
+    guarded("the wait after the panic", clock.sleeping(1)).await;
+    assert_eq!(runs_so_far.load(Ordering::SeqCst), 1, "the first run did not run");
+    clock.advance(ms(60_000));
+    guarded("the run after the panic", runs.recv()).await.expect("a run");
+    assert_eq!(runs_so_far.load(Ordering::SeqCst), 2);
+    drop(task);
+}
+
+/// The time of the system clock in these tests: a wall clock that the test sets, beside tokio's paused clock.
+fn wall() -> (TestClock, WallTimer<TestClock>) {
+    let clock = TestClock::at(START);
+    (clock.clone(), WallTimer(clock))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relative_wait_is_not_stretched_when_the_wall_clock_goes_back() {
+    let (clock, timer) = wall();
+    let waiting = tokio::spawn(timer.sleep(Duration::from_secs(10)));
+    tokio::task::yield_now().await;
+    clock.set(START - 2 * HOUR);
+    tokio::time::advance(Duration::from_millis(9_999)).await;
+    assert!(!waiting.is_finished(), "a relative wait of 10 s ended early");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    // The guard is 60 s of tokio's time: a wait that the step back stretched to 2 h 10 s fails it.
+    guarded("a relative wait of 10 s ends after 10 s", waiting).await.expect("the task");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jump_forward_ends_an_absolute_wait_at_the_next_step() {
+    let (clock, timer) = wall();
+    let waiting = tokio::spawn(timer.sleep_until(START + 10 * 60_000));
+    tokio::task::yield_now().await;
+    // The wall clock jumps past the time (a suspend, or a set of the clock): the wait ends at its next step,
+    // which comes after at most 60 s of tokio's time.
+    clock.set(START + 10 * 60_000);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    guarded("an absolute wait ends at the step after the jump", waiting).await.expect("the task");
+    // The positive control: with no jump, an absolute wait of 10 minutes does not end after 60 s.
+    let (_clock, timer) = wall();
+    let waiting = tokio::spawn(timer.sleep_until(START + 10 * 60_000));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "an absolute wait ended before its time");
+    waiting.abort();
 }
