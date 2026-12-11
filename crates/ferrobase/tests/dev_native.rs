@@ -457,6 +457,43 @@ fn the_copies_of_ended_processes_are_removed() {
     assert!(parent.path().join("not-a-process").exists());
 }
 
+/// Spec 17: the session serves no native map. A map holds the source of the app, so the bundle's map and a patch's map
+/// are kept in memory for `/symbolicate` only.
+#[tokio::test]
+async fn no_path_serves_a_native_map() {
+    let mut h = Harness::start_native(&[Platform::Ios], &[], |options| options.fast_refresh = true).await;
+    h.web_only = true;
+    let (mut phone, head, _) = h.phone("ios").await;
+    let secret = head["secret"].as_str().unwrap().to_string();
+    h.send_one(change_home(&h, "MARKER_NO_MAP"));
+    h.engine_events(2).await;
+    let (frame, _) = phone.next_of("update").await;
+    let url = frame["js"]["url"].as_str().unwrap().to_string();
+    assert_eq!(h.native_hooks.kept_patch_maps().len(), 1, "the session keeps the map of the patch, so a path could serve it");
+    let paths = [
+        "/index.bundle.map?platform=ios".to_string(),
+        "/index.bundle.map?platform=ios&dev=true".to_string(),
+        "/index.map".to_string(),
+        "/.expo/.virtual-metro-entry.map?platform=ios".to_string(),
+        format!("{url}.map"),
+    ];
+    for path in paths {
+        for with_secret in [false, true] {
+            let mut request = Request::get(&path);
+            if with_secret {
+                request = request.header("x-ferrobase-dev-secret", &secret);
+            }
+            let response = h.request(request.body(Body::empty()).unwrap()).await;
+            let status = response.status();
+            let text = body(response).await;
+            assert!(!text.contains("\"mappings\""), "{path} (secret {with_secret}) served a map: {text:.200}");
+            let wanted = if with_secret || !path.contains("/payload/") { StatusCode::NOT_FOUND } else { StatusCode::FORBIDDEN };
+            assert_eq!(status, wanted, "{path} (secret {with_secret})");
+        }
+    }
+    h.stop().await;
+}
+
 /// S7: every event line, every frame of a web socket and of a native socket, each web file of the site, each error
 /// answer and the log lines have no secret; only the head line has it.
 #[tokio::test]
@@ -480,7 +517,9 @@ async fn the_secret_is_only_in_the_head_line() {
     }
     // Every level, `TRACE` included (Review 16, item 6).
     let capture = Capture::start_all();
-    let mut h = ios().await;
+    // Fast Refresh is on, so the change below gives the phone a patch and the session keeps its map.
+    let mut h = Harness::start_native(&[Platform::Ios], &[], |options| options.fast_refresh = true).await;
+    h.web_only = true;
     let mut lines = vec![h.ready.line()];
     let (mut web, web_ready) = h.socket().await;
     let (mut phone, head, phone_ready) = h.phone("ios").await;
@@ -490,6 +529,12 @@ async fn the_secret_is_only_in_the_head_line() {
     phone.send(json!({"t": "log", "level": "warn", "message": "from the phone"})).await;
     h.send_one(change_home(&h, "MARKER_SECRET"));
     record(&mut h, &mut lines, 2, false).await;
+    // The maps that the session keeps for `/symbolicate` (stage 3): the bundle's and the patch's.
+    let (bundle_maps, patch_maps) = (h.native_hooks.kept_bundle_maps(), h.native_hooks.kept_patch_maps());
+    assert_eq!(bundle_maps.len(), 1, "the session keeps the map of the bundle that the phone loaded");
+    assert_eq!(patch_maps.len(), 1, "the session keeps the map of the patch");
+    assert!(patch_maps[0].contains("MARKER_SECRET"), "the map of the patch has the source: {:.300}", patch_maps[0]);
+    let kept: Vec<String> = bundle_maps.into_iter().chain(patch_maps).collect();
     h.send_one(h.write("app/second.tsx", "export default function Broken( {\n"));
     record(&mut h, &mut lines, 2, false).await;
     for socket in [&mut web, &mut phone] {
@@ -532,6 +577,7 @@ async fn the_secret_is_only_in_the_head_line() {
         ("an event", lines),
         ("a frame", frames.iter().map(Value::to_string).collect()),
         ("an answer", answers),
+        ("a kept map", kept),
         ("the log", vec![capture.text()]),
     ] {
         for text in texts {

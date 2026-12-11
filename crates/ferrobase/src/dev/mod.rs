@@ -18,6 +18,7 @@ pub mod rules;
 pub mod secret;
 pub mod session;
 pub mod site;
+pub mod symbolicate;
 pub mod watcher;
 
 use std::{

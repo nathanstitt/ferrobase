@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::Instant,
 };
 
@@ -52,6 +52,7 @@ use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
 use super::site::DevSite;
+use super::symbolicate::NativeMaps;
 use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -962,6 +963,9 @@ impl DevSession {
         let gates = native::gates(&platforms);
         #[cfg(feature = "test-support")]
         native_hooks.set_gates(gates.clone());
+        let maps = Arc::new(Mutex::new(NativeMaps::default()));
+        #[cfg(feature = "test-support")]
+        native_hooks.set_maps(maps.clone());
         let stock = StockSockets::new();
         // The app's native ids filter the reloads by `/message` from the first build, before a bundle request names the
         // app (Review 16, item 2).
@@ -979,6 +983,7 @@ impl DevSession {
             events: events.clone(),
             warned: Arc::default(),
             stock,
+            maps,
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };
@@ -1200,13 +1205,13 @@ impl DevSession {
                 let site = shared.site.clone();
                 let secret = shared.secret.clone();
                 let native = shared.native.clone();
-                move |method: Method, uri: Uri, headers: HeaderMap| {
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, headers: HeaderMap| {
                     let site = site.clone();
                     let secret = secret.clone();
                     let native = native.clone();
                     async move {
                         // The stock React Native paths first (spec 7 of 5e), then the site.
-                        if let Some(answer) = native.answer(&method, &uri, &headers).await {
+                        if let Some(answer) = native.answer(&method, &uri, &headers, peer.ip()).await {
                             return answer;
                         }
                         read_site(&site).respond(&method, &uri, &headers, &secret)

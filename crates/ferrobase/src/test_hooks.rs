@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::dev::change::{ChangeSource, Waiting};
 use crate::dev::frames::ClientPlatform;
 use crate::dev::session::{BackendHooks, NativeGates};
+use crate::dev::symbolicate::NativeMaps;
 
 /// Each file that the dev server read from the disk for a request ([`crate::dev::read_for_request`]).
 static READS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -42,6 +43,7 @@ pub struct NativeHooks {
     ticks: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     boundary: Arc<Mutex<Option<String>>>,
     gates: Arc<OnceLock<NativeGates>>,
+    maps: Arc<OnceLock<Arc<Mutex<NativeMaps>>>>,
 }
 
 impl NativeHooks {
@@ -91,6 +93,29 @@ impl NativeHooks {
             .and_then(|platform| self.gates.get()?.get(&platform).cloned())
             .expect("the session has an engine of the platform");
         gate.hold_next_bundle().await.expect("the engine runs")
+    }
+
+    /// The text of each map of a native bundle that the session keeps for `/symbolicate`.
+    #[must_use]
+    pub fn kept_bundle_maps(&self) -> Vec<String> {
+        self.kept(NativeMaps::bundle_maps)
+    }
+
+    /// The text of each map of a native patch that the session keeps for `/symbolicate`.
+    #[must_use]
+    pub fn kept_patch_maps(&self) -> Vec<String> {
+        self.kept(NativeMaps::patch_maps)
+    }
+
+    fn kept(&self, read: impl FnOnce(&NativeMaps) -> Vec<Arc<str>>) -> Vec<String> {
+        let Some(maps) = self.maps.get() else { return Vec::new() };
+        let maps = maps.lock().unwrap_or_else(PoisonError::into_inner);
+        read(&maps).iter().map(ToString::to_string).collect()
+    }
+
+    /// Gives the hooks the maps of the session.
+    pub(crate) fn set_maps(&self, maps: Arc<Mutex<NativeMaps>>) {
+        let _ = self.maps.set(maps);
     }
 
     /// Gives the hooks the engines of the session.

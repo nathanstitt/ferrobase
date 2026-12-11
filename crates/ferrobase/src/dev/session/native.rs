@@ -10,6 +10,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
+    net::IpAddr,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError, RwLock},
@@ -42,6 +43,7 @@ use crate::dev::native_sockets::StockSockets;
 use crate::dev::rules::{Action, Decision, Facts, PageUpdate, decide};
 use crate::dev::secret::SessionSecret;
 use crate::dev::site::DevSite;
+use crate::dev::symbolicate::NativeMaps;
 use crate::static_files::{content_type, lookup_key};
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -187,6 +189,8 @@ pub(super) struct NativeRoutes {
     pub(super) warned: Arc<Mutex<BTreeSet<(ClientPlatform, &'static str)>>>,
     /// The `/message` and `/hot` sockets of the binaries (spec 16).
     pub(super) stock: Arc<StockSockets>,
+    /// The maps for `/symbolicate`; the native worker adds the maps of the patches.
+    pub(super) maps: Arc<Mutex<NativeMaps>>,
     #[cfg(feature = "test-support")]
     pub(super) hooks: NativeHooks,
 }
@@ -234,11 +238,18 @@ fn on_body_end(response: Response, on_end: impl FnOnce() + Send + 'static) -> Re
 }
 
 /// What a bundle answer that ended tells its `bundle` event: the build number and the bytes of the bundle.
-type Sent = Arc<Mutex<Option<(u64, u64)>>>;
+type Sent = Arc<Mutex<Option<SentBundle>>>;
+
+/// The bundle that an answer sent: its build, its size and its map (kept for `/symbolicate` when the answer ends).
+struct SentBundle {
+    build: u64,
+    bytes: u64,
+    map: Option<Arc<str>>,
+}
 
 impl NativeRoutes {
     /// The answer of a stock React Native path (spec 7), or `None` for a path that the site answers.
-    pub(super) async fn answer(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Response> {
+    pub(super) async fn answer(&self, method: &Method, uri: &Uri, headers: &HeaderMap, peer: IpAddr) -> Option<Response> {
         let path = uri.path();
         if is_refused_path(path) || LATER.contains(&path) {
             return Some(finish(StatusCode::NOT_FOUND.into_response()));
@@ -255,7 +266,7 @@ impl NativeRoutes {
             if method != Method::GET && method != Method::HEAD {
                 return Some(finish((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD")]).into_response()));
             }
-            return Some(self.bundle(uri.query(), headers).await);
+            return Some(self.bundle(uri.query(), headers, peer).await);
         }
         if path.starts_with("/assets/") {
             // An asset with no `platform` is of the web site (spec 7).
@@ -266,7 +277,7 @@ impl NativeRoutes {
     }
 
     /// `GET /<name>.bundle` (spec 7).
-    async fn bundle(&self, query: Option<&str>, headers: &HeaderMap) -> Response {
+    async fn bundle(&self, query: Option<&str>, headers: &HeaderMap, peer: IpAddr) -> Response {
         let platform = match query_platform(query) {
             Some(Ok(platform)) => platform,
             Some(Err(given)) => {
@@ -301,9 +312,14 @@ impl NativeRoutes {
         };
         let response = if is_multipart { self.multipart_answer(answer) } else { plain(answer.await) };
         let events = self.events.clone();
+        let maps = self.maps.clone();
+        let authority = headers.get(header::HOST).and_then(|host| host.to_str().ok()).unwrap_or_default().to_string();
         on_body_end(response, move || {
-            let taken = *sent.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((build, bytes)) = taken {
+            let taken = sent.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(SentBundle { build, bytes, map }) = taken {
+                if let Some(map) = map {
+                    maps.lock().unwrap_or_else(PoisonError::into_inner).served(peer, &authority, platform, build, map);
+                }
                 let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 // No receiver is no error.
                 let _ = events.send(Event::Bundle { platform: client, build, bytes, duration_ms, multipart: is_multipart });
@@ -382,7 +398,7 @@ impl NativeRoutes {
         let numbered = NativeDevBundle { build: offset + bundle.build, build_text: bundle.build_text.clone(), map: bundle.map.clone() };
         let head = head_line(&self.session, &numbered, platform, &client, self.secret.expose());
         let bytes = (head.len() + numbered.build_text.len()) as u64;
-        *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some((numbered.build, bytes));
+        *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some(SentBundle { build: numbered.build, bytes, map: numbered.map.clone() });
         BundleAnswer::Code { head, text: numbered.build_text }
     }
 
@@ -477,6 +493,7 @@ pub(super) struct NativeWorker {
     site: Arc<RwLock<DevSite>>,
     clients: Arc<Clients>,
     stock: Arc<StockSockets>,
+    maps: Arc<Mutex<NativeMaps>>,
     events: broadcast::Sender<Event>,
     modules: Arc<Mutex<BTreeMap<ClientPlatform, BTreeSet<PathBuf>>>>,
     /// The Fast Refresh option of the session, for each new native engine.
@@ -523,7 +540,7 @@ impl NativeWorker {
             fast_refresh: self.fast_refresh,
             react_compiler: ReactCompiler::FromApp,
             cache: Some(self.data.join("cache")),
-            maps: false,
+            maps: true,
             watch: CompileWatch::default(),
             engine: number,
         }
@@ -663,6 +680,7 @@ impl NativeWorker {
             tracing::warn!(error = %printable(&error.to_string()), "the {native} engine did not close cleanly");
         }
         write_site(&self.site).set_engine(platform, number);
+        self.maps.lock().unwrap_or_else(PoisonError::into_inner).engine_closed(native);
         let options = self.native_options(native, number);
         if let Some(engine) = self.natives.get_mut(&platform) {
             // The new engine counts its good builds from 0: its numbers come after those of the old one.
@@ -804,9 +822,14 @@ impl NativeWorker {
         // engine, so a web patch and a native patch of one change both stay served).
         {
             let mut site = write_site(&self.site);
+            let mut maps = self.maps.lock().unwrap_or_else(PoisonError::into_inner);
             for update in &task.updates {
                 if let ClientUpdate::Patch { patch, .. } = update {
-                    site.add_patch(platform, &patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
+                    // No map goes to the site: it would serve the map, and a map holds the source of the app.
+                    site.add_patch(platform, &patch.file, &patch.code, None);
+                    if let (Some(native), Some(map)) = (platform.native(), &patch.map) {
+                        maps.patch(native, payload_url(number, &patch.file), Arc::from(map.as_str()));
+                    }
                 }
             }
         }
@@ -873,6 +896,7 @@ impl DevSession {
             site: self.shared.site.clone(),
             clients: self.shared.clients.clone(),
             stock: self.shared.native.stock.clone(),
+            maps: self.shared.native.maps.clone(),
             events: self.events.clone(),
             modules: self.natives.modules.clone(),
             fast_refresh: self.fast_refresh,
