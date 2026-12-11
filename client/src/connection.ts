@@ -1,5 +1,7 @@
 import {
     type AggregateGroup,
+    type ReadyAuth,
+    type ReadyUser,
     checkWriteOps,
     type ClientMessage,
     type ErrorLimit,
@@ -40,6 +42,8 @@ import {
     type WriteQueue,
 } from './queue.ts'
 import type { QueueStorage, StoredMutation } from './queue-storage.ts'
+import type { Auth } from './auth/index.ts'
+import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
 
 /**
  * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
@@ -274,7 +278,27 @@ export interface Connection {
     signOut(): Promise<void>
     /** The offline write queue; absent when `connect` got no `queue`. */
     readonly queue?: WriteQueue
+    /**
+     * The user of the connection and the role that the last `ready` gave (1c spec section 25); null before the first
+     * `ready`. Optional, so that a wrapper of a connection can leave it out.
+     */
+    readonly user?: ReadyUser | null
+    /** The kind of the session, its MFA state and the scopes of an API token, from the last `ready`; null before it. */
+    readonly auth?: ReadyAuth | null
+    /**
+     * Asks the server for a new access token of the connection's session (the `token` frame, 1c spec section 9.2): it
+     * does not rotate the refresh token. Rejects with `offline` when no socket is ready, and with the server's code
+     * (`not_allowed` for an API token or an impersonation session). Optional, as `user` is.
+     */
+    requestToken?(): Promise<{ token: string; expiresAt: number }>
 }
+
+/**
+ * A token source for a script (1c spec section 25): the connection calls it before each `hello`, with `connect`, or
+ * with `refused` after the server refused the last token (close 4002). An API token is `async () => token`. Null means
+ * "signed out": a function source has no way to report a change, so the connection then stops (`signed_out`).
+ */
+export type TokenSource = (reason: TokenReason) => Promise<string | null>
 
 /**
  * How long a write waits, counted from its creation, in every state of the connection (open with no
@@ -307,9 +331,32 @@ export function newWriteKey(): string {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export interface ConnectOptions {
+/**
+ * What `connect` takes: the URL, who the connection is (`auth`, or the dev mode's `userId`), and the options of
+ * {@link ConnectBase}.
+ */
+export type ConnectOptions = ConnectBase &
+    (
+        | {
+              /**
+               * The token source (1c spec section 25): an `Auth` of `@ferrobase/client/auth`, or a function for a script.
+               * With an `Auth`, the queue's user is `auth.user?.id`, else `auth.lastUserId` (the offline cold start), and
+               * `auth.signOut()` deletes the queue (`connection.signOut()`). A close 4003 stops the connection and keeps
+               * the queue.
+               */
+              auth: Auth | TokenSource
+              userId?: never
+          }
+        | {
+              /** The user id of the dev mode (`--insecure-dev-auth`). Removed in 1c Task 19. */
+              userId: string
+              auth?: never
+          }
+    )
+
+/** The options of `connect` beside the identity. */
+export interface ConnectBase {
     url: string
-    userId: string
     /** How long a write waits for the reconnect ({@link MAX_WRITE_WAIT_MS}). A test seam. */
     maxWriteWaitMs?: number
     /**
@@ -452,6 +499,12 @@ export const RECONNECT_DELAYS_MS: readonly number[] = Object.freeze([250, 500, 1
 
 /** The jitter of each back-off: a wait is its value in {@link RECONNECT_DELAYS_MS}, times 0.8 to 1.2. */
 export const RECONNECT_JITTER = 0.2
+
+/**
+ * After a close 4004 (the role or the MFA state changed, 1c spec section 9.3) the client connects again after a random
+ * wait of 0 to this many ms, so that the clients of a role change do not all connect at once.
+ */
+export const SESSION_CHANGED_JITTER_MS = 1000
 
 /**
  * The share of the server's message rate and burst (`ready.limits.ratePerSecond`, `rateBurst`) that the
@@ -598,11 +651,36 @@ export function connect(options: ConnectOptions): Connection {
     let epoch = 0
     // The write key retention of the `ready` of the current socket (s): the age rule of the queue reads it.
     let readyRetention = 0
+    // Who the connection is: the dev mode's user id, or a token source (1c spec section 25). An `Auth` of `createAuth` has
+    // its private side (`link`); another `Auth` object gives its `accessToken()`.
+    const auth: Auth | null = options.auth !== undefined && typeof options.auth !== 'function' ? options.auth : null
+    const link: AuthLink | null = auth === null ? null : (authLinkOf(auth) ?? null)
+    const tokenSource: TokenSource | null =
+        typeof options.auth === 'function' ? options.auth : auth === null ? null : (link?.tokenFor ?? (() => auth.accessToken()))
+    // The user of the queue's store, fixed for the life of the connection (plan Correction 4): the dev user id, else the
+    // signed-in user, else the last one (an offline cold start). A queue with no user opens no store.
+    const scopeUser = options.userId ?? auth?.user?.id ?? auth?.lastUserId ?? null
+    if (options.queue !== undefined && scopeUser === null) {
+        throw new FerrobaseError('signed_out', 'The offline queue needs a user: sign in first, or wait for auth.lastUserId')
+    }
     // The offline write queue (sync 2c), when `options.queue` is given.
     const core: QueueCore | null =
-        options.queue === undefined
+        options.queue === undefined || scopeUser === null
             ? null
-            : createQueue({ storage: options.queue, scope: { server: options.url, user: options.userId }, owner: newWriteKey(), now, report })
+            : createQueue({ storage: options.queue, scope: { server: options.url, user: scopeUser }, owner: newWriteKey(), now, report })
+    // The answers of `requestToken`, by the id of the `token` frame.
+    const tokenRequests = new Map<string, { resolve(answer: { token: string; expiresAt: number }): void; reject(error: FerrobaseError): void }>()
+    // The user and the session of the last `ready`.
+    let readyUser: ReadyUser | null = null
+    let readyAuth: ReadyAuth | null = null
+    // The server refused the last `hello` token (close 4002) and no `ready` came since: one more 4002 stops.
+    let refusedOnce = false
+    // Each token request of `open` has a number: an answer for an older one is dropped.
+    let tokenAttempt = 0
+    // The end of the wait for a sign-in, while the token source has no token (an `Auth` that is signed out).
+    let stopWaiting: (() => void) | null = null
+    // The removal of the `auth.onSignOut` hook of the queue.
+    let stopSignOutHook: (() => void) | null = null
     // The load of the queue is done: the loaded entries are in `writes`, before every write of the app.
     let loaded = core === null
     // The writes that the app made before the load ended, in call order: they run after it.
@@ -1906,8 +1984,57 @@ export function connect(options: ConnectOptions): Connection {
     }
 
 
-    function open() {
+    // A new attempt to connect. With a token source it first gets the token of the `hello` (1c spec section 25); the
+    // dev mode's user id opens the socket at once.
+    function open(reason: TokenReason = 'connect') {
         state = 'connecting'
+        isReady = false
+        if (tokenSource === null) {
+            openSocket(null)
+            return
+        }
+        tokenAttempt += 1
+        const attempt = tokenAttempt
+        tokenSource(reason).then(
+            (token) => {
+                if (stopped || attempt !== tokenAttempt) {
+                    return
+                }
+                if (token === null) {
+                    waitForToken()
+                    return
+                }
+                openSocket(token)
+            },
+            () => {
+                // The source could not make a token now (no network): a failed attempt, with the back-off.
+                if (!stopped && attempt === tokenAttempt) {
+                    state = 'closed'
+                    retryLater()
+                }
+            }
+        )
+    }
+
+    // The token source has no token: no user is signed in. An `Auth` reports its sign-in, and the connection tries again
+    // then; a function source cannot report one, so the connection stops.
+    function waitForToken() {
+        state = 'closed'
+        if (auth === null) {
+            stopSignedOut(new FerrobaseError('signed_out', 'The token source gave no token'))
+            return
+        }
+        const signedIn = auth
+        stopWaiting = signedIn.subscribe(() => {
+            if (signedIn.state === 'signedIn' && !stopped) {
+                stopWaiting?.()
+                stopWaiting = null
+                open()
+            }
+        })
+    }
+
+    function openSocket(token: string | null) {
         isReady = false
         epoch += 1
         refusal = null
@@ -1916,10 +2043,11 @@ export function connect(options: ConnectOptions): Connection {
         ws.addEventListener('open', () => {
             if (socket === ws) {
                 armKeepalive(ws)
+                const who = token === null ? { userId: options.userId } : { token }
                 send(
                     lastSession === null
-                        ? { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId }
-                        : { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId, resume: lastSession }
+                        ? { t: 'hello', protocol: PROTOCOL_VERSION, ...who }
+                        : { t: 'hello', protocol: PROTOCOL_VERSION, ...who, resume: lastSession }
                 )
             }
         })
@@ -1945,22 +2073,41 @@ export function connect(options: ConnectOptions): Connection {
         })
     }
 
-    // The server's close codes (spec section 13): 4001, the protocol is not served, and 4002, the user is not
-    // known or the user id is no ULID, stop the connection for good (an `unsupported_protocol` or `unknown_user`
-    // error frame comes before it, and has stopped it already; an `invalid_message` frame before it is the
-    // error of the stop). 1009 and the
-    // frame that caused it: see `failRefusedFrame`. Every other code, 1013 and 4000 too, is a reconnect.
+    // The server's close codes (spec section 13, 1c spec section 9.3): 4001, the protocol is not served, stops the
+    // connection for good (an `unsupported_protocol` error frame comes before it, and has stopped it already). 4002 is a
+    // refused `hello`: with a token source the connection gets a new token (`refused`) and tries one time more, and a
+    // second 4002 in sequence stops as 4003 does; in the dev mode (the user is not known, or the user id is no ULID) it
+    // stops for good, and an `invalid_message` frame before it is the error of the stop. 4003, the session ended,
+    // stops and signs out with no reconnect, and keeps the queue (ruling R-d). 4004, the role or the MFA state changed,
+    // connects again after 0 to 1 s. 1009 and the frame that caused it: see `failRefusedFrame`. Every other code, 1013
+    // and 4000 too, is a reconnect with the back-off.
     function handleClose(code?: number) {
         stopKeepalive()
         clearOutbox()
+        rejectTokenRequests()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
             return
         }
-        if (code === 4002) {
+        if (code === 4002 && tokenSource === null) {
             // The refusal before the close says why; with none, the server did not know the user.
             failPermanently(refusal ?? new FerrobaseError('unknown_user', 'The server closed the connection: it does not know this user'))
             return
+        }
+        if (code === 4002 && refusedOnce) {
+            const why = refusal === null ? '' : ` (${refusal.code})`
+            stopSignedOut(new FerrobaseError('signed_out', `The server refused the token of the connection two times in sequence${why}`))
+            return
+        }
+        if (code === 4003) {
+            stopSignedOut(refusal ?? new FerrobaseError('session_ended', 'The server ended the session of the connection'))
+            return
+        }
+        // The first 4002 is not an error for the app: the token source makes a new token.
+        const refused = code === 4002
+        if (refused) {
+            refusedOnce = true
+            refusal = null
         }
         reportRefusal()
         if (code === 1009) {
@@ -1991,15 +2138,57 @@ export function connect(options: ConnectOptions): Connection {
         }
         holdWritesOnClose()
         state = 'closed'
-        const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 0
-        const delay = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
-        attempt += 1
+        if (refused) {
+            open('refused')
+            return
+        }
+        retryLater(code === 4004 ? Math.round(SESSION_CHANGED_JITTER_MS * random()) : undefined)
+    }
+
+    // The next attempt to connect after `delay` ms; by default the next wait of the back-off.
+    function retryLater(delay?: number) {
+        let wait = delay
+        if (wait === undefined) {
+            const base = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)] ?? 0
+            wait = Math.round(base * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random()))
+            attempt += 1
+        }
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null
             if (!stopped) {
                 open()
             }
-        }, delay)
+        }, wait)
+    }
+
+    // The session ended (close 4003, or a second 4002 in sequence): no reconnect. Each queued write with no answer
+    // rejects with `closed` and stays in the store for the next sign-in of this user (ruling R-d, plan Correction 4);
+    // the other writes and the loads end with `error`. An `Auth` goes to `signedOut` and drops its tokens, and calls no
+    // `onSignOut` listener.
+    function stopSignedOut(error: FerrobaseError) {
+        stopEnded(error, 'The session ended; the write stays in the queue for the next sign-in of this user')
+        if (link !== null) {
+            void link.sessionEnded()
+        }
+    }
+
+    // The connection stops for good and keeps the store: the queued writes reject with `closed` (`message`), the store
+    // closes, and the rest fails with `error`.
+    function stopEnded(error: FerrobaseError, message: string) {
+        endQueuedWrites(new FerrobaseError('closed', message))
+        failPermanently(error)
+        void core
+            ?.close()
+            .then(() => options.queue?.close?.())
+            .catch((cause: unknown) => report(new FerrobaseError('queue_storage', `The offline queue could not close its storage: ${cause instanceof Error ? cause.message : String(cause)}`)))
+    }
+
+    // Each `requestToken` with no answer rejects: its socket closed.
+    function rejectTokenRequests() {
+        for (const request of tokenRequests.values()) {
+            request.reject(new FerrobaseError('offline', 'The socket closed before the server answered the token frame'))
+        }
+        tokenRequests.clear()
     }
 
     function handleFrame(text: string) {
@@ -2056,6 +2245,19 @@ export function connect(options: ConnectOptions): Connection {
     function handleMessage(message: ServerMessage) {
         switch (message.t) {
             case 'ready':
+                readyUser = message.user
+                readyAuth = message.auth
+                refusedOnce = false
+                // The queue of one user never goes out under the token of another (plan Correction 4): the connection
+                // stops before any queued write, and the store keeps its entries. The dev mode's user id is the user
+                // that the server takes, so only a token can name another one.
+                if (core !== null && tokenSource !== null && message.user.id !== scopeUser) {
+                    stopEnded(
+                        new FerrobaseError('other_user', 'The server gave the connection another user than the user of the offline queue; the connection stopped'),
+                        'The token is of another user; the write stays in the queue of its own user'
+                    )
+                    break
+                }
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
@@ -2247,9 +2449,12 @@ export function connect(options: ConnectOptions): Connection {
             case 'pong':
                 // Any frame starts the keepalive time again; a pong has nothing else to say.
                 break
-            case 'token':
-                // The answer to a `token` frame; this connection sends none until its token source (1c Task 16).
+            case 'token': {
+                const request = tokenRequests.get(message.id)
+                tokenRequests.delete(message.id)
+                request?.resolve({ token: message.token, expiresAt: message.expiresAt })
                 break
+            }
             case 'error':
                 handleError(message)
                 break
@@ -2264,6 +2469,9 @@ export function connect(options: ConnectOptions): Connection {
     function failPermanently(error: FerrobaseError) {
         permanentFailure = error
         stopKeepalive()
+        rejectTokenRequests()
+        stopWaiting?.()
+        stopWaiting = null
         clearOutbox()
         unanswered.clear()
         stopped = true
@@ -2328,6 +2536,12 @@ export function connect(options: ConnectOptions): Connection {
         const error = new FerrobaseError(message.code, message.message, message.limit)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
             failPermanently(error)
+            return
+        }
+        const tokenRequest = message.id === undefined ? undefined : tokenRequests.get(message.id)
+        if (tokenRequest !== undefined && message.id !== undefined) {
+            tokenRequests.delete(message.id)
+            tokenRequest.reject(error)
             return
         }
         const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
@@ -2481,6 +2695,22 @@ export function connect(options: ConnectOptions): Connection {
 
     const made: Connection = {
         ...(core === null ? {} : { queue: core.api }),
+        get user() {
+            return readyUser
+        },
+        get auth() {
+            return readyAuth
+        },
+        requestToken() {
+            if (!isReady || socket === null) {
+                return Promise.reject(new FerrobaseError('offline', 'No socket of the connection is ready'))
+            }
+            const id = newId('tok')
+            return new Promise((resolve, reject) => {
+                tokenRequests.set(id, { resolve, reject })
+                send({ t: 'token', id })
+            })
+        },
         reportError(error) {
             report(error)
         },
@@ -2666,6 +2896,11 @@ export function connect(options: ConnectOptions): Connection {
     function shutDown() {
         stopped = true
         stopKeepalive()
+        rejectTokenRequests()
+        stopWaiting?.()
+        stopWaiting = null
+        stopSignOutHook?.()
+        stopSignOutHook = null
         // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
         // now: they end with `closed` (the app ended them; `offline` is for a call after the close), so that their
         // loads do not wait for ever. The adapters end such a load with no rows and no error. A subscription or an
@@ -2743,5 +2978,13 @@ export function connect(options: ConnectOptions): Connection {
         deferred: deferred.length,
         keyParts: keys.parts().length,
     }))
+    if (auth !== null) {
+        // `auth.accessToken()` uses the `token` frame of this connection while its socket is open.
+        auth.attach(made)
+        // A sign-out deletes the queue of the user (ruling R-d): `close()` removes the hook.
+        if (core !== null) {
+            stopSignOutHook = auth.onSignOut(() => made.signOut())
+        }
+    }
     return made
 }

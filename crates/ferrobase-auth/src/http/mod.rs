@@ -224,6 +224,28 @@ pub(crate) fn api_with(state: HttpState, extra: Router<HttpState>) -> Router {
         .route("/api/{*rest}", any(not_found))
 }
 
+/// [`api`] with the test route `POST /api/auth/_test/clock` (feature `test-support`), which moves `clock`. Only the
+/// binary `ferrobase-test` serves it: the binary `ferrobase` serves [`api`], whatever the features of the build.
+///
+/// The body is `{"advanceMs": <ms>}`; the answer is `{"now": <ms>}`, the new time.
+#[cfg(feature = "test-support")]
+pub fn api_with_clock(state: HttpState, clock: crate::test_support::ShiftedClock) -> Router {
+    use axum::{Json, routing::post};
+
+    /// The body of the clock route.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Advance {
+        advance_ms: i64,
+    }
+
+    let route = post(move |guard::JsonBody(body): guard::JsonBody<Advance>| {
+        let clock = clock.clone();
+        async move { Json(serde_json::json!({"now": clock.advance(body.advance_ms)})) }
+    });
+    api_with(state, Router::new().route("/_test/clock", route))
+}
+
 async fn not_found() -> AuthError {
     AuthError::new("not_found", 404, "no route has this path")
 }

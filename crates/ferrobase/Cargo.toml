@@ -5,6 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The binary `ferrobase-test` of the client tests (plan Task 16, fact B24): the test helpers of auth, and the clock route
+# `POST /api/auth/_test/clock`. Never `ferrobase-auth/test-routes`. `cargo build --release -p ferrobase` builds neither.
+test-support = ["ferrobase-auth/test-support"]
+
+# The binary `ferrobase` is `src/main.rs`.
+[[bin]]
+name = "ferrobase-test"
+path = "src/test_main.rs"
+required-features = ["test-support"]
+
 [dependencies]
 tracing.workspace = true
 tracing-subscriber.workspace = true

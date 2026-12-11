@@ -1,0 +1,215 @@
+// `@ferrobase/client/auth` against the real server (plan Task 16): sign-in, the state and its listeners, the bearer of
+// `auth.fetch`, sign-out and its hooks for the offline queue (ruling R-d), and the token source of `connect`. The server
+// is `ferrobase-test` (tests/auth-server.ts), whose clock a test moves. Each wait is on an event.
+
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { type Auth, createAuth } from '../src/auth/index.ts'
+import { keysOf, sha256Hex } from '../src/auth/storage.ts'
+import { type Connection, connect, FerrobaseError } from '../src/index.ts'
+import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
+import { untilEvent } from './helpers.ts'
+
+let server: AuthServer
+let alice: string
+let bob: string
+const connections: Connection[] = []
+
+beforeAll(async () => {
+    server = await startAuthServer()
+    alice = await server.createUser('alice')
+    bob = await server.createUser('bob', 'admin')
+})
+
+afterAll(async () => {
+    await server?.stop()
+})
+
+afterEach(() => {
+    for (const connection of connections.splice(0)) connection.close()
+})
+
+/** Resolves when the connection has had a `ready`: at once, or at its next `ready`. */
+function untilReady(connection: Connection): Promise<void> {
+    return untilEvent((listener) => connection.onReady?.(listener) ?? (() => {}), () => connection.status() === 'open')
+}
+
+function untilState(auth: Auth, state: Auth['state']): Promise<void> {
+    return untilEvent((listener) => auth.subscribe(listener), () => auth.state === state)
+}
+
+describe('sign-in and the state', () => {
+    it('signIn sets signedIn, the user, the session and lastUserId', async () => {
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        const answer = await auth.signIn('alice@example.test', PASSWORD)
+        expect('session' in answer).toBe(true)
+        expect(auth.state).toBe('signedIn')
+        expect(auth.user?.id).toBe(alice)
+        expect(auth.user?.email).toBe('alice@example.test')
+        expect(auth.session?.kind).toBe('user')
+        expect(auth.lastUserId).toBe(alice)
+    })
+
+    it('a wrong password throws invalid_credentials and keeps signedOut', async () => {
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        await auth.start()
+        expect(auth.state).toBe('signedOut')
+        const refused = await auth.signIn('alice@example.test', 'not the password at all').catch((error: unknown) => error)
+        expect(refused).toBeInstanceOf(FerrobaseError)
+        expect((refused as FerrobaseError).code).toBe('invalid_credentials')
+        expect(auth.state).toBe('signedOut')
+        expect(auth.user).toBeNull()
+        // Positive control: the right password signs in.
+        await auth.signIn('alice@example.test', PASSWORD)
+        expect(auth.state).toBe('signedIn')
+    })
+
+    it('subscribe fires one time for each change', async () => {
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        let calls = 0
+        const stop = auth.subscribe(() => {
+            calls += 1
+        })
+        await auth.start()
+        expect([auth.state, calls]).toEqual(['signedOut', 1])
+        await auth.signIn('alice@example.test', PASSWORD)
+        expect([auth.state, calls]).toEqual(['signedIn', 2])
+        stop()
+        await auth.signOut()
+        expect([auth.state, calls]).toEqual(['signedOut', 2])
+    })
+})
+
+describe('auth.fetch', () => {
+    it('adds the bearer, and tries one time more after token_expired', async () => {
+        const recorded = recordingFetch()
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: recorded.fetch })
+        await auth.signIn('alice@example.test', PASSWORD)
+        const first = await auth.fetch('/api/auth/me')
+        expect(first.status).toBe(200)
+        expect(((await first.json()) as { user: { id: string } }).user.id).toBe(alice)
+        // The access token lives 10 minutes on the server's clock.
+        await server.advanceClock(11 * 60 * 1000)
+        const before = recorded.requests.length
+        const second = await auth.fetch('/api/auth/me')
+        expect(second.status).toBe(200)
+        expect(recorded.requests.slice(before).map((request) => `${request.method} ${request.path} ${request.status}`)).toEqual([
+            'GET /api/auth/me 401',
+            'POST /api/auth/refresh 200',
+            'GET /api/auth/me 200',
+        ])
+    })
+})
+
+describe('sign-out', () => {
+    it('calls each onSignOut listener before the tokens go, and clears lastUserId', async () => {
+        const storage = memoryStorage()
+        const plainStorage = memoryStorage()
+        const auth = createAuth({ url: server.url, storage, plainStorage })
+        await auth.signIn('alice@example.test', PASSWORD)
+        expect(storage.values.size).toBe(1)
+        expect(plainStorage.values.size).toBe(1)
+        const seen: string[] = []
+        auth.onSignOut(async () => {
+            seen.push(`first ${auth.state} ${storage.values.size} ${(await auth.accessToken()) === null ? 'none' : 'token'}`)
+        })
+        auth.onSignOut(() => {
+            seen.push(`second ${auth.state} ${storage.values.size}`)
+        })
+        await auth.signOut()
+        expect(seen).toEqual(['first signedIn 1 token', 'second signedIn 1'])
+        expect(auth.state).toBe('signedOut')
+        expect(auth.user).toBeNull()
+        expect(auth.lastUserId).toBeNull()
+        expect(storage.values.size).toBe(0)
+        expect(plainStorage.values.size).toBe(0)
+    })
+
+    it('a new createAuth on the same plainStorage reads lastUserId before start() answers', async () => {
+        const plainStorage = memoryStorage()
+        const first = createAuth({ url: server.url, storage: memoryStorage(), plainStorage })
+        await first.signIn('alice@example.test', PASSWORD)
+        const recorded = recordingFetch()
+        const release = recorded.hold('/api/auth/refresh')
+        const second = createAuth({ url: server.url, storage: memoryStorage(), plainStorage, fetch: recorded.fetch })
+        let answered = false
+        const starting = second.start().then(() => {
+            answered = true
+        })
+        await untilEvent((listener) => second.subscribe(listener), () => second.lastUserId !== null)
+        expect([second.lastUserId, answered, second.state]).toEqual([alice, false, 'unknown'])
+        release()
+        await starting
+        // This storage holds no refresh token: the cold start ends signed out, and the queue's user stays.
+        expect([second.state, second.lastUserId]).toEqual(['signedOut', alice])
+    })
+})
+
+describe('the token source of connect', () => {
+    it('connect({ auth }) gives connection.user and connection.auth', async () => {
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        await auth.signIn('bob@example.test', PASSWORD)
+        const connection = connect({ url: server.wsUrl, auth })
+        connections.push(connection)
+        await untilReady(connection)
+        expect(connection.user).toEqual({ id: bob, role: 'admin' })
+        expect(connection.auth).toEqual({ kind: 'user', mfa: false, scopes: null })
+    })
+
+    it('a TokenSource function works for a script', async () => {
+        const reasons: string[] = []
+        const token = await server.tokenFor(alice)
+        const connection = connect({
+            url: server.wsUrl,
+            auth: async (reason) => {
+                reasons.push(reason)
+                return token
+            },
+        })
+        connections.push(connection)
+        await untilReady(connection)
+        expect(connection.user).toEqual({ id: alice, role: 'member' })
+        expect(reasons).toEqual(['connect'])
+    })
+
+    it('the state goes to signedIn after a start with a stored refresh token', async () => {
+        const storage = memoryStorage()
+        const first = createAuth({ url: server.url, storage, plainStorage: memoryStorage() })
+        await first.signIn('alice@example.test', PASSWORD)
+        const second = createAuth({ url: server.url, storage, plainStorage: memoryStorage() })
+        const started = second.start()
+        await untilState(second, 'signedIn')
+        await started
+        expect(second.user?.id).toBe(alice)
+    })
+})
+
+describe('the keys of the stores', () => {
+    it('are named by 16 hex characters of the SHA-256 of the URL, with no SubtleCrypto (React Native has none)', () => {
+        // FIPS 180-2, appendix B.1 and B.2.
+        expect(sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+        expect(sha256Hex('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq')).toBe('248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1')
+        expect(keysOf('https://app.example.com')).toEqual({
+            user: `ferrobase.user.${sha256Hex('https://app.example.com').slice(0, 16)}`,
+            refresh: `ferrobase.refresh.${sha256Hex('https://app.example.com').slice(0, 16)}`,
+        })
+    })
+})
+
+describe('the release binary', () => {
+    it('has no test route', async () => {
+        const release = await startAuthServer({ release: true })
+        try {
+            const answer = await fetch(`${release.url}/api/auth/_test/clock`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ advanceMs: 1 }),
+            })
+            expect(answer.status).toBe(404)
+            expect(((await answer.json()) as { error: { code: string } }).error.code).toBe('not_found')
+            // Positive control: ferrobase-test has it.
+            expect(typeof (await server.advanceClock(0))).toBe('number')
+        } finally {
+            await release.stop()
+        }
+    })
+})

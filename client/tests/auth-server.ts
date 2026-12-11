@@ -1,0 +1,233 @@
+// A test server with auth (plan Task 16): `target/release/ferrobase-test serve`, whose clock `advanceClock` moves, and
+// users made with `ferrobase auth create-user` through the control socket of the running server. Each wait is on an
+// event (the ready line, the exit of a command), never on a time.
+
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { testId } from './helpers.ts'
+
+const repo = resolve(import.meta.dirname, '../..')
+/** The binary of the product: the CLI that makes users and tokens. */
+export const BINARY = join(repo, 'target/release/ferrobase')
+/** The binary with the test clock (feature `test-support`). */
+export const TEST_BINARY = join(repo, 'target/release/ferrobase-test')
+
+/** The password of each user that `createUser` makes. */
+export const PASSWORD = 'correct horse battery staple 41'
+
+// A test run must not leave a server behind, also when it is killed.
+const running = new Set<ChildProcess>()
+process.on('exit', () => {
+    for (const child of running) {
+        child.kill('SIGKILL')
+    }
+})
+
+function exampleApp(): string {
+    const app = process.env.FERROBASE_TEST_APP
+    if (!app) {
+        throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest, which runs tests/global-setup.ts')
+    }
+    return app
+}
+
+/** The answer of a `--json` command of `ferrobase auth`. */
+export type CliAnswer = { ok: true; result: Record<string, unknown> } | { ok: false; error: { code: string; message: string } }
+
+export interface AuthServer {
+    /** `http://127.0.0.1:<port>`. */
+    url: string
+    /** `ws://127.0.0.1:<port>/ws`. */
+    wsUrl: string
+    /** The data directory. */
+    data: string
+    /** Makes a user named `name` (id `testId(name)`, email `<name>@example.test`, the password {@link PASSWORD}). */
+    createUser(name: string, role?: string): Promise<string>
+    /** A new session of the user by `ferrobase auth token --user <id> --json`: its access token. */
+    tokenFor(userId: string): Promise<string>
+    /** Runs `ferrobase auth <args> --data <dir> --json` and gives its answer. */
+    cli(args: readonly string[], stdin?: string): Promise<CliAnswer>
+    /** Moves the server's clock by `ms` (`POST /api/auth/_test/clock`) and gives the new time. */
+    advanceClock(ms: number): Promise<number>
+    stop(): Promise<void>
+}
+
+function launch(dataDir: string, release: boolean, set: readonly string[]): Promise<{ child: ChildProcess; url: string }> {
+    const settings = set.flatMap((pair) => ['--set', pair])
+    const args = ['serve', '--app', exampleApp(), '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings]
+    // The binary of the product takes a `hello` with a token too, but starts only with the dev flag until Task 19.
+    const child = spawn(release ? BINARY : TEST_BINARY, release ? [...args, '--insecure-dev-auth'] : args, { stdio: ['ignore', 'pipe', 'inherit'] })
+    running.add(child)
+    child.once('exit', () => running.delete(child))
+    return new Promise((resolveStart, rejectStart) => {
+        child.once('exit', (code, signal) => rejectStart(new Error(`ferrobase-test exited before it was ready (code ${code}, signal ${signal})`)))
+        const lines = createInterface({ input: child.stdout ?? undefined })
+        lines.on('line', (line) => {
+            const event: unknown = JSON.parse(line)
+            if (typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string') {
+                lines.close()
+                resolveStart({ child, url: event.url })
+            }
+        })
+    })
+}
+
+/** Runs `binary` with `args` and `stdin`, and gives its stdout. A failure of the process rejects with its stderr. */
+export function run(binary: string, args: readonly string[], stdin?: string): Promise<{ code: number; stdout: string }> {
+    return new Promise((resolveRun, rejectRun) => {
+        const child = execFile(binary, [...args], (error, stdout, stderr) => {
+            const code = error === null ? 0 : typeof error.code === 'number' ? error.code : -1
+            if (code < 0) {
+                rejectRun(new Error(`${binary} ${args.join(' ')} failed: ${error?.message ?? ''} ${stderr}`))
+                return
+            }
+            resolveRun({ code, stdout })
+        })
+        child.stdin?.end(stdin ?? '')
+    })
+}
+
+/**
+ * Starts `ferrobase-test serve`; with `release`, the binary of the product (`ferrobase serve`), which has no test route.
+ * `set` gives start-time settings (`KEY=VALUE`, as `--set`).
+ */
+export async function startAuthServer(options: { release?: boolean; set?: readonly string[] } = {}): Promise<AuthServer> {
+    const data = mkdtempSync(join(tmpdir(), 'ferrobase-auth-test-'))
+    const { child, url } = await launch(data, options.release === true, options.set ?? [])
+    const port = new URL(url).port
+    const cli = async (args: readonly string[], stdin?: string): Promise<CliAnswer> => {
+        const { stdout } = await run(BINARY, ['auth', ...args, '--data', data, '--json'], stdin)
+        return JSON.parse(stdout) as CliAnswer
+    }
+    const ok = async (args: readonly string[], stdin?: string): Promise<Record<string, unknown>> => {
+        const answer = await cli(args, stdin)
+        if (!answer.ok) throw new Error(`ferrobase auth ${args[0]}: ${answer.error.code}: ${answer.error.message}`)
+        return answer.result
+    }
+    return {
+        url: `http://127.0.0.1:${port}`,
+        wsUrl: `ws://127.0.0.1:${port}/ws`,
+        data,
+        async createUser(name, role = 'member') {
+            const id = testId(name)
+            await ok(['create-user', '--email', `${name}@example.test`, '--role', role, '--id', id, '--name', name, '--password-stdin'], `${PASSWORD}\n`)
+            return id
+        },
+        async tokenFor(userId) {
+            const result = await ok(['token', '--user', userId])
+            if (typeof result.accessToken !== 'string') throw new Error('ferrobase auth token gave no access token')
+            return result.accessToken
+        },
+        cli,
+        async advanceClock(ms) {
+            const response = await fetch(`http://127.0.0.1:${port}/api/auth/_test/clock`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ advanceMs: ms }),
+            })
+            const body = (await response.json()) as { now?: unknown }
+            if (response.status !== 200 || typeof body.now !== 'number') throw new Error(`the clock route answered ${response.status}`)
+            return body.now
+        },
+        async stop() {
+            if (child.exitCode === null && child.signalCode === null) {
+                await new Promise<void>((resolveStop) => {
+                    child.once('exit', () => resolveStop())
+                    child.kill('SIGTERM')
+                })
+            }
+            rmSync(data, { recursive: true, force: true })
+        },
+    }
+}
+
+/** A socket factory for `connect({ webSocketFactory })` that counts the sockets it opens and keeps each close code. */
+export function countingSockets(): { opens: () => number; closes: number[]; factory: (url: string) => WebSocket; untilClose(code: number): Promise<void> } {
+    let opened = 0
+    const closes: number[] = []
+    const waiters: { code: number; resolve: () => void }[] = []
+    return {
+        opens: () => opened,
+        closes,
+        factory(url) {
+            opened += 1
+            const socket = new WebSocket(url)
+            socket.addEventListener('close', (event) => {
+                closes.push(event.code)
+                for (const waiter of [...waiters]) {
+                    if (waiter.code === event.code) {
+                        waiters.splice(waiters.indexOf(waiter), 1)
+                        // After the connection's own listener of this event.
+                        queueMicrotask(waiter.resolve)
+                    }
+                }
+            })
+            return socket
+        },
+        untilClose(code) {
+            if (closes.includes(code)) return Promise.resolve()
+            return new Promise((resolveClose) => waiters.push({ code, resolve: resolveClose }))
+        },
+    }
+}
+
+/** One request through {@link recordingFetch}: the method, the path and the status of the answer. */
+export interface Recorded {
+    method: string
+    path: string
+    status: number
+}
+
+/**
+ * A `fetch` for `createAuth({ fetch })` that records each request. `hold(path)` keeps the next request of that path
+ * until the test calls the release function that it gives.
+ */
+export function recordingFetch(): { fetch: typeof fetch; requests: Recorded[]; count(path: string): number; hold(path: string): () => void } {
+    const requests: Recorded[] = []
+    const holds = new Map<string, Promise<void>>()
+    const recording = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+        const held = holds.get(url.pathname)
+        if (held !== undefined) {
+            holds.delete(url.pathname)
+            await held
+        }
+        const response = await fetch(input, init)
+        requests.push({ method: init?.method ?? 'GET', path: url.pathname, status: response.status })
+        return response
+    }
+    return {
+        fetch: recording as typeof fetch,
+        requests,
+        count: (path) => requests.filter((request) => request.path === path).length,
+        hold(path) {
+            let release = () => {}
+            holds.set(
+                path,
+                new Promise<void>((resolveHold) => {
+                    release = resolveHold
+                })
+            )
+            return () => release()
+        },
+    }
+}
+
+/** A {@link TokenStorage} in memory, that also counts its writes. */
+export function memoryStorage(): { get(key: string): Promise<string | null>; set(key: string, value: string | null): Promise<void>; values: Map<string, string>; sets: (string | null)[] } {
+    const values = new Map<string, string>()
+    const sets: (string | null)[] = []
+    return {
+        values,
+        sets,
+        get: async (key) => values.get(key) ?? null,
+        async set(key, value) {
+            sets.push(value)
+            if (value === null) values.delete(key)
+            else values.set(key, value)
+        },
+    }
+}

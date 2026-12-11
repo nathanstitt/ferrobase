@@ -156,10 +156,12 @@ jobs:
                       fi
                   fi
                   tools/build-hermesc.sh
-            # The output of the build also goes to a log, for the __eh_frame check.
+            # The output of the build also goes to a log, for the __eh_frame check. The second build is the binary of the
+            # client's auth tests, with the test clock (1c plan Task 16, fact B24); the first build has no test code.
             - run: |
                   set -o pipefail
                   cargo build --release -p ferrobase 2>&1 | tee cargo-release.log
+                  cargo build --release -p ferrobase --features test-support --bin ferrobase-test 2>&1 | tee -a cargo-release.log
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |
@@ -167,20 +169,22 @@ jobs:
                       echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
                       exit 1
                   fi
-            # The binary of the product, for the client and browser tests of this platform, with its SHA-256. A job that
-            # downloads it checks the binary against this sum: a download step once ended with success but did not
-            # finish (no digest line), and the server then exited at once with no message.
-            - name: The SHA-256 of the binary
+            # The binary of the product, for the client and browser tests of this platform, and the test binary of the
+            # client's auth tests, with their SHA-256. A job that downloads them checks each binary against this file: a
+            # download step once ended with success but did not finish (no digest line), and the server then exited at
+            # once with no message.
+            - name: The SHA-256 of the binaries
               working-directory: target/release
               run: |
-                  shasum -a 256 ferrobase > ferrobase.sha256
-                  ls -l ferrobase
+                  shasum -a 256 ferrobase ferrobase-test > ferrobase.sha256
+                  ls -l ferrobase ferrobase-test
                   cat ferrobase.sha256
             - uses: actions/upload-artifact@v4
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: |
                       target/release/ferrobase
+                      target/release/ferrobase-test
                       target/release/ferrobase.sha256
                   retention-days: 1
                   if-no-files-found: error
@@ -272,15 +276,16 @@ jobs:
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: target/release
-            # The binary must be the one that the release job uploaded (see its SHA-256 step). An artifact does not keep
-            # the mode bits.
-            - name: Check the downloaded binary
+            # The binaries must be those that the release job uploaded (see its SHA-256 step). An artifact does not keep
+            # the mode bits. This job does not build: the auth tests run `ferrobase-test` of the release job.
+            - name: Check the downloaded binaries
               working-directory: target/release
               run: |
                   ls -l
                   shasum -a 256 -c ferrobase.sha256
-                  chmod +x ferrobase
+                  chmod +x ferrobase ferrobase-test
                   ./ferrobase --version
+                  ./ferrobase-test --version
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -324,13 +329,15 @@ jobs:
               with:
                   name: ferrobase-ubuntu-24.04
                   path: target/release
-            - name: Check the downloaded binary
+            # The suite also runs the auth tests, on `ferrobase-test` of the release job.
+            - name: Check the downloaded binaries
               working-directory: target/release
               run: |
                   ls -l
                   shasum -a 256 -c ferrobase.sha256
-                  chmod +x ferrobase
+                  chmod +x ferrobase ferrobase-test
                   ./ferrobase --version
+                  ./ferrobase-test --version
             - uses: pnpm/action-setup@v4
               with:
                   version: 12

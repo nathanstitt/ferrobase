@@ -1,0 +1,320 @@
+// What a revoke does to a connection with `auth` (plan Task 16, 1c spec section 9.3, ruling R-d, plan Correction 4):
+// 4003 stops and signs out with no reconnect and keeps the queue, 4004 connects again with the new role, 4002 asks the
+// token source one time more. The first tests run against the real server (`ferrobase auth end-sessions` and
+// `set-role`); the queue tests use fake sockets, so that a write is in the store before the `ready` comes. Each wait is
+// on an event.
+
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { type Auth, createAuth } from '../src/auth/index.ts'
+import { type Connection, connect, sendStateOf } from '../src/connection.ts'
+import { FerrobaseError, memoryQueue } from '../src/index.ts'
+import { type AuthServer, countingSockets, memoryStorage, PASSWORD, startAuthServer } from './auth-server.ts'
+import { FakeSocket, ready } from './fake-socket.ts'
+import { untilEvent } from './helpers.ts'
+import { handlers, insert, untilEntries, writeFrames } from './queue-kit.ts'
+
+let server: AuthServer
+let alice: string
+let bob: string
+const connections: Connection[] = []
+
+beforeAll(async () => {
+    server = await startAuthServer()
+    alice = await server.createUser('alice')
+    bob = await server.createUser('bob')
+})
+
+afterAll(async () => {
+    await server?.stop()
+})
+
+afterEach(() => {
+    for (const connection of connections.splice(0)) connection.close()
+})
+
+/** Counts the `ready` frames of `connection` from now on; call it right after `connect`. */
+function readyCounter(connection: Connection): (count: number) => Promise<void> {
+    let readies = 0
+    const listeners = new Set<() => void>()
+    connection.onReady?.(() => {
+        readies += 1
+        for (const listener of [...listeners]) listener()
+    })
+    return (count) =>
+        untilEvent(
+            (listener) => {
+                listeners.add(listener)
+                return () => listeners.delete(listener)
+            },
+            () => readies >= count
+        )
+}
+
+function untilReadyCount(connection: Connection, count: number): Promise<void> {
+    return readyCounters.get(connection)?.(count) ?? Promise.reject(new Error('no ready counter for this connection'))
+}
+
+const readyCounters = new WeakMap<Connection, (count: number) => Promise<void>>()
+
+/** `connect`, with a counter of its `ready` frames for `untilReadyCount`. */
+function connected(options: Parameters<typeof connect>[0]): Connection {
+    const connection = connect(options)
+    readyCounters.set(connection, readyCounter(connection))
+    connections.push(connection)
+    return connection
+}
+
+function untilState(auth: Auth, state: Auth['state']): Promise<void> {
+    return untilEvent((listener) => auth.subscribe(listener), () => auth.state === state)
+}
+
+async function signedIn(name: string, storage = memoryStorage(), plainStorage = memoryStorage()): Promise<Auth> {
+    const auth = createAuth({ url: server.url, storage, plainStorage })
+    await auth.signIn(`${name}@example.test`, PASSWORD)
+    return auth
+}
+
+describe('a revoke on the real server', () => {
+    it('end-sessions: 4003, signedOut, no reconnect, no onSignOut, lastUserId kept', async () => {
+        const storage = memoryStorage()
+        const auth = await signedIn('alice', storage)
+        let signOuts = 0
+        auth.onSignOut(() => {
+            signOuts += 1
+        })
+        const sockets = countingSockets()
+        const connection = connected({ url: server.wsUrl, auth, webSocketFactory: sockets.factory })
+        await untilReadyCount(connection, 1)
+        expect(storage.values.size).toBe(1)
+        const ended = await server.cli(['end-sessions', '--user', alice])
+        expect(ended.ok).toBe(true)
+        await sockets.untilClose(4003)
+        await untilState(auth, 'signedOut')
+        expect(storage.values.size).toBe(0)
+        expect(sockets.opens()).toBe(1)
+        expect(connection.status()).toBe('closed')
+        // No reconnect waits: the connection holds no timer.
+        expect(sendStateOf(connection).timers).toBe(0)
+        expect(signOuts).toBe(0)
+        expect(auth.lastUserId).toBe(alice)
+    })
+
+    it('set-role: 4004, a new connection with the new role, and a new snapshot', async () => {
+        const auth = await signedIn('bob')
+        const sockets = countingSockets()
+        const connection = connected({ url: server.wsUrl, auth, webSocketFactory: sockets.factory, random: () => 0 })
+        let snapshots = 0
+        const snapshotListeners = new Set<() => void>()
+        connection.subscribe('notes/notes', { where: null }, {
+            ...handlers,
+            onSnapshot: () => {
+                snapshots += 1
+                for (const listener of [...snapshotListeners]) listener()
+            },
+        })
+        await untilReadyCount(connection, 1)
+        expect(connection.user).toEqual({ id: bob, role: 'member' })
+        const changed = await server.cli(['set-role', '--user', bob, '--role', 'editor'])
+        expect(changed.ok).toBe(true)
+        await sockets.untilClose(4004)
+        await untilReadyCount(connection, 2)
+        expect(connection.user).toEqual({ id: bob, role: 'editor' })
+        expect(sockets.opens()).toBe(2)
+        expect(auth.state).toBe('signedIn')
+        await untilEvent(
+            (listener) => {
+                snapshotListeners.add(listener)
+                return () => snapshotListeners.delete(listener)
+            },
+            () => snapshots >= 2
+        )
+        expect(snapshots).toBe(2)
+    })
+
+    it('4002: one refused call of the token source and one reconnect', async () => {
+        const token = await server.tokenFor(alice)
+        const reasons: string[] = []
+        const sockets = countingSockets()
+        const connection = connected({
+            url: server.wsUrl,
+            webSocketFactory: sockets.factory,
+            auth: async (reason) => {
+                reasons.push(reason)
+                return reason === 'connect' ? 'not-a-token' : token
+            },
+        })
+        await untilReadyCount(connection, 1)
+        expect(reasons).toEqual(['connect', 'refused'])
+        expect(sockets.closes).toEqual([4002])
+        expect(sockets.opens()).toBe(2)
+        expect(connection.user?.id).toBe(alice)
+    })
+
+    it('a second 4002 in sequence stops the connection as signed out', async () => {
+        const reasons: string[] = []
+        const sockets = countingSockets()
+        const reports: FerrobaseError[] = []
+        const reported = new Set<() => void>()
+        const connection = connect({
+            url: server.wsUrl,
+            webSocketFactory: sockets.factory,
+            onProtocolError: (error) => {
+                reports.push(error)
+                for (const listener of [...reported]) listener()
+            },
+            auth: async (reason) => {
+                reasons.push(reason)
+                return 'not-a-token'
+            },
+        })
+        connections.push(connection)
+        await untilEvent(
+            (listener) => {
+                reported.add(listener)
+                return () => reported.delete(listener)
+            },
+            () => reports.some((error) => error.code === 'signed_out')
+        )
+        expect(reasons).toEqual(['connect', 'refused'])
+        expect(sockets.closes).toEqual([4002, 4002])
+        expect(sockets.opens()).toBe(2)
+        expect(connection.status()).toBe('closed')
+        expect(sendStateOf(connection).timers).toBe(0)
+    })
+})
+
+describe('the queue and the user (plan Correction 4)', () => {
+    const URL = 'wss://queue.test/sync'
+
+    /** Fake sockets that tell the test when the connection makes one. */
+    function socketsWithEvents() {
+        const sockets: FakeSocket[] = []
+        const waiters: { count: number; resolve: () => void }[] = []
+        return {
+            sockets,
+            factory: () => {
+                const socket = new FakeSocket()
+                sockets.push(socket)
+                for (const waiter of [...waiters]) {
+                    if (sockets.length >= waiter.count) {
+                        waiters.splice(waiters.indexOf(waiter), 1)
+                        waiter.resolve()
+                    }
+                }
+                return socket as unknown as WebSocket
+            },
+            untilSockets(count: number): Promise<FakeSocket> {
+                const found = () => sockets[count - 1] as FakeSocket
+                if (sockets.length >= count) return Promise.resolve(found())
+                return new Promise((resolve) => waiters.push({ count, resolve: () => resolve(found()) }))
+            },
+        }
+    }
+
+    function readyOf(user: string): object {
+        return { ...ready(), user: { id: user, role: 'member' } }
+    }
+
+    function queueOf(connection: Connection) {
+        if (connection.queue === undefined) throw new Error('a connection with a queue has a queue')
+        return connection.queue
+    }
+
+    it('a ready of another user stops the connection before a queued write goes out', async () => {
+        const auth = await signedIn('alice')
+        const storage = memoryQueue()
+        const fake = socketsWithEvents()
+        const connection = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory })
+        connections.push(connection)
+        const queue = connection.queue
+        if (queue === undefined) throw new Error('a connection with a queue has a queue')
+        connection.write(insert('n1', 'alice')).catch(() => {})
+        await untilEntries(queue, 1)
+        const socket = await fake.untilSockets(1)
+        socket.fireOpen()
+        await socket.sentFrame((frame) => frame.t === 'hello')
+        socket.receive(readyOf(bob))
+        expect(connection.status()).toBe('closed')
+        expect(writeFrames(socket)).toEqual([])
+        // The store kept the entry: the next connection of the user loads it.
+        const again = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory })
+        connections.push(again)
+        await untilEntries(queueOf(again), 1)
+        // Positive control: a ready of the scope's user sends the write.
+        const second = await fake.untilSockets(2)
+        second.fireOpen()
+        await second.sentFrame((frame) => frame.t === 'hello')
+        second.receive(readyOf(alice))
+        await second.sentFrame((frame) => frame.t === 'write')
+    })
+
+    it('with a queue and no user, connect throws signed_out', () => {
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        const made = (() => {
+            try {
+                return connect({ url: URL, auth, queue: memoryQueue(), webSocketFactory: socketsWithEvents().factory })
+            } catch (error) {
+                return error
+            }
+        })()
+        expect(made).toBeInstanceOf(FerrobaseError)
+        expect((made as FerrobaseError).code).toBe('signed_out')
+    })
+
+    it('a 4003 keeps the store: a new connect for the same lastUserId loads the same entries', async () => {
+        const plainStorage = memoryStorage()
+        const auth = await signedIn('alice', memoryStorage(), plainStorage)
+        const storage = memoryQueue()
+        const fake = socketsWithEvents()
+        const connection = connect({ url: URL, auth, queue: storage, webSocketFactory: fake.factory })
+        connections.push(connection)
+        const queue = connection.queue
+        if (queue === undefined) throw new Error('a connection with a queue has a queue')
+        connection.write(insert('n1', 'alice')).catch(() => {})
+        connection.write(insert('n2', 'alice')).catch(() => {})
+        await untilEntries(queue, 2)
+        const socket = await fake.untilSockets(1)
+        socket.fireOpen()
+        await socket.sentFrame((frame) => frame.t === 'hello')
+        socket.receive({ t: 'error', code: 'session_ended', message: 'the session ended' })
+        socket.fireClose(4003)
+        await untilState(auth, 'signedOut')
+        expect(auth.lastUserId).toBe(alice)
+        const after = createAuth({ url: server.url, storage: memoryStorage(), plainStorage })
+        await untilEvent((listener) => after.subscribe(listener), () => after.lastUserId !== null)
+        const next = connect({ url: URL, auth: after, queue: storage, webSocketFactory: fake.factory })
+        connections.push(next)
+        const nextQueue = next.queue
+        if (nextQueue === undefined) throw new Error('a connection with a queue has a queue')
+        await untilEntries(nextQueue, 2)
+    })
+
+    it('a second 4002 in sequence gives signedOut and keeps the store', async () => {
+        const storage = memoryStorage()
+        const auth = await signedIn('alice', storage)
+        const queueStorage = memoryQueue()
+        const fake = socketsWithEvents()
+        const connection = connect({ url: URL, auth, queue: queueStorage, webSocketFactory: fake.factory })
+        connections.push(connection)
+        const queue = connection.queue
+        if (queue === undefined) throw new Error('a connection with a queue has a queue')
+        connection.write(insert('n1', 'alice')).catch(() => {})
+        await untilEntries(queue, 1)
+        for (const count of [1, 2]) {
+            const socket = await fake.untilSockets(count)
+            socket.fireOpen()
+            await socket.sentFrame((frame) => frame.t === 'hello')
+            socket.receive({ t: 'error', code: 'invalid_token', message: 'the token does not verify' })
+            socket.fireClose(4002)
+        }
+        await untilState(auth, 'signedOut')
+        expect(fake.sockets).toHaveLength(2)
+        expect(storage.values.size).toBe(0)
+        expect(auth.lastUserId).toBe(alice)
+        expect(sendStateOf(connection).timers).toBe(0)
+        // The store kept the entry: the next connection of the same user loads it.
+        const next = connect({ url: URL, auth, queue: queueStorage, webSocketFactory: fake.factory })
+        connections.push(next)
+        await untilEntries(queueOf(next), 1)
+    })
+})

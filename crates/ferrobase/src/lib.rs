@@ -561,6 +561,36 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
+    let serving = Serving { timer: Arc::new(SystemTimer), api: Box::new(ferrobase_auth::http::api), dev_users, source_maps, prebuilt };
+    serve_with(app_dir, data, port, settings, serving).await
+}
+
+/// [`serve`] for the client tests (the binary `ferrobase-test`, plan Task 16): the clock of auth and of the hub is the
+/// wall clock plus an offset, and `POST /api/auth/_test/clock` moves it. Never in the binary `ferrobase`.
+///
+/// # Errors
+///
+/// As [`serve`].
+#[cfg(feature = "test-support")]
+pub async fn serve_for_tests(app_dir: &Path, data: &Path, port: u16, settings: Settings) -> anyhow::Result<()> {
+    let clock = ferrobase_auth::test_support::ShiftedClock::default();
+    let timer: Arc<dyn Timer> = Arc::new(ferrobase_sync::time::WallTimer(clock.clone()));
+    let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
+    serve_with(app_dir, data, port, settings, Serving { timer, api, dev_users: &[], source_maps: false, prebuilt: None }).await
+}
+
+/// The inputs of [`serve`] that differ between the binaries (the clock and the waits of auth and the hub, and the
+/// router of `/api/`), and its other flags.
+struct Serving<'a> {
+    timer: Arc<dyn Timer>,
+    api: Box<dyn FnOnce(HttpState) -> axum::Router + Send>,
+    dev_users: &'a [DevUser],
+    source_maps: bool,
+    prebuilt: Option<&'a Path>,
+}
+
+async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, serving: Serving<'_>) -> anyhow::Result<()> {
+    let Serving { timer, api, dev_users, source_maps, prebuilt } = serving;
     let Settings { retention, mut sync, auth, allow_acl } = settings;
     // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
     secure_data_dir(data)?;
@@ -714,7 +744,6 @@ pub async fn serve(
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
     let database = Arc::new(database);
     hub.attach(database.clone(), version);
-    let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
     // Before the listener opens: the key check, the signing keys, and the ended-session set (spec 9.4). Each end
     // reaches the hub's sockets.
     let mailer = Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?);
@@ -744,7 +773,7 @@ pub async fn serve(
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
-    let app = http::app_router(hub, auth_http, site).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let app = http::app_router(hub, api(auth_http), site).into_make_service_with_connect_info::<std::net::SocketAddr>();
     tokio::select! {
         served = axum::serve(ferrobase_sync::server::listener(listener), app) => served?,
         () = stop_signal() => tracing::info!("stop signal: the server stops"),

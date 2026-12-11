@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 import { nodeVersionProblem } from './node-version.ts'
@@ -7,6 +7,8 @@ import { nodeVersionProblem } from './node-version.ts'
 const repo = resolve(import.meta.dirname, '../..')
 const example = join(repo, 'example')
 const binary = join(repo, 'target/release/ferrobase')
+// The server of the auth tests (tests/auth-server.ts): the binary with the test clock (plan Task 16).
+const testBinary = join(repo, 'target/release/ferrobase-test')
 const LEFT_OUT = new Set(['node_modules', 'dist'])
 
 // The tests serve a copy of the working tree's example app, made once for the run, so that a build
@@ -20,6 +22,13 @@ const LEFT_OUT = new Set(['node_modules', 'dist'])
 export default function setup(): () => void {
     const problem = nodeVersionProblem(process.versions.node)
     if (problem !== null) throw new Error(problem)
+    for (const required of [binary, testBinary]) {
+        if (!existsSync(required)) {
+            throw new Error(
+                `${required} is missing: run cargo build --release -p ferrobase && cargo build --release -p ferrobase --features test-support --bin ferrobase-test`
+            )
+        }
+    }
     const copyRoot = mkdtempSync(join(tmpdir(), 'ferrobase-example-'))
     const app = join(copyRoot, 'example')
     cpSync(example, app, { recursive: true, filter: (source) => !LEFT_OUT.has(relative(example, source)) })

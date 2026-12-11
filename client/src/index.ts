@@ -21,9 +21,10 @@ export {
     RATE_RETRY_MS,
     RECONNECT_DELAYS_MS,
     RECONNECT_JITTER,
+    SESSION_CHANGED_JITTER_MS,
     STORAGE_RETRY_ATTEMPTS,
 } from './connection.ts'
-export type { AggregateHandlers, AggregateQuery, Connection, ConnectionStatus, ConnectOptions, KeyHandlers, KeyQuery, KeyRows, KeySubscription, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
+export type { AggregateHandlers, AggregateQuery, ConnectBase, Connection, ConnectionStatus, ConnectOptions, TokenSource, KeyHandlers, KeyQuery, KeyRows, KeySubscription, SubscriptionHandlers, SubscriptionQuery, WindowEnd, WriteOptions } from './connection.ts'
 // The offline write queue (sync 2c spec, section 6). The SQL adapter for native is `@ferrobase/client/sqlite-queue`, so
 // that this entry loads no SQLite binding.
 export { indexedDbQueue } from './idb-queue.ts'

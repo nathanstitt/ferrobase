@@ -1,0 +1,25 @@
+// What a connection needs of an `Auth` beyond its public members (1c spec section 25): a token for a `hello`, and the
+// news of a close 4003. In its own module, so that the connection does not load the auth module.
+
+/** Why the connection asks for a token: before a `hello`, or after the server refused the last one (close 4002). */
+export type TokenReason = 'connect' | 'refused'
+
+/** The private side of an `Auth`, for `connect`. */
+export interface AuthLink {
+    /** A token for the next `hello`, or null when no user is signed in. `refused` makes a new one (a refresh). */
+    tokenFor(reason: TokenReason): Promise<string | null>
+    /** The server ended the session (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId` kept. */
+    sessionEnded(): Promise<void>
+}
+
+const links = new WeakMap<object, AuthLink>()
+
+/** Gives `auth` its private side. `createAuth` calls it. */
+export function setAuthLink(auth: object, link: AuthLink): void {
+    links.set(auth, link)
+}
+
+/** The private side of `auth`, or undefined for an object that `createAuth` did not make. */
+export function authLinkOf(auth: object): AuthLink | undefined {
+    return links.get(auth)
+}

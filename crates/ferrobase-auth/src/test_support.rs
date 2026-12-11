@@ -860,6 +860,26 @@ fn dechunk(mut rest: &[u8]) -> Vec<u8> {
     body
 }
 
+/// The wall clock of the system plus an offset that a test moves (the clock of the binary `ferrobase-test`, plan
+/// Task 16). Wrap it in [`WallTimer`](ferrobase_sync::time::WallTimer) to get a timer: a relative wait stays on the
+/// monotonic clock, and a wait for a point of time ends at its next step after a move.
+#[derive(Debug, Clone, Default)]
+pub struct ShiftedClock(Arc<std::sync::atomic::AtomicI64>);
+
+impl ShiftedClock {
+    /// Moves the clock by `ms` (a negative value moves it back) and gives the new time.
+    pub fn advance(&self, ms: i64) -> i64 {
+        let offset = self.0.fetch_add(ms, Ordering::SeqCst).saturating_add(ms);
+        ferrobase_data::SystemClock.now_ms().saturating_add(offset)
+    }
+}
+
+impl ferrobase_data::Clock for ShiftedClock {
+    fn now_ms(&self) -> i64 {
+        ferrobase_data::SystemClock.now_ms().saturating_add(self.0.load(Ordering::SeqCst))
+    }
+}
+
 /// The test routes, with the feature `test-routes`.
 #[cfg(feature = "test-routes")]
 fn test_routes() -> axum::Router<HttpState> {
