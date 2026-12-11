@@ -225,8 +225,9 @@ struct Findings {
     /// In dev mode, what each import resolved to: the importer search of a missing export reads it (`dev::exports`).
     resolved: Arc<Mutex<Resolutions>>,
     /// In dev mode, the id of each module whose last parse had a top-level `await` (Rolldown's flag of the module). The
-    /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11).
-    top_level_await: Arc<Mutex<BTreeSet<String>>>,
+    /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11). The
+    /// value is the text that Rolldown parsed, where the error finds the place of the first `await` as production does.
+    top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl Findings {
@@ -278,8 +279,8 @@ struct NativePlugin {
     assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
     /// In dev mode, what each import resolved to ([`Findings::resolved`]).
     resolved: Arc<Mutex<Resolutions>>,
-    /// In dev mode, the modules with a top-level `await` ([`Findings::top_level_await`]).
-    top_level_await: Arc<Mutex<BTreeSet<String>>>,
+    /// In dev mode, the modules with a top-level `await` and their parsed text ([`Findings::top_level_await`]).
+    top_level_await: Arc<Mutex<BTreeMap<String, String>>>,
     /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
     package_roots: BTreeSet<PathBuf>,
     /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
@@ -693,7 +694,7 @@ impl Plugin for NativePlugin {
         if matches!(self.mode, NativeMode::Dev { .. }) {
             let mut marked = self.top_level_await.lock().unwrap_or_else(PoisonError::into_inner);
             if module.ecma_view.ast_usage.contains(EcmaModuleAstUsage::TopLevelAwait) {
-                marked.insert(info.id.to_string());
+                marked.insert(info.id.to_string(), module.ecma_view.source.to_string());
             } else {
                 marked.remove(info.id.as_str());
             }

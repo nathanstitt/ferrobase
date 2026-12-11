@@ -697,6 +697,12 @@ fn is_tla_error(found: &[Diagnostic], file: &str) -> bool {
     found.iter().any(|d| d.code == "invalid_tla_format" && d.file.as_deref() == Some(file))
 }
 
+/// The line and the column of the error of production for a top-level `await` in `file`.
+fn tla_place(found: &[Diagnostic], file: &str) -> (Option<usize>, Option<usize>) {
+    let error = found.iter().find(|d| d.code == "invalid_tla_format" && d.file.as_deref() == Some(file));
+    error.map_or((None, None), |error| (error.line, error.column))
+}
+
 /// The ruling after Review 9, and Review 11 item 1: top-level `await` in app code is treated in dev as production
 /// treats it. The production native build (Rolldown's IIFE) refuses a route with a top-level `await`
 /// (`invalid_tla_format`), so it has no bytes to run on Hermes. The dev chunk gives the route an `async` initializer,
@@ -708,12 +714,19 @@ async fn a_top_level_await_in_a_route_is_refused_as_production_refuses_it() {
     for (file, tla) in [
         ("app/index.tsx", "\nexport const MARKER_TLA = await Promise.resolve(1)\n"),
         ("app/second.tsx", "\nexport const tlaValue = await Promise.resolve('TLA_DONE');\nglobalThis.tlaSeen = tlaValue;\n"),
+        // The place of the first top-level `await`: an `await` in a function before it is not at the top level, and a
+        // character of two UTF-16 units comes before it on its line.
+        (
+            "app/second.tsx",
+            "\nasync function early() { await 0 }\nif (globalThis.go !== false) { globalThis.s = '\u{1F600}'; globalThis.v = await Promise.resolve(early) }\nawait 1\n",
+        ),
     ] {
         let app = App::new();
         let good = app.read(file);
         let with_await = format!("{good}{tla}");
         let path = app.write(file, &with_await);
         let work = tempfile::tempdir().unwrap();
+        let mut place = None;
         for platform in PLATFORMS {
             let production = build_native(&app.root, &work.path().join(platform.as_str()), &production_options(platform))
                 .await
@@ -723,8 +736,14 @@ async fn a_top_level_await_in_a_route_is_refused_as_production_refuses_it() {
             let (dev, task) = DevNative::start(&app.root, options(platform)).await.unwrap();
             let found = errors(&task);
             assert!(is_tla_error(found, file), "{file} {platform}: {found:#?}");
+            // The note after Task 12: the dev error has the line and the column of production's.
+            let production_place = tla_place(&production, file);
+            assert!(production_place.0.is_some(), "{file} {platform}: production has no line: {production:#?}");
+            assert_eq!(tla_place(found, file), production_place, "{file} {platform}: {found:#?} {production:#?}");
+            place = Some(production_place);
             dev.close().await.unwrap();
         }
+        let place = place.unwrap();
 
         // After a change, with no client and then with a client: the good build stays.
         for client in [None, Some("c")] {
@@ -739,6 +758,7 @@ async fn a_top_level_await_in_a_route_is_refused_as_production_refuses_it() {
             let task = dev.change(&[update(path.clone())]).await;
             let found = errors(&task);
             assert!(is_tla_error(found, file), "{file} {client:?}: {found:#?}");
+            assert_eq!(tla_place(found, file), place, "{file} {client:?}: {found:#?}");
             assert!(Arc::ptr_eq(&dev.bundle().await.unwrap(), &first), "{file} {client:?}: the bundle is not the last good build");
             // The fix builds again.
             app.write(file, &good);

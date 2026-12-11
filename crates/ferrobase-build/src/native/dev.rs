@@ -931,20 +931,24 @@ impl Core {
             return Vec::new();
         }
         let reachable = self.reachable();
-        lock(&self.findings.top_level_await).retain(|id| reachable.contains(id));
+        lock(&self.findings.top_level_await).retain(|id, _| reachable.contains(id));
         marked
             .iter()
-            .filter(|id| reachable.contains(*id))
-            .map(|id| {
+            .filter(|(id, _)| reachable.contains(*id))
+            .map(|(id, source)| {
                 let path = id.split('?').next().unwrap_or(id);
                 let file = crate::sources::display(&self.app, Path::new(path));
-                Diagnostic::new(
+                let error = Diagnostic::new(
                     "invalid_tla_format",
                     format!(
                         "{file}: top-level await; the native bundle (also of `ferrobase build-native`) is a script and cannot wait at the top level of a module: move the await into an async function"
                     ),
                 )
-                .in_file(file)
+                .in_file(file);
+                match first_top_level_await(path, source) {
+                    Some((line, column)) => error.at(line, column),
+                    None => error,
+                }
             })
             .collect()
     }
@@ -1067,9 +1071,85 @@ fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (S
     }
 }
 
+/// The place of the first top-level `await` of `source` (the text that Rolldown parsed for the file `path`), as
+/// production's `invalid_tla_format` names it: the line from 1, and the column from 1 in UTF-16 units (Rolldown's
+/// `get_primary_location`). The rules of Rolldown's scanner: an `await` expression, a `for await` and an `await using`
+/// that no function and no class static block holds. `None` when the text does not parse or has no such `await`.
+fn first_top_level_await(path: &str, source: &str) -> Option<(usize, usize)> {
+    let source_type = crate::syntax::source_type(path)?.with_module(true);
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, source, source_type).parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let mut first = FirstTopLevelAwait(None);
+    oxc::ast_visit::Visit::visit_program(&mut first, &parsed.program);
+    let prefix = source.get(..usize::try_from(first.0?).ok()?)?;
+    let line_start = prefix.rfind('\n').map_or(0, |at| at + 1);
+    let line = 1 + prefix[..line_start].matches('\n').count();
+    Some((line, prefix[line_start..].encode_utf16().count() + 1))
+}
+
+/// The start of the first top-level `await` in the order of Rolldown's scanner (a walk of the tree).
+struct FirstTopLevelAwait(Option<u32>);
+
+impl FirstTopLevelAwait {
+    fn found(&mut self, span: oxc::span::Span) {
+        self.0.get_or_insert(span.start);
+    }
+}
+
+impl<'a> oxc::ast_visit::Visit<'a> for FirstTopLevelAwait {
+    // A function, an arrow function and a class static block have their own scope: an `await` in one is not at the
+    // top level.
+    fn visit_function(&mut self, _: &oxc::ast::ast::Function<'a>, _: oxc::semantic::ScopeFlags) {}
+
+    fn visit_arrow_function_expression(&mut self, _: &oxc::ast::ast::ArrowFunctionExpression<'a>) {}
+
+    fn visit_static_block(&mut self, _: &oxc::ast::ast::StaticBlock<'a>) {}
+
+    fn visit_await_expression(&mut self, it: &oxc::ast::ast::AwaitExpression<'a>) {
+        self.found(it.span);
+        oxc::ast_visit::walk::walk_await_expression(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &oxc::ast::ast::ForOfStatement<'a>) {
+        if it.r#await {
+            self.found(it.span);
+        }
+        oxc::ast_visit::walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_variable_declaration(&mut self, it: &oxc::ast::ast::VariableDeclaration<'a>) {
+        if it.kind == oxc::ast::ast::VariableDeclarationKind::AwaitUsing {
+            self.found(it.span);
+        }
+        oxc::ast_visit::walk::walk_variable_declaration(self, it);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The note after Task 12: the place of the first top-level `await`, by the rules of Rolldown's scanner.
+    #[test]
+    fn the_first_top_level_await_has_its_line_and_its_utf16_column() {
+        let cases: &[(&str, Option<(usize, usize)>)] = &[
+            ("const a = 1;\nexport const b = await a;\n", Some((2, 18))),
+            ("async function f() { await 0 }\nconst g = async () => await 1;\nclass C { static { } }\nawait 2;\n", Some((4, 1))),
+            ("const s = '\u{1F600}'; await 1;\n", Some((1, 17))),
+            ("if (x) {\n  for await (const y of z) {}\n}\n", Some((2, 3))),
+            ("{ await using r = s; }\n", Some((1, 3))),
+            ("async function f() { await 0 }\n", None),
+            ("const = ;", None),
+        ];
+        for (source, place) in cases {
+            assert_eq!(first_top_level_await("/app/a.js", source), *place, "{source:?}");
+        }
+        // A TypeScript file is read as one.
+        assert_eq!(first_top_level_await("/app/a.tsx", "const n: number = await f();\n"), Some((1, 19)));
+    }
 
     fn asset(files: Vec<PathBuf>) -> NativeAsset {
         NativeAsset {
