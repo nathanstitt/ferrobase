@@ -3,10 +3,9 @@
 //!
 //! What `build` produces: the output in `--out` (`index.html`, `assets/`, the files of `public/`, the server
 //! bundle `server/index.js` with its map `server/index.js.map`, and `build.json`), and, with
-//! `--source-maps <dir>`, the source maps of the web files in that directory. The server bundle is built, not
-//! loaded: the runtime that loads it comes later. The schemas and the hooks of `packages/*/server.ts` are built
-//! and loaded to check them; they are not written (`serve` builds its own). The build writes nothing in the app:
-//! it checks the generated files of `ferrobase types` (the warning `server_types_stale`, the error
+//! `--source-maps <dir>`, the source maps of the web files in that directory. The schemas and the server code are
+//! built and loaded in a pool to check them (each runtime must register the same hooks and jobs). The build writes
+//! nothing in the app: it checks the generated files of `ferrobase types` (the warning `server_types_stale`, the error
 //! `server_fields_stale`).
 //!
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.

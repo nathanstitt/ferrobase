@@ -32,7 +32,7 @@ Open three browser windows:
 - http://127.0.0.1:4200/?user=bob
 - http://127.0.0.1:4200/?user=carol
 
-A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server.ts` trims each title. Carol is an admin: she can delete the notes of each user.
+A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
 The server writes its log to stderr; stdout has only the JSON ready line. Set `RUST_LOG` to change the log filter, for example `RUST_LOG=debug` or `RUST_LOG=ferrobase_sync=debug`. The default is `info`.
 
@@ -44,9 +44,9 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 ./target/release/ferrobase build --app example --out dist-web
 ```
 
-`build` writes a complete build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, the server bundle in `server/` (see below), and `build.json`, which lists every file with its size and SHA-256. It also builds and loads the schemas and the hooks of `packages/*/server.ts`, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+`build` writes a complete build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, the server bundle in `server/` (see below), and `build.json`, which lists every file with its size and SHA-256. It also builds the schemas and loads the server code, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
 
-The server bundle is the app's server code, `<app>/server/index.ts` and what it imports, as one ES module: `server/index.js`, with its source map `server/index.js.map`. The module is never minified (the web files are, by default), so `server/index.js` holds all of the source text of the server code. The map holds no source text (no `sourcesContent`): it has only the paths and the positions. An app with no `server/index.ts` gets the same two files, from an empty module. The server never serves these two files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). In this version `serve` loads the server bundle and does not run it; the hooks of `packages/*/server.ts` still run.
+The server bundle is the app's server code, `<app>/server/index.ts` and what it imports, as one ES module: `server/index.js`, with its source map `server/index.js.map`. The module is never minified (the web files are, by default), so `server/index.js` holds all of the source text of the server code. The map holds no source text (no `sourcesContent`): it has only the paths and the positions. An app with no `server/index.ts` gets the same two files, from an empty module. The server never serves these two files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. Do not upload or publish the output directory as it is to a static host or a CDN: that host serves `server/` too. Serve the output only with `ferrobase serve --prebuilt`. A file of `public/` under `server/` is a build error (`public_file_error`). `serve` runs the server bundle: see "Server code".
 
 | Flag | Meaning |
 |---|---|
@@ -176,7 +176,7 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 ./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
 ```
 
-`--prebuilt <dir>` serves the web app and loads the server bundle from a directory that `ferrobase build` made. The server builds nothing into it at start, so a start is fast and cannot fail on a web build. `--app` is still read, for the schemas, the migrations and the hooks of `packages/*/server.ts`.
+`--prebuilt <dir>` serves the web app and loads the server bundle from a directory that `ferrobase build` made. The server builds nothing into it at start, so a start is fast and cannot fail on a web build. `--app` is still read, for the schemas and the migrations.
 
 - At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
 - The ready line on stdout holds the `buildId` of the build that is served.
@@ -398,16 +398,7 @@ notes.insert({ id: newId(), title: 'Milk', private: false, owner: '0616C69636500
 - To read related rows with a list (joins, includes, `expand`), make the collections with `createFerrobaseCollection` in place of `createCollection(ferrobaseCollection(...))`. See "Related rows".
 - A value that the schema refuses (an unknown field, `null` for a required field, an enum value outside the list, an `int` or a `date` that is not an integer in its range) rejects the write with `invalid_row` before it leaves the client.
 
-A hook in `server.ts` gets its row type the same way, with a type-only import that the server bundle leaves out:
-
-```ts
-import type schema from './schema'
-import { defineHooks } from 'ferrobase:server'
-
-export default defineHooks<typeof schema>({
-    notes: { beforeCreate: (row) => ({ ...row, title: row.title.trim() }) },
-})
-```
+A hook of the server code gets its row type from `ferrobase types`: see "Server code".
 
 A row passes through a hook as JavaScript values. An `int` and a `date` are safe integers, so they stay exact. In a `json` value, the hook gets back normalized number text (`1.50` becomes `1.5`), and object keys that look like integers move first (`{"b": 1, "2": 2}` becomes `{"2": 2, "b": 1}`). A collection with no hook keeps the text and the key order that the client sent. The server refuses a `json` number that a JavaScript number cannot hold exactly: a number that is not finite, or an integer outside ±9007199254740991.
 
@@ -975,6 +966,224 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 - **Pacing.** The client sends its `sub` and `write` frames no faster than the rate that `ready.limits` tells (`ratePerSecond`, `rateBurst`), with a margin. A frame that the server still refuses with `rate_limited` is sent again after 1 s; the app gets no error.
 - **Write rate.** Writes reach the server in the order that the app made them: a write that waits to be sent again holds back the later writes. An app that writes faster than 40 writes a second for 60 s gets `rate_limited` for the writes that could not be sent; a refused write whose later write the server already applied also rejects with `rate_limited`, and is not stored.
 
+## Server code
+
+Server code is TypeScript that runs inside the server: it checks and changes writes, it does work after a commit, and it runs jobs. The spec is `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+### The directory and the entry
+
+- Server code is the directory `<app>/server/`. Its entry is `<app>/server/index.ts`. An app with no entry has no server code.
+- The entry can import other files and npm modules that are pure JavaScript. A module that needs a Node built-in or a native addon does not build.
+- A web module must not import a file of `server/` or the module `ferrobase:server`.
+- Name a collection by its client address: `notes/notes`, or `users` for a core collection.
+- `ferrobase types --app <dir>` writes the types of `ferrobase:server` and the field references (see "Types of the server code"). Run it after each change of a schema.
+- `ferrobase build` bundles the server code with the web build. `serve` builds it at start, or loads it from a prebuilt directory.
+
+### The eight exports of `ferrobase:server`
+
+`hooks` and `jobs` register code while the entry loads. A later call throws `unavailable_here`. No other export works at load.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+hooks.before('notes/notes', 'create', ({ record }) => {
+    record.title = record.title.trim()
+    if (!record.title) throw reject('title_required', 'A note needs a title', { field: 'title' })
+})
+```
+
+`reject(code, message, { field })` refuses a write. The client gets the error `rejected`, with your `code` as its `reason` and your `field`. Any other throw gives the client `server_error` with no detail; the full error and its stack go to the log.
+
+```ts
+import { hooks, reject } from 'ferrobase:server'
+
+hooks.guard('notes/notes', 'create', ({ user, values }) => {
+    if (values.owner !== user.id) throw reject('forged_owner', 'The owner must be the sender', { field: 'owner' })
+})
+```
+
+`db` reads and writes records with full authority: `db.get`, `db.find`, `db.create`, `db.update`, `db.delete`, `db.batch`, `db.transaction` and `db.sql`. Build a filter with the functions of `@ferrobase/client/filter` and the field references of `ferrobase types`.
+
+```ts
+import { eq } from '@ferrobase/client/filter'
+import { db, hooks, reject } from 'ferrobase:server'
+import { fields } from './ferrobase-fields.ts'
+
+const note = fields['notes/notes']
+
+hooks.beforeCommit('notes/notes', async ({ changes }) => {
+    for (const change of changes) {
+        const owner = (change.record ?? change.old)?.owner
+        if (owner === undefined) continue
+        const mine = await db.find('notes/notes', { where: eq(note.owner, owner), limit: 101 })
+        if (mine.length > 100) throw reject('too_many_notes', 'A user can keep 100 notes', { field: 'owner' })
+    }
+})
+```
+
+A `db.transaction` holds the single writer, so keep it short (1 s by default). A throw rolls it back.
+
+```ts
+import { db } from 'ferrobase:server'
+
+export async function renumber(id: string): Promise<number> {
+    return db.transaction(async (tx) => {
+        const [row] = await tx.sql<{ next: number }>`UPDATE notes_notes SET count = count + 1 WHERE id = ${id} RETURNING count - 1 AS next`
+        await tx.update('notes/notes', id, { count: row?.next ?? 0 })
+        return row?.next ?? 0
+    })
+}
+```
+
+`db.as(user)` has the same calls with the rules of that user: the row rules and the field rules, as for a client write. `can(user, operation, collection, record)` answers `true` or `false`. `authorize` has the same arguments and throws `rule_denied` when the answer is no. Both read the stored record, not your copy.
+
+```ts
+import { authorize, can, db, type User } from 'ferrobase:server'
+
+export async function mayDelete(user: User, id: string): Promise<boolean> {
+    const stored = await db.get('notes/notes', id)
+    if (stored === null) return false
+    await authorize(user, 'read', 'notes/notes', stored)
+    return can(user, 'delete', 'notes/notes', stored)
+}
+```
+
+`newId()` makes a ULID, as `newId` of `@ferrobase/client` does. `log` writes an event (see "The log").
+
+```ts
+import { db, log, newId } from 'ferrobase:server'
+
+export async function addNote(owner: string): Promise<void> {
+    const note = await db.as({ id: owner, role: 'member' }).create('notes/notes', { id: newId(), title: 'Milk', private: false, owner })
+    log.info('notes.add', 'a note was added', { id: note.id })
+}
+```
+
+### The four hook kinds
+
+| Kind | Runs | It can |
+|---|---|---|
+| `guard` | Before the transaction of a write, with the values that the client sent | Refuse the write with `reject`. It has no write access to the transaction |
+| `before` | In the transaction, for each record, before the write | Change the record, refuse the write, write other records |
+| `beforeCommit` | In the transaction, once for the changes of one collection, after the `before` hooks | Refuse the write, write other records |
+| `after` | After the commit, outside the transaction | Do slow work, write, enqueue jobs. Its errors go to the log only |
+
+The order is fixed: the guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks. Several hooks of one kind on one collection and operation run in the order of their registration, and each `before` hook sees the record as the hook before it left it. The first refusal or error stops the rest. A write that a hook makes runs the hooks again, up to a depth of 8.
+
+### Limits and their flags
+
+Each limit is a flag of `serve`. A value that is not valid is refused at the start, with the name of its flag.
+
+| Limit | Default | Flag |
+|---|---|---|
+| Write runtimes | CPU cores less the shared threads, at least 2 | `--write-runtimes` |
+| Shared threads | A quarter of the CPU cores, at least 1 | `--shared-threads` |
+| Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
+| Memory of the runtime of one call on a shared thread | 16 MiB | `--shared-call-memory-mb` |
+| Memory of all call runtimes of one shared thread | 2 GiB | `--shared-thread-memory-mb` |
+| JS of one call with no `await`, on a shared thread | 1 s | `--shared-turn-limit-ms` |
+| Idle runtimes kept on a shared thread | 0 | `--shared-idle-runtimes` |
+| Write runtimes that `after` hooks and jobs hold at one time | Half of the write runtimes, at least 1 | `--server-sessions` |
+| `after` runs at one time | Half of the places of the shared threads | `--after-hook-concurrency` |
+| Load of the bundle in one runtime | 5 s | `--runtime-load-limit-ms` |
+| `before` hooks of one record | 100 ms | `--hook-limit-ms` |
+| `beforeCommit` hooks of one collection | 100 ms | `--before-commit-limit-ms` |
+| All hooks of one transaction, and all guards of one batch | 5 s | `--transaction-hook-limit-ms` |
+| Guards of one op | 100 ms | `--guard-limit-ms` |
+| An `after` hook, or one run of a job | 10 s | `--call-limit-ms` |
+| One `db.transaction` | 1 s | `--transaction-limit-ms` |
+| Depth of hooks that write | 8 | `--hook-depth` |
+| Client writes that wait for a write runtime | 1,000 | `--runtime-queue-limit` |
+| Wait of a client write for a write runtime | 5 s | `--runtime-queue-wait-ms` |
+| `after` runs that wait | 10,000 | `--after-hook-backlog` |
+| Jobs at one time | 4 for each shared thread | `--job-concurrency` |
+| Runs of a job before it fails | 5 | `--job-attempts` |
+| Delay before the second run of a job | 10 s | `--job-retry-base-ms` |
+| Largest delay before a run of a job | 1 h | `--job-retry-max-ms` |
+| How long a failed job is kept | 7 days | `--failed-job-retention-days` |
+
+When a hook passes its limit, the client write gets `hook_timeout`. When a write cannot get a write runtime in time, it gets `server_busy`, and the client sends it again. The memory limit ends the call: a hook gives `server_error`, and a job run fails. Part "The memory limit of server code is not exact" says what the limit counts.
+
+The other codes of a call in server code are `unavailable_here` (the call does not work in this place: at load, in a transaction for `fetch`, or `sql` on `db.as(user)`), `forbidden_sql` (the authorizer refused a raw statement), `unknown_job` (`jobs.enqueue` of a name that no `jobs.define` made) and `transaction_closed` (a call on a `tx` after its transaction ended).
+
+### Jobs
+
+```ts
+import { hooks, jobs, log } from 'ferrobase:server'
+
+jobs.define<{ noteId: string }>(
+    'send-notice',
+    async ({ payload, job, db }) => {
+        const note = await db.get('notes/notes', payload.noteId)
+        if (note === null) return
+        log.info('notes.notice', 'a notice was sent', { id: note.id, attempt: job.attempt })
+    },
+    { attempts: 3 }
+)
+
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await jobs.enqueue('send-notice', { noteId: record.id }, { delay: 60_000, key: `notice:${record.id}` })
+})
+```
+
+- `jobs.enqueue(name, payload, { delay, key })` returns the id of the job. In a transaction (a `before` hook, a `beforeCommit` hook, `db.transaction`) the job exists only when the transaction commits. A second enqueue with the same name and key, while the first waits, does nothing and returns the id of the first.
+- A job has a run at least one time for one enqueue. A failure, a stop of the server or the end of its thread can make it run again, so a job must be safe to run again. Each write of a run has a write key, so a run that starts again does not repeat a write that committed.
+- A run that fails goes back to waiting after 10 s, then 20 s, 40 s and so on, up to `--job-retry-max-ms`. After the last attempt the job is `failed`, with its error, and stays for `--failed-job-retention-days`.
+- A job has full authority and no caller. A job that acts for a user uses `db.as(user)`.
+
+### The log
+
+`log.debug`, `log.info`, `log.warn` and `log.error` take a context (a short, stable text), a message and an optional `extra` value. The server writes one event for each call, and a span for each guard, hook and job run, with the package (`app`), the kind, the outcome and the request id. The log goes to stderr. A thrown error has its stack mapped to your TypeScript source.
+
+`--log-format json` writes one JSON object for each event, with the current span and the list of spans. The default, `text`, writes one line for each event. `RUST_LOG` sets the filter.
+
+### `SIGHUP`
+
+`kill -HUP <pid>` reloads the server code. With `--prebuilt` the server reads the directory again; without it, it builds again. It checks the new build, loads it, and then replaces the web files and the server code together. A call that runs ends on the old code. A build with another schema version is refused (the event `schema_changed`): a schema change needs a restart. The events `reload_requested`, `reloaded` and `reload_failed` tell the result.
+
+### Authority and raw SQL
+
+- `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, a write to a table whose name starts with `_`, and an update of `_seq` and `_version` (`forbidden_sql`). Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Server code is trusted. It is not a sandbox against the author of the app.
+
+### What part 3a does not have
+
+- Routes, `fetch`, timers, a key-value store, cron and a test harness for server code (part 3b). `fetch` and the timers exist and throw `unavailable_here`.
+- Registries and listeners (part 3c).
+- More than one server directory. The package system comes later.
+- A rebuild on a change of a file. Use `SIGHUP`.
+- Delivery of the log to Sentry and to SQLite.
+- `expand` and aggregates in `db.find`. Use `db.sql`.
+- A graceful stop of the calls. A stop does not wait for a job or an `after` run.
+- A debugger.
+
+### Where code runs
+
+There are two kinds of runtime. A guard and a `before` or `beforeCommit` hook of a client write run on a write runtime: it serves one write at a time, and it keeps its module state. An `after` hook and a job run on a shared thread: each call gets its own runtime, and many calls take turns on the thread. Code must give the same result on both kinds, with its module state empty.
+
+What an app author can see differently on the two kinds:
+
+| Subject | In a guard or a hook (write runtime) | In an `after` hook, a job (a call runtime on a shared thread) |
+|---|---|---|
+| Module state | Lasts between the calls of the runtime (a cache) | Empty at each call |
+| Cost of a call | No load | A new runtime and one load of the bundle |
+| A loop of other code | Never holds this call | Holds this call up to the turn limit |
+| The memory limit | 128 MiB for the runtime; the limit of other code never ends this call | 16 MiB for this call; the limit of other code never ends this call |
+| JS with no `await` | Up to the hook limits (100 ms) | Up to the turn limit (1 s), inside the call limit (10 s) |
+| A record write with hooks | Runs on the same runtime, on the open transaction | Waits for a write runtime; can throw `server_busy` |
+| The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
+| `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out |
+| `fetch`, timers (3b) | Throw | Work outside a transaction |
+
+### The writer and the disk
+
+A commit does not wait for the disk (`synchronous = NORMAL` in WAL mode). A commit whose answer went out survives a crash of the server process. A power loss can lose the last commits, at most about 1,000 pages of the WAL. The database is not damaged: it has the state of an earlier commit.
+
+After a stop that was not clean (a kill, a crash, a power loss), the next start gives the database a new id, and each client takes new snapshots of its subscriptions. A write whose answer the client got is not sent again, so a write that a lost commit held is lost. A write with no answer is sent again with its key.
+
+A long read can keep the WAL file growing. The flag `--wal-ceiling-mb` (256 by default) sets the size at which the server stops the reads that run, with `server_busy`; the client sends them again. See "Limits and flags".
+
 ## Limits and flags
 
 | Limit | Value | When it is passed |
@@ -1065,7 +1274,8 @@ crates/
 client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
     lib/db.ts                 # the notes collection and the own users row, typed from the schemas
-    packages/notes/           # schema.ts, migrations/, server.ts
+    packages/notes/           # schema.ts, migrations/
+    server/                   # index.ts (the server code), and the files of `ferrobase types`
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
 spike/                        # the earlier spike and its answers
@@ -1081,4 +1291,5 @@ spike/                        # the earlier spike and its answers
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
+- [JS runtime, jobs and logs: part 3a](docs/specs/2026-12-06-js-runtime-3-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

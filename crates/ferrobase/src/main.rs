@@ -142,7 +142,7 @@ enum Command {
         #[arg(long, conflicts_with = "prebuilt")]
         source_maps: bool,
         /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`) and build
-        /// none into it. --app is still read for the schema, the migrations and the hooks of packages/*/server.ts.
+        /// none into it. --app is still read for the schema and the migrations.
         /// The directory must match its
         /// build.json exactly, or the server does not start. The server writes nothing there. Without it, the
         /// build goes to <data>/build.

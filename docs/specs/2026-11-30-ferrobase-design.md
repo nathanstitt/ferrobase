@@ -97,6 +97,7 @@ One data directory holds the databases, files, bundles, the dependency store, th
 ### Storage
 
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
+- The writer does not wait for the disk at each commit (`synchronous = NORMAL`). A commit survives a crash of the server process. A power loss can lose the last commits. After a stop that was not clean the server writes a new database id, and each client takes snapshots (part 3a; the 3a spec, section 8.10).
 - Logs are in a separate SQLite file, so they do not slow down data writes. The job table is in the main database, so that an enqueue is part of the transaction of its write (part 3a).
 
 ### Row ids
@@ -257,10 +258,10 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Runtime pool
 
-- A pool of QuickJS-ng runtimes, about one for each CPU core. Each runtime loads the server code of all packages as ES modules. Until sub-project 4 there is one directory of server code, `<app>/server/`, treated as one package (part 3a).
-- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise. A runtime runs one call at a time or many calls at a time: the first task of part 3a measures the two models, and the owner then chooses (the 3a spec, section 7.8).
+- A pool of QuickJS-ng runtimes. Each runtime loads the server code of all packages as ES modules. Until sub-project 4 there is one directory of server code, `<app>/server/`, treated as one package (part 3a).
+- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise. There are two kinds of runtime (part 3a; the 3a spec, sections 7.3 and 7.8). Write runtimes run the hooks of one write at a time. Each other call (an `after` hook, a job) gets its own runtime, and many such runtimes take turns on a shared thread.
 - Each call has a time limit, enforced by the QuickJS interrupt handler.
-- Each runtime has a memory limit. A runtime that hits it is recreated.
+- Each runtime has a memory limit. A write runtime that hits it is recreated; the runtime of one call on a shared thread is dropped with its call.
 - JS memory is not shared between runtimes. Shared state goes in SQLite or in the KV primitive.
 - On install, upgrade, or uninstall: the server builds a new pool, sends new calls to it, and drops the old pool when its calls finish. No restart.
 

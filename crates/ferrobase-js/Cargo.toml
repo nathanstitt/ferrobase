@@ -27,17 +27,10 @@ ferrobase-js = { path = ".", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
-# The throwaway harness of the pool model (`examples/pool_model`): a writer thread on SQLite.
+# The tests of the jobs read the job table directly.
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.
 ferrobase-testlog = { path = "../ferrobase-testlog" }
-
-# The tests of the harness hold the evidence for criteria 1 and 2 of spec 7.8 (the cancel states), so a
-# plain `cargo test` (CI) runs them. The measurement runs only by hand (`cargo run --release --example`).
-[[example]]
-name = "pool_model"
-path = "examples/pool_model/main.rs"
-test = true
 
 # The cost of a runtime for each call on a shared thread (spec 21, risk 10). It measures; no test asserts it. It uses
 # the test functions of a runtime thread, so it needs the feature `test-support`.
