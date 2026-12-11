@@ -379,7 +379,7 @@ A transaction of TanStack DB that persists holds back every frame of the server 
 | `unsupported_protocol`, `unknown_user` | The connection stops | Keeps every entry. A new app version, or `signOut`, decides. | The changes stay until then |
 | The frame is larger than the limit of this server | The limit went down after the entry was made | As a refusal, with `frame_too_large` | As a refusal |
 
-The rule for a code that the table does not name: `rate_limited` is as in the table (a write with no queue keeps the rule of 2a: again after 1 s); `storage`, `hook_timeout`, `server_busy` and `server_error` are transient (the last two come with part 3a); every other code of a failed write is a refusal (also `rejected`, which replaces `hook_rejected` in part 3a).
+The rule for a code that the table does not name: `rate_limited` is as in the table (a write with no queue keeps the rule of 2a: again after 1 s); `storage`, `hook_timeout` and `server_busy` are transient (`server_busy` comes with part 3a); every other code of a failed write is a refusal (also `rejected`, which replaces `hook_rejected` in part 3a, and `server_error` of part 3a: a hook that throws throws again, so the write goes to the refused list with its code, where the app keeps it and can send it again; a ruling for the merge with 3a, correction 42).
 
 ### How optimistic state is rolled back
 
@@ -457,7 +457,7 @@ New codes of the client (no new code of the server):
 | Code | Given to | Meaning |
 |---|---|---|
 | `queue_full` | The write | The queue holds `MAX_QUEUE_ENTRIES` or `MAX_QUEUE_BYTES` |
-| `queue_storage` | The write; and `onProtocolError`, one time | The storage refused the entry (a full quota, a failed transaction); the open or the load failed; a removal failed; a store or the storage failed to close (the close of the connection goes on) |
+| `queue_storage` | The write; and `onProtocolError`, one time | The storage refused the entry (a full quota, a failed transaction); the open or the load failed; a removal failed; the delete of `signOut()` failed (it rejects too); a store or the storage failed to close (the close of the connection goes on) |
 | `signed_out` | The write | `signOut` ended it before the server answered |
 | `closed` | The write; a load that waits at `close()` | `close()` ended the connection before the server answered; the entry stays in the store. A subscription, an aggregate or a key subscription that waits for its first answer when the app calls `close()` or `signOut()` ends with this code, and the adapters end its load with no rows and no error (a rejected load makes TanStack DB log each live query). A call or a load after the close gets `offline` (correction 30) |
 | `discarded` | The write | The app called `discard` |
@@ -702,6 +702,8 @@ Decisions 24 and 28 to 32 are rulings: the owner can veto each one.
 | 39 | Sections 6 and 13 | A write after `close()` or `signOut()` rejects with `offline` (also the transaction of a collection write); before, the text said that a write with `queue` never gets `offline` | The code gave `offline` there, as for every call after the close |
 | 40 | Section 9, how a change stays on the screen | An adopted entry that goes out after a live write of this connection shows its overlay just above the app's transaction of that write (`RestoredWrite.after`); an adopted entry with no live write before it, and a loaded entry, stay below every transaction of the run | An adopted entry above `n` sorted below the live write that the server applies before it, so the screen showed the older value |
 | 41 | Section 6 | `HandledTransaction`, `MutationLike` and `MutationCollection`, the types of the result of `writeMutations`, are exported | An app could not name the type of the mutation function |
+| 42 | Sections 9 and 21 | `server_error` is a refusal for a queued write (it was transient); `server_busy` and `hook_timeout` stay transient | 3a never sends `server_error` again: a hook that throws throws again. As a transient code it kept the write in the queue and held every later write behind it |
+| 43 | Sections 6 and 13 | A failed delete of `signOut()` rejects with `queue_storage` and is reported as the other storage failures are | It rejected with the raw error of the storage and was not reported |
 
 ## 21. Changes made during the build
 
@@ -767,5 +769,5 @@ Two more changes that the merge does not show as conflicts:
 
 - `crates/ferrobase-sync/tests/new_database_id.rs` (a file of 2c) merges with no conflict and does not compile on 3a: it imports `Hooks`, `HooksFactory` and `NoHooks` and calls `start(SCHEMA, hooks)`, which 3a removed. Use `start(SCHEMA)` and drop the imports.
 - `client/src/connection.ts`: both parts changed the wait of a refused write. 3a replaced `refusedForRate` with `refused` (a code of `RESENT_WRITE_CODES`, `server_busy` and `hook_timeout`, sent again at most `BUSY_RETRY_ATTEMPTS` times) and added `busyRetries` to subscriptions and aggregates. 2c replaced it with `heldBack`, `heldFor`, `transient`, `rateAnswers` and the overtaken rule. The merged code keeps 2c's fields and rules for a write with a queue entry, and 3a's rule for a write with none; a held-back write of either kind holds the later writes (`firstRefusedWrite`).
-- **A decision for the merge.** 2c counts `server_error` as transient for a queued write (section 9: sent again with the back-off, `stalled` from 3 attempts). 3a does not send a write again after `server_error`, because a hook that throws throws again. The merge must choose one rule for a queued write; the 2c rule keeps a write that a broken hook refuses in the queue until the app discards it.
+- **`server_error` (ruling of 2026-12-10, correction 42; the owner can veto).** For a queued write `server_error` is a refusal, as 3a never sends it again: a hook that throws throws again. The write goes to the refused list with its code, where the app keeps it and can send it again. `server_busy` and `hook_timeout` stay transient. 2c builds this now (`TRANSIENT_CODES`), so the merge has no decision left here.
 - With 3a's codes, `rejected` (which replaces `hook_rejected`) is a refusal for the queue, as every code that section 9 does not name.

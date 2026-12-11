@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'v
 import type { Connection } from '../src/connection.ts'
 import { RECONNECT_DELAYS_MS } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
+import { FerrobaseError } from '../src/protocol.ts'
 import type { FakeSocket } from './fake-socket.ts'
 import { closeConnections, insert, newEntry, online, opened, pending, seed, storedEntries, withKey, writeFrames } from './queue-kit.ts'
 
@@ -178,5 +179,19 @@ describe('the final review of part 2c', () => {
         h.faults.kill()
         const left = (await storedEntries(inner)).length
         expect({ first, second, left }).toEqual({ first: 'rejected', second: 'rejected', left: 1 })
+    })
+
+    it('F5c a failed signOut rejects with queue_storage and reports it, as other storage failures are', async () => {
+        const h = opened(memoryQueue())
+        await at('the load', h.faults.untilDone('load', 1))
+        h.faults.failing.add('destroy')
+        const code = await at(
+            'the signOut',
+            h.connection.signOut().then(
+                () => 'resolved',
+                (error: unknown) => (error instanceof FerrobaseError ? error.code : 'not a FerrobaseError')
+            )
+        )
+        expect({ code, reported: h.reports.map((error) => error.code) }).toEqual({ code: 'queue_storage', reported: ['queue_storage'] })
     })
 })

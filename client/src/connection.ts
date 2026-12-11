@@ -269,7 +269,7 @@ export interface Connection {
     /**
      * Closes the connection and deletes the stored queue of this user: the entries, the refused writes and the limits.
      * Each write with no answer rejects with `signed_out`. With no queue it is `close()`. Read `queue.status().entries` first.
-     * A failed delete rejects, and a later call tries it again.
+     * A failed delete rejects with `queue_storage` (also reported), and a later call tries it again.
      */
     signOut(): Promise<void>
     /** The offline write queue; absent when `connect` got no `queue`. */

@@ -136,13 +136,14 @@ describe('the rules', () => {
         })
         expect(TRANSIENT_RETRY_DELAYS_MS).toEqual([1000, 2000, 5000, 10_000, 30_000, 60_000])
         expect(Object.isFrozen(TRANSIENT_RETRY_DELAYS_MS)).toBe(true)
-        expect([...TRANSIENT_CODES].sort()).toEqual(['hook_timeout', 'server_busy', 'server_error', 'storage'])
+        expect([...TRANSIENT_CODES].sort()).toEqual(['hook_timeout', 'server_busy', 'storage'])
     })
 
-    it('rate_limited is rate; storage, hook_timeout, server_busy and server_error are transient; every other code is a refusal', () => {
+    it('rate_limited is rate; storage, hook_timeout and server_busy are transient; every other code is a refusal (also server_error)', () => {
         expect(answerKind('rate_limited')).toBe('rate')
-        for (const code of ['storage', 'hook_timeout', 'server_busy', 'server_error']) expect(answerKind(code), code).toBe('transient')
+        for (const code of ['storage', 'hook_timeout', 'server_busy']) expect(answerKind(code), code).toBe('transient')
         for (const code of [
+            'server_error',
             'rule_denied',
             'invalid_row',
             'hook_rejected',

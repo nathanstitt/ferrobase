@@ -19,7 +19,9 @@ export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000,
 export const STALLED_AFTER = 3
 /** The longest wait of a queued write after `rate_limited` answers in a row (the wait doubles from `RATE_RETRY_MS`). */
 export const RATE_RETRY_MAX_MS = 30_000
-export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'hook_timeout', 'server_busy', 'server_error'])
+// `server_error` is not here (a ruling for the merge with 3a): a hook that throws throws again, so the write is refused
+// and kept in the refused list, where the app can send it again.
+export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'hook_timeout', 'server_busy'])
 
 /** The frame limit before the first `ready` (the core does not import connection.ts). */
 const FIRST_MAX_FRAME_BYTES = 1_048_576
@@ -605,12 +607,17 @@ export function createQueue(deps: QueueDeps): QueueCore {
         },
         signOut() {
             // After the load: a destroy before it would make the load fail (a false report).
+            // A failure is `queue_storage`, reported as the other failures of the storage are; the next call tries again.
             return started.then(() =>
                 serial(async () => {
                     // A store that `close` ended (or never opened) is opened again, so that the sign-out deletes the scope.
                     const target = store ?? (await storage.open(scope, owner))
                     store = null
                     await target.destroy()
+                }).catch((error: unknown) => {
+                    const failure = storageError('delete the store at sign-out', error)
+                    report(failure)
+                    throw failure
                 })
             )
         },

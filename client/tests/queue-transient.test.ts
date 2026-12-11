@@ -93,7 +93,20 @@ afterEach(() => {
 })
 
 describe('a transient refusal of a queued write', () => {
-    it.each(['storage', 'hook_timeout', 'server_busy', 'server_error'])('%s keeps the entry and sends it again with the same key', async (code) => {
+    it('server_error is a refusal: the write goes to the refused list with its code and is not sent again (a hook that throws throws again)', async () => {
+        const { queue, socket, write, frame } = await oneOnTheWire()
+        refuse(socket, frame, 'server_error')
+        await expect(write.answered).rejects.toMatchObject({ code: 'server_error' })
+        const refused = (await queue.refused()).map((each) => ({ key: each.key, code: each.code }))
+        vi.advanceTimersByTime(60_000)
+        expect({ refused, entries: queue.status().entries, frames: framesOf(socket, write.key).length }).toEqual({
+            refused: [{ key: write.key, code: 'server_error' }],
+            entries: 0,
+            frames: 1,
+        })
+    })
+
+    it.each(['storage', 'hook_timeout', 'server_busy'])('%s keeps the entry and sends it again with the same key', async (code) => {
         const { queue, socket, write, frame, faults } = await oneOnTheWire()
         refuse(socket, frame, code)
         expect(queue.status().entries).toBe(1)

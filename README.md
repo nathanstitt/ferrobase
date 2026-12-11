@@ -865,7 +865,8 @@ await queue.answered(transaction)
 await queue.whenIdle()
 ```
 
-- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
+- `status().entries` counts a write from its creation, before it is stored on the device. A reload or a closed tab before the store step ends loses that write. An app that shows "saved" waits for the write's `stored` (for a collection write, its transaction settles then), as the example's `queue-saving` count does.
+- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
 - `status().durable` is false when the browser can delete the store under storage pressure, and null when it is not known.
 - `answered` rejects with `not_queued` for an object that the queue does not know: a transaction of another connection, a transaction that is not committed, or one whose own mutation function returned `connection.write(...)`. After a restart no transaction object exists: `refused()` is the record.
 - `onRefusedDropped(listener)` tells each refused write that the list deleted because it held more than 100 (the oldest goes).
@@ -890,7 +891,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 
 ### Sign-out and a change of user
 
-- `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too. If the delete fails, `signOut()` rejects with the error of the storage and the store stays: call `signOut()` again to try the delete again.
+- `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too. If the delete fails, `signOut()` rejects with `queue_storage` (also reported to `onProtocolError`) and the store stays: call `signOut()` again to try the delete again.
 - `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
 
@@ -899,8 +900,8 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 | Answer | The write | The screen |
 |---|---|---|
 | `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
-| `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large` | Leaves the queue, goes to `refused()`; never sent again | The change leaves the screen; `onRefused` |
-| `storage`, `hook_timeout` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
+| `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
+| `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
 | `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
 | A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
 | No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |
