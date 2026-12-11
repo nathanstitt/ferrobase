@@ -1,19 +1,22 @@
 //! The master key and its sub-keys (spec section 10).
 //!
 //! The master key is 32 random bytes outside the database: `FERROBASE_SECRET_KEY` (base64url, no padding) from the
-//! process environment or the `.env` file, else the file `<data>/secret.key` (32 raw bytes, mode 0600), which the
-//! first start makes. Each source fails closed: a wrong value stops the start with a message that names the source
-//! and holds no key byte, and no file is made or changed then. `_meta('auth_key_check')` holds a keyed hash of a
-//! fixed text, so that a start with another key stops before it opens a wrapped value.
+//! process environment or the `.env` file, else the file `<data>/secret.key` (32 raw bytes, mode 0600, owned by the
+//! user of the process), which the first start makes. Each source fails closed: a wrong value stops the start with a
+//! message that names the source and holds no key byte, and no file is made or changed then. `_meta('auth_key_check')`
+//! holds a keyed hash of a fixed text, so that a start with another key stops before it opens a wrapped value; the
+//! first keyed write writes it, in its own transaction.
 //!
-//! The sub-keys come from HKDF-SHA-256 (no salt) with one label for each use. A wrapped value is XChaCha20-Poly1305
-//! with a random nonce of 24 bytes; its associated data is the table name, a 0 byte and the row's key, so a value
-//! cannot move to another table or row.
+//! The sub-keys come from HKDF-SHA-256 (no salt) with one label for each use. A label is a wrapping label or a hash
+//! label, never both: a [`WrapKey`] only seals and opens, a [`MacKey`] only hashes. A wrapped value is
+//! XChaCha20-Poly1305 with a random nonce of 24 bytes; its associated data is the table name, a 0 byte and the row's
+//! key, so a value cannot move to another table or row. The key bytes are erased when their holder is dropped.
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::BTreeMap,
     fmt,
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -21,7 +24,7 @@ use chacha20poly1305::{
     KeyInit as _, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
-use data_encoding::BASE64URL_NOPAD;
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ferrobase_data::Database;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -40,6 +43,9 @@ pub const SECRET_KEY_ENV: &str = "FERROBASE_SECRET_KEY";
 
 /// The file of the master key in the data directory.
 pub const SECRET_KEY_FILE: &str = "secret.key";
+
+/// The lock file of the data directory, which a running server holds (`lock_data_dir` of the binary).
+const LOCK_FILE: &str = "lock";
 
 /// The `_meta` key of the key check.
 const KEY_CHECK: &str = "auth_key_check";
@@ -66,18 +72,21 @@ pub enum EnvSource {
     File,
 }
 
-/// The `FERROBASE_` values of the process environment and of the `.env` file. The process environment wins.
+/// The `FERROBASE_` values of the process environment and of the `.env` file. The process environment wins. The value
+/// texts are erased when the value is dropped.
 #[derive(Clone, Default)]
 pub struct EnvValues {
-    process: BTreeMap<String, String>,
-    file: BTreeMap<String, String>,
+    process: BTreeMap<String, Zeroizing<String>>,
+    file: BTreeMap<String, Zeroizing<String>>,
 }
 
 impl EnvValues {
     /// Keeps the names that start with `FERROBASE_` of each map.
     #[must_use]
     pub fn new(process: BTreeMap<String, String>, file: BTreeMap<String, String>) -> EnvValues {
-        let ours = |map: BTreeMap<String, String>| map.into_iter().filter(|(name, _)| name.starts_with("FERROBASE_")).collect();
+        let ours = |map: BTreeMap<String, String>| {
+            map.into_iter().filter(|(name, _)| name.starts_with("FERROBASE_")).map(|(name, value)| (name, Zeroizing::new(value))).collect()
+        };
         EnvValues { process: ours(process), file: ours(file) }
     }
 
@@ -115,41 +124,29 @@ pub enum KeySource {
     EnvFile,
     /// The key file, which existed.
     File(PathBuf),
-    /// The key file, which this start made.
+    /// The key file, which this load made.
     NewFile(PathBuf),
 }
 
-/// The use of a sub-key; each has its own HKDF label (spec section 10).
+/// A use of a sub-key that wraps values (spec section 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Label {
+pub enum WrapLabel {
     /// Encrypts the secret part of each signing key.
-    WrapSigningKey,
+    SigningKey,
     /// Encrypts TOTP secrets.
-    WrapTotp,
+    Totp,
     /// Encrypts provider client secrets and the PKCE verifier of a flow.
-    WrapOauth,
-    /// The keyed hash of OTP codes.
-    MacCode,
-    /// The keyed hash of names in the throttle maps and in log lines.
-    MacThrottle,
-    /// Reserved for part 1e.
-    SignFileUrl,
+    Oauth,
 }
 
-impl Label {
-    /// Each label, in the order of the enum.
-    const ALL: [Label; 6] =
-        [Label::WrapSigningKey, Label::WrapTotp, Label::WrapOauth, Label::MacCode, Label::MacThrottle, Label::SignFileUrl];
+impl WrapLabel {
+    const ALL: [WrapLabel; 3] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth];
 
-    /// The place of the label in [`Label::ALL`].
     fn index(self) -> usize {
         match self {
-            Label::WrapSigningKey => 0,
-            Label::WrapTotp => 1,
-            Label::WrapOauth => 2,
-            Label::MacCode => 3,
-            Label::MacThrottle => 4,
-            Label::SignFileUrl => 5,
+            WrapLabel::SigningKey => 0,
+            WrapLabel::Totp => 1,
+            WrapLabel::Oauth => 2,
         }
     }
 
@@ -157,27 +154,64 @@ impl Label {
     #[must_use]
     pub fn text(self) -> &'static str {
         match self {
-            Label::WrapSigningKey => "ferrobase/1/wrap/signing-key",
-            Label::WrapTotp => "ferrobase/1/wrap/totp",
-            Label::WrapOauth => "ferrobase/1/wrap/oauth",
-            Label::MacCode => "ferrobase/1/mac/code",
-            Label::MacThrottle => "ferrobase/1/mac/throttle",
-            Label::SignFileUrl => "ferrobase/1/sign/file-url",
+            WrapLabel::SigningKey => "ferrobase/1/wrap/signing-key",
+            WrapLabel::Totp => "ferrobase/1/wrap/totp",
+            WrapLabel::Oauth => "ferrobase/1/wrap/oauth",
         }
     }
 }
 
-/// One sub-key, ready to seal, open and hash.
-#[derive(Clone)]
-pub struct SubKey {
-    label: Label,
-    aead: XChaCha20Poly1305,
-    hmac: Hmac<Sha256>,
+/// A use of a sub-key that makes keyed hashes (spec section 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MacLabel {
+    /// The keyed hash of OTP codes.
+    Code,
+    /// The keyed hash of names in the throttle maps and in log lines.
+    Throttle,
+    /// Reserved for part 1e: the signature of file URLs.
+    FileUrl,
 }
 
-impl fmt::Debug for SubKey {
+impl MacLabel {
+    const ALL: [MacLabel; 3] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl];
+
+    fn index(self) -> usize {
+        match self {
+            MacLabel::Code => 0,
+            MacLabel::Throttle => 1,
+            MacLabel::FileUrl => 2,
+        }
+    }
+
+    /// The HKDF label text of spec section 10.
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            MacLabel::Code => "ferrobase/1/mac/code",
+            MacLabel::Throttle => "ferrobase/1/mac/throttle",
+            MacLabel::FileUrl => "ferrobase/1/sign/file-url",
+        }
+    }
+}
+
+/// The 32 bytes of the HKDF output for `label`.
+fn derive(master: &[u8; 32], label: &str) -> AuthResult<Zeroizing<[u8; 32]>> {
+    let mut okm = Zeroizing::new([0_u8; 32]);
+    Hkdf::<Sha256>::new(None, master)
+        .expand(label.as_bytes(), okm.as_mut_slice())
+        .map_err(|_| AuthError::storage(format!("the sub-key {label} cannot be made")))?;
+    Ok(okm)
+}
+
+/// A sub-key that seals and opens values.
+pub struct WrapKey {
+    label: WrapLabel,
+    aead: XChaCha20Poly1305,
+}
+
+impl fmt::Debug for WrapKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SubKey({})", self.label.text())
+        write!(f, "WrapKey({})", self.label.text())
     }
 }
 
@@ -190,17 +224,12 @@ fn associated(table: &str, row: &[u8]) -> Vec<u8> {
     data
 }
 
-impl SubKey {
-    fn derive(master: &[u8; 32], label: Label) -> AuthResult<SubKey> {
-        let mut okm = Zeroizing::new([0_u8; 32]);
-        Hkdf::<Sha256>::new(None, master)
-            .expand(label.text().as_bytes(), okm.as_mut_slice())
-            .map_err(|_| AuthError::storage(format!("the sub-key {} cannot be made", label.text())))?;
+impl WrapKey {
+    fn derive(master: &[u8; 32], label: WrapLabel) -> AuthResult<WrapKey> {
+        let okm = derive(master, label.text())?;
         let aead = XChaCha20Poly1305::new_from_slice(okm.as_slice())
             .map_err(|_| AuthError::storage(format!("the sub-key {} is not a cipher key", label.text())))?;
-        let hmac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(okm.as_slice())
-            .map_err(|_| AuthError::storage(format!("the sub-key {} is not a MAC key", label.text())))?;
-        Ok(SubKey { label, aead, hmac })
+        Ok(WrapKey { label, aead })
     }
 
     /// Encrypts `plain` for one row: a random nonce of 24 bytes, then the ciphertext with its tag.
@@ -221,7 +250,7 @@ impl SubKey {
         Ok(out)
     }
 
-    /// Decrypts a value of [`SubKey::seal`] for the same table and row.
+    /// Decrypts a value of [`WrapKey::seal`] for the same table and row.
     ///
     /// # Errors
     ///
@@ -240,6 +269,27 @@ impl SubKey {
         let aad = associated(table, row);
         self.aead.decrypt(nonce.into(), Payload { msg: body, aad: &aad }).map(Zeroizing::new).map_err(|_| refused())
     }
+}
+
+/// A sub-key that makes keyed hashes.
+pub struct MacKey {
+    label: MacLabel,
+    hmac: Hmac<Sha256>,
+}
+
+impl fmt::Debug for MacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MacKey({})", self.label.text())
+    }
+}
+
+impl MacKey {
+    fn derive(master: &[u8; 32], label: MacLabel) -> AuthResult<MacKey> {
+        let okm = derive(master, label.text())?;
+        let hmac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(okm.as_slice())
+            .map_err(|_| AuthError::storage(format!("the sub-key {} is not a MAC key", label.text())))?;
+        Ok(MacKey { label, hmac })
+    }
 
     /// HMAC-SHA-256 over the parts, each as its length (8 bytes, big endian) and its bytes, so that no two lists of
     /// parts give one input.
@@ -256,8 +306,10 @@ impl SubKey {
 
 /// The master key: its sub-keys and its check value. The key bytes are not kept.
 pub struct MasterKey {
-    /// One sub-key for each label, at the label's index.
-    subs: [SubKey; 6],
+    /// One wrapping key for each wrapping label, at the label's index.
+    wraps: [WrapKey; 3],
+    /// One hash key for each hash label, at the label's index.
+    macs: [MacKey; 3],
     check: [u8; 32],
 }
 
@@ -267,9 +319,90 @@ impl fmt::Debug for MasterKey {
     }
 }
 
-/// The message of a key file that cannot be read.
-fn unreadable(path: &Path, error: &std::io::Error) -> AuthError {
+fn unreadable(path: &Path, error: &dyn fmt::Display) -> AuthError {
     AuthError::storage(format!("the master key file {} cannot be read: {error}", path.display()))
+}
+
+/// Reads the key file: one open with `O_NOFOLLOW` (a link is refused), then the checks on the open file: a regular
+/// file, mode 0600, owned by the effective user of the process, 32 bytes.
+#[cfg(unix)]
+fn read_key_file(path: &Path) -> AuthResult<Zeroizing<[u8; 32]>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .map_err(|error| unreadable(path, &error))?;
+    let meta = file.metadata().map_err(|error| unreadable(path, &error))?;
+    if !meta.is_file() {
+        return Err(AuthError::storage(format!("the master key file {} is not a file", path.display())));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o600 {
+        return Err(AuthError::storage(format!("the master key file {} has mode {mode:03o}; its mode must be 0600", path.display())));
+    }
+    let owner = nix::unistd::geteuid().as_raw();
+    if meta.uid() != owner {
+        return Err(AuthError::storage(format!(
+            "the master key file {} belongs to the user {}, not to the user of this process ({owner})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(33));
+    // One byte more than a key: a longer file is refused without reading all of it.
+    (&mut file).take(33).read_to_end(&mut bytes).map_err(|error| unreadable(path, &error))?;
+    bytes
+        .as_slice()
+        .try_into()
+        .map(Zeroizing::new)
+        .map_err(|_| AuthError::storage(format!("the master key file {} does not hold 32 bytes", path.display())))
+}
+
+/// Makes the key file from a new key: a temporary file in the same directory (mode 0600, synced), linked to the final
+/// name (which fails when the name exists), then the directory synced. A crash leaves no short key file. Returns
+/// `None` when another start made the file first: the caller then reads that file.
+#[cfg(unix)]
+fn make_key_file(data: &Path, path: &Path, key: &[u8; 32]) -> AuthResult<Option<()>> {
+    let made = |error: &dyn fmt::Display| AuthError::storage(format!("the master key file {} cannot be made: {error}", path.display()));
+    std::fs::create_dir_all(data)
+        .map_err(|error| AuthError::storage(format!("the data directory {} cannot be made: {error}", data.display())))?;
+    let temporary = data.join(format!("{SECRET_KEY_FILE}.new-{}", HEXLOWER.encode(&random::bytes::<8>()?)));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(key)?;
+            file.sync_all()
+        });
+    let linked = written.and_then(|()| std::fs::hard_link(&temporary, path));
+    // The temporary name goes in each case; a failure to remove it leaves a file of no use, which is not an error.
+    let _ = std::fs::remove_file(&temporary);
+    match linked {
+        Ok(()) => {
+            std::fs::File::open(data).and_then(|dir| dir.sync_all()).map_err(|error| made(&error))?;
+            Ok(Some(()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(made(&error)),
+    }
+}
+
+/// True when another process holds the lock of the data directory (a running server).
+fn directory_is_held(data: &Path) -> AuthResult<bool> {
+    let path = data.join(LOCK_FILE);
+    let file = match std::fs::OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(AuthError::storage(format!("the lock {} cannot be read: {error}", path.display()))),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(error)) => Err(AuthError::storage(format!("the lock {} cannot be read: {error}", path.display()))),
+    }
 }
 
 impl MasterKey {
@@ -279,26 +412,43 @@ impl MasterKey {
     ///
     /// `storage` when a sub-key cannot be made.
     pub(crate) fn from_bytes(bytes: &[u8; 32]) -> AuthResult<MasterKey> {
-        let subs = Label::ALL.iter().map(|label| SubKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
-        let subs: [SubKey; 6] = subs.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
+        let wraps = WrapLabel::ALL.iter().map(|label| WrapKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
+        let macs = MacLabel::ALL.iter().map(|label| MacKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
+        let wraps: [WrapKey; 3] = wraps.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
+        let macs: [MacKey; 3] = macs.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
         let check = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(bytes)
             .map_err(|_| AuthError::storage("the master key is not a MAC key"))?
             .chain_update(KEY_CHECK_TEXT)
             .finalize()
             .into_bytes()
             .into();
-        Ok(MasterKey { subs, check })
+        Ok(MasterKey { wraps, macs, check })
     }
 
-    /// Loads the master key (spec section 10): `FERROBASE_SECRET_KEY` of `env`, else `<data>/secret.key`, which it
-    /// makes with mode 0600 when it does not exist.
+    /// Loads the master key (spec section 10) for the server, which holds the lock of the data directory:
+    /// `FERROBASE_SECRET_KEY` of `env`, else `<data>/secret.key`, which it makes with mode 0600 when it does not exist.
     ///
     /// # Errors
     ///
-    /// `storage`, with a message that names the variable or the file, when the variable is not base64url of 32
-    /// bytes, or the file is not a file, can be read by another user, cannot be read, or does not hold 32 bytes. No
-    /// file is made or changed then.
+    /// `storage`, with a message that names the variable or the file, when the variable is not base64url of 32 bytes,
+    /// or the file is a link, is not a file, does not have mode 0600, belongs to another user, cannot be read, or does
+    /// not hold 32 bytes. No file is made or changed then.
     pub fn load(data: &Path, env: &EnvValues) -> AuthResult<(MasterKey, KeySource)> {
+        Self::load_with(data, env, false)
+    }
+
+    /// As [`MasterKey::load`], for a command that does not hold the lock of the data directory (the CLI with no
+    /// server). It makes no key file while another process holds the lock: the key of a running server is in its
+    /// environment or its file, and a new file would not be its key.
+    ///
+    /// # Errors
+    ///
+    /// As [`MasterKey::load`], and `storage` when it would make the key file while a server holds the directory.
+    pub fn load_offline(data: &Path, env: &EnvValues) -> AuthResult<(MasterKey, KeySource)> {
+        Self::load_with(data, env, true)
+    }
+
+    fn load_with(data: &Path, env: &EnvValues, offline: bool) -> AuthResult<(MasterKey, KeySource)> {
         if let Some((value, source)) = env.get(SECRET_KEY_ENV) {
             let (place, key_source) = match source {
                 EnvSource::Process => ("the process environment", KeySource::Env),
@@ -314,50 +464,33 @@ impl MasterKey {
             return Ok((MasterKey::from_bytes(&bytes)?, key_source));
         }
         let path = data.join(SECRET_KEY_FILE);
-        match std::fs::metadata(&path) {
-            Ok(meta) => {
-                if !meta.is_file() {
-                    return Err(AuthError::storage(format!("the master key file {} is not a file", path.display())));
-                }
-                let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok((MasterKey::from_bytes(&*read_key_file(&path)?)?, KeySource::File(path))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if offline && directory_is_held(data)? {
                     return Err(AuthError::storage(format!(
-                        "the master key file {} has mode {mode:03o}, so another user can read it; set its mode to 0600",
-                        path.display()
+                        "a server holds the data directory {}, and there is no master key file: give this command the key \
+                         of the server ({SECRET_KEY_ENV}), or run it through the server",
+                        data.display()
                     )));
                 }
-                let mut bytes = Zeroizing::new(Vec::with_capacity(33));
-                std::fs::File::open(&path)
-                    // One byte more than a key: a longer file is refused without reading all of it.
-                    .and_then(|file| file.take(33).read_to_end(&mut bytes))
-                    .map_err(|error| unreadable(&path, &error))?;
-                let key: Zeroizing<[u8; 32]> = Zeroizing::new(
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| AuthError::storage(format!("the master key file {} does not hold 32 bytes", path.display())))?,
-                );
-                Ok((MasterKey::from_bytes(&key)?, KeySource::File(path)))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let key = Zeroizing::new(random::bytes::<32>()?);
-                let master = MasterKey::from_bytes(&key)?;
-                std::fs::create_dir_all(data)
-                    .map_err(|error| AuthError::storage(format!("the data directory {} cannot be made: {error}", data.display())))?;
-                let made = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut file| {
-                    file.write_all(key.as_slice())?;
-                    file.sync_all()
-                });
-                made.map_err(|error| AuthError::storage(format!("the master key file {} cannot be made: {error}", path.display())))?;
-                tracing::info!(path = %path.display(), "made a new master key file");
-                Ok((master, KeySource::NewFile(path)))
+                match make_key_file(data, &path, &key)? {
+                    Some(()) => {
+                        tracing::info!(path = %path.display(), "made a new master key file");
+                        Ok((MasterKey::from_bytes(&key)?, KeySource::NewFile(path)))
+                    }
+                    // Another start made the file first: its key is the key.
+                    None => Ok((MasterKey::from_bytes(&*read_key_file(&path)?)?, KeySource::File(path))),
+                }
             }
             Err(error) => Err(unreadable(&path, &error)),
         }
     }
 
-    /// Checks the key against `_meta('auth_key_check')` of `db`. A database with no row in a table that the key
-    /// wraps or keys takes each key, and gets this key's check value.
+    /// Checks the key against `_meta('auth_key_check')` of `db`. A database with no row in a table that the key wraps
+    /// or keys takes each key; this check writes nothing, and the first keyed write binds the key in its own
+    /// transaction.
     ///
     /// # Errors
     ///
@@ -369,14 +502,10 @@ impl MasterKey {
             .with_writer(move |conn| -> rusqlite::Result<Result<(), bool>> {
                 let stored: Option<Vec<u8>> =
                     conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional()?;
-                if stored.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(&check))) {
+                if stored.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(&check))) || !has_keyed_rows(conn)? {
                     return Ok(Ok(()));
                 }
-                if has_keyed_rows(conn)? {
-                    return Ok(Err(stored.is_some()));
-                }
-                conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, ?2)", rusqlite::params![KEY_CHECK, check.as_slice()])?;
-                Ok(Ok(()))
+                Ok(Err(stored.is_some()))
             })
             .map_err(|error| AuthError::storage(format!("the key check cannot run: {error}")))?
             .map_err(|error| AuthError::storage(format!("the key check cannot run: {error}")))?;
@@ -390,10 +519,39 @@ impl MasterKey {
         })
     }
 
-    /// The sub-key of `label`.
+    /// The binding of this key to a database: its check value, which each keyed write writes in its own transaction,
+    /// so the first keyed row and the check value commit together.
+    pub(crate) fn binding(&self) -> KeyBinding {
+        KeyBinding(self.check)
+    }
+
+    /// The sub-key that wraps the values of `label`.
     #[must_use]
-    pub fn sub_key(&self, label: Label) -> SubKey {
-        self.subs[label.index()].clone()
+    pub fn wrap_key(&self, label: WrapLabel) -> &WrapKey {
+        &self.wraps[label.index()]
+    }
+
+    /// The sub-key that hashes the values of `label`.
+    #[must_use]
+    pub fn mac_key(&self, label: MacLabel) -> &MacKey {
+        &self.macs[label.index()]
+    }
+}
+
+/// The check value of a master key, to write in the transaction of a keyed write (it can move into the writer's
+/// closure; the value is a keyed hash, not a key).
+#[derive(Clone, Copy)]
+pub(crate) struct KeyBinding([u8; 32]);
+
+impl KeyBinding {
+    /// Writes `_meta('auth_key_check')`.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub(crate) fn write(self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES (?1, ?2)", rusqlite::params![KEY_CHECK, self.0.as_slice()])
+            .map(|_| ())
     }
 }
 

@@ -28,6 +28,10 @@ ipnet.workspace = true
 url.workspace = true
 serde_json.workspace = true
 
+# The key file: an open with `O_NOFOLLOW`, and the effective user id, with no unsafe code here.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }
+
 [dev-dependencies]
 # The example `hash_cost` measures one Argon2id hash with the parameters of the spec (fact B4).
 argon2.workspace = true

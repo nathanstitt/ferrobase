@@ -3,9 +3,13 @@
 //! Each key is a row of `_signing_keys`: an 8-character `kid`, the ed25519 public key, and the secret key wrapped with
 //! the sub-key `ferrobase/1/wrap/signing-key` (table `_signing_keys`, row `kid`). The newest row that is not retired
 //! signs. A rotation adds a key and retires the others at once: their secret becomes null, and their public key
-//! verifies until [`SigningKeys::remove_retired`] deletes the row, 60 minutes after the rotation (the longest life of
-//! an access token).
-use std::{collections::BTreeMap, fmt, sync::RwLock};
+//! verifies for [`RETIRED_LIFE_MS`] after the rotation (the longest life of an access token), by the clock, whether
+//! or not [`SigningKeys::remove_retired`] has deleted the row yet.
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use data_encoding::BASE64URL_NOPAD;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -15,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::{
     error::{AuthError, AuthResult},
     random,
-    secrets::{Label, MasterKey},
+    secrets::{MasterKey, WrapLabel},
 };
 
 /// The table of the keys.
@@ -33,16 +37,23 @@ struct Row {
     retired_at: Option<i64>,
 }
 
+/// A key that verifies: its public key, and when it was retired.
+struct Verifier {
+    key: VerifyingKey,
+    retired_at: Option<i64>,
+}
+
 /// The keys in memory: the one that signs, and each that verifies (the signing key too).
 struct KeySet {
     signer_kid: String,
     signer: SigningKey,
-    verifiers: BTreeMap<String, VerifyingKey>,
+    verifiers: BTreeMap<String, Verifier>,
 }
 
 /// The signing keys of this server, loaded from `_signing_keys`.
 pub struct SigningKeys {
     keys: RwLock<KeySet>,
+    clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for SigningKeys {
@@ -74,7 +85,7 @@ fn new_row(master: &MasterKey, now: i64) -> AuthResult<Row> {
     let kid = BASE64URL_NOPAD.encode(&random::bytes::<6>()?);
     let secret = Zeroizing::new(random::bytes::<32>()?);
     let signing = SigningKey::from_bytes(&secret);
-    let sealed = master.sub_key(Label::WrapSigningKey).seal(TABLE, kid.as_bytes(), secret.as_slice())?;
+    let sealed = master.wrap_key(WrapLabel::SigningKey).seal(TABLE, kid.as_bytes(), secret.as_slice())?;
     Ok(Row { public: signing.verifying_key().to_bytes().to_vec(), secret: Some(sealed), kid, created_at: now, retired_at: None })
 }
 
@@ -96,7 +107,7 @@ fn key_set(rows: &[Row], master: &MasterKey) -> AuthResult<KeySet> {
             .map_err(|_| AuthError::storage(format!("the public key of the signing key {} is not 32 bytes", row.kid)))?;
         let key = VerifyingKey::from_bytes(&public)
             .map_err(|_| AuthError::storage(format!("the public key of the signing key {} is not valid", row.kid)))?;
-        verifiers.insert(row.kid.clone(), key);
+        verifiers.insert(row.kid.clone(), Verifier { key, retired_at: row.retired_at });
     }
     let Some((row, sealed)) = rows.iter().find_map(|row| match (&row.secret, row.retired_at) {
         (Some(sealed), None) => Some((row, sealed)),
@@ -104,7 +115,7 @@ fn key_set(rows: &[Row], master: &MasterKey) -> AuthResult<KeySet> {
     }) else {
         return Err(AuthError::storage("no signing key that is not retired exists"));
     };
-    let secret = master.sub_key(Label::WrapSigningKey).open(TABLE, row.kid.as_bytes(), sealed)?;
+    let secret = master.wrap_key(WrapLabel::SigningKey).open(TABLE, row.kid.as_bytes(), sealed)?;
     let secret: Zeroizing<[u8; 32]> = Zeroizing::new(
         secret
             .as_slice()
@@ -112,7 +123,7 @@ fn key_set(rows: &[Row], master: &MasterKey) -> AuthResult<KeySet> {
             .map_err(|_| AuthError::storage(format!("the secret of the signing key {} is not 32 bytes", row.kid)))?,
     );
     let signer = SigningKey::from_bytes(&secret);
-    if verifiers.get(&row.kid) != Some(&signer.verifying_key()) {
+    if verifiers.get(&row.kid).map(|verifier| verifier.key) != Some(signer.verifying_key()) {
         return Err(AuthError::storage(format!("the secret and the public key of the signing key {} do not match", row.kid)));
     }
     Ok(KeySet { signer_kid: row.kid.clone(), signer, verifiers })
@@ -123,23 +134,31 @@ impl SigningKeys {
         self.keys.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Loads the keys of `_signing_keys`, and makes the first key when no key that is not retired exists.
+    /// Loads the keys of `_signing_keys`, and makes the first key when no key that is not retired exists. The first
+    /// key and the key check of `master` commit in one transaction. `clock` is the time of the retired keys and of the
+    /// trim.
     ///
     /// # Errors
     ///
     /// `storage` on a database error, or when a stored key does not open with `master` or does not fit its public key.
-    pub fn load(db: &Database, master: &MasterKey, clock: &dyn Clock) -> AuthResult<SigningKeys> {
+    pub fn load(db: &Database, master: &MasterKey, clock: Arc<dyn Clock>) -> AuthResult<SigningKeys> {
         let mut rows = read_rows(db)?;
         if !rows.iter().any(|row| row.secret.is_some() && row.retired_at.is_none()) {
             let row = new_row(master, clock.now_ms())?;
-            let row = db
-                .with_writer(move |conn| insert(conn, &row).map(|_| row))
-                .map_err(|error| storage("written", error))?
-                .map_err(|error| storage("written", error))?;
+            let (kid, public, secret, created_at) = (row.kid.clone(), row.public.clone(), row.secret.clone(), row.created_at);
+            let binding = master.binding();
+            db.with_writer(move |conn| -> rusqlite::Result<()> {
+                let tx = conn.transaction()?;
+                insert(&tx, &Row { kid, public, secret, created_at, retired_at: None })?;
+                binding.write(&tx)?;
+                tx.commit()
+            })
+            .map_err(|error| storage("written", error))?
+            .map_err(|error| storage("written", error))?;
             tracing::info!(kid = %row.kid, "made the first signing key");
             rows.insert(0, row);
         }
-        Ok(SigningKeys { keys: RwLock::new(key_set(&rows, master)?) })
+        Ok(SigningKeys { keys: RwLock::new(key_set(&rows, master)?), clock })
     }
 
     /// Loads the keys again. On an error the keys in memory stay as they were.
@@ -160,24 +179,31 @@ impl SigningKeys {
         (keys.signer_kid.clone(), keys.signer.sign(message).to_bytes())
     }
 
-    /// True when `signature` is a signature of `message` by the key `kid`, which this server holds.
+    /// True when `signature` is a signature of `message` by the key `kid`, which this server holds and which was not
+    /// retired [`RETIRED_LIFE_MS`] or more ago.
     #[must_use]
     pub fn verify(&self, kid: &str, message: &[u8], signature: &[u8]) -> bool {
         let Ok(signature) = <[u8; 64]>::try_from(signature) else { return false };
+        let now = self.clock.now_ms();
         let keys = self.read();
-        keys.verifiers.get(kid).is_some_and(|key| key.verify_strict(message, &Signature::from_bytes(&signature)).is_ok())
+        keys.verifiers.get(kid).is_some_and(|verifier| {
+            verifier.retired_at.is_none_or(|retired| now < retired.saturating_add(RETIRED_LIFE_MS))
+                && verifier.key.verify_strict(message, &Signature::from_bytes(&signature)).is_ok()
+        })
     }
 
     /// Adds a signing key and retires each other key that is not retired, in one transaction: their secret becomes
-    /// null. Returns the new `kid`. A server loads the new key at its next reload.
+    /// null. This server signs with the new key at once; another server loads it at its next reload. Returns the new
+    /// `kid`.
     ///
     /// # Errors
     ///
-    /// `storage` on a database error.
-    pub fn rotate(db: &Database, master: &MasterKey, clock: &dyn Clock) -> AuthResult<String> {
-        let now = clock.now_ms();
+    /// `storage` on a database error; the keys in memory then stay as they were.
+    pub fn rotate(&self, db: &Database, master: &MasterKey) -> AuthResult<String> {
+        let now = self.clock.now_ms();
         let row = new_row(master, now)?;
         let kid = row.kid.clone();
+        let binding = master.binding();
         db.with_writer(move |conn| -> rusqlite::Result<()> {
             let tx = conn.transaction()?;
             insert(&tx, &row)?;
@@ -185,10 +211,12 @@ impl SigningKeys {
                 "UPDATE _signing_keys SET retired_at = ?1, secret = NULL WHERE retired_at IS NULL AND kid <> ?2",
                 rusqlite::params![now, row.kid],
             )?;
+            binding.write(&tx)?;
             tx.commit()
         })
         .map_err(|error| storage("rotated", error))?
         .map_err(|error| storage("rotated", error))?;
+        self.reload(db, master)?;
         tracing::info!(kid = %kid, "rotated the signing key");
         Ok(kid)
     }
@@ -199,8 +227,8 @@ impl SigningKeys {
     /// # Errors
     ///
     /// `storage` on a database error.
-    pub fn remove_retired(db: &Database, clock: &dyn Clock) -> AuthResult<usize> {
-        let before = clock.now_ms().saturating_sub(RETIRED_LIFE_MS);
+    pub fn remove_retired(&self, db: &Database) -> AuthResult<usize> {
+        let before = self.clock.now_ms().saturating_sub(RETIRED_LIFE_MS);
         db.with_writer(move |conn| conn.execute("DELETE FROM _signing_keys WHERE retired_at IS NOT NULL AND retired_at <= ?1", [before]))
             .map_err(|error| storage("removed", error))?
             .map_err(|error| storage("removed", error))

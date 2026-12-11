@@ -4,13 +4,14 @@ use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use data_encoding::BASE64URL_NOPAD;
 use ferrobase_auth::{
     keys::SigningKeys,
-    secrets::{EnvValues, KeySource, Label, MasterKey},
+    secrets::{EnvValues, KeySource, MacLabel, MasterKey, WrapLabel},
 };
 use ferrobase_data::{Database, Options, Schema};
 use ferrobase_sync::test_support::TestClock;
@@ -22,8 +23,8 @@ const SIGNING_KEYS: &str = "CREATE TABLE _signing_keys (kid TEXT PRIMARY KEY NOT
 const START: i64 = 1_000_000_000_000;
 const MINUTE: u64 = 60_000;
 
-const ALL_LABELS: [Label; 6] =
-    [Label::WrapSigningKey, Label::WrapTotp, Label::WrapOauth, Label::MacCode, Label::MacThrottle, Label::SignFileUrl];
+const WRAP_LABELS: [WrapLabel; 3] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth];
+const MAC_LABELS: [MacLabel; 3] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl];
 
 fn key_text(byte: u8) -> String {
     BASE64URL_NOPAD.encode(&[byte; 32])
@@ -43,7 +44,7 @@ fn no_env() -> EnvValues {
 
 /// A fingerprint of a master key that the test can compare: the keyed hash of a fixed text with one sub-key.
 fn fingerprint(key: &MasterKey) -> [u8; 32] {
-    key.sub_key(Label::MacThrottle).mac(&[b"fingerprint"])
+    key.mac_key(MacLabel::Throttle).mac(&[b"fingerprint"])
 }
 
 /// Each file of `dir` with its bytes and its mode, to prove that a step made or changed none.
@@ -71,6 +72,22 @@ fn open_database(dir: &Path) -> Database {
     database
 }
 
+fn clock_at(ms: i64) -> (TestClock, Arc<TestClock>) {
+    let clock = TestClock::at(ms);
+    (clock.clone(), Arc::new(clock))
+}
+
+/// The value of `_meta('auth_key_check')`, when there is one.
+fn key_check(database: &Database) -> Option<Vec<u8>> {
+    database
+        .with_writer(|conn| {
+            use rusqlite::OptionalExtension;
+            conn.query_row("SELECT value FROM _meta WHERE key = 'auth_key_check'", [], |row| row.get::<_, Vec<u8>>(0)).optional()
+        })
+        .expect("the writer")
+        .expect("read _meta")
+}
+
 /// Asserts that `message` names `name` and holds none of the `secrets` texts.
 fn assert_names(message: &str, name: &str, secrets: &[&str]) {
     assert!(message.contains(name), "the message does not name {name}: {message}");
@@ -79,7 +96,7 @@ fn assert_names(message: &str, name: &str, secrets: &[&str]) {
     }
 }
 
-/// Puts a wrong key file (or a directory) into a data directory and returns its path.
+/// Puts a wrong key file (or a directory or a link) into a data directory and returns its path.
 type MakeKeyFile = fn(&Path) -> PathBuf;
 
 #[test]
@@ -107,13 +124,24 @@ fn key_sources_fail_closed() {
         assert!(snapshot(dir.path()).is_empty(), "a key file was made beside a key of the environment");
     }
 
-    // The file: each refusal names the path, and nothing changes.
-    let cases: [(&str, MakeKeyFile); 3] = [
+    // The file: each refusal names the path, and nothing changes. A file of mode 000 is refused by every process: a
+    // process that cannot open it gets the open error, and one that can (root) gets the mode error.
+    let cases: [(&str, MakeKeyFile); 6] = [
         ("an empty file", |dir| write_key_file(dir, &[], 0o600)),
         ("a file of 31 bytes", |dir| write_key_file(dir, &[9; 31], 0o600)),
         ("a directory", |dir| {
             let path = dir.join("secret.key");
             std::fs::create_dir(&path).expect("mkdir");
+            path
+        }),
+        ("a file of mode 000", |dir| write_key_file(dir, &[9; 32], 0o000)),
+        ("a file of mode 0400", |dir| write_key_file(dir, &[9; 32], 0o400)),
+        ("a symbolic link to a right key file", |dir| {
+            let target = dir.join("elsewhere.key");
+            std::fs::write(&target, [9_u8; 32]).expect("write");
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+            let path = dir.join("secret.key");
+            std::os::unix::fs::symlink(&target, &path).expect("symlink");
             path
         }),
     ];
@@ -125,20 +153,6 @@ fn key_sources_fail_closed() {
         assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
         assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
     }
-    // A file of mode 000. What the load does depends on this process's own access, not on the name of the test user:
-    // a process that can read the file anyway (root) loads the key; any other gets a refusal that names the path.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = write_key_file(dir.path(), &[9; 32], 0o000);
-    let readable = std::fs::File::open(&path).is_ok();
-    let before = snapshot(dir.path());
-    let loaded = MasterKey::load(dir.path(), &no_env());
-    if readable {
-        assert_eq!(loaded.expect("a process that can read the file loads the key").1, KeySource::File(path.clone()));
-    } else {
-        let error = loaded.expect_err("a key file that this process cannot read was taken");
-        assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
-    }
-    assert_eq!(snapshot(dir.path()), before, "a file of mode 000: a file was made or changed");
     let dir = tempfile::tempdir().expect("tempdir");
     write_key_file(dir.path(), &[9; 32], 0o600);
     let (_key, source) = MasterKey::load(dir.path(), &no_env()).expect("a right key file");
@@ -149,7 +163,7 @@ fn key_sources_fail_closed() {
     let database = open_database(dir.path());
     let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
     first.check(&database).expect("a database with no auth rows takes each key");
-    SigningKeys::load(&database, &first, &TestClock::at(START)).expect("the first signing key");
+    SigningKeys::load(&database, &first, clock_at(START).1).expect("the first signing key");
     let before = snapshot(dir.path());
     let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2 is a valid key");
     let error = second.check(&database).expect_err("another key was taken by a database with a signing key");
@@ -167,6 +181,22 @@ fn a_database_with_no_auth_rows_takes_each_key() {
         let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(byte))).expect("a key");
         key.check(&database).expect("no auth rows: each key is taken");
     }
+    // The check binds nothing: only the first keyed write does.
+    assert_eq!(key_check(&database), None, "a check with no keyed row wrote a check value");
+}
+
+/// The security review of Task 3: the database is bound to its key in the transaction of the first keyed write.
+#[test]
+fn the_first_keyed_write_binds_the_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    assert_eq!(key_check(&database), None);
+    SigningKeys::load(&database, &first, clock_at(START).1).expect("the first signing key");
+    assert!(key_check(&database).is_some(), "the first signing key did not bind the key");
+    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2");
+    assert!(second.check(&database).is_err(), "another key was taken after the first keyed write");
+    first.check(&database).expect("the bound key");
 }
 
 #[test]
@@ -185,6 +215,44 @@ fn master_key_file_is_made_once() {
     let other = tempfile::tempdir().expect("tempdir");
     let (third, _) = MasterKey::load(other.path(), &no_env()).expect("a new key file");
     assert_ne!(fingerprint(&first), fingerprint(&third));
+    // Only the key file is left: no temporary file.
+    assert_eq!(std::fs::read_dir(dir.path()).expect("read").count(), 1);
+}
+
+/// The security review of Task 3: starts that race to make the key file all get the one key, and none stops.
+#[test]
+fn starts_that_race_to_make_the_key_file_get_one_key() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_path_buf();
+    let loads: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || MasterKey::load(&path, &no_env()).map(|(key, source)| (fingerprint(&key), source)))
+        })
+        .collect();
+    let results: Vec<_> = loads.into_iter().map(|load| load.join().expect("a thread").expect("each start gets the key")).collect();
+    assert!(results.iter().all(|(print, _)| *print == results[0].0), "two starts got two keys");
+    let made = results.iter().filter(|(_, source)| matches!(source, KeySource::NewFile(_))).count();
+    assert_eq!(made, 1, "{results:?}");
+    let left: Vec<_> = std::fs::read_dir(dir.path()).expect("read").map(|entry| entry.expect("entry").file_name()).collect();
+    assert_eq!(left, ["secret.key"], "a temporary file was left");
+}
+
+/// The security review of Task 3: a CLI with no key of its own does not make a key file while a server holds the
+/// data directory; with the directory free it does.
+#[test]
+fn an_offline_load_makes_no_key_file_while_the_directory_is_held() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.path().join("lock")).expect("the lock file");
+    lock.try_lock().expect("take the lock as a server does");
+    let error = MasterKey::load_offline(dir.path(), &no_env()).expect_err("a key file was made beside a running server");
+    assert_names(&error.message, "server", &[]);
+    assert!(!dir.path().join("secret.key").exists());
+    // A key of the environment needs no file and is taken.
+    MasterKey::load_offline(dir.path(), &process_env(&key_text(1))).expect("a key of the environment");
+    drop(lock);
+    let (_key, source) = MasterKey::load_offline(dir.path(), &no_env()).expect("the directory is free");
+    assert_eq!(source, KeySource::NewFile(dir.path().join("secret.key")));
 }
 
 #[test]
@@ -211,25 +279,40 @@ fn env_wins_over_envfile_over_file() {
 fn sub_keys_differ() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
-    let macs: Vec<[u8; 32]> = ALL_LABELS.iter().map(|label| key.sub_key(*label).mac(&[b"x"])).collect();
+    let macs: Vec<[u8; 32]> = MAC_LABELS.iter().map(|label| key.mac_key(*label).mac(&[b"x"])).collect();
     for (i, a) in macs.iter().enumerate() {
         for b in &macs[i + 1..] {
             assert_ne!(a, b, "two labels give one sub-key");
         }
     }
-    let sealed = key.sub_key(Label::WrapTotp).seal("_totp", b"u1", b"secret").expect("seal");
-    assert!(key.sub_key(Label::WrapOauth).open("_totp", b"u1", &sealed).is_err(), "another sub-key opened the value");
-    assert_eq!(key.sub_key(Label::WrapTotp).open("_totp", b"u1", &sealed).expect("open").as_slice(), b"secret");
+    for (i, sealer) in WRAP_LABELS.iter().enumerate() {
+        let sealed = key.wrap_key(*sealer).seal("_totp", b"u1", b"secret").expect("seal");
+        for (j, opener) in WRAP_LABELS.iter().enumerate() {
+            let opened = key.wrap_key(*opener).open("_totp", b"u1", &sealed);
+            assert_eq!(opened.is_ok(), i == j, "{sealer:?} sealed and {opener:?} opened");
+        }
+    }
     // The parts of a mac are length-prefixed: ("ab", "c") and ("a", "bc") differ.
-    let throttle = key.sub_key(Label::MacThrottle);
+    let throttle = key.mac_key(MacLabel::Throttle);
     assert_ne!(throttle.mac(&[b"ab", b"c"]), throttle.mac(&[b"a", b"bc"]));
+}
+
+/// The security review of Task 3: the types that hold key bytes erase them on drop (the `zeroize` features of the
+/// crates are on). This test does not compile when a feature is off. An HMAC key is kept as two SHA-256 states
+/// (`hmac::block_api::HmacCore`), so the HMAC is erased when the SHA-256 state is.
+#[test]
+fn key_holders_erase_their_bytes_on_drop() {
+    fn erased_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    erased_on_drop::<chacha20poly1305::XChaCha20Poly1305>();
+    erased_on_drop::<sha2::Sha256>();
+    erased_on_drop::<ed25519_dalek::SigningKey>();
 }
 
 #[test]
 fn seal_binds_table_and_row() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (key, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
-    let wrap = key.sub_key(Label::WrapTotp);
+    let wrap = key.wrap_key(WrapLabel::Totp);
     let sealed = wrap.seal("_totp", b"u1", b"the secret").expect("seal");
     assert_eq!(wrap.open("_totp", b"u1", &sealed).expect("open").as_slice(), b"the secret");
     assert!(wrap.open("_oauth_providers", b"u1", &sealed).is_err(), "another table");
@@ -257,7 +340,7 @@ fn secrets_wrapped() {
     let (key, _) = MasterKey::load(dir.path(), &process_env(&BASE64URL_NOPAD.encode(&master_bytes))).expect("a key");
     let database = open_database(dir.path());
     key.check(&database).expect("check");
-    SigningKeys::load(&database, &key, &TestClock::at(START)).expect("the first signing key");
+    SigningKeys::load(&database, &key, clock_at(START).1).expect("the first signing key");
     let rows: Vec<(String, Vec<u8>)> = database
         .with_writer(|conn| {
             conn.prepare("SELECT kid, secret FROM _signing_keys")?
@@ -268,7 +351,7 @@ fn secrets_wrapped() {
         .expect("read the keys");
     assert_eq!(rows.len(), 1);
     let (kid, sealed) = &rows[0];
-    let secret = key.sub_key(Label::WrapSigningKey).open("_signing_keys", kid.as_bytes(), sealed).expect("the secret opens");
+    let secret = key.wrap_key(WrapLabel::SigningKey).open("_signing_keys", kid.as_bytes(), sealed).expect("the secret opens");
     assert_eq!(secret.len(), 32);
     // The bytes on disk: the database file and its WAL.
     let mut stored = Vec::new();
@@ -293,17 +376,17 @@ fn rotate_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (master, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
     let database = open_database(dir.path());
-    let clock = TestClock::at(START);
-    let keys = SigningKeys::load(&database, &master, &clock).expect("the first signing key");
+    let (clock, shared) = clock_at(START);
+    let keys = SigningKeys::load(&database, &master, shared.clone()).expect("the first signing key");
     let (old_kid, old_signature) = keys.sign(b"before");
     assert_eq!(old_kid.len(), 8);
     assert!(keys.verify(&old_kid, b"before", &old_signature));
     assert!(!keys.verify(&old_kid, b"changed", &old_signature), "a changed message verified");
 
     clock.advance(Duration::from_millis(MINUTE));
-    let new_kid = SigningKeys::rotate(&database, &master, &clock).expect("rotate");
+    let new_kid = keys.rotate(&database, &master).expect("rotate");
     assert_ne!(new_kid, old_kid);
-    keys.reload(&database, &master).expect("reload");
+    // The process that rotates signs with the new key at once, with no reload.
     let (kid, signature) = keys.sign(b"after");
     assert_eq!(kid, new_kid, "the new key does not sign");
     assert!(keys.verify(&new_kid, b"after", &signature));
@@ -320,21 +403,24 @@ fn rotate_key() {
     assert_eq!(secrets.len(), 2);
     assert_eq!(secrets[&old_kid], None, "the old secret is kept");
     assert!(secrets[&new_kid].is_some());
+    // Another server of the same database gets the new key at its reload.
+    let other = SigningKeys::load(&database, &master, shared.clone()).expect("load");
+    assert_eq!(other.sign(b"x").0, new_kid);
 
     // The old key verifies for 60 minutes after the rotation, then the trim removes it.
     clock.advance(Duration::from_millis(60 * MINUTE - 1));
-    assert_eq!(SigningKeys::remove_retired(&database, &clock).expect("trim"), 0, "removed before 60 minutes");
+    assert_eq!(keys.remove_retired(&database).expect("trim"), 0, "removed before 60 minutes");
     keys.reload(&database, &master).expect("reload");
     assert!(keys.verify(&old_kid, b"before", &old_signature));
     clock.advance(Duration::from_millis(1));
-    assert_eq!(SigningKeys::remove_retired(&database, &clock).expect("trim"), 1);
+    assert_eq!(keys.remove_retired(&database).expect("trim"), 1);
     keys.reload(&database, &master).expect("reload");
     assert!(!keys.verify(&old_kid, b"before", &old_signature), "a removed key verified");
     assert!(keys.verify(&new_kid, b"after", &signature), "the new key stopped");
     assert!(!keys.verify("nokid000", b"after", &signature), "an unknown kid verified");
 
     // A second load takes the stored key and makes none.
-    let again = SigningKeys::load(&database, &master, &clock).expect("load again");
+    let again = SigningKeys::load(&database, &master, shared).expect("load again");
     assert_eq!(again.sign(b"x").0, new_kid);
     let count: i64 = database
         .with_writer(|conn| conn.query_row("SELECT count(*) FROM _signing_keys", [], |row| row.get(0)))
@@ -342,9 +428,29 @@ fn rotate_key() {
         .expect("count");
     assert_eq!(count, 1);
     // A clock that went back does not remove a key early.
-    SigningKeys::rotate(&database, &master, &clock).expect("rotate");
+    keys.rotate(&database, &master).expect("rotate");
     clock.set(START);
-    assert_eq!(SigningKeys::remove_retired(&database, &clock).expect("trim"), 0);
+    assert_eq!(keys.remove_retired(&database).expect("trim"), 0);
+}
+
+/// The security review of Task 3: a retired key stops verifying at the end of its 60 minutes by the clock, also when
+/// no trim and no reload ran.
+#[test]
+fn a_retired_key_stops_at_its_time_with_no_trim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (master, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("a key");
+    let database = open_database(dir.path());
+    let (clock, shared) = clock_at(START);
+    let keys = SigningKeys::load(&database, &master, shared).expect("the first signing key");
+    let (old_kid, old_signature) = keys.sign(b"before");
+    keys.rotate(&database, &master).expect("rotate");
+    clock.advance(Duration::from_millis(60 * MINUTE - 1));
+    assert!(keys.verify(&old_kid, b"before", &old_signature), "the old key stopped before its time");
+    clock.advance(Duration::from_millis(1));
+    assert!(!keys.verify(&old_kid, b"before", &old_signature), "a retired key verified after its 60 minutes");
+    // The positive control: the new key still verifies.
+    let (kid, signature) = keys.sign(b"after");
+    assert!(keys.verify(&kid, b"after", &signature));
 }
 
 fn check_key_file_mode() {

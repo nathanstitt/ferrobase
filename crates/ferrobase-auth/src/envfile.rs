@@ -4,9 +4,10 @@
 //! Only names that start with `FERROBASE_` are kept, and none goes into the process env. The file must be outside the
 //! app directory and the prebuilt directory (the build reads those, and a file there can get into a bundle), and
 //! no other user may read it. An error names the file and the line, never a value.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeMap,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 

@@ -50,16 +50,18 @@ walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sha2 = "0.11"
+# `zeroize`: a hash state, also the two states of an HMAC key in ferrobase-auth, is erased on drop.
+sha2 = { version = "0.11", features = ["zeroize"] }
 # Password hashing of the auth crate: Argon2id (part 1c, spec section 13).
 argon2 = "=0.6.0"
 # The secrets of the auth crate (part 1c, spec section 10): the signing keys (ed25519), the sub-keys (HKDF), the
 # keyed hashes (HMAC), the encryption at rest (XChaCha20-Poly1305), constant-time compares, the erase of key
 # bytes, random bytes, and base64url.
-ed25519-dalek = { version = "=3.0.0", features = ["pkcs8", "zeroize", "rand_core"] }
+# `zeroize`: each type that holds key bytes erases them on drop (a test of ferrobase-auth checks it at compile time).
+ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
 hkdf = "0.13"
-hmac = "0.13"
-chacha20poly1305 = "0.11"
+hmac = { version = "0.13", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 subtle = "2.6"
 zeroize = { version = "1.9", features = ["derive"] }
 getrandom = "0.4"
