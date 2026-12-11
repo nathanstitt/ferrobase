@@ -84,6 +84,7 @@ crates/ferrobase-react-compiler/tests/corpus/wrappers.tsx
 e2e-native/fixture/app/_layout.tsx
 e2e-native/fixture/app/assets.tsx
 e2e-native/fixture/app/depfix.tsx
+e2e-native/fixture/app/dev.tsx
 e2e-native/fixture/app/gesture.tsx
 e2e-native/fixture/app/index.tsx
 e2e-native/fixture/app/location.tsx

@@ -44,6 +44,7 @@ Review 3 (2026-12-11), the text for Hermes:
 - The module scope is a strict function, and a patch starts with `"use strict";` (ESM code is strict). The plain fixture in the Hermes VM prints `... lazy-default strict`; `n2_a_lowered_patch_is_strict_in_the_hermes_vm` prints `patch strict true`.
 - Only the runtime's own `import()` is rewritten; another `import()`, a top-level `await`, and a missing or second marker are errors (`native::swc::tests`).
 - `n2_the_fixture_chunk_runs_in_the_hermes_vm_up_to_the_native_modules`: the lowered chunk of the real fixture runs in the host VM, in strict mode, through the prelude, the dev runtime and the modules, up to React Native's set-up; the one uncaught error is `Invariant Violation: __fbBatchedBridgeConfig is not set, cannot invoke native modules` (the host VM has no native modules), at `setUpDefaultReactNativeEnvironment`.
+- Task 5 found two checks that the markers of Task 2 broke, and fixed them: `react_compiler.rs` `the_lab_page_is_one_file_in_three_places` (the marker of `app/memo.tsx` is gone; the facts tests find that route by `opted-out-tick`), and `babel_reference.rs` (the known-difference records of `depfix.tsx`, `location.tsx` and `queue.tsx` now have the marker lines and hashes). The new route `app/dev.tsx` (marker `MARKER_DEV`) is in the Babel reference (`files.txt`, `counts.json`).
 - `n2_the_runtimes_import_runs_through_the_shells_load`: the rewritten `DevRuntime.loadLazyChunk` runs the payload through the stand-in shell's `load` (`lazy 7`).
 
 Evidence of the refuted IIFE form (2026-12-10):
@@ -61,14 +62,25 @@ Evidence of the refuted IIFE form (2026-12-10):
 
 ## N3: a lowered patch that runs with eval keeps the state of a component on a device
 
-State: Not proved (Task 5; it needs `applyJs` of 5d Task 28 in the base)
-Evidence: none yet. The task also records which eval function the device has, and the signature of `applyJs` in `runtime.js`. "Refuted" is only "the patch ran and the state reset" or "eval refused"; a patch that did not run is a defect of the spike.
-Consequence: if false, stage 2 is not built (Tasks 22 to 25).
+State: Proved (Task 5, 2026-12-11) on the iOS simulator and the Android emulator.
+Evidence:
+- `e2e-native/spike/dev-spike.sh ios refresh` and `android refresh`: each `<platform> refresh: 10 checks ok, 0 failed` (results in `e2e-native/out/spike-dev-<platform>-refresh/`; the scratch server `crates/ferrobase/examples/native_dev_spike.rs` with `--fast-refresh`; the lab `e2e-native/fixture/app/dev.tsx`; the flow `e2e-native/maestro/dev-spike-refresh.yaml`). The same devices and debug binaries as N1.
+  - The server printed `{"changed":"app/dev.tsx","url":"/__ferrobase/dev/payload/1/hmr_patch_0.js","seq":1}`, then `{"patch":"/__ferrobase/dev/payload/1/hmr_patch_0.js"}` (the device fetched the patch).
+  - The log, on both platforms: `[fixture] dev-lab mounted 1`, `[fixture] spike-apply refresh`, no `spike-apply-failed`, no line of `ERRORS`, the start line one time, and no `dev-lab mounted` line after the `spike-apply` line. The flow saw `DEV_LAB_TEXT_B` and `count:3`.
+- The red run (before the server's paths): `FAIL refresh: the server did not start: {"runner":"server-ended","code":1}` (`Error: unknown argument --fast-refresh`).
+- The eval function: neither device has `globalThis.globalEvalWithSourceUrl` (`[fixture] eval globalEvalWithSourceUrl=undefined` on iOS and Android). The stand-in shell's `load` runs a patch with an indirect `eval` and a `//# sourceURL=` line, and the eval works on both.
+- The signature of `applyJs` in `crates/ferrobase-build/src/dev/runtime.js` (merge of `web-dev-5d` at `82fa961b`): `async applyJs({ url, seq, changedIds })`, which returns `'refresh' | 'none' | 'reload'`, loads the patch with `shell.load(url)`, and is set on the shell in the runtime's constructor (`this.shell.applyJs = (js) => this.applyJs(js)`). It is the contract of the brief; no difference.
+- React's StrictMode of a dev build runs the lab's mount effect two times at the mount (`dev-lab mounted 1`, then `dev-lab mounted 2`, both before the update, with the state kept). So check 4 is "no mount line after the update", not "no `mounted 2`" (the first run on iOS failed that check for this reason).
+- The patch half of the run-time test of Task 2 Step 5: `n2_a_lowered_patch_runs_through_apply_js_in_the_hermes_vm` (the plain fixture's `loop.js` accepts itself; the VM prints `applied refresh 0,1,2,3` after the chunk's own line).
+Consequence: none. Stage 2 stays.
 
 ## N4: the native preamble runs before React Native's renderer, with one copy of react-refresh
 
-State: Proved (the build half, Task 4, 2026-12-11; the device half is Task 5)
-Evidence:
+State: Proved: the build half (Task 4, 2026-12-11) and the device half (Task 5, 2026-12-11), with a changed check of the device half (below).
+Evidence of the device half (Task 5, the runs of N3):
+- Both platforms: `[fixture] refresh-hook same=true renderers=0`, then `[fixture] refresh-hook commit renderer=0`, and the update gave `refresh` with the state kept.
+- `renderers=0` is not a refutation. With no DevTools hook before it, `injectIntoGlobalHook` of react-refresh 0.14.2 makes its own hook, whose `inject` keeps no renderer in `renderers` (`react-refresh/cjs/react-refresh-runtime.development.js:411-421`); it keeps the renderer in its own `helpersByRendererID` (`:435-441`). So the plan's check `renderers` of 1 or more cannot pass with a stock debug binary. The lab now logs the first commit through the hook's `onCommitFiberRoot` (`refresh-hook commit renderer=<id>`): React Native's renderer commits through the hook that the preamble made. With `same=true`, that commit and the refresh that kept the count prove the device half.
+Evidence of the build half:
 - `crates/ferrobase-build/tests/native_dev_facts.rs`, for iOS and Android in each test:
   - `n4_the_preamble_runs_before_react_natives_module`: `start_plain_for_tests` on `tests/fixture-native-dev-order` with `fast_refresh: true`; the lowered chunk runs in QuickJS after the head line; the result is `[["inject","react-native","entry"],true,"object"]` (the run order, then `__ferrobase_refresh_hook === __REACT_DEVTOOLS_GLOBAL_HOOK__`, then the type of the kept hook);
   - `n4_the_bundle_has_one_copy_of_react_refresh`: on the fixture copy, 1 module of the engine's graph is `react-refresh/cjs/react-refresh-runtime.development.js` (the preamble's runtime and React Native's `setUpReactRefresh` resolve to one file);
@@ -103,4 +115,5 @@ Consequence: if false, stage 3 is not built (Tasks 26 and 27): no map, `/symboli
 ## Base
 
 - Task 1 (2026-12-10): merged `web-dev-5d` at `e90cf9a2` (it contains the 2c merge `a74dff4c` and `origin/main`) into `native-dev-5e` at `79f1ebc7`, with no conflict. The merge commit is `fc7d596c`.
-- The 5d tasks 27 to 31 that the base has: Task 27 only (`947474e3`, the refresh transform, the dev footer and the preamble: `crates/ferrobase-build/src/dev/preamble.rs`, `pub(crate) mod preamble`). Tasks 28 to 31 are not in the base: `grep -n applyJs crates/ferrobase-build/src/dev/runtime.js` gives no line. So the patch half of the run-time test of Task 2 Step 5 moves to Task 5, and Task 5 moves to the start of part C unless a later merge brings 5d Task 28 before the end of Task 4.
+- Task 5 (2026-12-11): merged `web-dev-5d` at `82fa961b` (5d Task 28 `applyJs`, the Review 29 fixes up to `19455000`, and `a44ef430`, `82fa961b`) into `native-dev-5e` at `234f14b8`, with no conflict. The merge commit is `a26379f9`. Then `dev_runtime` (27 passed) and `native_dev_facts` (17 passed) ran green in this worktree. The merge brought one clippy warning of 5d's `crates/ferrobase/src/dev/session.rs` (`type_complexity` of `ThreadHooks::first_build`); Task 5 gives that field a type alias (`FirstBuildHold`), a one-line change that the 5d lane may make too.
+- The 5d tasks 27 to 31 that the base had at Task 1: Task 27 only (`947474e3`, the refresh transform, the dev footer and the preamble: `crates/ferrobase-build/src/dev/preamble.rs`, `pub(crate) mod preamble`). Tasks 28 to 31 are not in the base: `grep -n applyJs crates/ferrobase-build/src/dev/runtime.js` gives no line. So the patch half of the run-time test of Task 2 Step 5 moves to Task 5, and Task 5 moves to the start of part C unless a later merge brings 5d Task 28 before the end of Task 4.

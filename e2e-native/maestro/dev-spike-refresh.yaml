@@ -1,0 +1,30 @@
+# The flow of e2e-native/spike/dev-spike.sh <platform> refresh (fact N3; the device half of fact N4), in two parts.
+# STEP=before: open the dev lab and tap the counter three times. The runner then changes app/dev.tsx on the scratch
+# server (DEV_LAB_TEXT_A to DEV_LAB_TEXT_B) and waits for its `changed` line.
+# STEP=after: tap dev-apply (the lab gives the update to the dev runtime's applyJs), see the new text with the count
+# kept, and mark the step (${MARK}).
+appId: ${APP_ID}
+---
+- runFlow:
+    when:
+      true: ${STEP == "before"}
+    commands:
+      - tapOn:
+          id: "go-dev"
+      - assertVisible: "Dev lab"
+      - repeat:
+          times: 3
+          commands:
+            - tapOn:
+                id: "dev-count"
+      - assertVisible: "count:3"
+      - assertVisible: "DEV_LAB_TEXT_A"
+- runFlow:
+    when:
+      true: ${STEP == "after"}
+    commands:
+      - tapOn:
+          id: "dev-apply"
+      - assertVisible: "DEV_LAB_TEXT_B"
+      - assertVisible: "count:3"
+      - runFlow: mark.yaml

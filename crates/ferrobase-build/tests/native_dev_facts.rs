@@ -25,14 +25,16 @@ const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
 const CLIENT: &str = "spike";
 
 /// The marker text of each route file of `e2e-native/fixture/app`.
-const MARKERS: [(&str, &str); 14] = [
+const MARKERS: [(&str, &str); 15] = [
     ("app/_layout.tsx", "MARKER_LAYOUT"),
     ("app/assets.tsx", "MARKER_ASSETS"),
     ("app/depfix.tsx", "MARKER_DEPFIX"),
+    ("app/dev.tsx", "MARKER_DEV"),
     ("app/gesture.tsx", "MARKER_GESTURE"),
     ("app/index.tsx", "MARKER_HOME"),
     ("app/location.tsx", "MARKER_LOCATION"),
-    ("app/memo.tsx", "MARKER_MEMO"),
+    // The lab page of React Compiler is one file in three places (`react_compiler.rs`), so it has no marker of its own.
+    ("app/memo.tsx", "opted-out-tick"),
     ("app/native-views.tsx", "MARKER_NATIVE_VIEWS"),
     ("app/q6.tsx", "MARKER_Q6"),
     ("app/queue.tsx", "MARKER_QUEUE"),
@@ -432,6 +434,33 @@ async fn n2_the_fixture_chunk_runs_in_the_hermes_vm_up_to_the_native_modules() {
     }
 }
 
+/// Task 2 Step 5, the patch half (moved to Task 5, which has `applyJs`): a lowered patch of `loop.js` runs in the
+/// Hermes VM through the runtime's `applyJs` and the stand-in shell's `load`, after the chunk.
+#[tokio::test]
+async fn n2_a_lowered_patch_runs_through_apply_js_in_the_hermes_vm() {
+    let (_dir, root) = plain_app();
+    let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
+    dev.register_client(CLIENT).await;
+    let loop_file = root.join("loop.js");
+    std::fs::write(&loop_file, std::fs::read_to_string(&loop_file).unwrap().replace("i < 3", "i < 4")).unwrap();
+    let task = dev.change(&[update(loop_file)]).await;
+    output(Platform::Ios, &task);
+    let patch = the_patch(Platform::Ios, &task);
+    let url = ferrobase_build::dev::payload_url(1, &patch.file);
+    let apply = format!(
+        "globalThis.__payloads[{url}] = {code};\nglobalThis.__ferrobase_dev__.applyJs({{ url: {url}, seq: {seq}, changedIds: {ids} }}).then(function (r) {{ print('applied ' + r + ' ' + globalThis.__rolldown_runtime__.loadExports('loop.js').loopValues().join(',')); }}, function (e) {{ print('failed ' + e); }});\n",
+        url = serde_json::Value::from(url.as_str()),
+        code = serde_json::Value::from(patch.code.as_str()),
+        seq = patch.seq,
+        ids = serde_json::Value::from(patch.changed_ids.clone()),
+    );
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{apply}"));
+    // The chunk's own line, then the patch: `loop.js` accepts itself, so it runs again with the new loop.
+    assert_eq!(printed.trim_end(), "0,1,2 lazy Klass lazy-default strict\napplied refresh 0,1,2,3", "{printed}");
+    dev.close().await.unwrap();
+}
+
 /// Review 3, item 2: a lowered patch is strict code in the Hermes VM too (the chunk's modules are in the test above).
 #[test]
 fn n2_a_lowered_patch_is_strict_in_the_hermes_vm() {
@@ -571,7 +600,8 @@ async fn n4_with_fast_refresh_off_the_chunk_has_no_refresh_code() {
         let (dev, task) = DevNative::start(&app.root, refresh_options(platform, false)).await.unwrap();
         let chunk = &output(platform, &task).chunk;
         // The dev runtime defines `ferrobaseEnd() {}`; a footer calls it on a module's hot context.
-        for unwanted in ["$RefreshReg$(", ".ferrobaseEnd()", "ferrobase-native-preamble", "__ferrobase_refresh_hook"] {
+        // The preamble's own statement (the lab app/dev.tsx reads the global, so the name alone is in the chunk).
+        for unwanted in ["$RefreshReg$(", ".ferrobaseEnd()", "ferrobase-native-preamble", "__ferrobase_refresh_hook = "] {
             assert!(!chunk.contains(unwanted), "{platform}: the chunk has {unwanted}");
         }
         assert_eq!(dev.refresh_copies_for_tests(), 1, "{platform}: React Native's own copy is still one");

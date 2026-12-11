@@ -1,5 +1,5 @@
 import '../global.css'
-import { Slot } from 'one'
+import { Link, Slot } from 'one'
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { log, logStart } from '../lib/app-log'
@@ -34,6 +34,10 @@ export default function Layout() {
         <View nativeID="MARKER_LAYOUT" style={{ flex: 1 }}>
             <Slot />
             <MarkButton />
+            {/* The dev lab (app/dev.tsx) of the dev runner. Absolute, so the layout of each screen does not change. */}
+            <Link testID="go-dev" href="/dev" style={{ position: 'absolute', top: 56, left: 8, padding: 6, backgroundColor: '#e5e7eb' }}>
+                <Text style={{ fontSize: 10, color: '#111827' }}>dev</Text>
+            </Link>
         </View>
     )
 }

@@ -95,6 +95,10 @@ enum BackendThread {
     Stop(tokio::task::JoinHandle<Result<(), StopError>>),
 }
 
+/// The hold of the first web build: the sender that tells the test, and the receiver of its release.
+#[cfg(feature = "test-support")]
+type FirstBuildHold = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
 /// The test hooks of the starts of a backend: they exist before the first start.
 #[cfg(feature = "test-support")]
 #[derive(Clone)]
@@ -106,7 +110,7 @@ struct ThreadHooks {
     /// The number of cancelled threads that an end waited for.
     awaited: tokio::sync::watch::Sender<u64>,
     /// A hold of the session before its first web build: the test is told, and the start waits for the release.
-    first_build: Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
+    first_build: FirstBuildHold,
 }
 
 #[cfg(feature = "test-support")]

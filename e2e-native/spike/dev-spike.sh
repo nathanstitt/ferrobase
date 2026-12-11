@@ -18,13 +18,30 @@
 #  6. the binary asked for /status before its bundle.
 # Then a second run with --fail: the binary asked for /status (7), and the Maestro flow asserts the message of the JSON
 # error on the red screen and takes a screenshot of it into red.png.
+#
+# dev-spike.sh <ios|android> refresh — fact N3 and the device half of fact N4 (Task 5), with Fast Refresh on. Results:
+# e2e-native/out/spike-dev-<platform>-refresh/. The flow (maestro/dev-spike-refresh.yaml) opens the dev lab and taps
+# its counter three times; the runner posts app/dev.tsx with DEV_LAB_TEXT_B to the server and waits for its `changed`
+# line; the flow taps dev-apply (the lab gives the update to applyJs) and sees DEV_LAB_TEXT_B and count:3. Checks:
+#  1. the server answered the patch (its `patch` line), and the log has `spike-apply <result>` and no
+#     `spike-apply-failed` (the patch was fetched, run and applied by the runtime);
+#  2. the result is `refresh`;
+#  3. the flow saw the new text and the kept count;
+#  4. the log has `dev-lab mounted 1`, and no `dev-lab mounted` line after the spike-apply line (the update did not
+#     mount the component again; React's StrictMode of a dev build runs the mount effect two times at the mount);
+#  5. the start line of the app is in the log one time (no reload);
+#  6. the log has `refresh-hook same=true` (the hook that the preamble made is React's global hook) and
+#     `refresh-hook commit renderer=<id>` (React Native's renderer commits through that hook). The plan's
+#     `renderers=<n>` is not a check: react-refresh's own hook keeps no renderer in `renderers` (facts file, N4);
+#  7. the mark line of the step (a positive control), and no line of ERRORS.
 # Each read ends on its line, on the end of the app or on the end of the server (lib/wait.sh): no deadline.
 set -euo pipefail
 
 PLATFORM="${1:-}"
-case "$PLATFORM" in
-    ios | android) ;;
-    *) echo "usage: e2e-native/spike/dev-spike.sh <ios|android>" >&2; exit 2 ;;
+MODE="${2:-load}"
+case "$PLATFORM:$MODE" in
+    ios:load | android:load | ios:refresh | android:refresh) ;;
+    *) echo "usage: e2e-native/spike/dev-spike.sh <ios|android> [refresh]" >&2; exit 2 ;;
 esac
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -35,6 +52,7 @@ REPO="$(cd "$HERE/.." && pwd)"
 FIXTURE="$HERE/fixture"
 APP_ID=org.ferrobase.e2e.fixture
 RUN="$HERE/out/spike-dev-$PLATFORM"
+[ "$MODE" = load ] || RUN="$RUN-$MODE"
 SPIKE="$REPO/target/release/examples/native_dev_spike"
 ASSERT=(python3 -I "$HERE/lib/assert-log.py")
 ERRORS='View config (not found|getter)|both static and native view config are missing|Failed to find native component|Unhandled JS'
@@ -160,10 +178,106 @@ maestro_flow() {
     fi
 }
 
+# maestro_refresh <STEP>: one part of maestro/dev-spike-refresh.yaml. Returns 1 when the flow failed.
+maestro_refresh() {
+    if (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test --test-output-dir "$RUN/maestro-$1" -e APP_ID="$APP_ID" -e MARK=1 \
+        -e STEP="$1" "$HERE/maestro/dev-spike-refresh.yaml") > "$RUN/maestro-$1.log" 2>&1; then
+        echo "  Maestro $1: passed"
+    else
+        MAESTRO_FAILURE="$1: the Maestro flow failed: $(grep -E 'FAILED|Assertion is false|not found' "$RUN/maestro-$1.log" | head -2 | tr '\n' ' ')"
+        return 1
+    fi
+}
+
+# record_checks <file>: records each ok and FAIL line of an output of assert-log.py check.
+record_checks() {
+    while IFS= read -r line; do
+        case "$line" in
+            "  ok "*) record ok "${line#  ok   }" ;;
+            "  FAIL "*) record FAIL "${line#  FAIL }" ;;
+        esac
+    done < "$1"
+}
+
 log_reader_start
 BEGIN="e2e-runner begin-spike $$"
 BEGIN_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 runner_log "begin-spike $$" > /dev/null || fail_setup "cannot write the begin marker to the device log"
+
+if [ "$MODE" = refresh ]; then
+    echo "== a hot update on the device (Fast Refresh)"
+    CHANGED="$RUN/dev-b.tsx"
+    original=$(cat "$FIXTURE/app/dev.tsx")
+    printf '%s\n' "${original//DEV_LAB_TEXT_A/DEV_LAB_TEXT_B}" > "$CHANGED"
+    if server_run refresh --fast-refresh; then
+        MAESTRO_FAILURE=
+        if maestro_refresh before; then
+            # The server writes the file into its app copy, runs the change and prints `changed` (or `change-failed`).
+            curl -s -X POST --data-binary @"$CHANGED" "http://127.0.0.1:8081/spike/change?file=app/dev.tsx" > "$RUN/change.json" \
+                || record FAIL "the POST of the change failed"
+            if wait_event '.changed == "app/dev.tsx"' '."change-failed"'; then
+                maestro_refresh after || true
+                # The patch line comes before the flow's text can change; it is in the stream already.
+                patch_read=0
+                wait_event '.patch' || patch_read=$?
+                END="e2e-runner end-spike $$"
+                runner_log "end-spike $$" > /dev/null
+                if log_dump "$RUN/dump.txt" "$BEGIN_TIME" "$END" \
+                    && "${ASSERT[@]}" window "$RUN/dump.txt" "$BEGIN" "$END" "$RUN/refresh.log" > "$RUN/window.out" 2>&1; then
+                    apply=$(grep -E '^\[fixture\] spike-apply' "$RUN/refresh.log" || true)
+                    if [ "$patch_read" = 0 ] && [[ "$apply" == "[fixture] spike-apply "* ]] && ! grep -q 'spike-apply-failed' <<< "$apply"; then
+                        record ok "1. the device fetched the patch, and the runtime applied it: $apply"
+                    else
+                        record FAIL "1. the patch did not run: patch line read $patch_read, log '$apply', $WAIT_FAILURE"
+                    fi
+                    if [ "$apply" = "[fixture] spike-apply refresh" ]; then
+                        record ok "2. the result is refresh"
+                    else
+                        record FAIL "2. the result is not refresh: '$apply'"
+                    fi
+                    if [ -z "$MAESTRO_FAILURE" ]; then
+                        record ok "3. the flow saw DEV_LAB_TEXT_B and count:3"
+                    else
+                        record FAIL "3. $MAESTRO_FAILURE"
+                    fi
+                    status=0
+                    "${ASSERT[@]}" check refresh "$RUN/refresh.log" "line:^\\[fixture\\] dev-lab mounted 1\$" \
+                        "line:^\\[fixture\\] refresh-hook same=true " \
+                        "line:^\\[fixture\\] refresh-hook commit renderer=[0-9]+\$" \
+                        "line:^\\[fixture\\] mark 1\$" "noline:$ERRORS" > "$RUN/check.out" 2>&1 || status=$?
+                    record_checks "$RUN/check.out"
+                    [ "$status" = 0 ] || [ "$status" = 3 ] || record FAIL "the log checker exited $status: $(tail -1 "$RUN/check.out")"
+                    # React's StrictMode of a dev build runs the lab's effect two times at its mount (mounted 1 and 2,
+                    # with the state kept); a mount that the update made is a mount line after the spike-apply line.
+                    remounts=$(sed -n '/^\[fixture\] spike-apply/,$p' "$RUN/refresh.log" | grep -c '^\[fixture\] dev-lab mounted' || true)
+                    if [ "$remounts" = 0 ]; then
+                        record ok "4. no mount of the lab after the update"
+                    else
+                        record FAIL "4. the lab mounted $remounts times after the update"
+                    fi
+                    starts=$(grep -c "^\\[fixture\\] start .* nonce=$NONCE\$" "$RUN/refresh.log" || true)
+                    if [ "$starts" = 1 ]; then
+                        record ok "5. the start line is in the log one time (no reload)"
+                    else
+                        record FAIL "5. the start line is in the log $starts times"
+                    fi
+                else
+                    record FAIL "the device log of the step could not be read: $(tail -1 "$RUN/window.out" 2> /dev/null)"
+                fi
+            else
+                record FAIL "the server did not make the change: $WAIT_FAILURE"
+            fi
+        else
+            record FAIL "$MAESTRO_FAILURE"
+        fi
+    fi
+    app_unwatch
+    app_stop
+    echo "$PLATFORM refresh: $PASSED checks ok, $FAILED failed" | tee -a "$RESULT"
+    # 1, 2, 3, the five lines of the log checker (mounted 1, 6 as two lines, the mark, no line of ERRORS), 4 and 5.
+    if [ "$FAILED" = 0 ] && [ "$PASSED" = 10 ]; then exit 0; fi
+    exit 1
+fi
 
 echo "== the bundle of the dev engine"
 if server_run home; then

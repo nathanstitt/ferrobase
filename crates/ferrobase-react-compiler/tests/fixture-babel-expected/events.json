@@ -1107,7 +1107,7 @@
                 16
             ],
             "name": "Layout",
-            "memoSlots": 1
+            "memoSlots": 5
         }
     ],
     "e2e-native/fixture/app/assets.tsx": [
@@ -1139,6 +1139,26 @@
             ],
             "name": "Depfix",
             "memoSlots": 3
+        }
+    ],
+    "e2e-native/fixture/app/dev.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                39,
+                1
+            ],
+            "name": "Counter",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                70,
+                16
+            ],
+            "name": "DevLab",
+            "memoSlots": 6
         }
     ],
     "e2e-native/fixture/app/gesture.tsx": [
