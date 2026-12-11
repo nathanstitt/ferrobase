@@ -36,16 +36,16 @@ use oxc::{
             AccessorProperty, AccessorPropertyType, Argument, AssignmentExpression, AssignmentOperator, AssignmentTarget,
             AssignmentTargetMaybeDefault, AssignmentTargetProperty, AssignmentTargetPropertyIdentifier, AssignmentTargetPropertyProperty,
             AwaitExpression, BindingIdentifier, BindingPattern, BindingProperty, CallExpression, ChainElement, ChainExpression,
-            ComputedMemberExpression, ExportAllDeclaration, ExportFromDeclaration, ExportSpecifier, Expression, ExpressionStatement,
-            FormalParameter, Function, FunctionType, IdentifierName, IdentifierReference, ImportDeclaration, ImportDeclarationSpecifier,
-            ImportExpression, ImportMeta, JSXAttribute, JSXAttributeName, JSXClosingElement, JSXElementName, JSXIdentifier,
-            JSXMemberExpression, JSXMemberExpressionObject, JSXNamespacedName, JSXOpeningElement, LabelIdentifier, MemberExpression,
-            MethodDefinition, MethodDefinitionType, ModuleExportName, NewTarget, ObjectProperty, ParenthesizedExpression,
+            ComputedMemberExpression, Declaration, ExportAllDeclaration, ExportFromDeclaration, ExportSpecifier, Expression,
+            ExpressionStatement, FormalParameter, Function, FunctionType, IdentifierName, IdentifierReference, ImportDeclaration,
+            ImportDeclarationSpecifier, ImportExpression, ImportMeta, JSXAttribute, JSXAttributeName, JSXClosingElement, JSXElementName,
+            JSXIdentifier, JSXMemberExpression, JSXMemberExpressionObject, JSXNamespacedName, JSXOpeningElement, LabelIdentifier,
+            MemberExpression, MethodDefinition, MethodDefinitionType, ModuleExportName, NewTarget, ObjectProperty, ParenthesizedExpression,
             PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget,
             StaticMemberExpression, StringLiteral, TSAsExpression, TSClassImplements, TSExternalModuleReference, TSGlobalDeclaration,
-            TSIndexSignature, TSInterfaceDeclaration, TSNamespaceExportDeclaration, TSNonNullExpression, TSQualifiedName,
-            TSSatisfiesExpression, TSThisParameter, TSType, TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion,
-            TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateLiteral, VariableDeclarator,
+            TSImportEqualsDeclaration, TSIndexSignature, TSInterfaceDeclaration, TSModuleReference, TSNamespaceExportDeclaration,
+            TSNonNullExpression, TSQualifiedName, TSSatisfiesExpression, TSThisParameter, TSType, TSTypeAliasDeclaration, TSTypeAnnotation,
+            TSTypeAssertion, TSTypeName, TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateLiteral, VariableDeclarator,
         },
     },
     ast_visit::{Visit, walk},
@@ -574,10 +574,11 @@ fn words(code: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether `code` names a `one` entry point: One's `/['"]one(?:\/[^'"]*)?['"]/`.
+/// Whether `code` names a `one` entry point: One's `/['"]one(?:\/[^'"]*)?['"]/`, with the backtick of the patch
+/// (`` require(`one`) ``).
 fn names_one_entry(code: &str) -> bool {
     let bytes = code.as_bytes();
-    let quote = |b: u8| b == b'\'' || b == b'"';
+    let quote = |b: u8| b == b'\'' || b == b'"' || b == b'`';
     code.match_indices("one").any(|(at, _)| {
         let before = at.checked_sub(1).and_then(|i| bytes.get(i)).copied();
         match (before, bytes.get(at + 3).copied()) {
@@ -730,6 +731,8 @@ struct Collect<'a> {
     stars: Vec<&'a ExportAllDeclaration<'a>>,
     declarators: Vec<&'a VariableDeclarator<'a>>,
     assignments: Vec<&'a AssignmentExpression<'a>>,
+    /// The names that an exported variable declaration binds, also in a namespace (the patch of One).
+    exported: Vec<String>,
 }
 
 impl<'a> Visit<'a> for Collect<'a> {
@@ -738,6 +741,13 @@ impl<'a> Visit<'a> for Collect<'a> {
             AstKind::ImportDeclaration(it) => self.imports.push(it),
             AstKind::ExportFromDeclaration(it) => self.named.push(it),
             AstKind::ExportAllDeclaration(it) => self.stars.push(it),
+            AstKind::ExportDeclaration(it) => {
+                if let Declaration::VariableDeclaration(declaration) = &it.declaration {
+                    for declarator in &declaration.declarations {
+                        self.exported.extend(declarator.id.get_binding_identifiers().iter().map(|id| id.name.to_string()));
+                    }
+                }
+            }
             AstKind::VariableDeclarator(it) if it.init.is_some() => self.declarators.push(it),
             AstKind::AssignmentExpression(it) if it.operator == AssignmentOperator::Assign => self.assignments.push(it),
             _ => {}
@@ -820,6 +830,10 @@ impl Analysis<'_, '_> {
                 let Some(held) = held_by(&self.bindings, &assignment.right) else { continue };
                 self.bind_target(&assignment.left, held, false);
             }
+        }
+        // The patch of One: an alias that the module exports hands the namespace to whoever imports this module.
+        if found.exported.iter().any(|name| self.bindings.contains_key(name)) {
+            self.all();
         }
     }
 
@@ -989,6 +1003,13 @@ impl<'a> Analysis<'_, '_> {
         if parent == Parent::Other && held_by_call(call).is_some() {
             self.all();
         }
+        // The patch of One: `` require(`one`) `` is the module, which `held_by` does not follow.
+        let require = matches!(unwrap(&call.callee), Expression::Identifier(id) if id.name == "require");
+        let template = matches!(call.arguments.as_slice(), [Argument::TemplateLiteral(t)]
+            if t.expressions.is_empty() && t.quasis.first().and_then(|q| q.value.cooked).is_some_and(|c| one_source(&c.as_str().map_or_else(|| c.display().to_string(), String::from))));
+        if require && template {
+            self.all();
+        }
         walk::walk_call_expression(self, call);
     }
 
@@ -1129,6 +1150,33 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
             self.all();
         }
         walk::walk_simple_assignment_target(self, it);
+    }
+
+    // The patch of One: `import O = require('one')`, and `import O = N.One` of a namespace, are aliases that the
+    // analysis does not follow. The name that it declares is not read.
+    fn visit_ts_import_equals_declaration(&mut self, it: &TSImportEqualsDeclaration<'a>) {
+        let root = match &it.module_reference {
+            TSModuleReference::ExternalModuleReference(reference) => {
+                if one_source(&literal_text(&reference.expression)) {
+                    self.all();
+                }
+                return;
+            }
+            TSModuleReference::IdentifierReference(id) => Some(id.name.as_str()),
+            TSModuleReference::QualifiedName(name) => {
+                let mut left = &name.left;
+                loop {
+                    match left {
+                        TSTypeName::QualifiedName(inner) => left = &inner.left,
+                        TSTypeName::IdentifierReference(id) => break Some(id.name.as_str()),
+                        TSTypeName::ThisExpression(_) => break None,
+                    }
+                }
+            }
+        };
+        if root.is_some_and(|name| self.bindings.contains_key(name)) {
+            self.all();
+        }
     }
 
     // Imports and re-exports were read by the first pass.
@@ -1283,6 +1331,10 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
             let Some(now) = held else { break };
             self.usage.names.insert(part.to_string());
             held = step(now, part);
+        }
+        // The patch of One: an element whose type is a namespace (`<One />`, `<One.iOS />`) hands it to React.
+        if held.is_some() {
+            self.all();
         }
         for attribute in &it.attributes {
             self.visit_jsx_attribute_item(attribute);
@@ -1465,10 +1517,11 @@ mod tests {
 
     #[test]
     fn the_test_for_a_one_entry_point_is_ones() {
-        for code in ["'one'", "\"one\"", "'one/native'", "\"one/x'", "'one/'"] {
+        // The patch of One also takes a backtick (`` require(`one`) ``).
+        for code in ["'one'", "\"one\"", "'one/native'", "\"one/x'", "'one/'", "`one`", "`one/x`"] {
             assert!(names_one_entry(code), "{code}");
         }
-        for code in ["one", "'ones'", "'one", "'one/x", "`one`", "'@x/one'", "'none'"] {
+        for code in ["one", "'ones'", "'one", "'one/x", "`one", "'@x/one'", "'none'"] {
             assert!(!names_one_entry(code), "{code}");
         }
         for specifier in ["one", "one/", "one/native", "one/a/b"] {

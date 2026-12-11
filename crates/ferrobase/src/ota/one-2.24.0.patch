@@ -1034,25 +1034,75 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              } catch (_: Exception) {
                  tmp.deleteRecursively()
 diff --git a/dist/cjs/cli/iosLinkSetAnalysis.cjs b/dist/cjs/cli/iosLinkSetAnalysis.cjs
-index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..19a30f6e015bc0f9e9b4a3a8ff9d85d22f1721ba 100644
+index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..a889351155e16b5103413ca726b9399ebe947389 100644
 --- a/dist/cjs/cli/iosLinkSetAnalysis.cjs
 +++ b/dist/cjs/cli/iosLinkSetAnalysis.cjs
-@@ -177,7 +177,11 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -72,7 +72,7 @@ function catalogNames(catalog) {
+ 	};
+ }
+ function mightUseGroups(code, keys, pattern = keyPattern(keys)) {
+-	return /['"]one(?:\/[^'"]*)?['"]/.test(code) || pattern.test(code);
++	return /['"`]one(?:\/[^'"`]*)?['"`]/.test(code) || pattern.test(code);
+ }
+ function keyPattern(keys) {
+ 	const list = [...keys];
+@@ -92,7 +92,7 @@ function analyzeModule(code, filename, keys, usage) {
+ 		if (parsed.errors.length) throw new Error(parsed.errors[0].message);
+ 		program = parsed.program;
+ 	} catch {
+-		if (/['"]one(?:\/[^'"]*)?['"]/.test(code)) usage.all = true;
++		if (/['"`]one(?:\/[^'"`]*)?['"`]/.test(code)) usage.all = true;
+ 		for (const key of keys) if (new RegExp(`(?<![\\w$])${key}(?![\\w$])`).test(code)) usage.keys.add(key);
+ 		return;
+ 	}
+@@ -163,6 +163,26 @@ function analyzeModule(code, filename, keys, usage) {
+ 			default: if (record) usage.all = true;
+ 		}
+ 	};
++	const patternNames = (pattern, into) => {
++		switch (pattern.type) {
++			case "Identifier":
++				into.add(pattern.name);
++				return;
++			case "AssignmentPattern":
++				patternNames(pattern.left, into);
++				return;
++			case "RestElement":
++				patternNames(pattern.argument, into);
++				return;
++			case "ObjectPattern":
++				for (const property of pattern.properties) patternNames(property.type === "RestElement" ? property.argument : property.value, into);
++				return;
++			case "ArrayPattern":
++				for (const element of pattern.elements) if (element) patternNames(element, into);
++				return;
++		}
++	};
++	const exported = /* @__PURE__ */ new Set();
+ 	const sites = [];
+ 	const collect = (node) => {
+ 		if (node.type === "ImportDeclaration" && importedOne(node)) {
+@@ -177,8 +197,13 @@ function analyzeModule(code, filename, keys, usage) {
  			}
  		} else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source && importedOne(node)) {
  			if (node.type === "ExportAllDeclaration") usage.all = true;
 -			else for (const specifier of node.specifiers) usage.names.add(specifier.local.name ?? String(specifier.local.value));
+-		} else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
 +			else for (const specifier of node.specifiers) {
 +				const local = specifier.local.name ?? String(specifier.local.value);
 +				if ((local === "One" || local === "default") && node.exportKind !== "type" && specifier.exportKind !== "type") usage.all = true;
 +				usage.names.add(local);
 +			}
- 		} else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
++		} else if (node.type === "ExportNamedDeclaration" && node.declaration?.type === "VariableDeclaration") for (const declarator of node.declaration.declarations) patternNames(declarator.id, exported);
++		else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
  		else if (node.type === "AssignmentExpression" && node.operator === "=") sites.push(node);
  	};
-@@ -201,8 +205,19 @@ function analyzeModule(code, filename, keys, usage) {
+ 	const visitAll = (node, enter) => {
+@@ -200,9 +225,21 @@ function analyzeModule(code, filename, keys, usage) {
+ 			else bindPattern(target, held, false);
  		}
  	}
++	for (const name of exported) if (bindings.has(name)) usage.all = true;
  	const safeParent = (node, parent, key) => !parent || parent.type === "ParenthesizedExpression" || parent.type === "ChainExpression" || parent.type === "TSAsExpression" || parent.type === "TSSatisfiesExpression" || parent.type === "TSNonNullExpression" || parent.type === "TSTypeAssertion" || parent.type === "AwaitExpression" || parent.type === "MemberExpression" && key === "object" || parent.type === "VariableDeclarator" && key === "init" || parent.type === "AssignmentExpression" && key === "right" && parent.operator === "=" && unwrap(parent.left).type === "Identifier" || parent.type === "ExpressionStatement" && key === "expression";
 +	const handsOn = new Set([
 +		"MemberExpression",
@@ -1070,7 +1120,28 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..19a30f6e015bc0f9e9b4a3a8ff9d85d2
  		switch (node.type) {
  			case "ImportDeclaration": return;
  			case "ExportNamedDeclaration":
-@@ -266,6 +281,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -252,9 +289,20 @@ function analyzeModule(code, filename, keys, usage) {
+ 					usage.names.add(part);
+ 					held = step(held, part);
+ 				}
++				if (held) usage.all = true;
+ 				for (const attribute of node.attributes) visit(attribute, node, "attributes");
+ 				return;
+ 			}
++			case "TSImportEqualsDeclaration": {
++				let reference = node.moduleReference;
++				if (reference.type === "TSExternalModuleReference") {
++					if (oneSource.test(String(reference.expression.value))) usage.all = true;
++					return;
++				}
++				while (reference.type === "TSQualifiedName") reference = reference.left;
++				if (reference.type === "Identifier" && bindings.has(reference.name)) usage.all = true;
++				return;
++			}
+ 			case "JSXAttribute":
+ 				if (node.name.type === "JSXIdentifier" && keys.has(node.name.name)) usage.keys.add(node.name.name);
+ 				if (node.value) visit(node.value, node, "value");
+@@ -266,6 +314,7 @@ function analyzeModule(code, filename, keys, usage) {
  			case "PropertyDefinition":
  			case "MethodDefinition":
  			case "TSAbstractPropertyDefinition": {
@@ -1078,7 +1149,7 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..19a30f6e015bc0f9e9b4a3a8ff9d85d2
  				if (!node.computed) {
  					const name = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? String(node.key.value) : void 0;
  					if (name !== void 0 && keys.has(name)) usage.keys.add(name);
-@@ -281,6 +297,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -281,13 +330,18 @@ function analyzeModule(code, filename, keys, usage) {
  				break;
  			case "Identifier":
  				if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true;
@@ -1086,26 +1157,88 @@ index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..19a30f6e015bc0f9e9b4a3a8ff9d85d2
  				return;
  			case "ImportExpression":
  				if (importedOne(node) && !(parent?.type === "AwaitExpression")) usage.all = true;
+ 				break;
+-			case "CallExpression":
++			case "CallExpression": {
+ 				if (heldBy(node) && !safeParent(node, parent, key)) usage.all = true;
++				const callee = unwrap(node.callee);
++				const [argument] = node.arguments;
++				if (callee.type === "Identifier" && callee.name === "require" && node.arguments.length === 1 && argument.type === "TemplateLiteral" && !argument.expressions.length && oneSource.test(String(argument.quasis[0].value.cooked))) usage.all = true;
+ 				break;
++			}
+ 		}
+ 		if (node.type === "MemberExpression" && !node.computed) return;
+ 		for (const [childKey, value] of Object.entries(node)) {
 diff --git a/dist/esm/cli/iosLinkSetAnalysis.mjs b/dist/esm/cli/iosLinkSetAnalysis.mjs
-index 95198c5d345e607d78b657d29940569b6ef796ae..4e7bef4fc885ae0e09caedebc90d8340f36bec23 100644
+index 95198c5d345e607d78b657d29940569b6ef796ae..43994bfe0979426d060355ae8e22b03299beceb5 100644
 --- a/dist/esm/cli/iosLinkSetAnalysis.mjs
 +++ b/dist/esm/cli/iosLinkSetAnalysis.mjs
-@@ -148,7 +148,11 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -43,7 +43,7 @@ function catalogNames(catalog) {
+ 	};
+ }
+ function mightUseGroups(code, keys, pattern = keyPattern(keys)) {
+-	return /['"]one(?:\/[^'"]*)?['"]/.test(code) || pattern.test(code);
++	return /['"`]one(?:\/[^'"`]*)?['"`]/.test(code) || pattern.test(code);
+ }
+ function keyPattern(keys) {
+ 	const list = [...keys];
+@@ -63,7 +63,7 @@ function analyzeModule(code, filename, keys, usage) {
+ 		if (parsed.errors.length) throw new Error(parsed.errors[0].message);
+ 		program = parsed.program;
+ 	} catch {
+-		if (/['"]one(?:\/[^'"]*)?['"]/.test(code)) usage.all = true;
++		if (/['"`]one(?:\/[^'"`]*)?['"`]/.test(code)) usage.all = true;
+ 		for (const key of keys) if (new RegExp(`(?<![\\w$])${key}(?![\\w$])`).test(code)) usage.keys.add(key);
+ 		return;
+ 	}
+@@ -134,6 +134,26 @@ function analyzeModule(code, filename, keys, usage) {
+ 			default: if (record) usage.all = true;
+ 		}
+ 	};
++	const patternNames = (pattern, into) => {
++		switch (pattern.type) {
++			case "Identifier":
++				into.add(pattern.name);
++				return;
++			case "AssignmentPattern":
++				patternNames(pattern.left, into);
++				return;
++			case "RestElement":
++				patternNames(pattern.argument, into);
++				return;
++			case "ObjectPattern":
++				for (const property of pattern.properties) patternNames(property.type === "RestElement" ? property.argument : property.value, into);
++				return;
++			case "ArrayPattern":
++				for (const element of pattern.elements) if (element) patternNames(element, into);
++				return;
++		}
++	};
++	const exported = /* @__PURE__ */ new Set();
+ 	const sites = [];
+ 	const collect = (node) => {
+ 		if (node.type === "ImportDeclaration" && importedOne(node)) {
+@@ -148,8 +168,13 @@ function analyzeModule(code, filename, keys, usage) {
  			}
  		} else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source && importedOne(node)) {
  			if (node.type === "ExportAllDeclaration") usage.all = true;
 -			else for (const specifier of node.specifiers) usage.names.add(specifier.local.name ?? String(specifier.local.value));
+-		} else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
 +			else for (const specifier of node.specifiers) {
 +				const local = specifier.local.name ?? String(specifier.local.value);
 +				if ((local === "One" || local === "default") && node.exportKind !== "type" && specifier.exportKind !== "type") usage.all = true;
 +				usage.names.add(local);
 +			}
- 		} else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
++		} else if (node.type === "ExportNamedDeclaration" && node.declaration?.type === "VariableDeclaration") for (const declarator of node.declaration.declarations) patternNames(declarator.id, exported);
++		else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
  		else if (node.type === "AssignmentExpression" && node.operator === "=") sites.push(node);
  	};
-@@ -172,8 +176,19 @@ function analyzeModule(code, filename, keys, usage) {
+ 	const visitAll = (node, enter) => {
+@@ -171,9 +196,21 @@ function analyzeModule(code, filename, keys, usage) {
+ 			else bindPattern(target, held, false);
  		}
  	}
++	for (const name of exported) if (bindings.has(name)) usage.all = true;
  	const safeParent = (node, parent, key) => !parent || parent.type === "ParenthesizedExpression" || parent.type === "ChainExpression" || parent.type === "TSAsExpression" || parent.type === "TSSatisfiesExpression" || parent.type === "TSNonNullExpression" || parent.type === "TSTypeAssertion" || parent.type === "AwaitExpression" || parent.type === "MemberExpression" && key === "object" || parent.type === "VariableDeclarator" && key === "init" || parent.type === "AssignmentExpression" && key === "right" && parent.operator === "=" && unwrap(parent.left).type === "Identifier" || parent.type === "ExpressionStatement" && key === "expression";
 +	const handsOn = new Set([
 +		"MemberExpression",
@@ -1123,7 +1256,28 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..4e7bef4fc885ae0e09caedebc90d8340
  		switch (node.type) {
  			case "ImportDeclaration": return;
  			case "ExportNamedDeclaration":
-@@ -237,6 +252,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -223,9 +260,20 @@ function analyzeModule(code, filename, keys, usage) {
+ 					usage.names.add(part);
+ 					held = step(held, part);
+ 				}
++				if (held) usage.all = true;
+ 				for (const attribute of node.attributes) visit(attribute, node, "attributes");
+ 				return;
+ 			}
++			case "TSImportEqualsDeclaration": {
++				let reference = node.moduleReference;
++				if (reference.type === "TSExternalModuleReference") {
++					if (oneSource.test(String(reference.expression.value))) usage.all = true;
++					return;
++				}
++				while (reference.type === "TSQualifiedName") reference = reference.left;
++				if (reference.type === "Identifier" && bindings.has(reference.name)) usage.all = true;
++				return;
++			}
+ 			case "JSXAttribute":
+ 				if (node.name.type === "JSXIdentifier" && keys.has(node.name.name)) usage.keys.add(node.name.name);
+ 				if (node.value) visit(node.value, node, "value");
+@@ -237,6 +285,7 @@ function analyzeModule(code, filename, keys, usage) {
  			case "PropertyDefinition":
  			case "MethodDefinition":
  			case "TSAbstractPropertyDefinition": {
@@ -1131,7 +1285,7 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..4e7bef4fc885ae0e09caedebc90d8340
  				if (!node.computed) {
  					const name = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? String(node.key.value) : void 0;
  					if (name !== void 0 && keys.has(name)) usage.keys.add(name);
-@@ -252,6 +268,7 @@ function analyzeModule(code, filename, keys, usage) {
+@@ -252,13 +301,18 @@ function analyzeModule(code, filename, keys, usage) {
  				break;
  			case "Identifier":
  				if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true;
@@ -1139,6 +1293,18 @@ index 95198c5d345e607d78b657d29940569b6ef796ae..4e7bef4fc885ae0e09caedebc90d8340
  				return;
  			case "ImportExpression":
  				if (importedOne(node) && !(parent?.type === "AwaitExpression")) usage.all = true;
+ 				break;
+-			case "CallExpression":
++			case "CallExpression": {
+ 				if (heldBy(node) && !safeParent(node, parent, key)) usage.all = true;
++				const callee = unwrap(node.callee);
++				const [argument] = node.arguments;
++				if (callee.type === "Identifier" && callee.name === "require" && node.arguments.length === 1 && argument.type === "TemplateLiteral" && !argument.expressions.length && oneSource.test(String(argument.quasis[0].value.cooked))) usage.all = true;
+ 				break;
++			}
+ 		}
+ 		if (node.type === "MemberExpression" && !node.computed) return;
+ 		for (const [childKey, value] of Object.entries(node)) {
 diff --git a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
 index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412bbb52a574 100644
 --- a/ios/Nitro/OneUpdatesLauncher.swift
@@ -2119,10 +2285,59 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      } catch {
        try? FileManager.default.removeItem(at: tmp)
 diff --git a/src/cli/iosLinkSetAnalysis.ts b/src/cli/iosLinkSetAnalysis.ts
-index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..f4e565b8ed83045f8704032cd16d1a0bec8431db 100644
+index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..80b5082fb6e810f1ecce6933d99b97425be52007 100644
 --- a/src/cli/iosLinkSetAnalysis.ts
 +++ b/src/cli/iosLinkSetAnalysis.ts
-@@ -224,7 +224,14 @@ export function analyzeModule(
+@@ -77,7 +77,8 @@ export function catalogNames(catalog: LinkSetCatalog) {
+ 
+ // a module that names neither a `one` entry point nor a group key cannot use a group
+ export function mightUseGroups(code: string, keys: Iterable<string>, pattern = keyPattern(keys)) {
+-  return /['"]one(?:\/[^'"]*)?['"]/.test(code) || pattern.test(code)
++  // ferrobase: also a template (`` require(`one`) ``)
++  return /['"`]one(?:\/[^'"`]*)?['"`]/.test(code) || pattern.test(code)
+ }
+ 
+ export function keyPattern(keys: Iterable<string>) {
+@@ -104,7 +105,7 @@ export function analyzeModule(
+     if (parsed.errors.length) throw new Error(parsed.errors[0].message)
+     program = parsed.program as Node
+   } catch {
+-    if (/['"]one(?:\/[^'"]*)?['"]/.test(code)) usage.all = true
++    if (/['"`]one(?:\/[^'"`]*)?['"`]/.test(code)) usage.all = true
+     for (const key of keys) if (new RegExp(`(?<![\\w$])${key}(?![\\w$])`).test(code)) usage.keys.add(key)
+     return
+   }
+@@ -205,6 +206,29 @@ export function analyzeModule(
+     }
+   }
+ 
++  // ferrobase: the names that a binding pattern declares
++  const patternNames = (pattern: Node, into: Set<string>) => {
++    switch (pattern.type) {
++      case 'Identifier':
++        into.add(pattern.name)
++        return
++      case 'AssignmentPattern':
++        patternNames(pattern.left, into)
++        return
++      case 'RestElement':
++        patternNames(pattern.argument, into)
++        return
++      case 'ObjectPattern':
++        for (const property of pattern.properties)
++          patternNames(property.type === 'RestElement' ? property.argument : property.value, into)
++        return
++      case 'ArrayPattern':
++        for (const element of pattern.elements) if (element) patternNames(element, into)
++        return
++    }
++  }
++  const exported = new Set<string>()
++
+   // aliases first, until none are left to find: a use can precede its declaration
+   const sites: Node[] = []
+   const collect = (node: Node) => {
+@@ -224,7 +248,17 @@ export function analyzeModule(
        importedOne(node)
      ) {
        if (node.type === 'ExportAllDeclaration') usage.all = true
@@ -2135,10 +2350,22 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..f4e565b8ed83045f8704032cd16d1a0b
 +            usage.all = true
 +          usage.names.add(local)
 +        }
++    } else if (node.type === 'ExportNamedDeclaration' && node.declaration?.type === 'VariableDeclaration') {
++      // ferrobase: the names that an exported declaration binds, also in a namespace (checked after the aliases)
++      for (const declarator of node.declaration.declarations) patternNames(declarator.id, exported)
      } else if (node.type === 'VariableDeclarator' && node.init) sites.push(node)
      else if (node.type === 'AssignmentExpression' && node.operator === '=') sites.push(node)
    }
-@@ -265,8 +272,23 @@ export function analyzeModule(
+@@ -249,6 +283,8 @@ export function analyzeModule(
+       else bindPattern(target, held, false)
+     }
+   }
++  // ferrobase: an alias that the module exports hands the namespace to whoever imports this module
++  for (const name of exported) if (bindings.has(name)) usage.all = true
+ 
+   // what stands between a namespace and the code that holds it
+   const safeParent = (node: Node, parent: Node | undefined, key: string) =>
+@@ -265,8 +301,23 @@ export function analyzeModule(
      (parent.type === 'AssignmentExpression' && key === 'right' && parent.operator === '=' && unwrap(parent.left).type === 'Identifier') ||
      (parent.type === 'ExpressionStatement' && key === 'expression')
  
@@ -2162,7 +2389,31 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..f4e565b8ed83045f8704032cd16d1a0b
      switch (node.type) {
        case 'ImportDeclaration':
          return
-@@ -335,6 +357,8 @@ export function analyzeModule(
+@@ -320,9 +371,23 @@ export function analyzeModule(
+           usage.names.add(part)
+           held = step(held, part)
+         }
++        // ferrobase: an element whose type is a namespace (`<One />`, `<One.iOS />`) hands it to React
++        if (held) usage.all = true
+         for (const attribute of node.attributes) visit(attribute, node, 'attributes')
+         return
+       }
++      case 'TSImportEqualsDeclaration': {
++        // ferrobase: `import O = require('one')`, and `import O = N.One` of a namespace, are aliases that the
++        // analysis does not follow
++        let reference = node.moduleReference
++        if (reference.type === 'TSExternalModuleReference') {
++          if (oneSource.test(String(reference.expression.value))) usage.all = true
++          return
++        }
++        while (reference.type === 'TSQualifiedName') reference = reference.left
++        if (reference.type === 'Identifier' && bindings.has(reference.name)) usage.all = true
++        return
++      }
+       case 'JSXAttribute':
+         if (node.name.type === 'JSXIdentifier' && keys.has(node.name.name)) usage.keys.add(node.name.name)
+         if (node.value) visit(node.value, node, 'value')
+@@ -335,6 +400,8 @@ export function analyzeModule(
        case 'PropertyDefinition':
        case 'MethodDefinition':
        case 'TSAbstractPropertyDefinition': {
@@ -2171,7 +2422,7 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..f4e565b8ed83045f8704032cd16d1a0b
          if (!node.computed) {
            const name = node.key.type === 'Identifier' ? node.key.name : node.key.type === 'Literal' ? String(node.key.value) : undefined
            if (name !== undefined && keys.has(name)) usage.keys.add(name)
-@@ -351,6 +375,8 @@ export function analyzeModule(
+@@ -351,13 +418,28 @@ export function analyzeModule(
        case 'Identifier':
          // a use that is neither a read nor an alias hands the namespace elsewhere
          if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true
@@ -2180,3 +2431,24 @@ index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..f4e565b8ed83045f8704032cd16d1a0b
          return
        case 'ImportExpression':
          if (importedOne(node) && !(parent?.type === 'AwaitExpression')) usage.all = true
+         break
+-      case 'CallExpression':
++      case 'CallExpression': {
+         if (heldBy(node) && !safeParent(node, parent, key)) usage.all = true
++        // ferrobase: `require(\`one\`)` is the module, which heldBy does not follow
++        const callee = unwrap(node.callee)
++        const [argument] = node.arguments
++        if (
++          callee.type === 'Identifier' &&
++          callee.name === 'require' &&
++          node.arguments.length === 1 &&
++          argument.type === 'TemplateLiteral' &&
++          !argument.expressions.length &&
++          oneSource.test(String(argument.quasis[0].value.cooked))
++        )
++          usage.all = true
+         break
++      }
+     }
+     if (node.type === 'MemberExpression' && !node.computed) return
+     for (const [childKey, value] of Object.entries(node)) {

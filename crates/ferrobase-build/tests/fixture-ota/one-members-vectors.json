@@ -1421,7 +1421,7 @@
       ]
     },
     {
-      "name": "an import-equals of one is no binding: src/o.ts",
+      "name": "an import-equals of one is all (patch): src/o.ts",
       "file": "src/o.ts",
       "code": "import One = require('one')\nexport = One\n",
       "output": null,
@@ -1649,7 +1649,7 @@
       ]
     },
     {
-      "name": "require with a template is no require: src/x.js",
+      "name": "require with a template is all (patch): src/x.js",
       "file": "src/x.js",
       "code": "const o = require(`one`)\nexport const c = o.One.Camera\n",
       "output": null,
@@ -1771,7 +1771,7 @@
       ]
     },
     {
-      "name": "JSX of the binding alone: app/r.tsx",
+      "name": "JSX of the binding alone is all (patch): app/r.tsx",
       "file": "app/r.tsx",
       "code": "import { One } from 'one'\nexport default function R() { return <One /> }\n",
       "output": null,
@@ -2347,6 +2347,248 @@
         "dynamic or re-exported one",
         "One.iOS",
         "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported alias of One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const O = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported alias of a platform namespace: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const I = One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported let assigned later: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport let O: any\nO = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 48",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported destructure: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const { iOS } = One\n",
+      "output": null,
+      "escapes": [
+        "One read at 49",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported destructure of a platform: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const { Camera } = One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported namespace that holds an alias: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport namespace NS { export const O = One }\n",
+      "output": null,
+      "escapes": [
+        "One read at 65",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an exported alias of a namespace import: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport const M = N\n",
+      "output": null,
+      "escapes": [
+        "One read at 42",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an alias exported by a specifier: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nexport { I }\n",
+      "output": "import { One } from 'one'\n\nconst I = One.iOS\nexport { I }\n",
+      "escapes": [
+        "One read at 53",
+        "One read at 53",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an alias exported as default: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nexport default I\n",
+      "output": "import { One } from 'one'\n\nconst I = One.iOS\nexport default I\n",
+      "escapes": [
+        "One read at 59",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: export import of a namespace member: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import * as N from 'one'\nexport import O = N.One\n",
+      "output": null,
+      "escapes": [
+        "One read at 43",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: import equals require: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import O = require('one')\nexport const c = O.One.Location\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "closed: require of a template: src/x.js",
+      "file": "src/x.js",
+      "code": "const o = require(`one`)\nexport const c = o.One.Location\n",
+      "output": null,
+      "escapes": [
+        "dynamic or re-exported one"
+      ]
+    },
+    {
+      "name": "closed: a namespace as a JSX element: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One.iOS /> }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: One as a JSX element: app/r.tsx",
+      "file": "app/r.tsx",
+      "code": "import { One } from 'one'\nexport default function R() { return <One /> }\n",
+      "output": null,
+      "escapes": [
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a value passed: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nimport { use } from './u'\nuse(One)\n",
+      "output": null,
+      "escapes": [
+        "One read at 56",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a value returned: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const f = () => One.iOS\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a decorator of One: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\n@One\nexport class X {}\n",
+      "output": null,
+      "escapes": [
+        "One read at 27",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a default parameter: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport function f(n = One.iOS) { return n }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a class field value: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport class X { s = One.iOS }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an array element: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = [One.iOS]\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: an object value: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = { s: One.iOS }\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a template element: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = `${One}`\n",
+      "output": null,
+      "escapes": [
+        "One read at 46",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: a namespace in a sequence: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nexport const a = (0, One.iOS)\n",
+      "output": null,
+      "escapes": [
+        "One.iOS",
+        "One reference left unrewritten"
+      ]
+    },
+    {
+      "name": "closed: still safe: a static read, a local alias and a local destructure: src/x.ts",
+      "file": "src/x.ts",
+      "code": "import { One } from 'one'\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [I.Map, Location, U.VStack, One.iOS.Camera, One['Print']]\n",
+      "output": "import { One } from 'one'\nimport { Map as __one_member_0 } from \"<one>/dist/esm/platform/mapControls.native.js\";\n\nconst I = One.iOS\nconst { Location } = One\nlet U: any\nU = One.UI\nOne.iOS;\nexport const a = [__one_member_0, Location, U.VStack, One.iOS.Camera, One['Print']]\n",
+      "escapes": [
+        "One read at 65",
+        "One.UI",
+        "One.iOS",
+        "One.iOS.Camera",
+        "One read at 161",
         "One reference left unrewritten"
       ]
     }
