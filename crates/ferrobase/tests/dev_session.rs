@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use dev::{DevSocket, Harness, repo};
 use ferrobase::dev::events::{BuildState, Event};
 use ferrobase::dev::rules::Action;
+use ferrobase::dev::session::Turn;
 use serde_json::{Value, json};
 
 const GLOBAL_CSS: &str = "@import 'tailwindcss';\n\n.dev-rule {\n    margin: 7px;\n}\n";
@@ -521,4 +522,169 @@ async fn react_compiler_has_cache_hits_in_a_second_session_on_the_same_data() {
     let mut second = Harness::start_on(&app, &data, dirs, |_| {}).await;
     let _socket = page_on_home(&mut second).await;
     assert_eq!(count(&cache), before, "each file of the second session was a hit");
+}
+
+// Review of Task 23.
+
+/// The next `built` event whose changed paths are `changed`; the events before it (a lazy compile can give a `built`
+/// with no path, when it adds a CSS file) are skipped.
+async fn built_for(h: &mut Harness, changed: &[&str]) -> (u64, Action) {
+    loop {
+        if let Event::Built { build, changed: paths, action, .. } = h.event().await
+            && paths == changed
+        {
+            return (build, action);
+        }
+    }
+}
+
+/// Item 1: lazy requests do not hold off the batches. Eight threads ask for a lazy route with no pause. A batch that
+/// waits runs at the latest in the turn after the turn that runs when it comes (the turn log of the loop, a test
+/// hook; no time).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
+    let mut h = start().await;
+    let (page, _) = h.socket().await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (answered, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let url = format!(
+        "http://127.0.0.1:{}/__ferrobase/dev/lazy?id={}&client={}",
+        h.port,
+        dev::encode("app/index.tsx?rolldown-lazy=1"),
+        page.client
+    );
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let (url, stop, answered) = (url.clone(), stop.clone(), answered.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = ureq::get(&url).call();
+                    let _ = answered.send(());
+                }
+            })
+        })
+        .collect();
+    for _ in 0..16 {
+        answers.recv().await.unwrap();
+    }
+    let before = h.turns.lock().unwrap().len();
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_FLOOD:")));
+    built_for(&mut h, &["app/Counter.tsx"]).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let turns = h.turns.lock().unwrap().clone();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    let at = turns[before..].iter().position(|turn| *turn == Turn::Batch).expect("the batch is in the turn log");
+    assert!(at <= 1, "the batch ran {at} turns after it came: {:?}", &turns[before..before + at + 1]);
+}
+
+/// Item 3 (probe p2): a new engine that does not start keeps the pages that are connected. Such a page whose socket
+/// closes and connects again, with no build in the gap, is no stale page: it gets no reload then, and the engine of
+/// the fix registers it.
+#[tokio::test]
+async fn a_failed_engine_start_keeps_a_connected_page() {
+    let mut h = start().await;
+    let page = page_on_home(&mut h).await;
+    let (client, build) = (page.client.clone(), page.build);
+    let good = h.read("package.json");
+    h.send_one(h.write("package.json", "{"));
+    failed(h.event().await);
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    let (session, _) = h.page_meta().await;
+    let (mut again, ready) = h.socket_hello(&client, &session, build).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.send_one(h.write("package.json", &good));
+    let (fixed, action) = built_for(&mut h, &["package.json"]).await;
+    assert_eq!(action, Action::Reload);
+    let frame = again.next_of("reload").await.0;
+    assert_ne!(frame["reason"], "a build happened while the page was away", "{frame}");
+    assert_eq!(frame["build"], fixed, "{frame}");
+    let (status, _) = h.lazy("app/index.tsx?rolldown-lazy=1", &client).await;
+    assert_eq!(status, 200, "the new engine registered the page");
+}
+
+/// Item 4 (spec D34): a page that is away while a new engine does not start comes back to a reload, with the reason.
+#[tokio::test]
+async fn a_page_away_during_a_failed_engine_start_reloads_when_it_comes_back() {
+    let mut h = start().await;
+    let page = page_on_home(&mut h).await;
+    let (client, build) = (page.client.clone(), page.build);
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    h.send_one(h.write("package.json", "{"));
+    failed(h.event().await);
+    let (session, current) = h.page_meta().await;
+    assert_eq!(current, build, "a failed batch gives no new build number");
+    let (mut again, ready) = h.socket_hello(&client, &session, build).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let frame = again.next_of("reload").await.0;
+    assert_eq!(frame["reason"], "a build happened while the page was away", "{frame}");
+}
+
+/// Item 7: a batch whose web task built but whose styles step failed keeps the site of the last good batch: the entry
+/// does not list the new route until the stylesheet is fixed.
+#[tokio::test]
+async fn a_batch_whose_styles_fail_keeps_the_last_good_output() {
+    let mut h = start().await;
+    // The stylesheet is built once a page opened the layout, which imports `global.css`.
+    let _socket = page_with_stylesheet(&mut h).await;
+    let route = h.write("app/later.tsx", "export default function Later() {\n    return <p>LATER</p>\n}\n");
+    let css = h.write("global.css", "@import 'tailwindcss';\n\n.dev-rule {\n    @apply no-such-utility;\n}\n");
+    h.send(vec![vec![route, css]]);
+    failed(h.event().await);
+    let entry = h.get("/assets/entry.js").await.1;
+    assert!(!entry.contains("app/later.tsx?rolldown-lazy=1"), "the site has the output of the failed batch");
+    h.send_one(h.write("global.css", GLOBAL_CSS));
+    built(h.event().await);
+    let entry = h.get("/assets/entry.js").await.1;
+    assert!(entry.contains("app/later.tsx?rolldown-lazy=1"), "the good batch publishes the new route");
+}
+
+/// Item 8: a page whose route did not open reloads after the next good batch with a new build number, also when the
+/// batch gives no page anything (else the shell's guard, once for each build, could refuse the reload).
+#[tokio::test]
+async fn a_page_whose_route_failed_reloads_with_a_new_build_number() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = Harness::start(&fixture(), &added, |_| {}).await;
+    let (mut page, ready) = h.socket().await;
+    let (status, _) = h.lazy("app/about.tsx?rolldown-lazy=1", &page.client).await;
+    assert_eq!(status, 500);
+    page.next_of("error").await;
+    h.send_one(h.write("lib/unused.ts", "export const unused = 1\n"));
+    let (build, _) = built_for(&mut h, &["lib/unused.ts"]).await;
+    let frame = page.next_of("reload").await.0;
+    assert_eq!(frame["reason"], "a route of the page did not open", "{frame}");
+    assert!(frame["build"].as_u64() > ready["build"].as_u64(), "{frame} after {ready}");
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+/// Item 8: the end of the loop closes the dev sockets.
+#[tokio::test]
+async fn the_end_of_the_loop_closes_the_dev_sockets() {
+    let mut h = start().await;
+    let mut page = page_on_home(&mut h).await;
+    let _dirs = h.stop().await;
+    page.closed().await;
+}
+
+/// Item 8: the stale ids are those of one engine: a new engine forgets the older ones.
+#[tokio::test]
+async fn a_new_engine_forgets_the_pages_that_were_stale() {
+    let mut h = start().await;
+    let page = page_on_home(&mut h).await;
+    let client = page.client.clone();
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_STALE:")));
+    built(h.event().await);
+    // A new engine; then the page of the old engine comes back with the current build: it is a new page.
+    h.send_one(h.write("package.json", &h.read("package.json")));
+    let (build, _) = built_for(&mut h, &["package.json"]).await;
+    let (session, _) = h.page_meta().await;
+    let (mut again, ready) = h.socket_hello(&client, &session, build).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut again, "app/index.tsx").await;
 }

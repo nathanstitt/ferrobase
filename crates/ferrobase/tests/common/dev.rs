@@ -10,7 +10,7 @@ use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
-use ferrobase::dev::session::{DevSession, SessionOptions};
+use ferrobase::dev::session::{DevSession, SessionOptions, Turn};
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -34,6 +34,8 @@ pub struct Harness {
     pub ready: Event,
     /// The sockets of the session (its test hooks).
     pub clients: Arc<Clients>,
+    /// The turns of the loop, in order (a test hook of the session).
+    pub turns: Arc<std::sync::Mutex<Vec<Turn>>>,
     dirs: Vec<tempfile::TempDir>,
     sender: Option<UnboundedSender<Waiting>>,
     events: broadcast::Receiver<Event>,
@@ -112,6 +114,7 @@ impl Harness {
         let session = DevSession::start(options, Box::new(source)).await.unwrap();
         let events = session.events();
         let clients = session.clients();
+        let turns = session.turns();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
         let server = tokio::spawn(async move {
@@ -124,6 +127,7 @@ impl Harness {
             port,
             ready,
             clients,
+            turns,
             dirs,
             sender: Some(sender),
             events,
@@ -354,5 +358,18 @@ impl DevSocket {
     /// Closes the socket.
     pub async fn close(mut self) {
         let _ = self.stream.close(None).await;
+    }
+
+    /// Waits for the end of the socket: the text frames before it are returned.
+    pub async fn closed(&mut self) -> Vec<Value> {
+        let mut before = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(HANG_GUARD, self.stream.next()).await.expect("no close within the hang guard");
+            match frame {
+                None | Some(Err(_) | Ok(Message::Close(_))) => return before,
+                Some(Ok(Message::Text(text))) => before.push(serde_json::from_str(text.as_str()).unwrap()),
+                Some(Ok(_)) => {}
+            }
+        }
     }
 }

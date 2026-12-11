@@ -73,6 +73,30 @@ const AWAY_DURING_A_BUILD: &str = "a build happened while the page was away";
 /// The reason of the reload of a page whose route did not open, after the next good build.
 const ROUTE_FAILED: &str = "a route of the page did not open";
 
+/// What one turn of the loop did. The test hook `DevSession::turns` (feature `test-support`) records them: the order of
+/// the turns shows that a batch that waits is not held off by client events and lazy requests (review of Task 23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// A change batch.
+    Batch,
+    /// An event of a dev socket.
+    Client,
+    /// A lazy request that the loop compiled.
+    Lazy,
+    /// A lazy request whose connection had closed: the loop dropped it.
+    LazyDropped,
+}
+
+/// What the loop takes next.
+enum Work {
+    Client(ClientEvent),
+    Lazy(LazyRequest),
+    Batch(Option<Waiting>),
+}
+
+/// The most lazy requests that wait for the loop; a request after them waits for a place (review of Task 23).
+const LAZY_QUEUE: usize = 64;
+
 /// The answer of the loop to a lazy request.
 enum LazyAnswer {
     /// The code of the chunk.
@@ -105,7 +129,7 @@ struct Shared {
     site: Arc<RwLock<DevSite>>,
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
     hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
-    lazy: mpsc::UnboundedSender<LazyRequest>,
+    lazy: mpsc::Sender<LazyRequest>,
 }
 
 /// One dev session: the parts of spec 6.
@@ -118,8 +142,8 @@ pub struct DevSession {
     _lock: std::fs::File,
     events: broadcast::Sender<Event>,
     shared: Shared,
-    client_events: mpsc::UnboundedReceiver<ClientEvent>,
-    lazy_requests: mpsc::UnboundedReceiver<LazyRequest>,
+    client_events: mpsc::Receiver<ClientEvent>,
+    lazy_requests: mpsc::Receiver<LazyRequest>,
     backend: Option<Backend>,
     /// The inputs of the backend that runs (the backend procedure of Task 24 compares them).
     #[expect(dead_code, reason = "the backend procedure (Task 24) compares the inputs of a new load with these")]
@@ -151,6 +175,9 @@ pub struct DevSession {
     stale: BTreeSet<String>,
     /// The pages whose route did not open: they reload after the next good build.
     lazy_failed: BTreeSet<String>,
+    /// Each turn of the loop, in order (a test hook).
+    #[cfg(feature = "test-support")]
+    turns: Arc<std::sync::Mutex<Vec<Turn>>>,
 }
 
 fn write_site(site: &RwLock<DevSite>) -> std::sync::RwLockWriteGuard<'_, DevSite> {
@@ -213,7 +240,7 @@ impl DevSession {
         let backend = started.map_err(StartFailure::into_error)?;
         let session = session_id()?;
         let (clients, client_events) = Clients::new(session.clone(), port);
-        let (lazy, lazy_requests) = mpsc::unbounded_channel();
+        let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
         let shared = Shared {
             port,
             clients,
@@ -251,6 +278,8 @@ impl DevSession {
             pages: BTreeMap::new(),
             stale: BTreeSet::new(),
             lazy_failed: BTreeSet::new(),
+            #[cfg(feature = "test-support")]
+            turns: Arc::default(),
         };
         match dev.first_build().await {
             Ok(()) => dev.publish(),
@@ -273,6 +302,21 @@ impl DevSession {
     #[must_use]
     pub fn clients(&self) -> Arc<Clients> {
         self.shared.clients.clone()
+    }
+
+    /// The turns of the loop, in order. A test hook.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn turns(&self) -> Arc<std::sync::Mutex<Vec<Turn>>> {
+        self.turns.clone()
+    }
+
+    /// Records one turn of the loop (a test hook; nothing in the product).
+    fn record(&self, turn: Turn) {
+        #[cfg(feature = "test-support")]
+        self.turns.lock().unwrap_or_else(PoisonError::into_inner).push(turn);
+        #[cfg(not(feature = "test-support"))]
+        let _ = turn;
     }
 
     /// The router: the guard for each request (`guard::check`, and `guard::protect` on each answer), `/ws` on the
@@ -352,21 +396,47 @@ impl DevSession {
             // The `failed` event of the first build, after `ready`.
             self.emit(Event::failed(Vec::new(), errors));
         }
+        // A batch that waits goes next after each turn that was no batch (review of Task 23): the events of the sockets
+        // and the lazy requests go first otherwise, but they cannot hold off the batches.
+        let mut batch_first = false;
         loop {
-            tokio::select! {
-                biased;
-                Some(event) = self.client_events.recv() => self.client_event(event).await,
-                Some(request) = self.lazy_requests.recv() => {
+            let next = if batch_first {
+                tokio::select! {
+                    biased;
+                    waiting = self.source.next() => Work::Batch(waiting),
+                    Some(event) = self.client_events.recv() => Work::Client(event),
+                    Some(request) = self.lazy_requests.recv() => Work::Lazy(request),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(event) = self.client_events.recv() => Work::Client(event),
+                    Some(request) = self.lazy_requests.recv() => Work::Lazy(request),
+                    waiting = self.source.next() => Work::Batch(waiting),
+                }
+            };
+            batch_first = !matches!(next, Work::Batch(_));
+            match next {
+                Work::Client(event) => {
+                    self.client_event(event).await;
+                    self.record(Turn::Client);
+                }
+                // The page went away before the loop took its request: nothing to compile.
+                Work::Lazy(request) if request.answer.is_closed() => self.record(Turn::LazyDropped),
+                Work::Lazy(request) => {
                     let answer = self.lazy(&request.id, &request.client).await;
                     // A request whose connection closed has no one to answer.
                     let _ = request.answer.send(answer);
+                    self.record(Turn::Lazy);
                 }
-                waiting = self.source.next() => match waiting {
-                    Some(waiting) => self.batch(waiting).await,
-                    None => break,
-                },
+                Work::Batch(Some(waiting)) => {
+                    self.batch(waiting).await;
+                    self.record(Turn::Batch);
+                }
+                Work::Batch(None) => break,
             }
         }
+        self.shared.clients.close_all();
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {
@@ -410,6 +480,9 @@ impl DevSession {
         let pages = std::mem::take(&mut self.pages);
         match DevWeb::start(&self.app, self.dev_options()).await {
             Ok((web, task)) => {
+                // The stale ids are those of the last engine only (review of Task 23): a config batch always gives a new
+                // build number, so a page of an older engine comes back with an older build, which the sockets refuse.
+                self.stale.clear();
                 for (client, connected) in pages {
                     if connected {
                         web.register_client(&client).await;
@@ -423,7 +496,16 @@ impl DevSession {
                 Ok(task)
             }
             Err(error) => {
-                self.stale.extend(pages.into_keys());
+                // No engine runs. A page that is connected stays a page: the engine of the fix registers it, and it
+                // gets that batch's frame. Only a page that is away when the engine goes cannot come back to its
+                // state (review of Task 23).
+                for (client, connected) in pages {
+                    if connected {
+                        self.pages.insert(client, true);
+                    } else {
+                        self.stale.insert(client);
+                    }
+                }
                 self.start_errors = error.diagnostics();
                 Err(self.start_errors.clone())
             }
@@ -549,24 +631,45 @@ impl DevSession {
             }
         };
         let mut css_files_changed = false;
+        let mut built = None;
         if let Some(task) = &task {
             match &task.build {
                 Ok(output) => {
                     css_files_changed = output.css_files != self.css_files;
-                    self.css_files.clone_from(&output.css_files);
-                    self.output = Some(output.clone());
+                    built = Some(output.clone());
                 }
                 Err(errors) => return Err(errors.clone()),
             }
         }
-        if classes.public {
-            self.read_public()?;
+        // The site and the CSS file list get the new output only when `public/` and the styles step succeed too: a
+        // failed batch keeps the files of the last good batch, and the next batch runs the styles step again (review
+        // of Task 23).
+        let previous_css = match &built {
+            Some(output) => std::mem::replace(&mut self.css_files, output.css_files.clone()),
+            None => self.css_files.clone(),
+        };
+        let rest = async {
+            if classes.public {
+                self.read_public()?;
+            }
+            if classes.style || css_files_changed || full {
+                return self.run_styles().await;
+            }
+            Ok(false)
         }
-        let mut css_changed = false;
-        if classes.style || css_files_changed || full {
-            css_changed = self.run_styles().await?;
+        .await;
+        match rest {
+            Ok(css_changed) => {
+                if built.is_some() {
+                    self.output = built;
+                }
+                Ok((task, css_changed))
+            }
+            Err(errors) => {
+                self.css_files = previous_css;
+                Err(errors)
+            }
         }
-        Ok((task, css_changed))
     }
 
     /// Steps 7 and 8: a good batch.
@@ -589,6 +692,13 @@ impl DevSession {
                     Some(update) => decide(facts, page_update(update)),
                     None if page_change == PageChange::Code && !facts.reload_class => Decision::Reload(JOINED_DURING_A_BUILD),
                     None => decide(facts, PageUpdate::Noop),
+                };
+                // A page whose route did not open reloads after a good build. Its reload is part of the action, so
+                // that it carries a new build number (review of Task 23).
+                let decision = if self.lazy_failed.contains(&client) && !matches!(decision, Decision::Reload(_)) {
+                    Decision::Reload(ROUTE_FAILED)
+                } else {
+                    decision
                 };
                 (client, decision, update)
             })
@@ -623,13 +733,11 @@ impl DevSession {
             if was_error {
                 frames.push(ServerFrame::Clear { kind: ErrorKind::Build });
             }
-            let decision = if self.lazy_failed.remove(client) && !matches!(decision, Decision::Reload(_)) {
+            if self.lazy_failed.remove(client) && !was_error {
+                // The page shows the error of its route.
                 frames.push(ServerFrame::Clear { kind: ErrorKind::Build });
-                Decision::Reload(ROUTE_FAILED)
-            } else {
-                *decision
-            };
-            match decision {
+            }
+            match *decision {
                 Decision::Reload(reason) => frames.push(ServerFrame::Reload { build: self.build, reason: reason.to_string() }),
                 Decision::Update { js, css } => {
                     let js = match update {
@@ -817,12 +925,13 @@ async fn shell() -> Response {
 }
 
 /// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
-async fn lazy_chunk(lazy: &mpsc::UnboundedSender<LazyRequest>, query: LazyQuery) -> Response {
+async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
     if !is_client_id(&query.client) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let (answer, answered) = oneshot::channel();
-    if lazy.send(LazyRequest { id: query.id, client: query.client, answer }).is_err() {
+    // A full queue makes the request wait for a place; a connection that closes meanwhile drops this future.
+    if lazy.send(LazyRequest { id: query.id, client: query.client, answer }).await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     match answered.await {

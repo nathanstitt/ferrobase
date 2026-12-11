@@ -63,8 +63,9 @@
     window.__ferrobase_dev__ = shell;
 
     /**
-     * Reloads the page for the `reload` frame of `build`, at most once for each build number: a server whose page and
-     * sockets do not agree on the build would else make the page reload with no end (review of Task 22).
+     * Reloads the page for the `reload` frame of `build`, at most once for each build of a session: a server whose page
+     * and sockets do not agree on the build would else make the page reload with no end (review of Task 22). The key
+     * has the session: a `ferrobase dev` that starts again counts its builds from 1 again (review of Task 23).
      * @param {number} build
      * @param {string} reason
      */
@@ -76,8 +77,9 @@
         } catch {
             seen = [];
         }
-        const builds = Array.isArray(seen) ? seen.filter((each) => typeof each === 'number') : [];
-        if (builds.includes(build)) {
+        const key = session + ' ' + build;
+        const builds = Array.isArray(seen) ? seen.filter((each) => typeof each === 'string') : [];
+        if (builds.includes(key)) {
             showOverlay('update', [
                 {
                     code: 'reload_loop',
@@ -86,7 +88,7 @@
             ]);
             return;
         }
-        builds.push(build);
+        builds.push(key);
         sessionStorage.setItem(RELOADED, JSON.stringify(builds.slice(-50)));
         console.info('[ferrobase dev] reload: ' + reason);
         location.reload();
@@ -203,8 +205,12 @@
             case 'ready':
                 // A socket that connected again keeps the client id: the server kept the page's state when no build
                 // happened in the gap, and answered `reload` when one did (spec D34).
+                // The error that `ready` carries is the whole truth now: with none, an overlay that shows is old (the
+                // error was fixed while the socket was away).
                 if (frame.error) {
                     showOverlay(frame.error.kind, frame.error.errors);
+                } else {
+                    removeOverlay();
                 }
                 return;
             case 'reload':

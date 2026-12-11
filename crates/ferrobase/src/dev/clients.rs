@@ -87,13 +87,22 @@ pub struct Clients {
     state: watch::Sender<PageState>,
     /// The pages after `hello`, by client id.
     pages: Mutex<BTreeMap<String, Page>>,
-    events: mpsc::UnboundedSender<ClientEvent>,
+    /// The events for the loop, at most [`CLIENT_EVENTS`] waiting: a socket waits for a place (review of Task 23).
+    events: mpsc::Sender<ClientEvent>,
+    /// `true` when the session ended ([`Clients::close_all`]): each socket closes, and no new socket opens.
+    closing: watch::Sender<bool>,
     /// The open sockets (before and after `hello`), at most [`MAX_DEV_SOCKETS`].
     sockets: watch::Sender<usize>,
     /// Raised by a test: the wait for `hello` of each socket that was open before ends as at [`HELLO_LIMIT`].
     #[cfg(feature = "test-support")]
     hello_fired: watch::Sender<u64>,
+    /// Set by a test: the task of each socket takes no frame from its queue while it is `true`.
+    #[cfg(feature = "test-support")]
+    frames_held: watch::Sender<bool>,
 }
+
+/// The most events of the sockets that wait for the loop.
+pub const CLIENT_EVENTS: usize = 1024;
 
 /// The longest time that a socket may wait before its `hello`. Else 32 sockets that say nothing would keep each page
 /// out (review of Task 22).
@@ -131,17 +140,20 @@ impl Clients {
     /// The sockets of the session `session` on the listener's `port`, with build 1 and no error, and the receiver of
     /// their events.
     #[must_use]
-    pub fn new(session: String, port: u16) -> (Arc<Clients>, mpsc::UnboundedReceiver<ClientEvent>) {
-        let (events, receiver) = mpsc::unbounded_channel();
+    pub fn new(session: String, port: u16) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
+        let (events, receiver) = mpsc::channel(CLIENT_EVENTS);
         let clients = Clients {
             session,
             port,
             state: watch::Sender::new(PageState { build: 1, error: None }),
             pages: Mutex::default(),
             events,
+            closing: watch::Sender::new(false),
             sockets: watch::Sender::new(0),
             #[cfg(feature = "test-support")]
             hello_fired: watch::Sender::new(0),
+            #[cfg(feature = "test-support")]
+            frames_held: watch::Sender::new(false),
         };
         (Arc::new(clients), receiver)
     }
@@ -178,11 +190,38 @@ impl Clients {
         }
     }
 
+    /// Closes each socket, and refuses each later upgrade with 503: the session ended (review of Task 23).
+    pub fn close_all(&self) {
+        self.closing.send_replace(true);
+    }
+
+    /// Ends when [`Clients::close_all`] was called.
+    async fn closed(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.closing.subscribe().wait_for(|closing| *closing).await;
+    }
+
     /// Ends the wait for `hello` of each socket whose upgrade was answered before this call, as the end of
     /// [`HELLO_LIMIT`] does. A test hook.
     #[cfg(feature = "test-support")]
     pub fn fire_hello_limit(&self) {
         self.hello_fired.send_modify(|fired| *fired += 1);
+    }
+
+    /// While `held`, the task of each socket takes no frame from its queue, so that a test can fill the queue. A test
+    /// hook.
+    #[cfg(feature = "test-support")]
+    pub fn hold_frames(&self, held: bool) {
+        self.frames_held.send_replace(held);
+    }
+
+    /// Ends when no test holds the frames ([`Clients::hold_frames`]); at once in the product.
+    async fn frames_released(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The sender lives as long as `self`.
+            let _ = self.frames_held.subscribe().wait_for(|held| !*held).await;
+        }
     }
 
     /// The mark of the time of an upgrade, for [`Clients::hello_limit`].
@@ -224,6 +263,9 @@ impl Clients {
         if let Err(status) = guard::check(&headers, self.port) {
             return status.into_response();
         }
+        if *self.closing.borrow() {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let Some(slot) = Slot::take(&self) else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -244,6 +286,7 @@ impl Clients {
         let hello = tokio::select! {
             text = next_text(&mut socket) => text,
             () = self.hello_limit(mark) => None,
+            () = self.closed() => None,
         };
         let Some(Ok(ClientFrame::Hello { client, session, build })) = hello.map(|text| parse_client_frame(&text)) else {
             close(socket).await;
@@ -268,13 +311,19 @@ impl Clients {
         }
         let (sender, mut frames) = mpsc::channel(PAGE_QUEUE);
         let behind = Arc::new(tokio::sync::Notify::new());
+        // The place of `Joined` in the queue of the loop is taken before the lock (no wait under it). It fails only when
+        // the loop ended.
+        let Ok(permit) = self.events.reserve().await else {
+            close(socket).await;
+            return;
+        };
         // A second socket with the id of a page that is open is no page of its own. `Joined` is sent under the lock,
         // as `Gone` is: so the loop gets the events of one id in the order of the map's changes.
         let added = match self.lock_pages().entry(client.clone()) {
             std::collections::btree_map::Entry::Occupied(_) => false,
             std::collections::btree_map::Entry::Vacant(place) => {
                 place.insert(Page { sender, behind: behind.clone() });
-                let _ = self.events.send(ClientEvent::Joined { client: client.clone() });
+                permit.send(ClientEvent::Joined { client: client.clone() });
                 true
             }
         };
@@ -288,10 +337,14 @@ impl Clients {
         }
         {
             // `Gone` under the lock (review of Task 22): a page that connects again with its id after the removal
-            // sends its `Joined` after this `Gone`, so the loop never removes the new page by mistake.
+            // sends its `Joined` after this `Gone`, so the loop never removes the new page by mistake. Its place in the
+            // queue is taken before the lock; with no place (the loop ended) no one reads it.
+            let permit = self.events.reserve().await;
             let mut pages = self.lock_pages();
             pages.remove(&client);
-            let _ = self.events.send(ClientEvent::Gone { client });
+            if let Ok(permit) = permit {
+                permit.send(ClientEvent::Gone { client });
+            }
         }
         match code {
             Some(code) => close_with(socket, code).await,
@@ -312,6 +365,7 @@ impl Clients {
             tokio::select! {
                 biased;
                 () = behind.notified() => return Some(CLOSE_BEHIND),
+                () = self.closed() => return None,
                 text = next_text(socket) => {
                     let event = match text.map(|text| parse_client_frame(&text)) {
                         Some(Ok(ClientFrame::Delivered { file })) => ClientEvent::Delivered { file },
@@ -319,9 +373,13 @@ impl Clients {
                         // A second `hello`, a frame that is refused, or the end of the socket.
                         _ => return None,
                     };
-                    let _ = self.events.send(event);
+                    // A full queue makes the socket wait; an error is a loop that ended.
+                    let _ = self.events.send(event).await;
                 }
-                frame = frames.recv() => {
+                frame = async {
+                    self.frames_released().await;
+                    frames.recv().await
+                } => {
                     // The sender is in the map until this task ends: the queue does not end first.
                     let frame = frame?;
                     if !send(socket, &frame).await {

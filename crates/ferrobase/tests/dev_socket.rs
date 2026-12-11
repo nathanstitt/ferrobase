@@ -11,7 +11,7 @@ use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, sync::mpsc::UnboundedReceiver};
+use tokio::{net::TcpStream, sync::mpsc::Receiver};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Error, Message, client::IntoClientRequest, http::HeaderValue},
@@ -25,7 +25,7 @@ const PAGE_B: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 struct Server {
     port: u16,
     clients: Arc<Clients>,
-    events: UnboundedReceiver<ClientEvent>,
+    events: Receiver<ClientEvent>,
 }
 
 impl Server {
@@ -325,7 +325,8 @@ async fn a_socket_with_no_hello_closes_at_the_hello_limit() {
 async fn a_page_that_falls_behind_closes_with_the_reload_code() {
     let mut server = Server::start().await;
     let mut socket = server.joined(PAGE_A).await;
-    // The test runs on one thread: the socket's task does not run between these sends, so the queue fills.
+    // The socket's task takes no frame from the queue while the test holds the frames: the queue fills.
+    server.clients.hold_frames(true);
     let sent = (0..=PAGE_QUEUE).filter(|n| server.clients.send(PAGE_A, ServerFrame::Reload { build: 1, reason: n.to_string() })).count();
     assert_eq!(sent, PAGE_QUEUE);
     let code = loop {
@@ -358,17 +359,7 @@ async fn a_page_connects_again_with_its_own_id() {
     assert_eq!(server.clients.ids(), [PAGE_A]);
 }
 
-/// Review of Task 22 (items 5 and 6): the shell keeps its client id when its socket connects again (spec D34: the
-/// server answers `reload` when a build happened in the gap), reloads for the close code `CLOSE_BEHIND`, and reloads at
-/// most once for each build number.
-#[test]
-fn the_shell_keeps_its_id_and_reloads_once_for_each_build() {
-    let shell = ferrobase::dev::clients::DEV_SHELL;
-    assert_eq!(shell.matches("crypto.randomUUID()").count(), 1, "the shell makes one client id");
-    assert!(shell.contains(&CLOSE_BEHIND.to_string()), "the shell knows the close code {CLOSE_BEHIND}");
-    assert!(shell.contains("sessionStorage"), "the shell records the builds for which it reloaded");
-}
-
+/// What the shell does (a reload once for each build, the close code `CLOSE_BEHIND`) is tested in `tests/dev_shell.rs`.
 #[test]
 fn the_shell_is_one_script_with_no_import() {
     let shell = ferrobase::dev::clients::DEV_SHELL;

@@ -239,6 +239,8 @@ The read rule, the server-code guard, the env rule (`FERROBASE_PUBLIC_`), the as
 
 The dev output is not a product. It can hold an absolute path of the machine: the id of a lazy route (fact R13) is the absolute path of its file (decision D31).
 
+What a page sees: a lazy id relative to the app, or, for a file outside the app, an opaque token of the session (`@ext/<n>`). The ids of other modules outside the app (a linked package) stay relative to the app in the chunks, the patches and the maps (`../../<dir>/linkedpkg/later.js`). Only the developer's own page sees them: the dev server answers only same-origin requests (the guard, CORP, `Sec-Fetch-Site`). (Ruling of the review of Task 23; the owner can veto.)
+
 ### Routes
 
 - With `dev_mode.lazy`, the build does not compile a route file until a page asks for it. A page asks through the runtime (`requestLazy`), and the dev server answers `GET /__ferrobase/dev/lazy?id=<id>&client=<client>` with the modules that this page does not hold, as factories (fact R13).
