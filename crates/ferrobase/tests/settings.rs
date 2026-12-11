@@ -440,23 +440,17 @@ fn note(id: &str, title: &str) -> serde_json::Value {
     json!([{ "op": "insert", "collection": "notes/notes", "row": { "id": test_id(id), "title": title, "private": false, "owner": test_id("alice") } }])
 }
 
-/// The flag reaches the writer: a hook that never ends gets `hook_timeout` at the small limit, and the start logs the
-/// limit that the writer got. The second write is to a collection with no hook, so that no write of the test depends on
-/// the speed of the machine (a passing hook under a limit of 20 ms would).
-#[tokio::test]
-async fn a_small_hook_limit_from_the_flag_ends_a_hook_that_never_ends() {
+/// The start logs the hook limit of the flag. The behaviour (a hook ends at the limit of the flag and not at the
+/// default) is `the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer`: a write here would run on the real
+/// clock, and a hook that never ends also ends at the default limit (review 6 of 3a, item 7).
+#[test]
+fn the_start_logs_the_hook_limit_of_the_flag() {
     let app = example_with_looping_hook();
     let data = tempfile::tempdir().unwrap();
-    let (server, stderr) = spawn_serve(app.path(), data.path(), &["--hook-limit-ms", "20", "--log-format", "json"], "ferrobase=info");
+    let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--hook-limit-ms", "20", "--log-format", "json"], "ferrobase=info");
     let started = line_where(stderr, |line| line.contains("server_code_settings"));
     let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
     assert_eq!(started["fields"]["hook_limit_ms"], 20, "{started}");
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
-    let looped = tokio::time::timeout(HANG_GUARD, alice.write("w1", note("n1", "loop"))).await.expect("no write result");
-    assert_eq!(looped["error"]["code"], "hook_timeout", "{looped}");
-    let author = json!([{ "op": "insert", "collection": "notes/authors", "row": { "id": test_id("alice"), "name": "Alice", "user": test_id("alice") } }]);
-    let written = tokio::time::timeout(HANG_GUARD, alice.write("w2", author)).await.expect("no write result");
-    assert_eq!(written["ok"], true, "{written}");
 }
 
 #[tokio::test]
