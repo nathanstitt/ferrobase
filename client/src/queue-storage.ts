@@ -92,7 +92,12 @@ export interface QueueStore {
     readonly notices: readonly QueueNotice[]
     /** False when the platform can delete the store under storage pressure; null when unknown. */
     durable(): Promise<boolean | null>
-    load(): Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
+    /**
+     * Every entry of this owner, and of each other owner that is not living (they become this owner's). An entry that
+     * became this owner's while the load ran can come in the load and also through `onAdopted`: the caller takes each
+     * `n` once (the queue core does).
+     */
+    load():Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
     add(entry: NewEntry): Promise<number>
     /**
      * Stores `sentUnder` of the entries `ns` where it is null (their frames leave now). Null clears it (their frames

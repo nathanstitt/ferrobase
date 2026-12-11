@@ -418,8 +418,20 @@ export function createQueue(deps: QueueDeps): QueueCore {
         for (const notice of opened.notices) report(new FerrobaseError(notice.code, NOTICE_MESSAGES[notice.code](notice.entries)))
         const durable = await opened.durable().catch(() => null)
         setStatus({ mode: opened.mode, durable })
+        // An entry is taken once. The store can give an entry to `onAdopted` while the load waits (an owner died and the
+        // store moved its entries to this owner), and the load then reads it as this owner's too. The entries adopted
+        // before the load ended join the loaded ones by `n`; each `n` that the core took is not taken again.
+        const taken = new Set<number>()
+        let early: StoredEntry[] | null = []
         opened.onAdopted((stored) => {
-            const entries = fromStore(stored)
+            if (early !== null) {
+                early.push(...stored)
+                return
+            }
+            const fresh = stored.filter((each) => !taken.has(each.n))
+            if (fresh.length === 0) return
+            for (const each of fresh) taken.add(each.n)
+            const entries = fromStore(fresh)
             for (const entry of entries) count(entry)
             callEach(adoptedListeners, entries)
         })
@@ -427,13 +439,18 @@ export function createQueue(deps: QueueDeps): QueueCore {
         try {
             loaded = await serial(() => opened.load())
         } catch (error) {
+            early = null
             failed = true
             report(storageError('read its store; writes are refused until a restart', error))
             return null
         }
         limits = loaded.limits
         refusedList = loaded.refused
-        const entries = fromStore(loaded.entries)
+        const byN = new Map<number, StoredEntry>()
+        for (const each of [...loaded.entries, ...early]) if (!byN.has(each.n)) byN.set(each.n, each)
+        early = null
+        for (const n of byN.keys()) taken.add(n)
+        const entries = fromStore([...byN.values()].sort((a, b) => a.n - b.n))
         for (const entry of entries) count(entry)
         return entries
     }

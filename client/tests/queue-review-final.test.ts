@@ -1,15 +1,22 @@
 // The probes of the final review of part 2c (F1 to F5), kept as tests: the order of the writes when the server holds a
 // write back while the marks of a later batch are stored (spec section 7, the overtaken rule), a close or a sign-out
 // during the load of the store, and a second `signOut` after a failed one. Fake sockets and the memory storage with
-// faults: each step is an event. A test that hangs fails at vitest's time-out, and its message names the wait.
+// faults: each step is an event. A test that hangs fails at vitest's time-out, and its message names the wait. F6: an
+// owner that closes while the load of a new owner waits, in the memory and the SQLite storages.
 
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'vitest'
 import type { Connection } from '../src/connection.ts'
 import { RECONNECT_DELAYS_MS } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import { FerrobaseError } from '../src/protocol.ts'
+import type { QueueStorage } from '../src/queue-storage.ts'
+import { sqlQueue } from '../src/sqlite-queue.ts'
 import type { FakeSocket } from './fake-socket.ts'
-import { closeConnections, insert, newEntry, online, opened, pending, seed, storedEntries, withKey, writeFrames } from './queue-kit.ts'
+import { nodeSqliteDriver } from './node-sqlite-driver.ts'
+import { closeConnections, insert, newEntry, online, opened, pending, SCOPE, seed, storedEntries, withKey, writeFrames } from './queue-kit.ts'
 
 const RECONNECT_MS = Math.ceil(Math.max(...RECONNECT_DELAYS_MS) * 1.2) + 1
 const keysOn = (socket: FakeSocket | undefined) => writeFrames(socket).map((frame) => frame.key)
@@ -35,10 +42,20 @@ beforeEach(() => {
     })
     vi.useFakeTimers()
 })
+const directories: string[] = []
+
 afterEach(() => {
     closeConnections()
     vi.useRealTimers()
+    for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
+
+function storageOf(kind: 'memory' | 'SQLite'): QueueStorage {
+    if (kind === 'memory') return memoryQueue()
+    const directory = mkdtempSync(join(tmpdir(), 'ferrobase-queue-'))
+    directories.push(directory)
+    return sqlQueue(nodeSqliteDriver(directory))
+}
 
 // w1 is on the wire; the batch of w2 waits for its `markSent`; the server holds w1 back. w2 is not on the wire yet, so
 // the overtaken rule (spec section 7, correction 26) does not apply to w1: w2 must not go out before w1 goes out again.
@@ -193,5 +210,30 @@ describe('the final review of part 2c', () => {
             )
         )
         expect({ code, reported: h.reports.map((error) => error.code) }).toEqual({ code: 'queue_storage', reported: ['queue_storage'] })
+    })
+
+    // The store of the new owner is open and its load waits; then another owner closes. The storage gives that owner's
+    // entries to the open store (onAdopted), and the load then reads them as the new owner's. Each entry counts once.
+    it.each(['memory', 'SQLite'] as const)('F6 %s: an owner closes while the load of a new owner waits; its entries come one time', async (kind) => {
+        const inner = storageOf(kind)
+        const dying = await inner.open(SCOPE, 'dying')
+        const e1 = newEntry('n1')
+        const e2 = newEntry('n2')
+        await dying.add(e1)
+        await dying.add(e2)
+        const h = opened(inner)
+        h.faults.held.add('load')
+        await at('the load', h.faults.untilHeld('load'))
+        dying.close()
+        // The hand-over of the close is done: an open of another scope runs after it (the SQL storage runs its operations
+        // one after another; the memory storage hands over in the close itself).
+        const probe = await at('the probe', inner.open({ server: 'https://probe.test', user: 'probe' }, 'probe'))
+        probe.close()
+        h.faults.held.delete('load')
+        h.faults.release()
+        await at('the end of the load', h.faults.untilDone('load', 1))
+        await turns(100)
+        const restored = h.link.restored.list().map((write) => write.key)
+        expect({ entries: h.queue.status().entries, restored }).toEqual({ entries: 2, restored: [e1.key, e2.key] })
     })
 })
