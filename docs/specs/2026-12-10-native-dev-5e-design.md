@@ -1,0 +1,565 @@
+# Build pipeline, part 5e: native dev mode: design
+
+Date: 2026-12-10
+Status: design. No code exists.
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8 ("Dev mode", "OTA"), section 11 ("Dev TLS") and section 12 (row 5e). Builds on part 5b (native bundles, on `main`) and on part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md` on the branch `web-dev-5d`; "5d spec N" below is its section N).
+Decisions: `.superpowers/sdd/5e-decisions/decisions.md` (the owner accepted each one on 2026-12-10). Research with the options and the evidence: `docs/plans/2026-12-10-native-dev-5e-decisions-research.md` ("research X" below is its decision X).
+
+## 1. Goal
+
+`ferrobase dev --native ios` (or `android`, or both) serves an app to a stock React Native debug binary. The binary loads its JavaScript bundle from the dev server at each start and each reload. After a file change the app on the simulator, the emulator or the phone shows the result with no manual step: a changed component with React Fast Refresh (its state stays), each other change with a reload. A build error shows in the terminal and in LogBox, and the next good build removes it. The web page, the native apps and the backend use one command, one port and one dev session.
+
+The binary is the debug binary of a One app. It has no native change for Ferrobase, so its fingerprint does not change. TinyCld will move to One. Ferrobase follows One only where that is the best technical design: it answers the stock React Native requests, as One does, and it uses its own dev socket and its own rules, as part 5d does.
+
+Part 5e has five stages. Each stage is complete and can ship alone.
+
+| Stage | Contents | Depends on |
+|---|---|---|
+| 1 | Native dev on the loopback address with full reload: the stock endpoints, the native dev bundle, the native shell, the protocol additions, LogBox errors, the console in the terminal, styles by reload, the backend procedure for phones, `ferrobase dev device`, the debug binaries, the device lock, the device runner | N1, N2, N5; 5d stage 1 |
+| 2 | Fast Refresh on native, and the hot style module | N3, N4; 5d stage 2 merged |
+| 3 | Source maps of the native dev bundle and of patches, and `/symbolicate` | N6 |
+| 4 | The LAN listener: `--lan`, `--device`, the guard for phones, the Android debug network config | Stage 1 |
+| 5 | Dev TLS: the CA, `dev --tls`, `dev trust` | Stage 4 |
+
+Stages 3, 4 and 5 do not depend on stage 2. When stage 2 of part 5d is not merged at the end of stage 1, the lane builds stages 3, 4 and 5 first.
+
+## 2. Not in part 5e
+
+Section 23 has the full "later" list. The main items:
+
+- A JavaScript debugger and the inspector proxy (React Native DevTools).
+- Hermes bytecode in dev mode. Lazy routes on native.
+- An Expo dev client binary and the Expo manifest. A dev client binary that Ferrobase ships.
+- The bundle of a debug binary over TLS. A tunnel, mDNS, a QR code.
+- OTA updates from the dev server. A change of `ferrobase serve`.
+- `ferrobase test native` and the test server (sub-project 8).
+- A build of the app binary. Ferrobase does not call Xcode or Gradle; the fixture's own script does.
+
+## 3. What exists
+
+- **Native bundles (5b, `main`).** One Rolldown build of `virtual:one-entry-native`: IIFE, no code splitting, target `es2020`, the prelude as `intro`, block scoping lowered on the final chunk in `render_chunk` (`crates/ferrobase-build/src/native/mod.rs`). The values are production values (`__DEV__` false). No source map. `build-native` has no dev flag and no watch.
+- **Web dev mode (5d, branch `web-dev-5d`).** `DevSession` with one loop, the change source, the merge, the classes, the event stream and the backend procedure (`crates/ferrobase/src/dev/session.rs`); `DevWeb` over `rolldown_dev::DevEngine` 1.3.2 (`crates/ferrobase-build/src/dev.rs`); the dev socket and its frames (`dev/frames.rs`, `dev/clients.rs`); the site in memory (`dev/site.rs`); the guard (`dev/guard.rs`); the runtime part of the dev client, which uses no `window` and no `document` (`crates/ferrobase-build/src/dev/runtime.js`). Stage 1 of 5d is built. Stage 2 (Fast Refresh) is in work.
+- **The native e2e runner (5b).** `e2e-native/run.sh` uses release binaries only and has no lock. `e2e-native/build-binaries.sh` builds a release binary in about 7 min (iOS) and 9 min (Android).
+- **The fixture's Android network config** permits clear text only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`).
+- **OTA (5c) and auth (1c)** are not on `main`. Updates are off in a debug binary (5c, fact F12). 1c removes `--insecure-dev-auth`.
+
+## 4. Facts that are proved
+
+Read in React Native 0.88.0, metro-runtime 0.87.3 and vxrn 2.24.0 in `e2e-native/fixture/node_modules` (research, sections 1.5 and 1.6).
+
+| # | Fact | Evidence |
+|---|---|---|
+| P1 | iOS finds the server from the user default `RCT_jsLocation`, else `ip.txt` in the app, else `localhost`. The port is `RCT_METRO_PORT` (8081) from the build, or the port in `RCT_jsLocation` | `react-native/React/Base/RCTBundleURLProvider.mm:20,207-222,555` |
+| P2 | Android finds the server from the preference `debug_http_host`, else `10.0.2.2` on the emulator, else `localhost`. The port is the resource `react_native_dev_server_port` | `.../modules/systeminfo/AndroidInfoHelpers.kt:21-24,91-100` |
+| P3 | `GET /status` must answer the text `packager-status:running`. Else the binary uses its embedded bundle | `RCTBundleURLProvider.mm:97-117`; `.../devsupport/PackagerStatusCheck.kt:81-82` |
+| P4 | The bundle request is `GET /<entry>.bundle?platform=<p>&dev=true&lazy=true&minify=false&inlineSourceMap=false&modulesOnly=false&runModule=true&app=<id>` with `Accept: multipart/mixed`. The MIME type of the answer must be `application/javascript` or `text/javascript`. In a multipart answer, the header `X-Http-Status` of the last part is the status | `RCTBundleURLProvider.mm:468-487`; `RCTJavaScriptLoader.mm:271-306`; `RCTMultipartDataTask.m:49,82` |
+| P5 | React Native's own HMR client opens `/hot` and speaks Metro's protocol. A frame of an unknown type is a red error screen. The iOS native red screen opens `/hot` itself | `react-native/Libraries/Utilities/HMRClient.js:170-187,245-261`; `React/CoreModules/RCTRedBoxHMRClient.mm:31-48` |
+| P6 | React Native calls `injectIntoGlobalHook(global)` itself. `$RefreshReg$`, `$RefreshSig$` and `module.hot` are a contract of Metro's transform with Metro's module system, not with React Native | `react-native/Libraries/Core/setUpReactRefresh.js:21-46`; `metro-runtime/src/polyfills/require.js:270-281` |
+| P7 | A phone sends no `Origin` and no `Sec-Fetch-Site` on an HTTP request. React Native on Android puts an `Origin` on a JS WebSocket | `.../modules/websocket/WebSocketModule.kt:150-151` |
+| P8 | LogBox posts `{"stack": [...], "extraData": ...}` to `<dev server>/symbolicate` and reads `{"stack": [...], "codeFrame": ...}`. It shows the raw stack when the request fails | `react-native/Libraries/Core/Devtools/symbolicateStackTrace.js:32-52` |
+| P9 | One 2.24 runs Rolldown's dev engine for native. It answers the stock paths, replaces React Native's `HMRClient` module with a module that does nothing, and opens its own socket. Its bundle is one chunk with all routes | `vxrn/src/utils/createNativeDevEngine.ts:1012,1927-1966`; `vxrn/src/plugins/reactNativeDevServer.ts:567-724` |
+| P10 | One's bundle answer starts the multipart stream before the build, sends a JSON part at an interval, and ends with a part that has `X-Http-Status` | `vxrn/src/plugins/reactNativeDevServer.ts:591-623` |
+| P11 | Android uses `https` for its dev requests only when the host text ends with `:443`. iOS takes the scheme from a user default | `.../devsupport/inspector/DevSupportHttpClient.kt:64,70` |
+
+## 5. Facts that are not proved, and the stop gate
+
+Each fact is a task in part A of the plan, before the task that depends on it. The task records "Proved", "Refuted" or "Changed" here and in the facts file (`docs/plans/2026-12-10-native-dev-5e-facts.md`), with the file and line.
+
+| # | Fact | Spike | If it is false |
+|---|---|---|---|
+| N1 | A debug binary of the fixture loads a plain JavaScript bundle from `ferrobase` on the iOS simulator and on the Android emulator, through `/status` and the bundle request of fact P4. The task also records: the exact query of `/message` and `/hot`; the JSON form that the native red screen shows for a failed bundle; what the binary does with `bytecode=hermes` in the query | A scratch server with the two paths and a production-form bundle with development values; one device run for each platform | **STOP.** Part 5e has no base |
+| N2 | A Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, IIFE) of the native entry, with the native plugin of the product, runs on Hermes after the lowering step. `import()` and `React.lazy` in app code work in the one chunk | A kept facts test; the bundle runs in the `hermes` VM on the host when the build script can make it, else on the device run of N1 | **STOP.** The alternative is a full production-form build for each change, which the owner must accept |
+| N3 | A patch that is lowered and run with `eval` and a source URL keeps the state of a component on a device | The runtime of 5d stage 2 with a scratch shell; one device run for each platform | Stage 2 does not exist. Stage 1 (full reload) is the result. No stop |
+| N4 | The native preamble runs `injectIntoGlobalHook(globalThis)` before React Native's renderer starts, as the first import of the native entry, and React Native's own set-up then finds the same hook. One copy of `react-refresh` is in the bundle | The same run as N3; a facts test of the chunk order | As N3 |
+| N5 | The time and the resident size of the first native dev build of the app of 300 routes, the time of the lowering step for its bundle, the size of the bundle, and the time from the bundle request to the first screen on a device | Measurement tests (`#[ignore]`), and one device run | The numbers go to the owner (section 28, question 2). They decide if B6 stays (`Always` and the lowering step at a bundle request) and if bytecode or lazy routes move in |
+| N6 | The source map of a native dev bundle and of a patch gives the right source line through codegen, Flow strip, worklets, React Compiler and the lowering step | A kept facts test with one `throw` in a compiled component, one in a worklet file and one in a Flow file | Stage 3 is not built: no map, `/symbolicate` answers 404, LogBox shows positions in the bundle. Build errors still have positions (they come from the server). No stop |
+
+**The stop gate.** N1 and N2 stop the plan when they are false: the task commits the facts file, writes the question for the owner, and no later task starts. N3, N4 and N6 have a fallback that removes a stage; the task records it and the plan goes on. N5 gives numbers; it stops only for the limit of question 2.
+
+## 6. The command
+
+```
+ferrobase dev --app <dir> --data <dir> [--port <n>] [--native <ios|android>]…
+              [--lan <address> --device <IP>…] [--tls [--tls-port <n>]]
+              [the flags of 5d spec 5]
+ferrobase dev device [--app <dir>] [--port <n>] [--platform <ios|android>]… [--ios-bundle-id <id>] [--json]
+ferrobase dev trust [--remove] [--json]
+```
+
+- `--native` makes one native engine for each named platform at start. With no `--native`, the command is the command of part 5d, and each native path of section 7 answers as that section says for "no engine".
+- `ferrobase dev` starts no program (5d spec 17, rule 9). `dev device` and `dev trust` are other commands, and they start `adb`, `xcrun` and `security`.
+- Section 25 has each flag and setting in one table.
+
+### Events
+
+The JSON lines of 5d spec 5 stay. Changes:
+
+| Event | Change |
+|---|---|
+| `ready` | New fields: `native` (a list of `{platform, build, state}`), `addresses` (a list of `{target, url}`; section 12), and `lanUrl`, `tlsUrl`, `caUrl` when they exist |
+| `built`, `failed`, `applied` | New field `platform`: `web`, `ios` or `android`. One change batch gives one `built` or `failed` for each engine that did work |
+| `bundle` (new) | `platform`, `build`, `bytes`, `durationMs`, `multipart`. A bundle answer ended |
+| `native` (new) | `client`, `platform`, `state` (`connected`, `gone`), `fingerprint?`, `warning?` |
+| `log` (new) | `client`, `platform`, `level`, `message`. A phone sent a `log` frame |
+
+Each native engine has its own build number, with the rule of 5d spec 5.
+
+## 7. The stock React Native dev endpoints
+
+The dev server answers these paths on the one listener of `ferrobase dev`. Each answer has the headers of 5d spec 17, rule 5, and `Cache-Control: no-store`. Each request passes the guard (section 13).
+
+| Request | Answer |
+|---|---|
+| `GET /status` | 200, `text/plain`, the body `packager-status:running` (no line end). With no `--native`: 404, so a debug binary uses its embedded bundle |
+| `GET /<any path>.bundle?platform=<p>&…` | The native dev bundle of platform `<p>` (below) |
+| `GET /assets/<path>?platform=<p>&hash=<h>` | The file of the asset sink of the engine of `<p>`, with its MIME type. An unknown path: 404. A request with no `platform` goes to the web site (5d) |
+| `GET /message` (WebSocket) | The upgrade is accepted. The server sends `{"version":2,"method":"reload"}` as section 16 says. Each frame from the binary is read and dropped |
+| `GET /hot` (WebSocket) | The upgrade is accepted. The server sends nothing. Each frame is read and dropped (fact P5: the iOS red screen opens it) |
+| `POST /symbolicate` | Section 17 |
+| `/open-stack-frame`, `/open-url`, `/open-debugger`, `/inspector/*`, `/json/*`, `/debugger-frontend/*`, `/ota/v1/*` | 404. The server starts no program, has no debugger, and serves no update |
+
+At most 32 sockets of `/message` and 32 of `/hot`. A frame from the binary has at most 64 KiB; a larger frame closes the socket.
+
+### The bundle request
+
+- The path ends with `.bundle`; the name before it has no meaning (`index.bundle`, `.expo/.virtual-metro-entry.bundle`). Only `platform` is read from the query.
+- `platform` is absent or is not `ios` or `android`: 400 with the JSON error below. A platform with no engine: 404 with the JSON error, and the message names the flag `--native <p>`.
+- `dev=false`, `minify=true` and `bytecode=hermes` do not change the answer: the server makes only a plain, development bundle. The log has one warning for each platform and each such value.
+- A request that comes while a task of that engine runs waits for the end of the task. It then gets the bundle of the last good build. When no build was good (a failed build at start), it gets the JSON error with status 500, which the native red screen shows.
+- **The plain answer** (no `multipart/mixed` in `Accept`): status 200, `Content-Type: application/javascript; charset=utf-8`, the bundle text.
+- **The multipart answer** (`Accept` holds `multipart/mixed`): status 200 at once, `Content-Type: multipart/mixed; boundary="<b>"`, and a first line of text. While the request waits, the server sends a progress part at an interval of 10 s: `\r\n--<b>\r\nContent-Type: application/json\r\n\r\n{"done":0,"total":1}`. The last part is `\r\n--<b>\r\nContent-Type: application/javascript\r\nX-Http-Status: 200\r\n\r\n<bundle>\r\n--<b>--\r\n`. An error is a last part with `Content-Type: application/json` and `X-Http-Status: <status>`.
+- **The JSON error:** `{"type": "<code>", "message": "<text>", "errors": [{"description": "<text>", "filename": "<path relative to the app>", "lineNumber": <n>, "column": <n>}]}`. `type` is the code of the first build error, or `native_dev_disabled`, or `bad_platform`. Fact N1 records the fields that the native red screen reads; this form changes to fit them.
+- The interval timer of the progress parts is the only timer of this path. A test fires it through a hook; no test waits for it.
+
+## 8. The native bundle in dev
+
+The native dev build is the native build of part 5b with these differences. It is a `Build` value of its own (`Build::NativeDev`), as 5d spec 19 says.
+
+| Topic | Production (5b) | Dev |
+|---|---|---|
+| `__DEV__`, `process.env.NODE_ENV` | `false`, `production` | `true`, `development`; React's development builds |
+| `.env` files | Production | The development files of 5d spec 9 |
+| Format | Hermes bytecode | Plain JavaScript (decision B3). Bytecode is a later opt-in, after N5 |
+| Minify | Optional | Never |
+| Engine | One `Bundler` run | `rolldown_dev::DevEngine`, one for each platform, with `experimental.dev_mode` (`lazy: false`, the dev runtime as `implement`) and `incremental_build` |
+| Routes | One chunk, each route in it | The same: not lazy (decision B5). A new or deleted route file is a full build and a reload |
+| Rebuild | — | `RebuildStrategy::Always` (decision B6): each change makes the patches and the whole chunk |
+| Block scoping | Lowered in `render_chunk` | Lowered when a phone asks for the bundle; the lowered text is kept for the build number (decision B6). A patch is lowered when it is made |
+| Source maps | None | Stage 3 (decision B4) |
+| Output | A directory, `native.json` | Memory; no manifest, no bundle id |
+| React Native's `HMRClient` | The stock module | A module that does nothing (below) |
+| React Compiler | The app's setting | The same setting, the same order (5d spec 9) |
+
+- The transforms of part 5b stay, in their order: codegen, Flow strip, worklets, the auto-worklet sites before React Compiler, assets, uniwind's native style module. The read rule, the server-code guard and the env rule do not change.
+- **The stub of `HMRClient`.** The native plugin resolves `react-native/Libraries/Utilities/HMRClient` (from each importer in `react-native`) to a virtual module whose default export has the functions of the stock module (`setup`, `enable`, `disable`, `registerBundle`, `log`, `unstable_notifyFuseboxConsoleEnabled`), each with an empty body. So no client speaks Metro's protocol (decision C1). A kept test fails when a later React Native has no module at that path, or when the stock module exports a function that the stub does not have.
+- **The head line.** Each bundle answer starts with one line that the server writes for that answer: `var __FERROBASE_DEV__={"session":"<id>","build":<n>,"platform":"<p>","client":"<uuid>","secret":"<secret>"};`. It is not part of the kept text and of no source map. A map of stage 3 counts it as line 1.
+- **The dev footer** (5d spec 9) is in each module of app and package source, as on web.
+- One engine for each platform holds about 0.4 to 0.7 GB after a long session (5d fact U8). Two platforms and the web engine are three engines. Fact N5 measures it.
+- A Config change (5d spec 7) makes each engine new, and each phone gets `reload`.
+
+## 9. The native shell and the dev socket
+
+### Two parts, as on web
+
+| Part | Where | Does |
+|---|---|---|
+| Shell, phase 1 | In the prelude (`intro`) of the bundle, after the head line | Makes `globalThis.__ferrobase_dev__` from `__FERROBASE_DEV__`: the client id, the queue of frames to send, `reload`, `load`, `send`. It uses nothing of React Native, because the runtime of Rolldown runs before React Native starts |
+| Shell, phase 2 | The virtual module `virtual:ferrobase-dev-native-shell`, which the native entry imports after React Native's set-up | Reads the server origin from React Native's `getDevServer()`, opens the dev socket with React Native's `WebSocket`, sends the queue, sends `console` calls as `log` frames, shows errors in LogBox, and calls `DevSettings.reload()` |
+| Runtime | The `implement` text (`crates/ferrobase-build/src/dev/runtime.js`), the same file as on web | 5d spec 13 |
+
+- The shell is plain JavaScript with JSDoc types, embedded in the binary, checked by `tsc` (the config of 5d, `tools/dev-client`). It is about 250 lines.
+- `load(url)` gets a payload with `fetch` and the header `X-Ferrobase-Dev-Secret`, and runs the text with `globalThis.globalEvalWithSourceUrl(text, url)` when that function exists, else with an indirect `eval` of the text and a `//# sourceURL=` line.
+- The shell connects again after a lost socket, with the same client id (5d ruling D34). A page whose session or build is not the server's gets `reload`.
+- No UI code of Ferrobase runs in the app (decision E1).
+
+### Additions to the dev socket
+
+The socket is `GET /__ferrobase/dev/ws` of 5d spec 13. The frames of part 5d do not change. A web page sends no new field.
+
+| Direction | Frame | Change |
+|---|---|---|
+| Phone to server | `hello` | New fields: `platform` (`ios` or `android`; absent means `web`), `secret` (required when `platform` is not `web`), `fingerprint` (the runtime version of the binary, when the binary gives one) |
+| Phone to server | `log` (new) | `level` (`log`, `info`, `warn`, `error`, `debug`), `message` (text, at most 16 KiB; the shell cuts a message to 4,096 characters) |
+| Server to phone | `update` | For a phone, `js.url` is the payload of the engine of its platform; `css` is never set (section 11) |
+| Server to phone | `error` | Each error also has `frame`: the text of a code frame that the server made (section 16) |
+| Server to phone | `warn` (new, after part 5c) | `message`. The shell gives it to `console.warn` (section 20) |
+
+- **The session secret.** At each start, `ferrobase dev` makes 32 random bytes from the random source of the operating system, as base64url text (43 characters). The secret is in the head line of each native bundle, and in no other answer, no event, no log line and no map.
+- A `hello` with a native `platform` and no `secret`, or with a wrong one, closes the socket with the code 4003 and no frame. The comparison takes the same time for each wrong value. A shell whose socket closes with 4003 reloads the app one time and opens no new socket: its bundle is of an earlier start of the dev server, and the new bundle has the new secret.
+- A payload of a native engine (`/__ferrobase/dev/payload/<engine>/<file>`) needs the header `X-Ferrobase-Dev-Secret` with the secret, on each listener. Else 403.
+- **What the secret does not cover:** `/status`, the bundle request, `/assets`, `/symbolicate`, `/message` and `/hot` come from the stock binary, which cannot carry a value. The peer list of section 13 covers them on the LAN.
+- `log` frames: the shell keeps at most 256 frames before the socket is open and drops the oldest. The server writes one line to stderr for each frame (`<platform> <first 8 characters of the client id> <level> <message>`) and the `log` event. It writes each control character of the message as an escape (`\x1b`), so text from a phone cannot move the cursor or change the title of the terminal.
+- A native client counts in the limit of 32 dev sockets.
+
+## 10. Fast Refresh on native (stage 2)
+
+- The rules are the rules of 5d spec 11, with no change: the dev footer, the current-module value, the walk in the runtime, `performReactRefresh` once (decision C2). The answer of the owner to 5d D16 (a file with no component runs its importers again) applies.
+- **The native preamble** is the first import of the native entry in dev mode. It imports `react-refresh/runtime` (resolved from the directory of `react-native`, so that the bundle has one copy), calls `injectIntoGlobalHook(globalThis)`, sets `globalThis.$RefreshSig$` and `globalThis.$RefreshReg$`, and gives the runtime to the dev runtime. React Native's own `setUpReactRefresh` then finds the same hook (fact N4).
+- A build with two copies of `react-refresh` gives the warning `fast_refresh_two_copies`, turns Fast Refresh off for that engine, and each JavaScript change is a reload. Two copies would give no refresh and no error.
+- A patch gets the lowering step on the server before it goes into the site. It has `let` in loops too.
+- The sync connection rule (5d D17) applies as it is.
+- `--no-fast-refresh` turns Fast Refresh off for each engine.
+- When N3 or N4 is refuted, this stage is not built. Each JavaScript change is then a reload on native.
+
+## 11. Styles
+
+On native, the stylesheet is a JavaScript module: uniwind's native style module (part 5b). A phone has no `link`.
+
+- **Stage 1.** A batch with a Style path (5d spec 7) makes the native style module again in each native engine. The engine then gives its change as a normal module change, and in stage 1 each JavaScript change is `reload`. A new Tailwind class in a component reloads the app.
+- **Stage 2.** The style module is a module that accepts itself (`import.meta.hot.accept()` in its generated text). Its new text runs, uniwind's store gets the new styles, and one refresh draws them. An `update` that has the style module and a component runs the style module first. The state of the app stays.
+- The stage 2 path depends on one fact: uniwind's native runtime takes a second registration. The task of stage 2 proves it against uniwind's own Metro dev mode. If it is false, styles stay a reload, and the README says so.
+- The check for each uniwind release (main design, section 8) gets a dev case: the dev style module of the fixture is equal to the output of uniwind's Metro transform in dev mode.
+- A style error is a build error (5d spec 12).
+
+## 12. How a phone finds the server
+
+`ferrobase dev` prints each address in the `ready` event (`addresses`) and in the log.
+
+| Target | Address that the binary uses | What is necessary |
+|---|---|---|
+| iOS simulator | `localhost:<port>` | The port: the default `RCT_jsLocation` (`dev device` writes it), or a binary built for the port |
+| Android emulator | `10.0.2.2:<port>`, or `localhost:<port>` after `adb reverse` | The port in the binary. `10.0.2.2` is in the Host list (section 13) |
+| Android phone on USB | `localhost:<port>` after `adb reverse` | No LAN listener |
+| iOS phone on USB | None | The LAN path |
+| A phone on the LAN | iOS: `RCT_jsLocation` or `ip.txt`. Android: "Change bundle location" in the dev menu | Stage 4 |
+
+- The port of `ferrobase dev` is `--port` (default 8080), with or without `--native`. A stock binary asks on 8081. The README names the three ways: start with `--port 8081`; build the binary for the port; or, on iOS, let `dev device` write `RCT_jsLocation`. The fixture's debug binaries keep the stock port, and their runner starts `ferrobase dev --port 8081`.
+- No mDNS and no QR code.
+
+### `ferrobase dev device`
+
+It does the set-up for each running device, and then ends (decision D1).
+
+- **Android:** for each device that `adb devices` gives in the state `device`: `adb -s <serial> reverse tcp:<port> tcp:<port>`.
+- **iOS:** for each booted simulator of `xcrun simctl list devices booted --json`: `xcrun simctl spawn <udid> defaults write <bundle id> RCT_jsLocation localhost:<port>`. The bundle id is `--ios-bundle-id`, else the key `ferrobase.iosBundleId` of the app's `package.json`. With neither, the simulators are skipped and the output says why.
+- `--platform` limits the work to one platform. `--port` is the port of the running dev server (default 8080).
+- Output: one line for each device, or with `--json` one object `{"devices": [{"platform", "id", "name", "action", "ok", "message"}]}`. Exit 0 when each action passed (also with no device), 1 when one failed, 2 for a usage error.
+- A program that is not installed (`adb`, `xcrun`) is no error for the other platform: its devices are an empty list with a message.
+- Each argument that goes to a program is checked first: the port is a number, the serial and the UDID have only the characters `[A-Za-z0-9._:-]`, the bundle id only `[A-Za-z0-9.-]`. No argument goes through a shell.
+
+### The server URL of the app
+
+In a debug bundle, `@ferrobase/client` has a function `devServerUrl()`: the origin of the bundle (`getDevServer().url`), with the scheme `ws` for the sync socket. An app uses it as its default server, so the simulator, the emulator and a phone need no "connect to server" step. In a production bundle the function gives `null` (the build removes the branch with `__DEV__`). A deep link or the app's own setting can name another server.
+
+## 13. The LAN listener, the `--device` list and the guard (stage 4)
+
+The dev server gives the source text of the app, and the sync path gives data. A phone sends no `Origin` and no `Sec-Fetch-Site` (fact P7), so on a LAN address the browser checks of 5d do not see it. A stock binary cannot carry a secret in its first requests.
+
+### The listeners
+
+- The loopback listener (`127.0.0.1:<port>`) always exists (decision D2).
+- `--lan <address>` adds one listener on that address and the same port. The address must be an IP address that an interface of the machine has at start, in a private or link-local range (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10). `0.0.0.0`, `::`, a loopback address, a public address and a name are a usage error.
+- `--lan` needs one or more `--device <IP>` (at most 16). Each is an IP address in a private or link-local range. `--device` with no `--lan`, and `--lan` with no `--device`, are usage errors.
+- The log says at start which address is open and for which devices.
+
+### The guard
+
+The guard of 5d spec 17 stays. Its lists now come from the listener that took the connection.
+
+| Check | Loopback listener | LAN listener |
+|---|---|---|
+| Peer address | Not checked (it is a loopback address) | Must be in the `--device` list. Else 403, before the request is read further. The server reads no `X-Forwarded-For` |
+| `Host` | `localhost`, `127.0.0.1` or `[::1]`, and `10.0.2.2` when `--native android` is set, each with the listener's port | The `--lan` address with the listener's port, as an IP literal |
+| `Origin`, when present | `http` or `https`, a host of the Host list, the listener's port | `http` or `https`, the `--lan` address, the listener's port |
+| `Sec-Fetch-Site`, when present | `same-origin` or `none` | The same |
+| Response headers | `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, no `Access-Control-Allow-Origin` | The same |
+| The session secret | For `hello` of a native client and for native payloads | The same |
+
+- The TLS listeners of section 14 have the same lists, with their own port.
+- The sync upgrade (`/ws`) of `dev` accepts the origins of the same lists, because React Native on Android sends an `Origin` (fact P7). It also has the peer check on the LAN listener: the guard is a layer before each route.
+- `10.0.2.2` as a `Host` on the loopback listener: a browser page cannot set `Host`, and a DNS name that points at the loopback address has its own name as `Host`. So the entry does not open the server to a page.
+
+### Accepted risk
+
+On a hostile network, a device that takes the IP address of a listed phone (ARP) can read the bundle, the assets and the source lines of `/symbolicate`. It cannot open the dev socket or read a patch (the secret), and after part 1c it cannot use the sync path with no sign-in. This is the class of risk that the owner accepted for plain HTTP in development (main design, section 8). The README states it.
+
+A phone whose DHCP address changes needs a new start with the new `--device`.
+
+## 14. Dev TLS (stage 5)
+
+Decision D4: part 5e builds the base. A debug binary still loads its bundle over HTTP (fact P11). TLS is for a browser on the LAN (which needs it to sign in after part 1c), for the simulator, and for `test-server` of sub-project 8, which uses the same code.
+
+### The CA
+
+- One CA for each user of the machine, in `<config>/ferrobase/dev-ca/` (`ca.pem`, `ca.key`). `<config>` is `~/Library/Application Support` on macOS and `$XDG_CONFIG_HOME` or `~/.config` on Linux. `FERROBASE_DEV_CA_DIR` names another directory (the tests use it).
+- The directory has the mode 0700 and the key file 0600. The command refuses a key file that another user can read.
+- The CA is made on first use, by `dev --tls` or `dev trust`, in Rust (`rcgen`). The key is ECDSA P-256.
+- Valid for 730 days. `basicConstraints` CA with path length 0; key usage `keyCertSign`.
+- **Name constraints** (critical), permitted: the DNS names `localhost` and `local` (so each `.local` name); the IP ranges 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, ::1/128, fc00::/7, fe80::/10. A certificate of this CA for a public name is not valid.
+- A CA that ends in less than 30 days gives a warning at each start. A CA that ended is an error that names `ferrobase dev trust --remove`.
+
+### `--tls`
+
+- `ferrobase dev --tls` adds an HTTPS and WSS listener beside each HTTP listener, on `--tls-port` (default 8443; 0 is a free port).
+- The server certificate is made at each start, in memory: valid for 90 days, key ECDSA P-256, extended key usage `serverAuth`, subject alternative names `localhost`, `127.0.0.1`, `::1`, `10.0.2.2` and the `--lan` address. Its key is not written to a file.
+- TLS 1.2 and 1.3 only (`rustls` with its default suites). No client certificate.
+- The `ready` event has `tlsUrl` and `caUrl`.
+- `GET /__ferrobase/dev/ca.pem` on each listener gives the CA certificate (not the key), as `application/x-pem-file`. A real phone installs it by hand from this URL (iOS: the profile and then the full-trust switch; Android: a user CA).
+- The bundle request works on the TLS listener too, but no stock binary asks there.
+
+### `ferrobase dev trust`
+
+- It makes the CA when it does not exist, and installs the certificate:
+  - the host: on macOS `security add-trusted-cert -r trustRoot -k <login keychain> ca.pem` (the system asks the user); on Linux it prints the commands of the distribution and runs none (they need root);
+  - each booted iOS simulator: `xcrun simctl keychain <udid> add-root-cert ca.pem`;
+  - each running Android emulator: `adb -s <serial> push ca.pem /sdcard/Download/ferrobase-dev-ca.pem`, and it prints the steps in the Settings app (a stock image installs a user CA only through its UI).
+- `--remove` takes the certificate out of the host store and of each booted simulator, and deletes the CA directory.
+- Output and exit codes as `dev device`.
+
+## 15. The native network config of a debug binary
+
+Decision D5: part 5e adds the debug overlay to the e2e fixture and documents it. The check command moves to sub-project 7.
+
+- **Android, debug build type:** `android/app/src/debug/res/xml/network_security_config.xml` with clear text permitted for each host and the user CAs trusted (`<base-config cleartextTrafficPermitted="true"><trust-anchors><certificates src="system"/><certificates src="user"/></trust-anchors></base-config>`), and a debug `AndroidManifest.xml` that names it.
+- **Android, release build type:** the file that exists (`e2e-native/fixture/e2e-network/network_security_config.xml`; clear text only to `10.0.2.2` and `localhost`, for the test server of the fixture). A product app has clear text off in release.
+- `e2e-native/build-binaries.sh` writes both files. The debug file is an input of the debug fingerprint (`ferrobase.nativeFiles.android`), and no input of the release fingerprint.
+- A check in the build script: the merged manifest of the release APK does not name the debug file. A release binary with the debug file would ship with clear text on.
+- **iOS:** One's prebuild sets `NSAllowsLocalNetworking`. A debug binary for a phone needs `NSLocalNetworkUsageDescription`; the fixture's `Info.plist` gets it. The user allows local network access once.
+
+## 16. LogBox and the errors
+
+Decision E1: stock parts only.
+
+- **The dev menu** is the binary's (shake, Cmd+D, Cmd+M). Its "Reload" asks for the bundle again. "Open DevTools" does nothing (section 23).
+- **`reload`.** The shell calls `DevSettings.reload()`. When a platform has no dev socket (the JavaScript of the bundle did not start), the server sends `{"version":2,"method":"reload"}` to each `/message` socket instead. Fact N1 records if the `/message` query names the platform; when it does, only the sockets of that platform get the frame.
+- **A build error** (the `error` frame of the kinds `build` and `backend`): the shell gives LogBox one entry in the form of a Metro syntax error, which LogBox shows as a screen that the developer cannot close: `SyntaxError: <file>: <message> (<line>:<column>)` and the code frame that the server made. The next `update`, `reload` or `clear` calls `LogBox.clearAllLogs()`.
+- **A pending schema** (kind `schema`): one `console.warn` with the differences and the command (5d spec 15).
+- **A module that throws in a hot update** (kind `update`, stage 2): `LogBox.addException` with the error, not fatal. The app stays as it is.
+- **A failed build at start:** the bundle request answers the JSON error (section 7), and the native red screen shows it. The first good build sends `reload` by `/message`.
+- **A failed build later:** the server keeps the last good bundle. A phone that loads then gets that bundle, and its `ready` frame has the error.
+- **The console.** Section 9: each `console` call is also a line in the terminal.
+- The code frame has at most five lines of source, only for a file inside the app that is not hidden (the rule of 5d spec 14).
+- LogBox's functions for this (`LogBox.addException`, `LogBox.clearAllLogs`, the syntax-error form) are not a public contract of React Native. A kept test of the shell in QuickJS, with the real `LogBoxData` module of the fixture, fails when the form no longer gives a syntax-error entry.
+
+## 17. `/symbolicate` (stage 3)
+
+Decision E2. Stage 3 exists only when fact N6 is proved.
+
+- **Maps.** Each native dev bundle and each native patch has a source map with the source text: Rolldown's map joined with the maps of codegen, Flow strip, worklets, React Compiler and the lowering step. The names of the sources are relative to the app (`map_source_name` of part 5a). The server keeps the maps in memory. It serves no native map over HTTP: no tool reads one, and each map holds the source of the app.
+- **Request:** `POST /symbolicate`, JSON `{"stack": [{"file", "lineNumber", "column", "methodName"}], "extraData"?}`. The body has at most 1 MiB and the stack at most 500 frames. A body that is larger, or that does not parse: 400.
+- **Answer:** 200, `{"stack": [...], "codeFrame": {"content", "location": {"row", "column"}, "fileName"} | null}`.
+  - A frame whose `file` is a bundle URL or a payload URL of this session is mapped: `file` becomes the source name, `lineNumber` and `column` the source position, and `collapse` is true for a file under `node_modules`.
+  - Each other frame comes back as it is. A frame never makes the server read a file by a name from the request: the source text comes from the map.
+  - `codeFrame` is for the first mapped frame of a file inside the app that is not hidden; else `null`.
+- **Which bundle.** A frame has the URL of the bundle and no build number. The server keeps the maps of the last 4 bundles that it served for each platform, and a record of the last bundle that each peer address loaded. The frames of a request use the bundle of its peer address. Two simulators of one platform have the same peer address; the later load wins, and a frame of the other can map to a wrong line until it reloads. The README says so.
+- With no maps (N6 refuted), the path answers 404, and LogBox shows the raw stack (fact P8).
+
+## 18. The backend restart for phones
+
+Decision F1: the procedure of 5d spec 15 with no change.
+
+- A change of server code closes each sync socket with 1012. The client of a phone connects again and resumes with deltas. The app keeps its state.
+- Another schema version sends `reload` to each client, also to each phone.
+- The sync origin list of `dev` has the dev addresses by itself (section 13).
+- **A phone has a local store** (part 2c): the offline write queue in SQLite. After a schema change and a reload, the app opens a store whose entries were made with the old schema. The rule is the rule of part 2c with no addition: the client does not change and does not drop the store; `ready.resumed` is false; each entry goes to the server again; the server applies an entry that the new schema accepts, one time, and refuses each other entry with its normal code, and the refusal leaves the store. A test proves both cases against a restart of the backend in the process.
+
+## 19. Auth in dev
+
+Decision F2. An unverified user id must never be reachable from a network.
+
+### Before part 1c is merged
+
+- `ferrobase dev` needs `--insecure-dev-auth` (5d D30).
+- `--lan` together with `--insecure-dev-auth` is a usage error. So the command does not open a LAN listener before part 1c is merged (section 28, question 1). The code and the tests of stage 4 exist; the tests start the session in the process.
+
+### After part 1c is merged
+
+- `ferrobase dev` has no `--insecure-dev-auth` and no `--dev-user`. Sign-in is real. Test users come from `ferrobase auth create-user`.
+- `--public-url` is the loopback URL of the listener by default. Another value is necessary for a browser on the LAN (with `--tls`) and for a provider (OAuth) flow, whose redirect URI is the public URL.
+- **A native sign-in** (a request with no `Origin`) over plain HTTP is accepted when the peer is a loopback address or an address of the `--device` list. On the LAN listener the guard lets only those peers in, so each such request passes; the auth router of `dev` still makes the check itself, and does not depend on the guard.
+- **A browser sign-in** over plain HTTP on a LAN address is refused with `insecure_transport` (1c). It needs `--tls` and a public URL of `https://<lan address>:<tls port>`.
+- The key store of a phone has one entry for each server URL (1c). A phone whose server address changes signs in again.
+- The token claim `iss` is the public URL. A phone on the LAN uses another address than the public URL, so the check of a token must not compare `iss` with the `Host` of the request (section 28, question 3).
+
+## 20. OTA beside dev
+
+Decision F3.
+
+- `ferrobase dev` serves no `/ota/v1` path (404).
+- A debug binary has updates off (5c, fact F12).
+- A release binary that connects to a dev server keeps its embedded bundle and uses only the sync path.
+- A phone sends the fingerprint of its binary in `hello`. The server puts it into the `native` event. After part 5c is merged, the server compares it with the debug fingerprint of the app (`ferrobase_build::debug_fingerprint`). A difference is a warning ("build the debug binary again") in the log, in the `native` event, and on the phone as one `console.warn` (the `warn` frame). The server never refuses a client for its fingerprint: a JavaScript change must not need a new binary.
+
+## 21. The three test layers and the device lock
+
+Decision G1. No test asserts an upper bound of a time, polls with a deadline, or sleeps. Each test waits on an event or a hook.
+
+| Layer | Where it runs | What |
+|---|---|---|
+| (a) Rust, no device | The three CI targets | The pure functions and the HTTP paths: the stock endpoints, the multipart answer, the JSON error, the guard tables with the new lists and the peer addresses, the secret, the frames, symbolication, the CA and the certificates, the session with a native engine through the channel source |
+| (b) The runtime with no device | The three CI targets | The native shell, the runtime and real patches of the engine in QuickJS, with stand-ins for `WebSocket`, `fetch`, `DevSettings` and LogBox (as `tests/dev_runtime.rs` of 5d). The lowered bundle of the fixture in the `hermes` VM on the host, when fact N2 finds that the build script can make it |
+| (c) Devices | The Mac, local, not CI | `e2e-native/run-dev.sh <ios\|android>` with the debug binaries of the fixture and Maestro: at most 8 flows for each platform. Each flow waits for an event line of the server (`applied`, `bundle`, `native`), not for a time |
+
+The device flows:
+
+1. The app starts from the dev server (the start line has the nonce of this run, and the `bundle` event names the platform).
+2. A text change shows, and a counter keeps its value (stage 2; in stage 1 the flow asserts the reload).
+3. A second `useState` resets the counter with no reload (stage 2).
+4. A helper change shows; the last step logs a caught error, and its stack has the source file and line (stages 2 and 3).
+5. A syntax error shows in LogBox, and the fix clears it.
+6. A new route file reloads the app, and a link opens the route.
+7. A new Tailwind class shows (stage 1 with a reload; stage 2 with the state kept).
+8. A `server.ts` change: the next note has the new prefix, and the list is still live.
+
+**The device lock.** One device run at a time on a machine. `e2e-native/run.sh`, `e2e-native/run-dev.sh` and `e2e-native/build-binaries.sh` take one lock before their first device or build step: the file `${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}/device.lock`, held with the `lockf` program of macOS (`lockf -k -t 0`, a `flock` lock) for the whole run. A run that finds the lock held stops at once with the exit code 75 and a message that names the lock file; it does not wait. The file is outside the repository, so each worktree uses the same lock. The lock ends with the process, also after a crash.
+
+**A real phone.** A checklist with the owner (`docs/checklists/5e-real-phones.md`), for one iPhone and one Android phone: the LAN with `--device`; a second device that is refused; the local network prompt of iOS; the CA install on each; a browser sign-in on the phone over TLS (after 1c).
+
+**CI** runs layers (a) and (b). Device flows are local, as in part 5b.
+
+## 22. Tests that prove it
+
+Each security property has one named test. The file is in `crates/ferrobase/` unless the row says otherwise.
+
+| # | Security property | Test |
+|---|---|---|
+| S1 | A LAN listener answers 403 to each peer address that is not in the `--device` list, for each path, also `/status`, the bundle and `/ws` | `tests/dev_lan.rs::a_peer_that_is_not_listed_gets_403_on_every_path` |
+| S2 | The LAN listener refuses a `Host` that is not the `--lan` address with its port | `src/dev/guard.rs::the_lan_host_must_be_the_lan_address` |
+| S3 | `10.0.2.2` is a `Host` only on the loopback listener, and only with `--native android` | `src/dev/guard.rs::the_emulator_host_is_only_for_android_on_loopback` |
+| S4 | The browser rules of 5d (own `Origin`, `Sec-Fetch-Site`, CORP, no CORS header) hold on each listener | `tests/dev_lan.rs::the_browser_rules_hold_on_each_listener` |
+| S5 | A native `hello` with no secret or a wrong secret closes the socket with 4003, and the client is not registered | `tests/dev_native_socket.rs::a_native_hello_with_a_wrong_secret_is_closed` |
+| S6 | A native payload with no secret header gets 403 | `tests/dev_native_socket.rs::a_native_payload_needs_the_secret` |
+| S7 | The secret is only in the head line of a native bundle: not in an event, a log line, a frame, a map, a web file or an error answer | `tests/dev_native.rs::the_secret_is_only_in_the_head_line` |
+| S8 | The secret is new for each start and comes from the random source of the system | `src/dev/secret.rs::two_secrets_differ_and_have_256_bits` |
+| S9 | `--lan` with `--insecure-dev-auth` is refused; `--lan` with no `--device` is refused; `0.0.0.0`, a public address and a name are refused | `tests/dev_command.rs::the_lan_flags_that_are_refused` |
+| S10 | The listener binds only the named addresses | `tests/dev_command.rs::the_listeners_are_loopback_and_the_lan_address_only` |
+| S11 | `/symbolicate` reads no file by a name from the request, refuses a body over 1 MiB, and gives source lines only for a file inside the app that is not hidden | `tests/dev_symbolicate.rs::a_frame_cannot_name_a_file_to_read` |
+| S12 | A `log` frame cannot write a control character to the terminal | `src/dev/native_log.rs::control_characters_are_escaped` |
+| S13 | An unknown `.bundle` platform, a path with `..` in `/assets`, and an asset that the engine did not make give an error answer and read no file | `tests/dev_native.rs::a_bundle_or_asset_request_cannot_read_a_file` |
+| S14 | The CA has the name constraints, a path length of 0 and 730 days; a certificate that it signs for a public name does not verify | `src/dev/ca.rs::a_certificate_for_a_public_name_does_not_verify` |
+| S15 | The CA key file has the mode 0600, and a key that another user can read is refused | `src/dev/ca.rs::the_key_file_is_private` |
+| S16 | The server key of `--tls` is not written to a file, and the CA key is in no answer | `tests/dev_tls.rs::no_key_leaves_the_process` |
+| S17 | `dev device` and `dev trust` give no argument to a shell and refuse a serial, a UDID or a bundle id with other characters | `src/dev/device.rs::an_argument_with_shell_characters_is_refused` |
+| S18 | `ferrobase dev` starts no program, with each flag | `tests/dev_command.rs::dev_starts_no_program` |
+| S19 | After 1c: a native sign-in over plain HTTP from a peer that is not loopback and not listed is refused | `tests/dev_auth.rs::a_native_sign_in_from_an_unlisted_peer_is_refused` |
+| S20 | A release APK of the fixture does not have the debug network config | `e2e-native/build-binaries.sh`, the check `release manifest has no debug network config` |
+| S21 | The dev server serves no update: `/ota/v1/*` is 404 | `tests/dev_native.rs::no_ota_path_is_served` |
+
+The other proofs:
+
+- **The stock endpoints (Rust):** `/status` with and without `--native`; the plain bundle; the multipart bundle with one progress part that a hook fires; the JSON error for a failed first build, a bad platform and a platform with no engine; a request that waits for a task; `/message` gets `reload` only when the platform has no dev socket; `/hot` gets no frame.
+- **The engine facts (Rust, `crates/ferrobase-build/tests/native_dev_facts.rs`):** N2, N4 (the chunk order), N6; the stub of `HMRClient`; one copy of `react-refresh`.
+- **The session (Rust, the channel source):** a change gives one `built` for each engine with its `platform`; a native client gets `reload` in stage 1 and `update` in stage 2; a syntax error gives `failed` for each engine and an `error` frame with the code frame; a new route file gives a full build and `reload`; a Style path makes the native style module again; a Config change makes each engine new; a build error at start, then the fix, gives `reload` by `/message`.
+- **The shell (QuickJS):** the queue before the socket; `hello` with the platform and the secret; `log` frames and the limit of 256; the LogBox form of a build error and its clear; `reload`; a patch that runs with a source URL; a reconnect with the same client id.
+- **The backend (Rust and the client's tests):** the sync origins of the dev addresses; the old-schema store of section 18.
+- **Devices:** the 8 flows of section 21, on the iOS simulator and the Android emulator.
+
+## 23. Later
+
+Out of part 5e (decision G2). Each item names where it can go.
+
+- The debugger and the inspector proxy; `/open-stack-frame` (after 5e, with use of the product as evidence).
+- Hermes bytecode in dev; lazy routes on native (after the numbers of N5).
+- An Expo dev client and the Expo manifest.
+- The bundle of a debug binary over TLS on Android; a tunnel; mDNS; a QR code.
+- `ferrobase test native` and the test server on a device (sub-project 8).
+- The check command for the native network config, and the app scaffold (sub-project 7).
+- Source maps of production native bundles.
+- macOS and other React Native platforms; Windows hosts.
+- Device flows in CI.
+- A watch of `node_modules` (as 5d).
+- A LAN address in a carrier range (100.64.0.0/10, as some VPNs give).
+
+## 24. Risks
+
+| Risk | Effect | What limits it |
+|---|---|---|
+| React Native changes the path or the exports of `HMRClient` | The stock client speaks Metro's protocol to a server that has none: a red screen | The kept test of section 8 |
+| LogBox's internal form changes | A build error shows as a normal error, or not at all | The kept test of section 16; the terminal always has the error |
+| `rolldown_dev` with `lazy` off and one IIFE chunk behaves in another way than with the web options | No native dev bundle | Fact N2, with a stop |
+| The first native dev build of a large app is slow or needs much memory | Dev mode is not usable for an app of TinyCld's size | Fact N5; bytecode and lazy routes are the two later options |
+| Three engines in one process | About 2 GB after a long session | Fact N5 measures it; `--native` names only the platforms in use |
+| The lowering step loses map positions | Wrong lines in LogBox | Fact N6; the fallback is no map |
+| Two copies of `react-refresh` | No refresh and no error | The warning and the fallback of section 10 |
+| A device takes the address of a listed phone | It reads the source | Section 13, the accepted risk; the secret; sign-in after 1c |
+| The CA key leaks | Each device that trusts the CA accepts a forged certificate for a local name | The name constraints, the file mode, 730 days, `trust --remove`; the README |
+| A release binary built with the debug network config | Clear text in production | The check S20; the check command of sub-project 7 |
+| Two simulators of one platform | `/symbolicate` can use the map of the other bundle | The README limit of section 17 |
+| Part 5d changes under this part | Merge conflicts in `dev/session.rs` and `dev.rs` | 5e merges the 5d branch at each clean point; it changes the shared files in small, named places |
+
+## 25. Each setting and flag
+
+| Flag or setting | Command | Default | Meaning | Stage |
+|---|---|---|---|---|
+| `--app <dir>`, `--data <dir>` | `dev` | Required | As 5d | 5d |
+| `--port <n>` | `dev` | 8080 | The port of each HTTP listener; 0 is a free port | 5d |
+| `--no-fast-refresh`, `--watch-poll` | `dev` | Off | As 5d; `--no-fast-refresh` is for each engine | 5d |
+| `--insecure-dev-auth`, `--dev-user <ID[:ROLE]>` | `dev` | Required until 1c | As 5d. Not with `--lan`. Removed after 1c | 5d |
+| `--native <ios\|android>` | `dev` | None | One native engine for the platform; can be given two times | 1 |
+| `--lan <address>` | `dev` | None | One more listener on this private address of the machine | 4 |
+| `--device <IP>` | `dev` | None | A peer address that the LAN listener accepts; 1 to 16 times; required with `--lan` | 4 |
+| `--tls` | `dev` | Off | An HTTPS listener beside each HTTP listener | 5 |
+| `--tls-port <n>` | `dev` | 8443 | The port of each HTTPS listener; only with `--tls` | 5 |
+| `--public-url <url>` | `dev` | The loopback URL | After 1c: the public URL of 1c | After 1c |
+| `--app <dir>` | `dev device` | None | Reads `ferrobase.iosBundleId` of its `package.json` | 1 |
+| `--port <n>` | `dev device` | 8080 | The port of the running dev server | 1 |
+| `--platform <ios\|android>` | `dev device` | Both | Only the devices of this platform | 1 |
+| `--ios-bundle-id <id>` | `dev device` | The `package.json` key | The bundle id for `RCT_jsLocation` | 1 |
+| `--json` | `dev device`, `dev trust` | Off | One JSON object on stdout | 1, 5 |
+| `--remove` | `dev trust` | Off | Remove the CA from the stores and delete it | 5 |
+| `ferrobase.iosBundleId` | `package.json` | None | The bundle id of the app's iOS binary | 1 |
+| `ferrobase.reactCompiler` | `package.json` | On | As 5d, for each engine | 5d |
+| `FERROBASE_DEV_CA_DIR` | Environment | The user's config directory | The directory of the CA | 5 |
+| `FERROBASE_DEVICE_LOCK_DIR` | Environment (runners) | `~/Library/Caches/ferrobase` | The directory of the device lock | 1 |
+| `FERROBASE_E2E_IOS_DEVICE`, the Android variables of `e2e-native/lib/android.sh` | Environment (runners) | As 5b | The device of a run | 5b |
+
+Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot`; 64 KiB for a frame; 16 KiB for a `log` message; 256 queued `log` frames; 1 MiB and 500 frames for `/symbolicate`; 4 kept bundle maps for each platform; 64 kept patches for each engine; 10 s between progress parts; 16 `--device` values; 730 days (CA); 90 days (server certificate).
+
+## 26. Decisions
+
+`Owner`: decided by the owner on 2026-12-10 (the letters are those of the research). `Ruling`: made in this spec, easy to reverse; the owner can veto.
+
+| # | Decision | Mark |
+|---|---|---|
+| A1 | The proof is on the debug binary of a One app (the e2e fixture) | Owner |
+| A2 | Facts N1 to N6 are part A of the plan, with a stop gate | Owner |
+| B1, B2 | The bundle comes from the dev server at the stock paths, on the one listener; `--native`; a stock binary, no new fingerprint | Owner |
+| B3 to B6 | Plain JavaScript; dev-only maps (fallback none); not lazy; `Always` with the lowering step at a bundle request | Owner |
+| C1 to C3 | The 5d dev socket with a native shell and a stub of `HMRClient`; Fast Refresh in stage 2 with a native preamble; styles by reload, then a hot style module | Owner |
+| D1 to D5 | `dev device`; loopback by default, `--lan` with a required `--device` list; a session secret; the dev TLS base; the debug network overlay in the fixture | Owner |
+| E1 to E3 | Stock parts only; `/symbolicate`; no debugger | Owner |
+| F1 to F3 | The 5d restart procedure; no `--insecure-dev-auth` with `--lan`; no OTA from dev, a fingerprint warning | Owner |
+| G1, G2 | Three test layers, at most 8 flows, a device lock, a checklist; the later list | Owner |
+| R1 | Five stages; stages 3 to 5 do not wait for stage 2 | Ruling |
+| R2 | The secret and the client id are in a head line that the server writes for each bundle answer, so the kept bundle text holds no secret | Ruling |
+| R3 | The secret is required for a native client on the loopback listener too (one rule) | Ruling |
+| R4 | The shell has two phases, because Rolldown's runtime runs before React Native | Ruling |
+| R5 | `--lan` and `--device` take only private and link-local addresses | Ruling |
+| R6 | The HTTPS listener has its own port, `--tls-port`, default 8443 | Ruling |
+| R7 | The server certificate lives in memory and is new at each start | Ruling |
+| R8 | The server serves no native map over HTTP | Ruling |
+| R9 | `/symbolicate` selects the bundle by the peer address | Ruling |
+| R10 | One lock for the machine, in a directory of the user, for each device runner; a held lock is a refusal, not a wait | Ruling |
+| R11 | The fixture's debug binaries keep the stock port 8081, and the runner uses it | Ruling |
+| R12 | The iOS bundle id of `dev device` is a flag or a `package.json` key | Ruling |
+| R13 | `reload` goes to `/message` only when the platform has no dev socket | Ruling |
+| R14 | On Linux, `dev trust` prints the host commands and runs none | Ruling |
+
+## 27. The stages in order
+
+Part 5e builds on the branch `web-dev-5d` until part 5d is merged. The first task merges that branch into `native-dev-5e`. At each clean point the lane merges the new head of `web-dev-5d` (no rebase). After part 5d is merged into `main`, the lane merges `origin/main` and uses only `main`. No pull request of part 5e opens before part 5d is merged.
+
+1. **Part A:** the base (the 5d merge, the device lock, the debug binaries), then N2, N1, N4, N3, N5, N6. The stop gate of section 5.
+2. **Stage 1.** It needs stage 1 of 5d, which is built.
+3. **Stage 2.** It starts only after stage 2 of 5d is merged into the lane's base, and only when N3 and N4 are proved. Else the lane goes to step 4 and comes back.
+4. **Stage 3** (when N6 is proved).
+5. **Stage 4.** The command refuses `--lan` until part 1c is merged.
+6. **Stage 5.**
+7. **After other parts:** the auth task after part 1c is merged; the fingerprint comparison after part 5c is merged; the checklist on real phones with the owner.
+
+## 28. Questions for the owner
+
+1. **`--lan` before part 1c.** 5d D30 says that `dev` needs `--insecure-dev-auth`, and F2 says that `--lan` is refused with it. Together, no LAN listener can start before part 1c is merged. Recommendation: accept this. Stage 4 is built and tested in the process; the command refuses `--lan` with a message that names part 1c; the checklist on real phones waits for 1c.
+2. **The bar for fact N5.** No limit is set for the first native dev build of a large app. Recommendation: no limit in a test. The plan stops and asks the owner when the first build of the app of 300 routes takes more than 20 s, or the process holds more than 4 GB, on the Mac; below that it goes on with decision B6.
+3. **Part 1c and a phone on the LAN.** 1c does not say that the check of a token ignores the `Host` of the request, and it does not say what a native sign-in over plain HTTP gets. Recommendation: the 1c spec states that `iss` is compared only with the configured public URL; the rule "loopback or `--device`" is built in 5e's task after 1c, in `dev` only, and `serve` keeps 1c's rule.
+4. **Real phones.** Which iPhone and which Android phone does the owner give for the checklist, and when? Recommendation: after stage 4 and part 1c. Stages 1 to 3 merge with no phone; stage 4 gets the state "built" only after the checklist passed.
+5. **The device lock** (ruling R10). The research names one lock for each device in `e2e-native/out/`. That directory is in a worktree, so two worktrees would not see the lock of the other, and two device runs at one time overload the Mac. Recommendation: one lock for the machine in `~/Library/Caches/ferrobase/`, for `run.sh`, `run-dev.sh` and `build-binaries.sh`.
+6. **Linux hosts.** Must a device run be proved on a Linux host with the Android emulator? Recommendation: no. Layers (a) and (b) run on the three CI targets; the device layer, `dev device` and `dev trust` are proved on macOS only, and the README says so.
+
+## 29. Changes to other documents when this part is built
+
+- The main design, section 8 ("Dev mode"): native dev mode is proved; the bundle comes from the dev server at the stock React Native paths; no Metro protocol. Section 11 ("Dev TLS"): the CA is for each user and has name constraints; the debug bundle stays on HTTP; the scaffold items stay with sub-project 7. Section 12: the state of row 5e.
+- The 5d spec, sections 13 and 17: the `hello` fields, the `log` frame, the lists of the guard by listener.
+- The 1c spec: question 3.
+- The 5c spec, section 18: the fingerprint warning of dev mode uses `debug_fingerprint`.
+- The README: a section for native dev mode (the flags of section 25, the addresses of section 12, the limits of sections 13 and 17, the risk of the CA, "no debugger", and `MALLOC_ARENA_MAX` as 5d has it).
