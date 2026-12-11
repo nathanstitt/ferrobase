@@ -426,6 +426,33 @@ fn a_damaged_release_closes_only_its_line() {
     refusal(&get(&server, &manifest_path("android", OTHER_FP)), 426, "update_app");
 }
 
+/// Final review, S4: an index put back from a backup can name an update that a sweep deleted. That release is damaged:
+/// its line alone fails closed (503), the other line serves, `ota status` shows it, and a publish to the line replaces
+/// it.
+#[test]
+fn a_release_whose_update_directory_is_missing_closes_its_line_until_a_publish() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let other = publish_beside(&data, work.path(), "o", OTHER_FP);
+    std::fs::remove_dir_all(data.join("ota/updates").join(&other)).unwrap();
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 503, "ota_unavailable");
+    let status = ferrobase(&["ota", "status", "--data", text(&data)]).output().unwrap();
+    let out = String::from_utf8_lossy(&status.stdout);
+    assert!(out.lines().any(|line| line.contains(OTHER_FP) && line.ends_with("damaged")), "{out}");
+    assert!(String::from_utf8_lossy(&status.stderr).contains(&other), "{}", String::from_utf8_lossy(&status.stderr));
+    let next = publish(&data, work.path(), "o2", OTHER_FP);
+    let answer = get(&server, &manifest_path("android", OTHER_FP));
+    assert_eq!(answer.status, 200, "{:?}", String::from_utf8_lossy(&answer.body));
+    assert_eq!(answer.json()["id"], next);
+    let line = &ota(&["status", "--data", text(&data)])["channels"]["production"]["android"][OTHER_FP];
+    assert_eq!(line["releases"].as_array().unwrap().len(), 1, "the missing release is replaced: {line}");
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+}
+
 /// Review of Task 14, item 2: an index that does not read does not stop `serve`: `/ota/v1` is 503, with an `ERROR`
 /// line, and the web app and sync start.
 #[test]
@@ -628,7 +655,10 @@ fn a_running_server_sees_a_stopped_change_after_the_next_command() {
     let generation = generation_file(&data);
     edit_index(&data, generation + 1, false);
     assert_eq!(get(&server, &manifest_path("android", FP)).status, 200, "the window: the file is not written yet");
+    // `ota status` reads only (final review, S3); a command that changes the store reconciles, also when it fails.
     ota(&["status", "--data", text(&data)]);
+    assert_eq!(generation_file(&data), generation);
+    rollback_that_fails(&data);
     assert_eq!(generation_file(&data), generation + 1);
     refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
 }
@@ -669,8 +699,15 @@ fn an_index_put_back_from_a_backup_is_served_after_the_next_command() {
     let server = start(&data, &work.path().join("log"));
     assert_eq!(manifest_id(&server), b);
     std::fs::write(data.join("ota/index.json"), &backup).unwrap();
-    ota(&["status", "--data", text(&data)]);
+    rollback_that_fails(&data);
     assert_eq!(manifest_id(&server), a);
+}
+
+/// `ota rollback` of the Android line of `FP`, which has no earlier release: it fails, after its reconcile of the file
+/// `generation`.
+fn rollback_that_fails(data: &Path) {
+    let output = ferrobase(&["ota", "rollback", "--data", text(data), "--platform", "android", "--fingerprint", FP]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

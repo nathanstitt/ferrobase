@@ -595,6 +595,53 @@ fn an_index_that_names_a_missing_or_misfiled_update_is_ota_store_invalid() {
     assert!(error.to_string().contains(&id), "{error}");
 }
 
+/// Final review, S4: an index put back from a backup can name an update that a sweep deleted. Such a release is a
+/// damaged release: `status` shows it, and a publish or a serve release to its line still works and replaces it. A
+/// missing update of another line does not stop a release, and stays as it is.
+#[test]
+fn a_release_whose_update_directory_is_missing_is_replaced_by_the_next_release_of_its_line() {
+    for source in [Source::Publish, Source::Serve] {
+        let work = tempfile::tempdir().unwrap();
+        let store = open_store(&work.path().join("data"));
+        let beta: Channel = "beta".parse().unwrap();
+        let a = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "a", Source::Publish);
+        let swept = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "b", Source::Publish);
+        let other = import_and_release(&store, work.path(), &beta, "android", FINGERPRINT, "o", Source::Publish);
+        std::fs::remove_dir_all(store.update_dir(&swept)).unwrap();
+        std::fs::remove_dir_all(store.update_dir(&other)).unwrap();
+        let (_, damaged) = store.status().unwrap();
+        let mut named: Vec<(&str, &str)> = damaged.iter().map(|d| (d.channel.as_str(), d.update_id.as_str())).collect();
+        named.sort();
+        assert_eq!(named, [("beta", other.as_str()), ("production", swept.as_str())], "{source:?}");
+        // A release of an update that is in the list: the missing current release goes, and the release is current.
+        let released = store.release(&production(), &a, source, NOW).unwrap();
+        assert!(released.changed, "{source:?}");
+        assert_eq!(released.current, a, "{source:?}");
+        let (index, _) = store.status().unwrap();
+        assert_eq!(ids(&index, "production", "android", FINGERPRINT), std::slice::from_ref(&a), "{source:?}");
+        assert_eq!(ids(&index, "beta", "android", FINGERPRINT), std::slice::from_ref(&other), "the other line is not changed: {source:?}");
+        // A new update to the line.
+        let c = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "c", source);
+        let (index, _) = store.status().unwrap();
+        assert_eq!(ids(&index, "production", "android", FINGERPRINT), [a.clone(), c.clone()], "{source:?}");
+        assert_eq!(index.channels["production"]["android"][FINGERPRINT].current, c, "{source:?}");
+        let (_, damaged) = store.status().unwrap();
+        assert_eq!(damaged.len(), 1, "{damaged:?}");
+        assert_eq!(damaged[0].update_id, other, "{source:?}");
+    }
+}
+
+/// Final review, S4: a damage of another kind (a `native.json` of another update) still stops a publish, as before.
+#[test]
+fn a_misfiled_update_still_stops_a_release() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let a = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "a", Source::Publish);
+    std::fs::write(store.update_dir(&a).join("native.json"), "{").unwrap();
+    let b = import(&store, work.path(), "android", FINGERPRINT, "b");
+    assert_eq!(store.release(&production(), &b, Source::Publish, NOW).unwrap_err().code(), "ota_store_invalid");
+}
+
 #[test]
 fn an_index_of_format_2_is_ota_store_invalid() {
     let work = tempfile::tempdir().unwrap();

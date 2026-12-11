@@ -261,6 +261,9 @@ pub struct Damage {
     pub update_id: String,
     /// What is wrong.
     pub reason: String,
+    /// The store has no directory of the update (an index put back from a backup names an update that a sweep
+    /// deleted: final review, S4). The next release of the line replaces such a release.
+    pub missing: bool,
 }
 
 /// The line of a release after the call.
@@ -1137,12 +1140,15 @@ impl Store {
                 for (fingerprint, line) in lines {
                     for release in &line.releases {
                         if let Err(reason) = self.filed(platform, fingerprint, release) {
+                            let missing = std::fs::symlink_metadata(self.update_dir(&release.update_id))
+                                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
                             damaged.push(Damage {
                                 channel: channel.clone(),
                                 platform: platform_kind,
                                 fingerprint: fingerprint.clone(),
                                 update_id: release.update_id.clone(),
                                 reason,
+                                missing,
                             });
                         }
                     }
@@ -1200,14 +1206,26 @@ impl Store {
 
     /// [`Store::release`] for a caller that holds the lock.
     fn release_locked(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
-        // A publish stays strict: it does not add to a store that names a damaged update.
-        let (mut index, _) = self.read_index_unlocked(Strict::Yes)?;
+        let (mut index, damaged) = self.read_index_unlocked(Strict::No)?;
         let (native, _) = self.verify_update(update_id)?;
         let dir = self.update_dir(update_id);
         let platform = native.platform.parse::<Platform>().map_err(|reason| OtaError::StoreInvalid { dir: dir.clone(), reason })?;
         let Some(fingerprint) = native.fingerprint else {
             return Err(OtaError::StoreInvalid { dir, reason: "its native.json has no fingerprint".into() });
         };
+        // A release stays strict: it does not add to a store that names a damaged update. Final review, S4: a release
+        // whose update directory is missing (an index put back from a backup names an update that a sweep deleted) does
+        // not stop it. Such a release of this line is replaced (taken out of the list); one of another line stays as it
+        // is, and that line stays closed at the server.
+        let mut replaced = std::collections::BTreeSet::new();
+        for damage in &damaged {
+            if !damage.missing {
+                return Err(OtaError::StoreInvalid { dir: self.root.join(INDEX), reason: damage.reason.clone() });
+            }
+            if damage.channel == channel.as_str() && damage.platform == platform && damage.fingerprint == fingerprint {
+                replaced.insert(damage.update_id.clone());
+            }
+        }
         if !index.channels.contains_key(channel.as_str()) && index.channels.len() >= MAX_CHANNELS {
             return Err(OtaError::Limit {
                 what: format!("a store has at most {MAX_CHANNELS} channels; a release to {} would make one more", channel.as_str()),
@@ -1225,42 +1243,51 @@ impl Store {
             !was
         };
         let mut retired = Vec::new();
-        let changed = match lines.get_mut(&fingerprint) {
-            Some(line) if line.releases.iter().any(|listed| listed.update_id == update_id) => {
-                // Only a publish moves `current`: a restart of the server never undoes a release rollback.
-                let moves = source == Source::Publish && line.current != update_id;
-                if moves {
+        // The missing releases of this line go; when `current` was one of them, this release becomes `current`.
+        let mut dropped = false;
+        if let Some(line) = lines.get_mut(&fingerprint) {
+            let before = line.releases.len();
+            line.releases.retain(|listed| !replaced.contains(&listed.update_id));
+            dropped = line.releases.len() != before;
+        }
+        let changed = dropped
+            | match lines.get_mut(&fingerprint) {
+                Some(line) if line.releases.iter().any(|listed| listed.update_id == update_id) => {
+                    // Only a publish moves `current`, or a release that replaces a missing `current`: a restart of the server
+                    // never undoes a release rollback.
+                    let moves = (source == Source::Publish || replaced.contains(&line.current)) && line.current != update_id;
+                    if moves {
+                        line.current = update_id.to_string();
+                    }
+                    activate(line) || moves
+                }
+                Some(line) => {
+                    line.releases.push(release);
                     line.current = update_id.to_string();
+                    activate(line);
+                    while line.releases.len() > MAX_RELEASES {
+                        let Some(oldest) = line.releases.iter().position(|listed| listed.update_id != line.current) else { break };
+                        line.releases.remove(oldest);
+                    }
+                    true
                 }
-                activate(line) || moves
-            }
-            Some(line) => {
-                line.releases.push(release);
-                line.current = update_id.to_string();
-                activate(line);
-                while line.releases.len() > MAX_RELEASES {
-                    let Some(oldest) = line.releases.iter().position(|listed| listed.update_id != line.current) else { break };
-                    line.releases.remove(oldest);
+                None => {
+                    // A new line of `publish` retires the other lines of its channel and platform (review of Task 15, item
+                    // 2); a `serve` release never sets another line inactive.
+                    if source == Source::Publish {
+                        retired = lines
+                            .iter_mut()
+                            .filter(|(_, other)| other.active)
+                            .map(|(other, line)| {
+                                line.active = false;
+                                other.clone()
+                            })
+                            .collect();
+                    }
+                    lines.insert(fingerprint.clone(), Line { active: true, current: update_id.to_string(), releases: vec![release] });
+                    true
                 }
-                true
-            }
-            None => {
-                // A new line of `publish` retires the other lines of its channel and platform (review of Task 15, item
-                // 2); a `serve` release never sets another line inactive.
-                if source == Source::Publish {
-                    retired = lines
-                        .iter_mut()
-                        .filter(|(_, other)| other.active)
-                        .map(|(other, line)| {
-                            line.active = false;
-                            other.clone()
-                        })
-                        .collect();
-                }
-                lines.insert(fingerprint.clone(), Line { active: true, current: update_id.to_string(), releases: vec![release] });
-                true
-            }
-        };
+            };
         let current = lines.get(&fingerprint).map_or_else(String::new, |line| line.current.clone());
         if changed {
             self.commit(&mut index)?;
