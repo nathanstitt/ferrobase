@@ -1,0 +1,389 @@
+// The core of the updates module (`@ferrobase/client/updates`): the steps "At start" of section 11 of the spec
+// docs/specs/2026-12-07-build-5c-ota-design.md. It imports no other module: the native file gives it One's `Updates`
+// object, the file API and the clock (UpdatesDeps), so an app that imports only the updates module gets no
+// `@tanstack/db`, and the tests give it a fake.
+
+export const CHECK_GATE_MS = 3000
+export const CHECK_INTERVAL_MS = 900_000
+/** The file in the documents directory that holds the update URL; the launcher reads it at each start. */
+export const URL_FILE = 'ferrobase-updates-url'
+/** The file of the module: the last current pair (URL and update id) and the id of the last reload. */
+export const STATE_FILE = 'ferrobase-updates-state'
+export const DEFAULT_CHANNEL = 'production'
+
+export type RefusalReason = 'update_app' | 'no_update' | 'bad_update' | 'server_error'
+export type UpdateState =
+    | { status: 'disabled' }
+    | { status: 'no-server' }
+    | { status: 'current'; updateId: string }
+    | { status: 'staged'; updateId: string }
+    | { status: 'offline'; code: string; usable: boolean }
+    | { status: 'refused'; reason: RefusalReason; message: string; httpStatus?: number }
+
+export type Manifest = { id: string }
+export interface NativeUpdates {
+    readonly isEnabled: boolean
+    readonly updateId: string | null
+    readonly isEmbeddedLaunch: boolean
+    readonly runtimeVersion: string | null
+    check(): Promise<{ type: 'none' } | { type: 'available'; manifest: Manifest }>
+    fetch(): Promise<{ type: 'none' } | { type: 'fetched'; manifest: Manifest }>
+    reload(): Promise<void>
+}
+export interface UpdatesDeps {
+    native: NativeUpdates
+    /** The text of a file in the documents directory; undefined when it is absent. */
+    readFile(name: string): Promise<string | undefined>
+    writeFile(name: string, text: string): Promise<void>
+    bytecodeVersion: number | undefined
+    now(): number
+    log(line: string): void
+    /** Calls `fire` one time after `ms`; the result cancels it. */
+    timer(ms: number, fire: () => void): () => void
+    /** Calls `listener` each time the app comes to the foreground; the result stops it. */
+    onForeground(listener: () => void): () => void
+}
+export interface Running {
+    updateId: string
+    embedded: boolean
+    fingerprint: string
+    bytecodeVersion: number
+}
+export interface Updates {
+    connectUpdates(options: { server: string; channel?: string }): Promise<UpdateState>
+    checkUpdates(): Promise<UpdateState>
+    applyUpdate(): Promise<void>
+    disconnectUpdates(): Promise<void>
+    readonly running: Running
+}
+
+export class UpdatesError extends Error {
+    readonly code: 'invalid_server_url' | 'invalid_channel'
+
+    constructor(code: 'invalid_server_url' | 'invalid_channel', message: string) {
+        super(message)
+        this.name = 'UpdatesError'
+        this.code = code
+    }
+}
+
+const BAD_UPDATE_MESSAGE = 'This update failed on this device.'
+
+/** The refusals of section 7 that the app shows: the status and the `error` word of the body go together. */
+const REFUSALS: Record<number, { error: string; reason: RefusalReason }> = {
+    426: { error: 'update_app', reason: 'update_app' },
+    404: { error: 'no_update', reason: 'no_update' },
+    400: { error: 'invalid_request', reason: 'server_error' },
+}
+
+// --- The update URL ---
+
+const CHANNEL = /^[a-z][a-z0-9-]{0,31}$/
+const PATH_CHARACTER = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%/]$/
+const HOST_CHARACTER = /^[a-z0-9.-]$/
+
+function invalidUrl(server: string, why: string): UpdatesError {
+    return new UpdatesError('invalid_server_url', `The server URL ${JSON.stringify(server)} is not valid: ${why}.`)
+}
+
+/** The 4 numbers of a dotted IPv4 address, or undefined. */
+function ipv4(host: string): number[] | undefined {
+    const parts = host.split('.')
+    if (parts.length !== 4) return undefined
+    const numbers = parts.map((part) => (/^(0|[1-9][0-9]{0,2})$/.test(part) ? Number(part) : Number.NaN))
+    return numbers.every((n) => n <= 255) ? numbers : undefined
+}
+
+/** The 8 groups of an IPv6 address (the text in the brackets), or undefined. */
+function ipv6(text: string): number[] | undefined {
+    const halves = text.split('::')
+    if (halves.length > 2) return undefined
+    const groups = (part: string) => (part === '' ? [] : part.split(':'))
+    const head = groups(halves[0] ?? '')
+    const tail = halves.length === 2 ? groups(halves[1] ?? '') : []
+    const all = [...head, ...tail]
+    if (!all.every((group) => /^[0-9a-f]{1,4}$/.test(group))) return undefined
+    const missing = 8 - all.length
+    if (halves.length === 2 ? missing < 1 : missing !== 0) return undefined
+    const numbers = (list: string[]) => list.map((group) => Number.parseInt(group, 16))
+    return [...numbers(head), ...new Array<number>(halves.length === 2 ? missing : 0).fill(0), ...numbers(tail)]
+}
+
+/** May the app use plain `http:` to this host: a local name, or an address of a private or link-local range. */
+function isLocalHost(host: string): boolean {
+    if (host === 'localhost' || /^[a-z0-9-][a-z0-9.-]*\.local$/.test(host)) return true
+    if (host.startsWith('[')) {
+        const groups = ipv6(host.slice(1, -1))
+        if (!groups) return false
+        const first = groups[0] ?? 0
+        const loopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1
+        return loopback || (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80
+    }
+    const [a = -1, b = -1] = ipv4(host) ?? []
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)
+}
+
+/** `<server>/ota/v1/<channel>/hbc-<n>`; throws UpdatesError for a URL or a channel that section 11 refuses. */
+export function updatesUrl(server: string, channel: string, bytecodeVersion: number): string {
+    if (!CHANNEL.test(channel)) {
+        throw new UpdatesError('invalid_channel', `The channel ${JSON.stringify(channel)} is not valid: use [a-z][a-z0-9-]{0,31}.`)
+    }
+    if (!Number.isInteger(bytecodeVersion) || bytecodeVersion < 0 || bytecodeVersion > 99_999) {
+        throw new RangeError(`the bytecode version ${bytecodeVersion} is not a number of 1 to 5 digits`)
+    }
+    const scheme = /^(https?):\/\//i.exec(server)?.[1]?.toLowerCase()
+    if (!scheme) throw invalidUrl(server, 'it must start with https:// (or http:// to a local server)')
+    const rest = server.slice(scheme.length + 3)
+    const slash = rest.indexOf('/')
+    const authority = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase()
+    const path = (slash === -1 ? '' : rest.slice(slash)).replace(/\/+$/, '')
+    if (/[?#]/.test(server)) throw invalidUrl(server, 'it must have no query and no fragment')
+    if (authority.includes('@')) throw invalidUrl(server, 'it must have no user')
+    let host: string
+    let port = ''
+    if (authority.startsWith('[')) {
+        const end = authority.indexOf(']')
+        host = authority.slice(0, end + 1)
+        port = authority.slice(end + 1)
+        if (end === -1 || !ipv6(host.slice(1, -1))) throw invalidUrl(server, 'the IPv6 address is not valid')
+    } else {
+        const colon = authority.indexOf(':')
+        host = colon === -1 ? authority : authority.slice(0, colon)
+        port = colon === -1 ? '' : authority.slice(colon)
+        if (host === '' || ![...host].every((c) => HOST_CHARACTER.test(c))) {
+            throw invalidUrl(server, 'the host must have only letters, digits, "." and "-"')
+        }
+    }
+    if (port !== '') {
+        const value = /^:([0-9]{1,5})$/.exec(port)?.[1]
+        if (value === undefined || Number(value) < 1 || Number(value) > 65_535) {
+            throw invalidUrl(server, 'the port must be a number from 1 to 65535')
+        }
+    }
+    if (![...path].every((c) => PATH_CHARACTER.test(c))) {
+        throw invalidUrl(server, 'the path has a character that a URL must encode')
+    }
+    if (scheme === 'http' && !isLocalHost(host)) {
+        throw invalidUrl(server, 'http:// is allowed only to localhost, a .local name, or a private or link-local address; use https://')
+    }
+    return `${scheme}://${host}${port}${path}/ota/v1/${channel}/hbc-${bytecodeVersion}`
+}
+
+// --- The rejections of the native object ---
+
+/** The `{status, body}` of an `E_UPDATES_REFUSED` message, or undefined when the message is not of that form. */
+export function parseRefusal(message: string): { status: number; body: string } | undefined {
+    let value: unknown
+    try {
+        value = JSON.parse(message)
+    } catch {
+        return undefined
+    }
+    if (typeof value !== 'object' || value === null) return undefined
+    const { status, body } = value as { status?: unknown; body?: unknown }
+    if (typeof status !== 'number' || !Number.isInteger(status) || typeof body !== 'string') return undefined
+    return { status, body }
+}
+
+/** The refused state of a refusal of section 7, or undefined for each other answer (a proxy, a captive portal). */
+function refusalState(message: string): UpdateState | undefined {
+    const refusal = parseRefusal(message)
+    const known = refusal && REFUSALS[refusal.status]
+    if (!refusal || !known) return undefined
+    let body: unknown
+    try {
+        body = JSON.parse(refusal.body)
+    } catch {
+        return undefined
+    }
+    if (typeof body !== 'object' || body === null) return undefined
+    const { error, message: text } = body as { error?: unknown; message?: unknown }
+    if (error !== known.error || typeof text !== 'string') return undefined
+    return { status: 'refused', reason: known.reason, message: text, httpStatus: refusal.status }
+}
+
+function errorCode(error: unknown): string {
+    const code = (error as { code?: unknown } | null)?.code
+    return typeof code === 'string' && code !== '' ? code : 'E_UPDATES_UNKNOWN'
+}
+
+function errorMessage(error: unknown): string {
+    const message = (error as { message?: unknown } | null)?.message
+    return typeof message === 'string' ? message : String(error)
+}
+
+/** The state of a rejection of check() or fetch(); `usable` is the pair rule. */
+export function stateOfError(error: unknown, usable: boolean): UpdateState {
+    const code = errorCode(error)
+    if (code === 'E_UPDATES_BAD_UPDATE') return { status: 'refused', reason: 'bad_update', message: BAD_UPDATE_MESSAGE }
+    if (code === 'E_UPDATES_REFUSED') {
+        const refused = refusalState(errorMessage(error))
+        if (refused) return refused
+    }
+    return { status: 'offline', code, usable }
+}
+
+/** May the app open its screens? True for `current`, and for `offline` with `usable`. */
+export function opensScreens(state: UpdateState): boolean {
+    return state.status === 'current' || (state.status === 'offline' && state.usable)
+}
+
+// --- The module ---
+
+/** The state file: the last current pair, and the id of the last reload with the URL of its check. */
+interface Stored {
+    url: string | null
+    updateId: string | null
+    reloadedFor: string | null
+}
+
+function parseStored(text: string | undefined): Stored {
+    const empty: Stored = { url: null, updateId: null, reloadedFor: null }
+    if (!text) return empty
+    let value: unknown
+    try {
+        value = JSON.parse(text)
+    } catch {
+        return empty
+    }
+    if (typeof value !== 'object' || value === null) return empty
+    const field = (name: string) => {
+        const v = (value as Record<string, unknown>)[name]
+        return typeof v === 'string' ? v : null
+    }
+    return { url: field('url'), updateId: field('updateId'), reloadedFor: field('reloadedFor') }
+}
+
+/** The launcher's trim of the URL file: ASCII space, tab, CR and LF at both ends. */
+function trimUrl(text: string): string {
+    return text.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+}
+
+function stateLine(state: UpdateState): string {
+    switch (state.status) {
+        case 'current':
+        case 'staged':
+            return `state ${state.status} updateId=${state.updateId}`
+        case 'offline':
+            return `state offline code=${state.code} usable=${state.usable}`
+        case 'refused':
+            return `state refused reason=${state.reason}${state.httpStatus === undefined ? '' : ` httpStatus=${state.httpStatus}`} message=${state.message}`
+        default:
+            return `state ${state.status}`
+    }
+}
+
+export function createUpdates(deps: UpdatesDeps): Updates {
+    const { native } = deps
+    const runningId = native.updateId ?? ''
+    let inFlight: Promise<UpdateState> | undefined
+    let last: UpdateState | undefined
+
+    const readStored = async () => parseStored(await deps.readFile(STATE_FILE))
+    const writeStored = (stored: Stored) => deps.writeFile(STATE_FILE, JSON.stringify(stored))
+
+    const finish = (state: UpdateState): UpdateState => {
+        deps.log(stateLine(state))
+        last = state
+        return state
+    }
+
+    const current = async (url: string): Promise<UpdateState> => {
+        await writeStored({ url, updateId: runningId, reloadedFor: null })
+        return finish({ status: 'current', updateId: runningId })
+    }
+
+    const failed = async (error: unknown, url: string, stored: Stored): Promise<UpdateState> => {
+        const code = errorCode(error)
+        const message = errorMessage(error)
+        deps.log(`error code=${code} message=${message}`)
+        if (code === 'E_UPDATES_BAD_UPDATE') {
+            const bad = parseBadUpdate(message)
+            deps.log(bad ? `bad update id=${bad.id} reason=${bad.reason}` : `bad update ${message}`)
+            // The launcher's refused list is the guard now; after its 24 hours the phone tries one time again.
+            await writeStored({ ...stored, reloadedFor: null })
+        }
+        const usable = stored.url === url && stored.updateId === runningId
+        return finish(stateOfError(error, usable))
+    }
+
+    const run = async (): Promise<UpdateState> => {
+        if (!native.isEnabled) return finish({ status: 'disabled' })
+        const url = trimUrl((await deps.readFile(URL_FILE)) ?? '')
+        deps.log(`url ${url === '' ? 'none' : url}`)
+        if (url === '') return finish({ status: 'no-server' })
+        const stored = await readStored()
+        try {
+            const checked = await native.check()
+            if (checked.type === 'none') {
+                deps.log('check none')
+                return await current(url)
+            }
+            const id = checked.manifest.id
+            deps.log(`check available id=${id}`)
+            if (stored.reloadedFor === id && stored.url === url) {
+                // Decision 6: the launcher did not start the update of the last reload; never reload in a loop.
+                return finish({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
+            }
+            const result = await native.fetch()
+            if (result.type === 'none') {
+                deps.log('fetch none')
+                return await current(url)
+            }
+            deps.log(`fetch fetched id=${result.manifest.id}`)
+            // The pair stays only for the same URL; a pair of another server is no pair of this one.
+            const pair = stored.url === url ? stored.updateId : null
+            await writeStored({ url, updateId: pair, reloadedFor: result.manifest.id })
+            deps.log('reload')
+            await native.reload()
+            return finish({ status: 'staged', updateId: result.manifest.id })
+        } catch (error) {
+            return await failed(error, url, stored)
+        }
+    }
+
+    const checkUpdates = (): Promise<UpdateState> => {
+        if (!inFlight) {
+            inFlight = run().finally(() => {
+                inFlight = undefined
+            })
+        }
+        return inFlight
+    }
+
+    return {
+        async connectUpdates({ server, channel }) {
+            const url = updatesUrl(server, channel ?? DEFAULT_CHANNEL, deps.bytecodeVersion ?? 0)
+            await deps.writeFile(URL_FILE, url)
+            return checkUpdates()
+        },
+        checkUpdates,
+        async applyUpdate() {
+            if (last?.status !== 'staged') return
+            deps.log('reload')
+            await native.reload()
+        },
+        async disconnectUpdates() {
+            // Decision 5: an empty URL file is "no URL" for the launcher and the module.
+            await deps.writeFile(URL_FILE, '')
+            await deps.writeFile(STATE_FILE, '')
+            last = { status: 'no-server' }
+        },
+        running: {
+            updateId: runningId,
+            embedded: native.isEmbeddedLaunch,
+            fingerprint: native.runtimeVersion ?? '',
+            bytecodeVersion: deps.bytecodeVersion ?? 0,
+        },
+    }
+}
+
+function parseBadUpdate(message: string): { id: string; reason: string } | undefined {
+    try {
+        const value: unknown = JSON.parse(message)
+        const { id, reason } = (value ?? {}) as { id?: unknown; reason?: unknown }
+        return typeof id === 'string' && typeof reason === 'string' ? { id, reason } : undefined
+    } catch {
+        return undefined
+    }
+}

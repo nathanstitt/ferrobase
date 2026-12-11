@@ -1,0 +1,477 @@
+// The core of the updates module (src/updates-core.ts): the steps "At start" of section 11 of the spec
+// docs/specs/2026-12-07-build-5c-ota-design.md, with a fake of One's native object (tests/fake-updates.ts). No server.
+
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+    CHECK_GATE_MS,
+    CHECK_INTERVAL_MS,
+    createUpdates,
+    DEFAULT_CHANNEL,
+    opensScreens,
+    parseRefusal,
+    STATE_FILE,
+    stateOfError,
+    type UpdateState,
+    URL_FILE,
+    UpdatesError,
+    updatesUrl,
+} from '../src/updates-core.ts'
+import { fakeUpdates, nativeError } from './fake-updates.ts'
+
+const URL = 'https://a.example/ota/v1/production/hbc-99'
+
+type Chunk = { text?: string; hex?: string; repeat?: number }
+interface Vectors {
+    refusal: { name: string; status: number; message: Chunk[] | null }[]
+    updatesUrl: { name: string; fileHex: string | null; buildTime: string | null; url: string | null }[]
+}
+
+const vectors: Vectors = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, '../../crates/ferrobase-build/tests/fixture-ota/ota-vectors.json'), 'utf8')
+)
+
+function joined(chunks: Chunk[]): string {
+    return chunks.map((c) => (c.text ?? Buffer.from(c.hex ?? '', 'hex').toString('utf8')).repeat(c.repeat ?? 1)).join('')
+}
+
+const json426 = vectors.refusal.find((v) => v.name === 'json-426')
+if (!json426?.message) throw new Error('ota-vectors.json has no refusal vector json-426')
+const MESSAGE_426 = joined(json426.message)
+
+/** The launcher's parser of an update URL (`isUpdatesURL` of the patch, change 1), as a test oracle. */
+function launcherAccepts(text: string): boolean {
+    let index: number
+    if (text.startsWith('https://')) index = 8
+    else if (text.startsWith('http://')) index = 7
+    else return false
+    const alnum = (c: string) => /^[A-Za-z0-9]$/.test(c)
+    const hostStart = index
+    if (text[index] === '[') {
+        index += 1
+        while (index < text.length && text[index] !== ']') {
+            if (!/^[0-9a-fA-F:.]$/.test(text[index] ?? '')) return false
+            index += 1
+        }
+        if (index >= text.length || index - hostStart <= 1) return false
+        index += 1
+    } else {
+        while (index < text.length && (alnum(text[index] ?? '') || text[index] === '.' || text[index] === '-')) index += 1
+        if (index === hostStart) return false
+    }
+    if (text[index] === ':') {
+        index += 1
+        let port = 0
+        let digits = 0
+        while (index < text.length && /^[0-9]$/.test(text[index] ?? '')) {
+            port = port * 10 + Number(text[index])
+            digits += 1
+            index += 1
+            if (digits > 5) return false
+        }
+        if (digits === 0 || port < 1 || port > 65_535) return false
+    }
+    if (index !== text.length && text[index] !== '/') return false
+    for (; index < text.length; index += 1) {
+        const c = text[index] ?? ''
+        if (!(alnum(c) || "-._~!$&'()*+,;=:@%/".includes(c))) return false
+    }
+    return true
+}
+
+const stateText = (url: string, updateId: string, reloadedFor: string | null) => JSON.stringify({ url, updateId, reloadedFor })
+
+function storedState(files: Map<string, string>): { url?: string; updateId?: string; reloadedFor?: string | null } {
+    return JSON.parse(files.get(STATE_FILE) ?? '{}')
+}
+
+const available = (id: string) => ({ type: 'available' as const, manifest: { id } })
+const fetched = (id: string) => ({ type: 'fetched' as const, manifest: { id } })
+
+describe('the constants', () => {
+    it('have the values of section 15', () => {
+        expect([CHECK_GATE_MS, CHECK_INTERVAL_MS, URL_FILE, STATE_FILE, DEFAULT_CHANNEL]).toEqual([
+            3000,
+            900_000,
+            'ferrobase-updates-url',
+            'ferrobase-updates-state',
+            'production',
+        ])
+    })
+})
+
+describe('checkUpdates at start', () => {
+    it('web_or_a_debug_binary_is_disabled', async () => {
+        const fake = fakeUpdates({ isEnabled: false, files: { [URL_FILE]: URL } })
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'disabled' })
+        expect(fake.calls).toEqual([])
+    })
+
+    it('no_url_file_is_no_server', async () => {
+        const fake = fakeUpdates()
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'no-server' })
+        expect(fake.calls).toEqual([])
+        expect(fake.lines).toContain('url none')
+    })
+
+    it('an_empty_url_file_is_no_server', async () => {
+        for (const text of ['', ' \n']) {
+            const fake = fakeUpdates({ files: { [URL_FILE]: text } })
+            expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'no-server' })
+            expect(fake.calls).toEqual([])
+        }
+    })
+
+    it('none_is_current_and_stores_the_pair', async () => {
+        const fake = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'current', updateId: 'u1' })
+        expect(JSON.parse(fake.files.get(STATE_FILE) ?? '')).toEqual({ url: URL, updateId: 'u1', reloadedFor: null })
+        expect(fake.calls).toEqual(['check'])
+        expect(fake.lines).toEqual([`url ${URL}`, 'check none', 'state current updateId=u1'])
+    })
+
+    it('available_fetches_and_reloads', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('n1')]
+        fake.native.script.fetch = [fetched('n1')]
+        await createUpdates(fake.deps).checkUpdates()
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload'])
+        expect(storedState(fake.files).reloadedFor).toBe('n1')
+        expect(fake.lines).toContain('check available id=n1')
+        expect(fake.lines).toContain('fetch fetched id=n1')
+        expect(fake.lines).toContain('reload')
+    })
+
+    it('a_reload_that_does_not_change_the_running_update_is_not_done_again', async () => {
+        const fake = fakeUpdates({ updateId: 'old', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'old', 'x') } })
+        fake.native.script.check = [available('x')]
+        const updates = createUpdates(fake.deps)
+        expect(await updates.checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
+        expect(fake.calls).toEqual(['check'])
+        // A later update with another id is fetched and reloaded.
+        fake.native.script.check = [available('y')]
+        fake.native.script.fetch = [fetched('y')]
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check', 'fetch', 'reload'])
+        expect(storedState(fake.files).reloadedFor).toBe('y')
+    })
+
+    it('a_reload_for_another_url_is_no_guard', async () => {
+        const other = 'https://b.example/ota/v1/production/hbc-99'
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL, [STATE_FILE]: stateText(other, 'old', 'x') } })
+        fake.native.script.check = [available('x')]
+        fake.native.script.fetch = [fetched('x')]
+        await createUpdates(fake.deps).checkUpdates()
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload'])
+    })
+
+    it('a_426_is_update_app_with_the_servers_message', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [nativeError('E_UPDATES_REFUSED', MESSAGE_426)]
+        const state = await createUpdates(fake.deps).checkUpdates()
+        expect(state).toEqual({
+            status: 'refused',
+            reason: 'update_app',
+            message:
+                'This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade.',
+            httpStatus: 426,
+        })
+        expect(opensScreens(state)).toBe(false)
+        expect(fake.lines).toContain(`error code=E_UPDATES_REFUSED message=${MESSAGE_426}`)
+    })
+
+    it('a_404_is_no_update', async () => {
+        const body = JSON.stringify({ error: 'no_update', message: 'This server has no app for this device.' })
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [nativeError('E_UPDATES_REFUSED', JSON.stringify({ status: 404, body }))]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({
+            status: 'refused',
+            reason: 'no_update',
+            message: 'This server has no app for this device.',
+            httpStatus: 404,
+        })
+    })
+
+    it('a_400_is_server_error', async () => {
+        const body = JSON.stringify({ error: 'invalid_request', message: 'The channel is not valid.' })
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [nativeError('E_UPDATES_REFUSED', JSON.stringify({ status: 400, body }))]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({
+            status: 'refused',
+            reason: 'server_error',
+            message: 'The channel is not valid.',
+            httpStatus: 400,
+        })
+    })
+
+    it('a_proxy_answer_keeps_a_usable_app_open', async () => {
+        const proxy = [
+            { status: 502, body: '<html><body>Bad Gateway</body></html>' },
+            { status: 404, body: '<html>Not Found</html>' },
+            { status: 426, body: '' },
+            { status: 426, body: JSON.stringify({ error: 'no_update', message: 'the word of another status' }) },
+            { status: 503, body: JSON.stringify({ error: 'ota_unavailable', message: 'The store does not load.' }) },
+        ]
+        for (const answer of proxy) {
+            const message = JSON.stringify(answer)
+            // The pair is stored: the app keeps its screens.
+            const paired = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'u1', null) } })
+            paired.native.script.check = [nativeError('E_UPDATES_REFUSED', message)]
+            const state = await createUpdates(paired.deps).checkUpdates()
+            expect(state, message).toEqual({ status: 'offline', code: 'E_UPDATES_REFUSED', usable: true })
+            expect(opensScreens(state)).toBe(true)
+            // No pair: not usable.
+            const unpaired = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL } })
+            unpaired.native.script.check = [nativeError('E_UPDATES_REFUSED', message)]
+            expect(await createUpdates(unpaired.deps).checkUpdates(), message).toEqual({
+                status: 'offline',
+                code: 'E_UPDATES_REFUSED',
+                usable: false,
+            })
+        }
+    })
+
+    it('a_refusal_message_that_is_not_json_is_offline', async () => {
+        for (const message of ['Bad Gateway', '{"status":"502","body":""}', '{"status":502}', '[]', '']) {
+            const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+            fake.native.script.check = [nativeError('E_UPDATES_REFUSED', message)]
+            expect(await createUpdates(fake.deps).checkUpdates(), message).toEqual({
+                status: 'offline',
+                code: 'E_UPDATES_REFUSED',
+                usable: false,
+            })
+        }
+    })
+
+    it('each_refusal_vector_of_the_launcher_parses', () => {
+        const withMessage = vectors.refusal.filter((v) => v.message !== null)
+        // The brief of Task 17 says 5: the vectors file of Task 1's fix rounds has 8 (11 vectors, 3 with no message).
+        expect(withMessage).toHaveLength(8)
+        for (const vector of withMessage) {
+            const parsed = parseRefusal(joined(vector.message ?? []))
+            expect(parsed?.status, vector.name).toBe(vector.status)
+            expect(typeof parsed?.body, vector.name).toBe('string')
+        }
+        expect(parseRefusal(MESSAGE_426)?.body).toContain('"error":"update_app"')
+    })
+
+    it('a_bad_update_is_refused_and_logged', async () => {
+        const id = 'eeedd242e89ac6f7db121b6cdb17ae73'
+        const message = JSON.stringify({ id, reason: 'Error: fixture: throw before the root layout' })
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'u1', id) } })
+        fake.native.script.check = [nativeError('E_UPDATES_BAD_UPDATE', message)]
+        const state = await createUpdates(fake.deps).checkUpdates()
+        expect(state).toEqual({ status: 'refused', reason: 'bad_update', message: 'This update failed on this device.' })
+        expect(opensScreens(state)).toBe(false)
+        expect(fake.lines).toContain(`bad update id=${id} reason=Error: fixture: throw before the root layout`)
+        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'u1', reloadedFor: null })
+    })
+
+    it('a_bad_update_is_tried_again_when_the_launcher_lets_it', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'u1', 'x') } })
+        const updates = createUpdates(fake.deps)
+        fake.native.script.check = [nativeError('E_UPDATES_BAD_UPDATE', JSON.stringify({ id: 'x', reason: 'r' }))]
+        await updates.checkUpdates()
+        // After its 24 hours the launcher lets the update through one time again.
+        fake.native.script.check = [available('x')]
+        fake.native.script.fetch = [fetched('x')]
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check', 'fetch', 'reload'])
+    })
+
+    it('another_error_is_offline_with_its_code', async () => {
+        const cases: [Error, string][] = [
+            [nativeError('E_UPDATES_CHECK', 'the request failed'), 'E_UPDATES_CHECK'],
+            [nativeError(undefined, 'no code'), 'E_UPDATES_UNKNOWN'],
+        ]
+        for (const [error, code] of cases) {
+            const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+            fake.native.script.check = [error]
+            expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'offline', code, usable: false })
+            expect(fake.lines).toContain(`error code=${code} message=${error.message}`)
+        }
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('n')]
+        fake.native.script.fetch = [nativeError('E_UPDATES_FETCH', 'a hash failed')]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_FETCH', usable: false })
+        expect(fake.calls).toEqual(['check', 'fetch'])
+        expect(storedState(fake.files).reloadedFor ?? null).toBe(null)
+    })
+
+    it('usable_needs_the_stored_pair', async () => {
+        const other = 'https://b.example/ota/v1/production/hbc-99'
+        const cases: [string, string, boolean][] = [
+            [URL, 'another', false],
+            [other, 'u1', false],
+            [URL, 'u1', true],
+        ]
+        for (const [url, updateId, usable] of cases) {
+            const fake = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL, [STATE_FILE]: stateText(url, updateId, null) } })
+            fake.native.script.check = [nativeError('E_UPDATES_CHECK', 'offline')]
+            expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable })
+        }
+        // A state file that does not read holds no pair.
+        const fake = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL, [STATE_FILE]: '{' } })
+        fake.native.script.check = [nativeError('E_UPDATES_CHECK', 'offline')]
+        expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: false })
+    })
+
+    it('state_of_error_is_the_rule_of_each_rejection', () => {
+        expect(stateOfError(nativeError('E_UPDATES_CHECK', 'x'), true)).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: true })
+        expect(stateOfError('a text', false)).toEqual({ status: 'offline', code: 'E_UPDATES_UNKNOWN', usable: false })
+        expect(stateOfError(nativeError('E_UPDATES_REFUSED', MESSAGE_426), true)).toMatchObject({ status: 'refused', reason: 'update_app' })
+    })
+
+    it('opens_screens_only_for_current_and_usable_offline', () => {
+        const states: [UpdateState, boolean][] = [
+            [{ status: 'disabled' }, false],
+            [{ status: 'no-server' }, false],
+            [{ status: 'current', updateId: 'u' }, true],
+            [{ status: 'staged', updateId: 'u' }, false],
+            [{ status: 'offline', code: 'E_UPDATES_CHECK', usable: true }, true],
+            [{ status: 'offline', code: 'E_UPDATES_CHECK', usable: false }, false],
+            [{ status: 'refused', reason: 'update_app', message: 'm', httpStatus: 426 }, false],
+        ]
+        for (const [state, opens] of states) expect(opensScreens(state), JSON.stringify(state)).toBe(opens)
+    })
+
+    it('two_checks_at_one_time_are_one_check', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        const first = updates.checkUpdates()
+        const second = updates.checkUpdates()
+        expect(second).toBe(first)
+        expect(await second).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(fake.calls).toEqual(['check'])
+    })
+})
+
+describe('connectUpdates and disconnectUpdates', () => {
+    it('connect_writes_the_url_and_checks', async () => {
+        const fake = fakeUpdates({ bytecodeVersion: 99 })
+        fake.native.script.check = [{ type: 'none' }]
+        const state = await createUpdates(fake.deps).connectUpdates({ server: 'https://a.example', channel: 'staging' })
+        expect(fake.files.get(URL_FILE)).toBe('https://a.example/ota/v1/staging/hbc-99')
+        expect(state).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(fake.calls).toEqual(['check'])
+    })
+
+    it('the_default_channel_is_production', async () => {
+        const fake = fakeUpdates()
+        fake.native.script.check = [{ type: 'none' }]
+        await createUpdates(fake.deps).connectUpdates({ server: 'https://a.example' })
+        expect(fake.files.get(URL_FILE)).toBe('https://a.example/ota/v1/production/hbc-99')
+    })
+
+    it('a_path_prefix_stays', async () => {
+        const fake = fakeUpdates()
+        fake.native.script.check = [{ type: 'none' }]
+        await createUpdates(fake.deps).connectUpdates({ server: 'https://a.example/apps/one/' })
+        expect(fake.files.get(URL_FILE)).toBe('https://a.example/apps/one/ota/v1/production/hbc-99')
+    })
+
+    it('connect_refuses_http_to_a_public_host_before_a_request', async () => {
+        const fake = fakeUpdates()
+        const updates = createUpdates(fake.deps)
+        const error = await updates.connectUpdates({ server: 'http://a.example' }).catch((e: unknown) => e)
+        expect(error).toBeInstanceOf(UpdatesError)
+        expect((error as UpdatesError).code).toBe('invalid_server_url')
+        expect(fake.calls).toEqual([])
+        expect(fake.files.size).toBe(0)
+    })
+
+    it('http_is_allowed_for_local_hosts', () => {
+        const local = [
+            ['http://localhost:8080', 'http://localhost:8080'],
+            ['http://box.local', 'http://box.local'],
+            ['http://10.0.2.2:8080', 'http://10.0.2.2:8080'],
+            ['http://192.168.1.5', 'http://192.168.1.5'],
+            ['http://172.31.0.1', 'http://172.31.0.1'],
+            ['http://169.254.1.1', 'http://169.254.1.1'],
+            ['http://127.0.0.1:3000', 'http://127.0.0.1:3000'],
+            ['http://[::1]:8080', 'http://[::1]:8080'],
+            ['http://[fd00::1]', 'http://[fd00::1]'],
+            ['http://[fe80::1]', 'http://[fe80::1]'],
+        ]
+        for (const [server, base] of local) {
+            const url = updatesUrl(server ?? '', 'production', 99)
+            expect(url).toBe(`${base}/ota/v1/production/hbc-99`)
+            expect(launcherAccepts(url), url).toBe(true)
+        }
+    })
+
+    it('http_is_refused_for_172_32_and_for_11', () => {
+        for (const server of ['http://172.32.0.1', 'http://11.0.0.1', 'http://172.15.0.1', 'http://[2001:db8::1]', 'http://[fec0::1]']) {
+            expect(() => updatesUrl(server, 'production', 99), server).toThrow(UpdatesError)
+        }
+        // Over https each host is allowed.
+        expect(updatesUrl('https://11.0.0.1', 'production', 99)).toBe('https://11.0.0.1/ota/v1/production/hbc-99')
+    })
+
+    it('a_url_with_a_query_is_refused', () => {
+        for (const server of ['https://a.example/?x=1', 'https://a.example/#top', 'https://a.example?']) {
+            expect(() => updatesUrl(server, 'production', 99), server).toThrow(UpdatesError)
+        }
+    })
+
+    it('a_bad_channel_is_refused', () => {
+        for (const channel of ['Prod', '', 'a'.repeat(33), '1prod', 'pro_d']) {
+            const error = (() => {
+                try {
+                    updatesUrl('https://a.example', channel, 99)
+                } catch (e) {
+                    return e
+                }
+            })()
+            expect(error, channel).toBeInstanceOf(UpdatesError)
+            expect((error as UpdatesError).code).toBe('invalid_channel')
+        }
+        expect(updatesUrl('https://a.example', `a${'-'.repeat(31)}`, 99)).toContain('/ota/v1/a-')
+    })
+
+    it('the_scheme_and_the_host_are_written_in_lower_case', () => {
+        expect(updatesUrl('HTTPS://A.Example/Path', 'production', 99)).toBe('https://a.example/Path/ota/v1/production/hbc-99')
+    })
+
+    it('each_url_that_the_launcher_refuses_is_refused_or_written_in_its_accepted_form', () => {
+        let refused = 0
+        for (const vector of vectors.updatesUrl) {
+            const text = vector.fileHex === null ? vector.buildTime : Buffer.from(vector.fileHex, 'hex').toString('utf8')
+            if (text === null) continue
+            let url: string | undefined
+            try {
+                url = updatesUrl(text, 'production', 99)
+            } catch (error) {
+                expect(error, vector.name).toBeInstanceOf(UpdatesError)
+                refused += 1
+                continue
+            }
+            expect(launcherAccepts(url), `${vector.name}: ${url}`).toBe(true)
+            // A URL that the launcher refuses is written only in another form (the scheme in lower case).
+            if (vector.url === null && vector.fileHex !== null) expect(vector.name).toBe('upper-scheme')
+        }
+        expect(refused).toBeGreaterThan(10)
+    })
+
+    it('disconnect_gives_no_server', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL, [STATE_FILE]: stateText(URL, 'u1', null) } })
+        const updates = createUpdates(fake.deps)
+        await updates.disconnectUpdates()
+        expect(fake.files.get(URL_FILE)).toBe('')
+        expect(fake.files.get(STATE_FILE)).toBe('')
+        expect(await updates.checkUpdates()).toEqual({ status: 'no-server' })
+        expect(fake.calls).toEqual([])
+    })
+})
+
+describe('running', () => {
+    it('running_has_the_ids_of_the_binary', () => {
+        const fake = fakeUpdates({ updateId: 'u1', isEmbeddedLaunch: true, runtimeVersion: 'f'.repeat(20), bytecodeVersion: 99 })
+        expect(createUpdates(fake.deps).running).toEqual({ updateId: 'u1', embedded: true, fingerprint: 'f'.repeat(20), bytecodeVersion: 99 })
+        const unknown = fakeUpdates({ updateId: null, runtimeVersion: null, bytecodeVersion: undefined })
+        expect(createUpdates(unknown.deps).running).toEqual({ updateId: '', embedded: false, fingerprint: '', bytecodeVersion: 0 })
+    })
+})
