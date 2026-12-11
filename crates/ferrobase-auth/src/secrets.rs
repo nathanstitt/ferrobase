@@ -727,7 +727,19 @@ impl MasterKey {
             return Ok(self);
         }
         let path = data.join(NEW_KEY_FILE);
+        let remove = || {
+            std::fs::remove_file(&path)
+                .and_then(|()| std::fs::File::open(data).and_then(|dir| dir.sync_all()))
+                .map_err(|error| AuthError::storage(format!("the new master key file {} cannot be removed: {error}", path.display())))
+        };
         match std::fs::symlink_metadata(&path) {
+            // The rotation syncs the whole file before its transaction, so a file of another length was cut by a
+            // crash before the commit: it cannot be the committed key (review 12, item 2).
+            Ok(meta) if meta.is_file() && meta.len() != 32 => {
+                remove()?;
+                tracing::warn!(path = %path.display(), bytes = meta.len(), "removed a new master key file that does not hold 32 bytes: a rotation stopped before its commit");
+                return Ok(self);
+            }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(self),
             Err(error) => return Err(unreadable(&path, &error)),
@@ -741,9 +753,7 @@ impl MasterKey {
             tracing::info!(path = %path.display(), "a master key rotation committed before a stop: its new key file is the key file now");
             return Ok(new);
         }
-        std::fs::remove_file(&path)
-            .and_then(|()| std::fs::File::open(data).and_then(|dir| dir.sync_all()))
-            .map_err(|error| AuthError::storage(format!("the new master key file {} cannot be removed: {error}", path.display())))?;
+        remove()?;
         tracing::info!(path = %path.display(), "removed the new key file of a master key rotation that did not commit");
         Ok(self)
     }

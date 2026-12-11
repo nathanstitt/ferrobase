@@ -293,6 +293,24 @@ async fn rotate_master_key_crash_window() {
     assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
 }
 
+/// Review 12, item 2 (probe R1): a crash inside the write of `secret.key.new` can leave a short file. It cannot be a
+/// committed key, so a start removes it (with a warn line) and keeps `secret.key`. A file of 32 bytes is the
+/// positive control: the start tries it against the check value (`rotate_master_key_crash_window`).
+#[tokio::test]
+async fn a_short_new_key_file_is_removed_at_start() {
+    for length in [0_usize, 31, 33] {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let user = auth.make_user("member").await;
+        let old_key = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+        let stopped = auth.stop().await;
+        write_key(&stopped.data_dir().join("secret.key.new"), &vec![9_u8; length]);
+        let auth = stopped.start().await.unwrap_or_else(|(message, _)| panic!("a start with a new key file of {length} bytes: {message}"));
+        assert!(!auth.data_dir().join("secret.key.new").exists(), "{length} bytes: one file");
+        assert_eq!(std::fs::read(auth.data_dir().join("secret.key")).expect("the key file"), old_key);
+        assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+    }
+}
+
 /// Plan Task 12 `wrapped_list`: the list of wrapped values is not empty, and each row names a private table and two of
 /// its columns.
 #[tokio::test]
