@@ -296,7 +296,8 @@ impl Clients {
             () = self.hello_limit(mark) => None,
             () = self.closed() => None,
         };
-        let Some(Ok(ClientFrame::Hello { client, session, build })) = hello.map(|text| parse_client_frame(&text)) else {
+        // The native fields of `hello` (`platform`, `secret`, `fingerprint`) are checked in 5e Task 15.
+        let Some(Ok(ClientFrame::Hello { client, session, build, .. })) = hello.map(|text| parse_client_frame(&text)) else {
             close(socket).await;
             return;
         };

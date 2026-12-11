@@ -37,7 +37,7 @@ use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, Layout, app_path, classify};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
 use super::events::{BackendState, BuildState, CompilerCounts, Event};
-use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
+use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard;
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::site::DevSite;
@@ -1039,6 +1039,11 @@ impl DevSession {
             session: self.shared.clients.session().to_string(),
             build: self.build,
             state: self.first,
+            native: Vec::new(),
+            addresses: Vec::new(),
+            lan_url: None,
+            tls_url: None,
+            ca_url: None,
         }
     }
 
@@ -1069,7 +1074,7 @@ impl DevSession {
         tokio::pin!(stop);
         if let Some(errors) = self.error.clone() {
             // The `failed` event of the first build, after `ready`.
-            self.emit(Event::failed(Vec::new(), errors));
+            self.emit(Event::failed(ClientPlatform::Web, Vec::new(), errors));
         }
         // A batch that waits goes next after each turn that was no batch (review of Task 23): the events of the sockets
         // and the lazy requests go first otherwise, but they cannot hold off the batches.
@@ -1293,7 +1298,7 @@ impl DevSession {
         for client in self.shared.clients.ids() {
             self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
         }
-        self.emit(Event::failed(changed, errors));
+        self.emit(Event::failed(ClientPlatform::Web, changed, errors));
     }
 
     /// The paths that the session knows, for the merge: the modules of the engine and the files of the classes.
@@ -1790,6 +1795,7 @@ impl DevSession {
         );
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.emit(Event::Built {
+            platform: ClientPlatform::Web,
             build: self.build,
             changed,
             action,
@@ -1857,7 +1863,10 @@ impl DevSession {
                     web.delivered(&file).await;
                 }
             }
-            ClientEvent::Applied { client, build, result } => self.emit(Event::Applied { client, build, result }),
+            // Each client is a web page until 5e Task 15 registers native clients.
+            ClientEvent::Applied { client, build, result } => {
+                self.emit(Event::Applied { client, platform: ClientPlatform::Web, build, result });
+            }
         }
     }
 
@@ -1879,7 +1888,7 @@ impl DevSession {
                 // A build error for the tools too (review 26): the `error:` lines and the `failed` event. The page gets
                 // the module that waits; the session's own state stays good, as the rest of the app builds.
                 log_errors(&errors);
-                self.emit(Event::failed(Vec::new(), errors));
+                self.emit(Event::failed(ClientPlatform::Web, Vec::new(), errors));
                 return LazyAnswer::Failed;
             }
         };

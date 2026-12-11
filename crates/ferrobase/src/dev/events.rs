@@ -1,6 +1,7 @@
 //! The events of spec 5: one JSON line on stdout for each, and the seam of a test (spec 6).
 use ferrobase_build::{Diagnostic, ReactCompilerReport};
 
+use super::frames::{ClientPlatform, LogLevel};
 use super::rules::Action;
 use crate::build_command::json_line;
 
@@ -29,9 +30,24 @@ pub enum Event {
         build: u64,
         /// The result of the first build.
         state: BuildState,
+        /// The native engines, each with its build number and the result of its first build (spec 6 of 5e).
+        native: Vec<NativeReady>,
+        /// The address of the server for each kind of device (spec 12 of 5e).
+        addresses: Vec<Address>,
+        /// The URL of the LAN listener.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lan_url: Option<String>,
+        /// The URL of the TLS listener.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tls_url: Option<String>,
+        /// The URL of the dev CA certificate.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ca_url: Option<String>,
     },
-    /// A change batch gave a good build.
+    /// A change batch gave a good build of one engine.
     Built {
+        /// The platform of the engine.
+        platform: ClientPlatform,
         /// The build number after the batch.
         build: u64,
         /// The changed paths, relative to the app.
@@ -45,8 +61,10 @@ pub enum Event {
         /// The React Compiler counts for the modules of this build.
         react_compiler: CompilerCounts,
     },
-    /// A change batch gave a build error.
+    /// A change batch gave a build error of one engine.
     Failed {
+        /// The platform of the engine.
+        platform: ClientPlatform,
         /// The changed paths, relative to the app.
         changed: Vec<String>,
         /// The first [`MAX_ERRORS`] errors.
@@ -68,11 +86,82 @@ pub enum Event {
     Applied {
         /// The id of the page's client.
         client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
         /// The build number of the page.
         build: u64,
         /// What the page did.
         result: Action,
     },
+    /// A bundle answer to a phone ended (spec 6 of 5e).
+    Bundle {
+        /// The platform of the bundle.
+        platform: ClientPlatform,
+        /// The build number of the bundle.
+        build: u64,
+        /// The bytes of the body.
+        bytes: u64,
+        /// The time from the request to the end of the body, in milliseconds.
+        duration_ms: u64,
+        /// The answer was `multipart/mixed`.
+        multipart: bool,
+    },
+    /// A native client connected to the dev socket or left it.
+    Native {
+        /// The id of the client.
+        client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
+        /// Connected or gone.
+        state: NativeState,
+        /// The runtime version of the binary, when it gave one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        /// A warning about the client.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
+    },
+    /// A phone sent a `log` frame.
+    Log {
+        /// The id of the client.
+        client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
+        /// The `console` function.
+        level: LogLevel,
+        /// The text.
+        message: String,
+    },
+}
+
+/// A native engine in the `ready` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct NativeReady {
+    /// The platform of the engine.
+    pub platform: ClientPlatform,
+    /// The build number of the engine.
+    pub build: u64,
+    /// The result of its first build.
+    pub state: BuildState,
+}
+
+/// One address of the server in the `ready` event (spec 12 of 5e).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Address {
+    /// The kind of device that uses the address.
+    pub target: &'static str,
+    /// The URL.
+    pub url: String,
+}
+
+/// The state of a native client in the `native` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeState {
+    /// The client sent a good `hello`.
+    Connected,
+    /// The socket of the client closed.
+    Gone,
 }
 
 /// The result of the first build, in the `ready` event.
@@ -135,12 +224,12 @@ impl From<&ReactCompilerReport> for CompilerCounts {
 }
 
 impl Event {
-    /// The `failed` event: the first [`MAX_ERRORS`] errors, and the count of the others.
+    /// The `failed` event of the engine of `platform`: the first [`MAX_ERRORS`] errors, and the count of the others.
     #[must_use]
-    pub fn failed(changed: Vec<String>, mut errors: Vec<Diagnostic>) -> Event {
+    pub fn failed(platform: ClientPlatform, changed: Vec<String>, mut errors: Vec<Diagnostic>) -> Event {
         let omitted_errors = errors.len().saturating_sub(MAX_ERRORS);
         errors.truncate(MAX_ERRORS);
-        Event::Failed { changed, errors, omitted_errors }
+        Event::Failed { platform, changed, errors, omitted_errors }
     }
 
     /// The event as one line of JSON ([`json_line`]), with the line end. A line end in a text is escaped, so the line
@@ -158,6 +247,7 @@ mod tests {
     use ferrobase_build::{Diagnostic, ReactCompilerReport};
 
     use super::*;
+    use crate::dev::frames::{ClientPlatform, LogLevel};
     use crate::dev::rules::Action;
 
     fn report() -> ReactCompilerReport {
@@ -186,16 +276,34 @@ mod tests {
             session: "s1".into(),
             build: 1,
             state: BuildState::Ok,
+            native: Vec::new(),
+            addresses: Vec::new(),
+            lan_url: None,
+            tls_url: None,
+            ca_url: None,
         };
         assert_eq!(
             ready.line(),
             "{\"event\":\"ready\",\"url\":\"http://127.0.0.1:8080/\",\"seq\":3,\"mode\":\"dev\",\"session\":\"s1\",\
-             \"build\":1,\"state\":\"ok\"}\n"
+             \"build\":1,\"state\":\"ok\",\"native\":[],\"addresses\":[]}\n"
         );
-        let ready_failed = Event::Ready { url: "u".into(), seq: 0, mode: "dev", session: "s".into(), build: 0, state: BuildState::Failed };
+        let ready_failed = Event::Ready {
+            url: "u".into(),
+            seq: 0,
+            mode: "dev",
+            session: "s".into(),
+            build: 0,
+            state: BuildState::Failed,
+            native: Vec::new(),
+            addresses: Vec::new(),
+            lan_url: None,
+            tls_url: None,
+            ca_url: None,
+        };
         assert!(ready_failed.line().contains("\"build\":0,\"state\":\"failed\""), "{}", ready_failed.line());
 
         let built = Event::Built {
+            platform: ClientPlatform::Web,
             build: 2,
             changed: vec!["app/index.tsx".into()],
             action: Action::Refresh,
@@ -205,21 +313,21 @@ mod tests {
         };
         assert_eq!(
             built.line(),
-            "{\"event\":\"built\",\"build\":2,\"changed\":[\"app/index.tsx\"],\"action\":\"refresh\",\"durationMs\":12,\
-             \"warnings\":[{\"code\":\"unresolved_import\",\"message\":\"x\",\"file\":\"app/index.tsx\"}],\
+            "{\"event\":\"built\",\"platform\":\"web\",\"build\":2,\"changed\":[\"app/index.tsx\"],\"action\":\"refresh\",\
+             \"durationMs\":12,\"warnings\":[{\"code\":\"unresolved_import\",\"message\":\"x\",\"file\":\"app/index.tsx\"}],\
              \"reactCompiler\":{\"state\":\"on\",\"compiledFiles\":1,\"unchangedFiles\":2,\"failedFiles\":3,\
              \"skippedFunctions\":4,\"cacheHits\":5,\"cacheMisses\":6}}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&built.line()).expect("JSON");
         let keys: Vec<&str> = value.as_object().expect("an object").keys().map(String::as_str).collect();
-        assert_eq!(keys, ["event", "build", "changed", "action", "durationMs", "warnings", "reactCompiler"]);
+        assert_eq!(keys, ["event", "platform", "build", "changed", "action", "durationMs", "warnings", "reactCompiler"]);
         assert_eq!(value["reactCompiler"]["compiledFiles"], 1);
 
-        let failed = Event::failed(vec!["lib/a.ts".into()], vec![Diagnostic::new("parse_error", "bad")]);
+        let failed = Event::failed(ClientPlatform::Web, vec!["lib/a.ts".into()], vec![Diagnostic::new("parse_error", "bad")]);
         assert_eq!(
             failed.line(),
-            "{\"event\":\"failed\",\"changed\":[\"lib/a.ts\"],\"errors\":[{\"code\":\"parse_error\",\"message\":\"bad\"}],\
-             \"omittedErrors\":0}\n"
+            "{\"event\":\"failed\",\"platform\":\"web\",\"changed\":[\"lib/a.ts\"],\
+             \"errors\":[{\"code\":\"parse_error\",\"message\":\"bad\"}],\"omittedErrors\":0}\n"
         );
 
         let backend = Event::Backend { state: BackendState::Unchanged, schema_version: "v1".into(), message: None };
@@ -231,18 +339,121 @@ mod tests {
             assert!(line.contains(&format!("\"state\":\"{text}\"")), "{line}");
         }
 
-        let applied = Event::Applied { client: "c".into(), build: 2, result: Action::Refresh };
-        assert_eq!(applied.line(), "{\"event\":\"applied\",\"client\":\"c\",\"build\":2,\"result\":\"refresh\"}\n");
+        let applied = Event::Applied { client: "c".into(), platform: ClientPlatform::Web, build: 2, result: Action::Refresh };
+        assert_eq!(applied.line(), "{\"event\":\"applied\",\"client\":\"c\",\"platform\":\"web\",\"build\":2,\"result\":\"refresh\"}\n");
         for (result, text) in [(Action::None, "none"), (Action::Css, "css"), (Action::Reload, "reload")] {
-            let line = Event::Applied { client: "c".into(), build: 2, result }.line();
+            let line = Event::Applied { client: "c".into(), platform: ClientPlatform::Web, build: 2, result }.line();
             assert!(line.contains(&format!("\"result\":\"{text}\"")), "{line}");
         }
     }
 
     #[test]
+    fn the_events_of_native_dev_are_json_lines_with_the_fields_of_the_spec() {
+        let ready = Event::Ready {
+            url: "http://127.0.0.1:8081/".into(),
+            seq: 3,
+            mode: "dev",
+            session: "s1".into(),
+            build: 1,
+            state: BuildState::Ok,
+            native: vec![
+                NativeReady { platform: ClientPlatform::Android, build: 1, state: BuildState::Ok },
+                NativeReady { platform: ClientPlatform::Ios, build: 0, state: BuildState::Failed },
+            ],
+            addresses: vec![Address { target: "ios-simulator", url: "http://127.0.0.1:8081".into() }],
+            lan_url: None,
+            tls_url: None,
+            ca_url: None,
+        };
+        assert_eq!(
+            ready.line(),
+            "{\"event\":\"ready\",\"url\":\"http://127.0.0.1:8081/\",\"seq\":3,\"mode\":\"dev\",\"session\":\"s1\",\"build\":1,\
+             \"state\":\"ok\",\"native\":[{\"platform\":\"android\",\"build\":1,\"state\":\"ok\"},\
+             {\"platform\":\"ios\",\"build\":0,\"state\":\"failed\"}],\
+             \"addresses\":[{\"target\":\"ios-simulator\",\"url\":\"http://127.0.0.1:8081\"}]}\n"
+        );
+        let urls = Event::Ready {
+            url: "u".into(),
+            seq: 0,
+            mode: "dev",
+            session: "s".into(),
+            build: 1,
+            state: BuildState::Ok,
+            native: Vec::new(),
+            addresses: Vec::new(),
+            lan_url: Some("http://192.168.1.2:8081".into()),
+            tls_url: Some("https://127.0.0.1:8443".into()),
+            ca_url: Some("http://127.0.0.1:8081/__ferrobase/dev/ca.pem".into()),
+        };
+        assert!(
+            urls.line().ends_with(
+                "\"native\":[],\"addresses\":[],\"lanUrl\":\"http://192.168.1.2:8081\",\"tlsUrl\":\"https://127.0.0.1:8443\",\
+                 \"caUrl\":\"http://127.0.0.1:8081/__ferrobase/dev/ca.pem\"}\n"
+            ),
+            "{}",
+            urls.line()
+        );
+
+        let built = Event::Built {
+            platform: ClientPlatform::Ios,
+            build: 2,
+            changed: vec!["app/index.tsx".into()],
+            action: Action::Reload,
+            duration_ms: 12,
+            warnings: Vec::new(),
+            react_compiler: CompilerCounts::from(&ReactCompilerReport { state: "on".into(), ..Default::default() }),
+        };
+        assert_eq!(
+            built.line(),
+            "{\"event\":\"built\",\"platform\":\"ios\",\"build\":2,\"changed\":[\"app/index.tsx\"],\"action\":\"reload\",\
+             \"durationMs\":12,\"warnings\":[],\"reactCompiler\":{\"state\":\"on\",\"compiledFiles\":0,\"unchangedFiles\":0,\
+             \"failedFiles\":0,\"skippedFunctions\":0,\"cacheHits\":0,\"cacheMisses\":0}}\n"
+        );
+        let failed = Event::failed(ClientPlatform::Android, vec!["lib/a.ts".into()], vec![Diagnostic::new("parse_error", "bad")]);
+        assert_eq!(
+            failed.line(),
+            "{\"event\":\"failed\",\"platform\":\"android\",\"changed\":[\"lib/a.ts\"],\
+             \"errors\":[{\"code\":\"parse_error\",\"message\":\"bad\"}],\"omittedErrors\":0}\n"
+        );
+        let applied = Event::Applied { client: "c".into(), platform: ClientPlatform::Ios, build: 4, result: Action::Reload };
+        assert_eq!(applied.line(), "{\"event\":\"applied\",\"client\":\"c\",\"platform\":\"ios\",\"build\":4,\"result\":\"reload\"}\n");
+
+        let bundle = Event::Bundle { platform: ClientPlatform::Android, build: 3, bytes: 4_096, duration_ms: 70, multipart: true };
+        assert_eq!(
+            bundle.line(),
+            "{\"event\":\"bundle\",\"platform\":\"android\",\"build\":3,\"bytes\":4096,\"durationMs\":70,\"multipart\":true}\n"
+        );
+        let native = Event::Native {
+            client: "c".into(),
+            platform: ClientPlatform::Ios,
+            state: NativeState::Connected,
+            fingerprint: Some("f1".into()),
+            warning: Some("w".into()),
+        };
+        assert_eq!(
+            native.line(),
+            "{\"event\":\"native\",\"client\":\"c\",\"platform\":\"ios\",\"state\":\"connected\",\"fingerprint\":\"f1\",\
+             \"warning\":\"w\"}\n"
+        );
+        let gone = Event::Native {
+            client: "c".into(),
+            platform: ClientPlatform::Android,
+            state: NativeState::Gone,
+            fingerprint: None,
+            warning: None,
+        };
+        assert_eq!(gone.line(), "{\"event\":\"native\",\"client\":\"c\",\"platform\":\"android\",\"state\":\"gone\"}\n");
+        let log = Event::Log { client: "c".into(), platform: ClientPlatform::Ios, level: LogLevel::Warn, message: "a\u{1b}[2J\nb".into() };
+        assert_eq!(
+            log.line(),
+            "{\"event\":\"log\",\"client\":\"c\",\"platform\":\"ios\",\"level\":\"warn\",\"message\":\"a\\u001b[2J\\nb\"}\n"
+        );
+    }
+
+    #[test]
     fn failed_keeps_twenty_errors_and_counts_the_rest() {
         let errors: Vec<Diagnostic> = (0..23).map(|n| Diagnostic::new("parse_error", format!("error {n}"))).collect();
-        let event = Event::failed(vec!["lib/a.ts".into()], errors.clone());
+        let event = Event::failed(ClientPlatform::Web, vec!["lib/a.ts".into()], errors.clone());
         let Event::Failed { errors: kept, omitted_errors, .. } = &event else {
             panic!("not a failed event: {event:?}");
         };
@@ -253,7 +464,7 @@ mod tests {
         assert_eq!(value["errors"].as_array().expect("a list").len(), 20);
         assert_eq!(value["omittedErrors"], 3);
 
-        let Event::Failed { errors: kept, omitted_errors, .. } = Event::failed(vec![], errors[..20].to_vec()) else {
+        let Event::Failed { errors: kept, omitted_errors, .. } = Event::failed(ClientPlatform::Web, vec![], errors[..20].to_vec()) else {
             panic!("not a failed event");
         };
         assert_eq!((kept.len(), omitted_errors), (20, 0));
@@ -262,6 +473,7 @@ mod tests {
     #[test]
     fn no_event_text_has_a_line_end_inside() {
         let event = Event::failed(
+            ClientPlatform::Web,
             vec!["lib/a\nb.ts".into()],
             vec![Diagnostic::new("parse_error", "first line\nsecond line\r\nthird").in_file("lib/a\nb.ts")],
         );

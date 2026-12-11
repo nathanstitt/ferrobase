@@ -128,7 +128,7 @@ impl DevSocket {
 fn build_error() -> ErrorBody {
     ErrorBody {
         kind: ErrorKind::Build,
-        errors: vec![PageError { diagnostic: Diagnostic::new("syntax_error", "Unexpected token"), source: Vec::new() }],
+        errors: vec![PageError { diagnostic: Diagnostic::new("syntax_error", "Unexpected token"), source: Vec::new(), frame: None }],
     }
 }
 
