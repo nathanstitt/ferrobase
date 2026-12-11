@@ -363,12 +363,14 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
     if let Err(error) = crate::secure_data_dir(&common.data) {
         return Ok(outcome(&command, &failure("storage", &format!("{error:#}")), common.json));
     }
-    // The CLI warns; `serve` refuses to start unless `--allow-acl` (review 12, item 6).
-    for path in crate::acl_paths(&common.data) {
+    // The CLI warns; `serve` refuses to start unless `--allow-acl` (review 12, item 6). A check that failed counts as
+    // an ACL (review 13, item 4).
+    let acl = crate::acl_findings(&common.data);
+    if !acl.is_empty() {
         tracing::warn!(
-            path = %path.display(),
-            "an extended access control list is on this path of the data directory: it can let other users read the \
-             password hashes or the key file; a server does not start with it unless --allow-acl"
+            paths = %crate::describe_acl_findings(&acl),
+            "an extended access control list is on these paths of the data directory, or cannot be ruled out: it can let \
+             other users read the password hashes or the key file; a server does not start with it unless --allow-acl"
         );
     }
     if let AuthCommand::ResetSecrets { yes, .. } = &command {

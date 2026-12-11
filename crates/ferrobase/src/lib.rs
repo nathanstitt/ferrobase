@@ -332,38 +332,85 @@ fn close_entries(data: &Path, euid: u32) -> anyhow::Result<usize> {
     Ok(changed)
 }
 
-/// The paths among the data directory, `db/` and the key files that have an extended ACL (review 12, item 6). An ACL
-/// can let another user read what the modes keep private. macOS only: the entries that `ls -led` prints (no crate is
-/// vendored for it, and the code has no `unsafe`). On other systems the list is empty.
+/// What the ACL check found on one path (review 12, item 6; review 13, item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AclFinding {
+    /// The path has an extended ACL.
+    Acl,
+    /// The check could not run, or its lister failed: an ACL is not ruled out, so the path counts as one (fail closed).
+    /// The text is the reason.
+    Unchecked(String),
+}
+
+/// The paths among the data directory, `db/` and the key files that have an extended ACL, or whose check failed (review
+/// 12, item 6; review 13, item 4). An ACL can let another user read what the modes keep private. macOS only: the
+/// entries that `/bin/ls -led` prints (no crate is vendored for it, and the code has no `unsafe`). On other systems the
+/// list is empty.
 #[must_use]
-pub fn acl_paths(data: &Path) -> Vec<std::path::PathBuf> {
+pub fn acl_findings(data: &Path) -> Vec<(std::path::PathBuf, AclFinding)> {
+    acl_findings_with(data, Path::new("/bin/ls"))
+}
+
+/// [`acl_findings`] with the lister `ls` in place of `/bin/ls`, so a test can give one that cannot run or that fails.
+#[must_use]
+pub fn acl_findings_with(data: &Path, ls: &Path) -> Vec<(std::path::PathBuf, AclFinding)> {
     let candidates = [
         data.to_path_buf(),
         data.join("db"),
         data.join(ferrobase_auth::secrets::SECRET_KEY_FILE),
         data.join(ferrobase_auth::secrets::NEW_KEY_FILE),
     ];
-    candidates.into_iter().filter(|path| path.symlink_metadata().is_ok() && has_acl(path)).collect()
+    candidates
+        .into_iter()
+        .filter(|path| path.symlink_metadata().is_ok())
+        .filter_map(|path| acl_of(&path, ls).map(|finding| (path, finding)))
+        .collect()
+}
+
+/// The paths of [`acl_findings`], with no reason.
+#[must_use]
+pub fn acl_paths(data: &Path) -> Vec<std::path::PathBuf> {
+    acl_findings(data).into_iter().map(|(path, _)| path).collect()
+}
+
+/// The paths of `findings` for a person: a path whose check failed has its reason.
+#[must_use]
+pub fn describe_acl_findings(findings: &[(std::path::PathBuf, AclFinding)]) -> String {
+    findings
+        .iter()
+        .map(|(path, finding)| match finding {
+            AclFinding::Acl => path.display().to_string(),
+            AclFinding::Unchecked(reason) => format!("{} (not checked: {reason})", path.display()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(target_os = "macos")]
-fn has_acl(path: &Path) -> bool {
-    let Ok(output) = std::process::Command::new("/bin/ls").arg("-led").arg("--").arg(path).output() else {
-        tracing::warn!(path = %path.display(), "cannot run /bin/ls to look for an access control list");
-        return false;
+fn acl_of(path: &Path, ls: &Path) -> Option<AclFinding> {
+    let output = match std::process::Command::new(ls).arg("-led").arg("--").arg(path).output() {
+        Ok(output) => output,
+        Err(error) => return Some(AclFinding::Unchecked(format!("cannot run {}: {error}", ls.display()))),
     };
+    if !output.status.success() {
+        return Some(AclFinding::Unchecked(format!("{} failed: {}", ls.display(), output.status)));
+    }
     // `-e` prints each entry of an ACL on its own line after the line of the path: ` 0: group:everyone allow …`. (The
     // `+` after the mode is not reliable: `@` of extended attributes takes its place.)
-    String::from_utf8_lossy(&output.stdout).lines().skip(1).any(|line| {
-        let line = line.trim_start();
-        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
-        digits > 0 && line.as_bytes().get(digits) == Some(&b':')
-    })
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .skip(1)
+        .any(|line| {
+            let line = line.trim_start();
+            let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && line.as_bytes().get(digits) == Some(&b':')
+        })
+        .then_some(AclFinding::Acl)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn has_acl(_path: &Path) -> bool {
-    false
+fn acl_of(_path: &Path, _ls: &Path) -> Option<AclFinding> {
+    None
 }
 
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
@@ -513,13 +560,13 @@ pub async fn serve(
     let Settings { retention, mut sync, auth, allow_acl } = settings;
     // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
     secure_data_dir(data)?;
-    let acl = acl_paths(data);
+    let acl = acl_findings(data);
     if !acl.is_empty() {
-        let names = acl.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+        let names = describe_acl_findings(&acl);
         if !allow_acl {
             bail!(
-                "an extended access control list is on {names}: it can let other users read the password hashes or the key \
-                 file. Remove it (chmod -N <path>), or start with --allow-acl"
+                "an extended access control list is on {names}, or cannot be ruled out: it can let other users read the \
+                 password hashes or the key file. Remove it (chmod -N <path>), or start with --allow-acl"
             );
         }
         tracing::warn!(paths = %names, "an extended access control list is on the data directory; --allow-acl lets the start go on");

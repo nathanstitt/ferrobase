@@ -410,6 +410,23 @@ fn an_acl_on_the_data_directory_is_found() {
     let _server = common::start_app_with(Path::new(EXAMPLE), data.path(), &["--allow-acl"]);
 }
 
+/// Review 13, item 4, macOS: the ACL check fails closed. When the lister cannot run, or exits with an error, each
+/// path counts as not checked, with the reason, as an ACL counts: `serve` refuses it unless `--allow-acl`. The
+/// positive control is `/bin/ls` on the same directory with no ACL.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_check_that_cannot_run_fails_closed() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    assert!(ferrobase::acl_findings_with(data.path(), Path::new("/bin/ls")).is_empty(), "the positive control: no ACL");
+    for lister in ["/nonexistent/ls", "/usr/bin/false"] {
+        let findings = ferrobase::acl_findings_with(data.path(), Path::new(lister));
+        let paths: Vec<_> = findings.iter().map(|(path, _)| path.clone()).collect();
+        assert!(paths.contains(&data.path().to_path_buf()) && paths.contains(&data.path().join("db")), "{lister}: {findings:?}");
+        assert!(findings.iter().all(|(_, finding)| matches!(finding, ferrobase::AclFinding::Unchecked(_))), "{lister}: {findings:?}");
+    }
+}
+
 /// Review 11, item 4: a file at `control.sock` that is not a socket (a stale file) means no server: the command works
 /// directly. A symbolic link at that path is refused, and nothing is written.
 #[test]
