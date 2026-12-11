@@ -60,6 +60,11 @@ source "$HERE/lib/$PLATFORM.sh"
 ERRORS="$ERRORS|$APP_FATAL"
 # shellcheck source=lib/wait.sh
 source "$HERE/lib/wait.sh"
+# shellcheck source=lib/fixture.sh
+source "$HERE/lib/fixture.sh"
+
+# A run that was killed with `kill -9` left its edits in the fixture: put the files back before this run reads them.
+fixture_reset "$FIXTURE" || fail_setup "the fixture files could not be restored from git"
 
 ALL_FLOWS=(start reload error route class server)
 # The checks of each flow: the runner's own (events and Maestro) and the lines of the log checker. A different number

@@ -270,11 +270,16 @@ function start(parts) {
     /**
      * Reloads the app. Android shows the LogBox screen in a dialog of its own, and LogBox closes it in a `setTimeout`,
      * which a reload in this turn never lets run: the dialog would stay over the app that loads again (a black screen).
-     * So the shell closes it first. iOS has no such module.
+     * So the shell closes it first. iOS has the module `RCTLogBox` with the same `hide`. A throw of `hide` must never
+     * stop the reload: the app would stay on the old code.
      * @param {string} reason
      */
     function reloadNow(reason) {
-        parts.TurboModuleRegistry.get('LogBox')?.hide();
+        try {
+            parts.TurboModuleRegistry.get('LogBox')?.hide();
+        } catch {
+            // The reload below is the point; a dialog that stays is the smaller harm.
+        }
         parts.DevSettings.reload(reason);
     }
 

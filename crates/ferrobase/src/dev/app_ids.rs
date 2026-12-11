@@ -142,8 +142,8 @@ fn quoted_after(text: &str, key: &str) -> Option<String> {
 }
 
 /// The literal `PRODUCT_BUNDLE_IDENTIFIER` of the app target of the Xcode project in `ios/`: its Debug configuration, else
-/// its first. A project with no app target that the text shows gives the first literal of the file (one with a build
-/// variable is skipped).
+/// its first. A project with no app target that the text shows gives no id: the first literal of the file could be the id of
+/// a test target.
 fn xcode_bundle_id(app: &Path) -> Option<String> {
     let projects = std::fs::read_dir(app.join("ios")).ok()?;
     let mut paths: Vec<_> = projects
@@ -155,7 +155,7 @@ fn xcode_bundle_id(app: &Path) -> Option<String> {
     paths
         .iter()
         .filter_map(|project| read(&project.join("project.pbxproj")))
-        .find_map(|text| app_target_bundle_id(&text).or_else(|| first_bundle_id(&text)))
+        .find_map(|text| app_target_bundle_id(&text))
 }
 
 /// The first literal `PRODUCT_BUNDLE_IDENTIFIER` in `text`.
@@ -228,15 +228,14 @@ mod tests {
     #[test]
     fn the_native_project_comes_before_the_configs() {
         let gradle = "android {\n    namespace \"org.space\"\n    defaultConfig {\n        // applicationId \"org.comment\"\n        applicationId \"org.gradle.app\"\n    }\n}\n";
-        let pbxproj = "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = \"$(VARIABLE)\";\n\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = org.xcode.app;\n";
         let expo = r#"{"expo": {"ios": {"bundleIdentifier": "org.expo.ios"}, "android": {"package": "org.expo.android"}}}"#;
         let files = [
             ("vite.config.ts", ONE_CONFIG),
             ("app.json", expo),
             ("android/app/build.gradle", gradle),
-            ("ios/Fixture.xcodeproj/project.pbxproj", pbxproj),
+            ("ios/Fixture.xcodeproj/project.pbxproj", PBXPROJ),
         ];
-        assert_eq!(ids(&files), [(Platform::Android, "org.gradle.app".to_string()), (Platform::Ios, "org.xcode.app".to_string())]);
+        assert_eq!(ids(&files), [(Platform::Android, "org.gradle.app".to_string()), (Platform::Ios, "org.app".to_string())]);
         assert_eq!(ids(&files[..2]), [(Platform::Android, "org.expo.android".to_string()), (Platform::Ios, "org.expo.ios".to_string())]);
         let kts = "android {\n    defaultConfig {\n        applicationId = \"org.kts.app\"\n    }\n}\n";
         assert_eq!(ids(&[("android/app/build.gradle.kts", kts)]), [(Platform::Android, "org.kts.app".to_string())]);
@@ -265,6 +264,12 @@ mod tests {
     #[test]
     fn the_bundle_id_is_the_one_of_the_app_target() {
         assert_eq!(ids(&[("ios/A.xcodeproj/project.pbxproj", PBXPROJ)]), [(Platform::Ios, "org.app".to_string())]);
+    }
+
+    #[test]
+    fn a_project_with_no_target_section_gives_no_id() {
+        let pbxproj = "\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = org.tests;\n";
+        assert_eq!(ids(&[("ios/A.xcodeproj/project.pbxproj", pbxproj)]), []);
     }
 
     #[test]

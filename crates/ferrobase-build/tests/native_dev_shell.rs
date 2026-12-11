@@ -58,8 +58,8 @@ for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
 /// React Native's modules that phase 2 imports, as stand-ins.
 const REACT_NATIVE: &str = r"
 export const DevSettings = { reload(reason) { order.push('reload'); reloads.push(reason === undefined ? null : reason); } };
-// Android's native LogBox: a dialog of its own, which `hide` closes. iOS has no such module (`get` gives null).
-export const TurboModuleRegistry = { get(name) { return name === 'LogBox' ? { hide() { order.push('hide'); } } : null; } };
+// The native LogBox module (a dialog of its own on Android, `RCTLogBox` on iOS), which `hide` closes.
+export const TurboModuleRegistry = { get(name) { return name === 'LogBox' ? { hide() { order.push('hide'); if (globalThis.hideThrows) { throw new Error('hide'); } } } : null; } };
 export const LogBox = {
     addException(error) {
         exceptions.push(error);
@@ -433,6 +433,15 @@ fn a_reload_closes_the_native_logbox_before_it_reloads() {
     assert_eq!(phone.json("order"), serde_json::json!(["hide", "reload"]));
     phone.frame(0, &serde_json::json!({ "t": "reload", "build": 6, "reason": "r" }));
     assert_eq!(phone.json("order"), serde_json::json!(["hide", "reload", "hide", "reload"]));
+}
+
+#[test]
+fn a_throwing_logbox_hide_does_not_stop_the_reload() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("globalThis.hideThrows = true");
+    phone.frame(0, &serde_json::json!({ "t": "reload", "build": 6, "reason": "r" }));
+    assert_eq!(phone.json("order"), serde_json::json!(["hide", "reload"]));
 }
 
 #[test]
