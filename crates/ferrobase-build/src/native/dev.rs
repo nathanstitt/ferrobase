@@ -116,6 +116,8 @@ pub struct NativeDevOutput {
 /// The lowered text of one build, as a phone gets it after the head line.
 #[derive(Debug)]
 pub struct NativeDevBundle {
+    /// The build number of the text: the count of good builds of the engine when the build ended. The head line names it.
+    pub build: u64,
     /// The text for Hermes ([`lower`]): the notice line, the prelude, then the modules.
     pub build_text: Arc<str>,
     /// Its source map, when the engine makes maps (stage 3): the head line and the notice line are its first two lines.
@@ -133,11 +135,12 @@ pub enum BundleError {
     Lower(#[from] BuildError),
 }
 
-/// The first line of each bundle answer (spec 8): `var __FERROBASE_DEV__={…};` with the session, the build number, the
-/// platform, the client id and the session secret. Each text value is written as a JSON string with the line separators
-/// escaped, so the line is one line of JavaScript whatever the values hold.
+/// The first line of each bundle answer (spec 8): `var __FERROBASE_DEV__={…};` with the session, the build number of
+/// `bundle`, the platform, the client id and the session secret. Each text value is written as a JSON string with the
+/// line separators escaped, so the line is one line of JavaScript whatever the values hold.
 #[must_use]
-pub fn head_line(session: &str, build: u64, platform: Platform, client: &str, secret: &str) -> String {
+pub fn head_line(session: &str, bundle: &NativeDevBundle, platform: Platform, client: &str, secret: &str) -> String {
+    let build = bundle.build;
     format!(
         "var __FERROBASE_DEV__={{\"session\":{},\"build\":{build},\"platform\":{},\"client\":{},\"secret\":{}}};\n",
         js_string(session),
@@ -194,14 +197,21 @@ struct Core {
     exports: Mutex<exports::Cache>,
     /// The asset files of each asset module that a task loaded, by module id: an incremental build loads only the
     /// changed modules, so the files of the others are kept here.
-    assets: Mutex<BTreeMap<String, AssetFiles>>,
+    assets: Mutex<AssetRecord>,
     /// The last good build and the errors of the last task.
     builds: Mutex<Builds>,
     /// The lowered text of a good build, by its number: one lowering for one build.
     lowered: tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>,
     /// How many times the lowering step ran for a whole chunk.
     lowerings: AtomicUsize,
+    /// The hold of the next bundle request ([`DevNative::hold_next_bundle`]).
+    #[cfg(feature = "test-support")]
+    hold: Mutex<Option<BundleHold>>,
 }
+
+/// A held bundle request: it tells the build number that it took, then waits for the release.
+#[cfg(feature = "test-support")]
+type BundleHold = (tokio::sync::oneshot::Sender<u64>, tokio::sync::oneshot::Receiver<()>);
 
 /// The files of one asset module: each path below `/assets/` with its bytes.
 type AssetFiles = Vec<(String, Arc<[u8]>)>;
@@ -310,7 +320,30 @@ impl DevNative {
     /// [`BundleError::Lower`] when the lowering step fails.
     pub async fn bundle(&self) -> Result<Arc<NativeDevBundle>, BundleError> {
         let core = self.core.clone();
-        joined(tokio::spawn(async move { core.bundle().await })).await
+        joined(tokio::spawn(async move { core.bundle(None).await })).await
+    }
+
+    /// As [`Self::bundle`], and registers the client `client` in the same step: no task runs between the two, so the
+    /// engine's record of the client is the build of the text that it gets.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::bundle`]. With [`BundleError::NoGoodBuild`] the client is not registered.
+    pub async fn bundle_for(&self, client: &str) -> Result<Arc<NativeDevBundle>, BundleError> {
+        let core = self.core.clone();
+        let client = client.to_string();
+        joined(tokio::spawn(async move { core.bundle(Some(&client)).await })).await
+    }
+
+    /// Holds the next bundle request after it took its build: the first value gets the build number, and the request
+    /// goes on when the test sends on the second (for a test of two requests at one time).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_next_bundle(&self) -> (tokio::sync::oneshot::Receiver<u64>, tokio::sync::oneshot::Sender<()>) {
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *lock(&self.core.hold) = Some((reached, release_rx));
+        (reached_rx, release)
     }
 
     /// The platform of the engine.
@@ -515,6 +548,8 @@ impl Core {
             builds: Mutex::default(),
             lowered: tokio::sync::Mutex::default(),
             lowerings: AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            hold: Mutex::default(),
         };
         // With no client, a task still says what a client would get (5d spec 10): the engine makes an update only for
         // a registered client, and this one is no phone.
@@ -599,16 +634,28 @@ impl Core {
 
     /// The body of [`DevNative::bundle`]: the lowering runs on a blocking thread while `lowered` is held, so a second
     /// caller waits and then reads the kept text.
-    async fn bundle(&self) -> Result<Arc<NativeDevBundle>, BundleError> {
+    ///
+    /// With `client`, the client is registered while the turn is held, after the build was taken: no task runs between
+    /// the two, so the engine's record of the client is the build of the text (Review 9).
+    async fn bundle(&self, client: Option<&str>) -> Result<Arc<NativeDevBundle>, BundleError> {
         // A task that runs ends first: the bundle is of the last good build at its end (spec 7).
         let (number, output) = {
             let _turn = self.turn.lock().await;
-            let builds = lock(&self.builds);
-            match &builds.last {
-                Some(output) => (builds.good, output.clone()),
-                None => return Err(BundleError::NoGoodBuild(builds.errors.clone())),
+            let taken = {
+                let builds = lock(&self.builds);
+                match &builds.last {
+                    Some(output) => (builds.good, output.clone()),
+                    None => return Err(BundleError::NoGoodBuild(builds.errors.clone())),
+                }
+            };
+            if let Some(client) = client.filter(|client| *client != OBSERVER) {
+                self.engine.register_client(client.to_string()).await;
+                lock(&self.clients).insert(client.to_string());
             }
+            taken
         };
+        #[cfg(feature = "test-support")]
+        self.held(number).await;
         let mut kept = self.lowered.lock().await;
         if let Some((built, bundle)) = kept.as_ref()
             && *built == number
@@ -617,9 +664,22 @@ impl Core {
         }
         let (text, map) = joined(tokio::task::spawn_blocking(move || lower_mapped(&output.chunk, output.map.as_deref()))).await?;
         self.lowerings.fetch_add(1, Ordering::SeqCst);
-        let bundle = Arc::new(NativeDevBundle { build_text: Arc::from(text), map: map.map(Arc::from) });
-        *kept = Some((number, bundle.clone()));
+        let bundle = Arc::new(NativeDevBundle { build: number, build_text: Arc::from(text), map: map.map(Arc::from) });
+        // A request that took an older build (it waited while a newer one was lowered) keeps the newer text.
+        if kept.as_ref().is_none_or(|(built, _)| *built < number) {
+            *kept = Some((number, bundle.clone()));
+        }
         Ok(bundle)
+    }
+
+    /// The hold of [`DevNative::hold_next_bundle`], when one is set: tells `number` and waits for the release.
+    #[cfg(feature = "test-support")]
+    async fn held(&self, number: u64) {
+        let hold = lock(&self.hold).take();
+        if let Some((reached, release)) = hold {
+            let _ = reached.send(number);
+            let _ = release.await;
+        }
     }
 
     /// The end of each run of the engine: the load mark of each module that the run can have loaded is cleared, when
@@ -649,6 +709,15 @@ impl Core {
     /// changed then, so each registered client with no update gets a reload (as `DevWeb`, 5d review of Task 12).
     async fn take_task(&self) -> NativeTask {
         let (mut task, observer) = self.collect();
+        // Review 9: a build is good only when the text for Hermes can be made from its chunk (no top-level `await`, no
+        // other refusal of the step). The check runs here, with or without a client, and one time for the build; a
+        // request never lowers a build that the step refuses, and the last good build stays.
+        if let Ok(output) = &task.build {
+            let chunk = output.chunk.clone();
+            if let Err(error) = joined(tokio::task::spawn_blocking(move || swc::hermes_dev_check(&chunk, swc::HermesText::Chunk))).await {
+                task.build = Err(error.diagnostics());
+            }
+        }
         let full_build = observer.is_empty() && task.build.is_ok();
         if full_build {
             let clients: Vec<String> =
@@ -806,32 +875,86 @@ impl Core {
         exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
     }
 
-    /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files, by the
-    /// path below `/assets/`. A file that cannot be read is an error of the task.
+    /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files
+    /// ([`AssetRecord::take`]). A file that cannot be read is an error of the task.
     fn keep_assets(&self, errors: &mut Vec<Diagnostic>) {
         let loaded: Vec<(String, NativeAsset)> = std::mem::take(&mut *lock(&self.findings.assets));
-        let mut kept = lock(&self.assets);
-        for (module, asset) in loaded {
+        let reachable = self.reachable();
+        let mut record = lock(&self.assets);
+        // A module of the retry list that the entry no longer reaches is not read again.
+        record.retry.retain(|(module, _)| reachable.contains(module));
+        record.take(loaded, errors);
+    }
+
+    /// The asset files of the modules that the entry still reaches in the graph (Review 9: an importer with no path from
+    /// the entry stays in Rolldown's graph, and its asset is not in the bundle). The record drops the others: else it
+    /// would keep the files of each asset that a task ever loaded (as the asset sink of `DevWeb`, 5d fact U8).
+    fn live_assets(&self) -> BTreeMap<String, Arc<[u8]>> {
+        let reachable = self.reachable();
+        let mut record = lock(&self.assets);
+        record.kept.retain(|module, _| reachable.contains(module));
+        record.kept.values().flatten().cloned().collect()
+    }
+
+    /// The id of each module that an entry of the graph reaches by its static and dynamic imports.
+    fn reachable(&self) -> BTreeSet<String> {
+        let mut todo: Vec<String> = self
+            .engine
+            .get_module_ids()
+            .iter()
+            .filter(|id| self.engine.get_module_info(id).is_some_and(|info| info.is_entry))
+            .map(ToString::to_string)
+            .collect();
+        let mut seen = BTreeSet::new();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(info) = self.engine.get_module_info(&id) {
+                todo.extend(info.imported_ids.iter().chain(&info.dynamically_imported_ids).map(ToString::to_string));
+            }
+        }
+        seen
+    }
+}
+
+/// The asset files of the engine, by asset module.
+#[derive(Default)]
+struct AssetRecord {
+    /// The files of each asset module, by the path below `/assets/`.
+    kept: BTreeMap<String, AssetFiles>,
+    /// The asset modules with a file that could not be read: not in `kept`, and read again at the next build (an
+    /// incremental build does not load a module that did not change).
+    retry: Vec<(String, NativeAsset)>,
+}
+
+impl AssetRecord {
+    /// Reads the files of each asset module of `loaded` and of the retry list, and keeps them. A module with a file
+    /// that cannot be read gives an error for each such file, is not kept, and goes to the retry list.
+    fn take(&mut self, loaded: Vec<(String, NativeAsset)>, errors: &mut Vec<Diagnostic>) {
+        let mut modules = std::mem::take(&mut self.retry);
+        modules.retain(|(module, _)| !loaded.iter().any(|(again, _)| again == module));
+        modules.extend(loaded);
+        for (module, asset) in modules {
             let mut files = Vec::new();
+            let mut failed = false;
             for (path, index) in asset.served_paths() {
                 let Some(file) = asset.files.get(index) else { continue };
                 match std::fs::read(file) {
                     Ok(bytes) => files.push((path, Arc::from(bytes))),
-                    Err(source) => errors.extend(BuildError::Io { action: "read", path: file.clone(), source }.diagnostics()),
+                    Err(source) => {
+                        failed = true;
+                        errors.extend(BuildError::Io { action: "read", path: file.clone(), source }.diagnostics());
+                    }
                 }
             }
-            kept.insert(module, files);
+            if failed {
+                self.kept.remove(&module);
+                self.retry.push((module, asset));
+            } else {
+                self.kept.insert(module, files);
+            }
         }
-    }
-
-    /// The asset files of the modules that a module of the graph still imports. The record drops the others: else it
-    /// would keep the files of each asset that a task ever loaded (as the asset sink of `DevWeb`, 5d fact U8).
-    fn live_assets(&self) -> BTreeMap<String, Arc<[u8]>> {
-        let mut kept = lock(&self.assets);
-        kept.retain(|module, _| {
-            self.engine.get_module_info(module).is_some_and(|info| !info.importers.is_empty() || !info.dynamic_importers.is_empty())
-        });
-        kept.values().flatten().cloned().collect()
     }
 }
 
@@ -888,5 +1011,41 @@ fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (S
         }
         HmrUpdate::FullReload { reason } => Ok(ClientUpdate::FullReload { client, reason }),
         HmrUpdate::Noop => Ok(ClientUpdate::Noop { client }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asset(files: Vec<PathBuf>) -> NativeAsset {
+        NativeAsset {
+            dir: String::new(),
+            name: "a".into(),
+            kind: "png".into(),
+            scales: vec![1.0, 2.0],
+            shown: files.iter().map(|f| f.display().to_string()).collect(),
+            files,
+        }
+    }
+
+    /// Review 9, item 4: a module with a file that cannot be read is not recorded (no part of its files is served), and
+    /// the next build reads it again, also when no task loads the module again.
+    #[test]
+    fn an_asset_module_with_a_file_that_cannot_be_read_is_read_again_at_the_next_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("a.png"), dir.path().join("a@2x.png"));
+        std::fs::write(&one, b"one").unwrap();
+        let mut record = AssetRecord::default();
+        let mut errors = Vec::new();
+        record.take(vec![("m".into(), asset(vec![one.clone(), two.clone()]))], &mut errors);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
+        assert!(!record.kept.contains_key("m"), "a module with a file that was not read is recorded");
+        std::fs::write(&two, b"two").unwrap();
+        let mut errors = Vec::new();
+        record.take(Vec::new(), &mut errors);
+        assert!(errors.is_empty(), "{errors:#?}");
+        let files: Vec<&str> = record.kept.get("m").map(|files| files.iter().map(|(path, _)| path.as_str()).collect()).unwrap_or_default();
+        assert_eq!(files, ["a.png", "a@2x.png"]);
     }
 }

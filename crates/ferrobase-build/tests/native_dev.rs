@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
-    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevOutput, NativeOptions, NativeTask, Platform, build_native, head_line,
+    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevBundle, NativeDevOutput, NativeOptions, NativeTask, Platform,
+    build_native, head_line,
 };
 use native_app::{App, fixture, options};
 use rquickjs::CatchResultExt;
@@ -381,7 +382,8 @@ async fn the_stub_has_each_function_of_the_stock_hmr_client() {
 
 #[test]
 fn the_head_line_is_one_line_of_valid_javascript() {
-    let line = head_line("s\"x", 3, Platform::Ios, "c", "k");
+    let bundle = |build| NativeDevBundle { build, build_text: Arc::from(""), map: None };
+    let line = head_line("s\"x", &bundle(3), Platform::Ios, "c", "k");
     assert!(line.ends_with('\n'), "{line:?}");
     assert!(!line[..line.len() - 1].contains(['\n', '\r', '\u{2028}', '\u{2029}']), "{line:?}");
     assert!(line.starts_with("var __FERROBASE_DEV__="), "{line:?}");
@@ -393,7 +395,7 @@ fn the_head_line_is_one_line_of_valid_javascript() {
     });
     assert_eq!(value, r#"{"session":"s\"x","build":3,"platform":"ios","client":"c","secret":"k"}"#);
     // A value with a line separator stays one line.
-    let line = head_line("a\u{2028}b", 1, Platform::Android, "c\nd", "k");
+    let line = head_line("a\u{2028}b", &bundle(1), Platform::Android, "c\nd", "k");
     assert_eq!(line.matches('\n').count(), 1, "{line:?}");
     assert!(!line.contains('\u{2028}'), "{line:?}");
 }
@@ -609,5 +611,82 @@ async fn a_style_error_is_a_build_error() {
     let task = dev.change(&[update(css)]).await;
     output(Platform::Ios, &task);
     assert!(dev.bundle().await.unwrap().build_text.contains("#2468ac"), "the fix is not in the bundle");
+    dev.close().await.unwrap();
+}
+
+/// Review 9, item 1: the checks of the text for Hermes run when the build ends. A top-level `await` with no client is a
+/// failed build; the last good bundle stays, and no request lowers the failed build.
+#[tokio::test]
+async fn a_top_level_await_with_no_client_fails_the_build_and_keeps_the_last_good_bundle() {
+    // A plain entry (the reviewer's probe): in the One app, Rolldown gives a route module with top-level `await` an
+    // `async` initializer, which the step accepts; the entry keeps its `await` at the top level of the chunk.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let index = root.join("index.js");
+    std::fs::write(&index, "globalThis.first = 'v1';\n").unwrap();
+    let (dev, _) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let first = dev.bundle().await.unwrap();
+    std::fs::write(&index, "const v = await Promise.resolve(3);\nglobalThis.second = 'v2 ' + v;\n").unwrap();
+    let task = dev.change(&[update(index)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.message.contains("top-level await") && d.message.contains("index.js")), "{found:#?}");
+    for _ in 0..3 {
+        let bundle = dev.bundle().await.unwrap();
+        assert!(Arc::ptr_eq(&bundle, &first), "the bundle is not the last good build");
+    }
+    assert_eq!(dev.lowerings(), 1, "a request lowered the failed build");
+    dev.close().await.unwrap();
+}
+
+/// Review 9, item 2: a request that took build N and lowers it after a request of build N+1 does not replace the kept
+/// text of N+1. Each bundle names its build. The steps are held by the hook of the feature `test-support`.
+#[tokio::test]
+async fn an_older_bundle_request_does_not_replace_the_kept_text_of_a_newer_build() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let dev = Arc::new(dev);
+    let (reached, release) = dev.hold_next_bundle();
+    let older = tokio::spawn({
+        let dev = dev.clone();
+        async move { dev.bundle_for("a").await.unwrap() }
+    });
+    let held_build = reached.await.unwrap();
+    let home = app.read("app/index.tsx");
+    let index = app.write("app/index.tsx", home.replace("MARKER_HOME", "MARKER_NEWER"));
+    let task = dev.change(&[update(index)]).await;
+    output(Platform::Ios, &task);
+    // The client `a` was registered with the build of its text, before the change: the change gives it a patch.
+    assert!(patch_of(&task, "a").code.contains("MARKER_NEWER"));
+    let newer = dev.bundle_for("b").await.unwrap();
+    assert_eq!(newer.build, held_build + 1);
+    assert!(newer.build_text.contains("MARKER_NEWER"));
+    release.send(()).unwrap();
+    let older = older.await.unwrap();
+    assert_eq!(older.build, held_build);
+    assert!(!older.build_text.contains("MARKER_NEWER"));
+    let kept = dev.bundle().await.unwrap();
+    assert!(Arc::ptr_eq(&kept, &newer), "the older request replaced the kept text of the newer build");
+    assert_eq!(dev.lowerings(), 2);
+    // `b` was registered with the build of its text: the next change gives it a patch.
+    let index = app.write("app/index.tsx", home.replace("MARKER_HOME", "MARKER_AFTER"));
+    let task = dev.change(&[update(index)]).await;
+    assert!(patch_of(&task, "b").code.contains("MARKER_AFTER"));
+    Arc::into_inner(dev).unwrap().close().await.unwrap();
+}
+
+/// Review 9, item 3: an asset whose importer chain no longer reaches the entry leaves the output.
+#[tokio::test]
+async fn the_asset_of_an_importer_chain_that_left_the_graph_leaves_the_output() {
+    let app = App::new();
+    std::fs::copy(app.root.join("assets/pixel@2x.png"), app.root.join("assets/orphan.png")).unwrap();
+    app.write("lib/holder.ts", "import orphan from '../assets/orphan.png'\nexport const held = orphan\n");
+    let second = app.read("app/second.tsx");
+    let changed = app.write("app/second.tsx", format!("import {{ held }} from '../lib/holder'\n{second}\nexport const h = held\n"));
+    let (dev, task) = start(&app).await;
+    let orphans = |task: &NativeTask| output(Platform::Ios, task).assets.keys().filter(|k| k.contains("orphan")).count();
+    assert_eq!(orphans(&task), 1, "the asset is not in the first output");
+    app.write("app/second.tsx", &second);
+    let task = dev.change(&[update(changed)]).await;
+    assert_eq!(orphans(&task), 0, "the asset of lib/holder.ts, which no module of the entry imports, stays");
     dev.close().await.unwrap();
 }

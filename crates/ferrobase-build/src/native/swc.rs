@@ -703,26 +703,49 @@ pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Ste
     hermes_dev_text_with(code, kind, true)
 }
 
+/// The checks of [`hermes_dev_text`] with no text made: each error of the step for `code`, and no other work after the
+/// parse (no lowering, no printing of the program). The native dev engine runs it when a build ends, so a build that the
+/// step would refuse is a failed build (Review 9).
+///
+/// # Errors
+///
+/// The errors of [`hermes_dev_text`], but an error of the lowering of block scoping or of the printer.
+pub(crate) fn hermes_dev_check(code: &str, kind: HermesText) -> Result<(), BuildError> {
+    transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, false, |_, program| {
+        checked_body(program, kind, Mark::new())?;
+        // Nothing to print: the check gives no text.
+        *program = Program::Script(Script::default());
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+/// The statements of `program` for [`hermes_dev_text`], after the rewrites and the checks of [`HermesSyntax`] and the
+/// module scope of a chunk. `unresolved` is the mark of the global names. `program` is left empty.
+fn checked_body(program: &mut Program, kind: HermesText, unresolved: Mark) -> Result<Vec<Stmt>, String> {
+    let top_level = Mark::new();
+    resolver(unresolved, top_level, false).process(program);
+    let mut body = script_body(std::mem::replace(program, Program::Script(Script::default())))?;
+    let mut syntax = HermesSyntax { unresolved, module: None, depth: 0, errors: Vec::new() };
+    body.visit_mut_with(&mut syntax);
+    if let Some(error) = syntax.errors.into_iter().next() {
+        return Err(error);
+    }
+    match kind {
+        HermesText::Chunk => in_module_scope(body),
+        HermesText::Patch => {
+            if body.iter().any(is_marker) {
+                return Err(format!("a patch has the statement {MODULE_SCOPE_MARKER} of the end of the prelude"));
+            }
+            Ok(body)
+        }
+    }
+}
+
 fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Stepped, BuildError> {
     transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, maps, |_, program| {
         let unresolved = Mark::new();
-        let top_level = Mark::new();
-        resolver(unresolved, top_level, false).process(program);
-        let mut body = script_body(std::mem::replace(program, Program::Script(Script::default())))?;
-        let mut syntax = HermesSyntax { unresolved, module: None, depth: 0, errors: Vec::new() };
-        body.visit_mut_with(&mut syntax);
-        if let Some(error) = syntax.errors.into_iter().next() {
-            return Err(error);
-        }
-        let mut body = match kind {
-            HermesText::Chunk => in_module_scope(body)?,
-            HermesText::Patch => {
-                if body.iter().any(is_marker) {
-                    return Err(format!("a patch has the statement {MODULE_SCOPE_MARKER} of the end of the prelude"));
-                }
-                body
-            }
-        };
+        let mut body = checked_body(program, kind, unresolved)?;
         let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
         swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
         hygiene().process(&mut script);
