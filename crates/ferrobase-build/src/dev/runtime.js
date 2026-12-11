@@ -70,6 +70,7 @@ class FerrobaseHotContext {
      * of the source and before the `$RefreshReg$` calls of the module (fact F3): the module is the current module.
      */
     ferrobaseEnd() {
+        this.runtime.takeRefresh();
         this.runtime.currentModule = this.id;
         this.runtime.ended.add(this.id);
     }
@@ -174,12 +175,10 @@ class FerrobaseDevRuntime extends DevRuntime {
     constructor(clientId) {
         super(clientId);
         this.shell.applyJs = (js) => this.applyJs(js);
-        // The refresh script of the dev page ran before every chunk and kept React's refresh runtime here (spec 22, the
-        // blocker fix of Task 30); this runtime starts before any module runs, so each component registers.
-        const refresh = globalThis.__ferrobase_refresh__;
-        if (refresh !== undefined) {
-            this.setRefresh(refresh);
-        }
+        // The refresh runtime is read when it is first needed (`takeRefresh`), not here: the refresh script of the web
+        // page sets it before every chunk (spec 22), and a native host sets it in a preamble that runs after this chunk
+        // started (ruling for part 5e). `$RefreshReg$` exists from now on, so a registration reaches `refreshRegister`.
+        globalThis.$RefreshReg$ = (type, name) => this.refreshRegister(type, name);
         // `@ferrobase/client` calls this when it opens a socket. Only a call during the runs of an update counts:
         // `applyJs` sets the count to 0 before them.
         globalThis.__ferrobase_dev_connection__ = () => {
@@ -240,13 +239,24 @@ class FerrobaseDevRuntime extends DevRuntime {
     }
 
     /**
-     * Takes React's refresh runtime: the constructor calls it with the runtime that the refresh script of the page kept
-     * (spec 22). `$RefreshReg$` of the refresh transform then reaches `refreshRegister` of this runtime.
+     * Takes React's refresh runtime: `takeRefresh` calls it with the runtime that the refresh script of the page (or a
+     * native preamble) kept (spec 22). `$RefreshReg$` of the refresh transform reaches `refreshRegister` of this runtime.
      * @param {RefreshRuntime} runtime
      */
     setRefresh(runtime) {
         this.refresh = runtime;
         globalThis.$RefreshReg$ = (type, name) => this.refreshRegister(type, name);
+    }
+
+    /**
+     * Takes React's refresh runtime from `globalThis.__ferrobase_refresh__` the first time that it is there: at the
+     * first `refreshRegister`, `ferrobaseEnd` or `applyJs` (ruling for part 5e).
+     */
+    takeRefresh() {
+        const refresh = globalThis.__ferrobase_refresh__;
+        if (this.refresh === null && refresh !== undefined) {
+            this.setRefresh(refresh);
+        }
     }
 
     /**
@@ -256,6 +266,7 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @param {string} name
      */
     refreshRegister(type, name) {
+        this.takeRefresh();
         if (this.currentModule === null || this.refresh === null) {
             return;
         }
@@ -288,6 +299,7 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @returns {Promise<'refresh' | 'none' | 'reload'>}
      */
     async applyJs({ url, seq, changedIds }) {
+        this.takeRefresh();
         if (seq !== this.lastSeq + 1) {
             return this.reloadFor('the update ' + seq + ' does not follow the update ' + this.lastSeq);
         }

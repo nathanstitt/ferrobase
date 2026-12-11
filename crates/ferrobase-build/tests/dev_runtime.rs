@@ -383,6 +383,60 @@ Object.defineProperty(globalThis, '__rolldown_runtime__', {
 });
 ";
 
+/// The prelude of a native host (ruling for part 5e): the refresh runtime is in `__ferrobase_refresh__` only after
+/// Rolldown's runtime chunk made the dev runtime (a native preamble is the entry's first import), and no one calls
+/// `setRefresh`. The shell's `load` is that of [`FAST_PRELUDE`].
+const LATE_REFRESH_PRELUDE: &str = r"
+globalThis.__ferrobase_dev__.patches = {};
+globalThis.__ferrobase_dev__.load = function (url) {
+    this.loads.push(url);
+    const code = this.patches[url];
+    if (code === undefined) return Promise.reject(new Error('no patch at ' + url));
+    (0, eval)(code);
+    return Promise.resolve();
+};
+globalThis.$RefreshSig$ = () => () => {};
+globalThis.__refresh = {
+    registered: [],
+    refreshes: 0,
+    register(t, id) { this.registered.push(id) },
+    performReactRefresh() { this.refreshes++ },
+    isLikelyComponentType: (t) => typeof t === 'function' && /^[A-Z]/.test(t.name),
+    createSignatureFunctionForTransform: () => () => {},
+};
+Object.defineProperty(globalThis, '__rolldown_runtime__', {
+    configurable: true,
+    get() { return globalThis.__runtime },
+    set(runtime) {
+        globalThis.__runtime = runtime;
+        globalThis.__ferrobase_refresh__ = globalThis.__refresh;
+    },
+});
+";
+
+/// Ruling for part 5e: the dev runtime reads `__ferrobase_refresh__` when it first needs it, not when its chunk
+/// starts. A refresh runtime that a native preamble sets after the runtime chunk started still registers each component
+/// of the first run, and a component change refreshes.
+#[tokio::test]
+async fn a_refresh_runtime_set_after_the_runtime_started_still_refreshes() {
+    let (app, dev, page, _) = started(true, LATE_REFRESH_PRELUDE).await;
+    assert_eq!(page.json("globalThis.__runs"), serde_json::json!(FIRST_RUNS));
+    assert_eq!(
+        page.json("__rolldown_runtime__.refresh === globalThis.__refresh"),
+        true,
+        "the runtime did not take the late refresh runtime"
+    );
+    assert!(
+        page.json("__refresh.registered").as_array().unwrap().iter().any(|id| id == "Comp.jsx Comp"),
+        "the component of the first run is not registered: {}",
+        page.json("__refresh.registered")
+    );
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", COMP_TWO).await), "refresh");
+    assert_eq!(page.json("__refresh.refreshes"), 1);
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1 2");
+    page.assert_stayed();
+}
+
 /// A page with Fast Refresh that ran the entry of the plain fixture.
 async fn fast() -> (App, DevWeb, Page) {
     let (app, dev, page, _) = started(true, FAST_PRELUDE).await;
