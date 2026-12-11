@@ -8,7 +8,7 @@ use std::{
 };
 
 use common::dev_users;
-use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
+use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app, start_app_with};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -35,7 +35,7 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
 
 #[test]
 fn serve_refuses_to_start_without_the_insecure_flag() {
-    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"]).output().unwrap();
+    let output = exit_output(&mut ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"]));
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--insecure-dev-auth"));
 }
@@ -62,7 +62,7 @@ fn build_accepts_a_relative_app_path() {
 }
 
 fn fails_with(args: &[&str], needle: &str) {
-    let output = ferrobase(args).output().unwrap();
+    let output = exit_output(&mut ferrobase(args));
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "{stderr}");
@@ -101,19 +101,19 @@ fn rename_tables(package: &Path, from: &str, to: &str) {
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
     let port = port.to_string();
-    let output = ferrobase(&[
-        "serve",
-        "--app",
-        app.to_str().unwrap(),
-        "--data",
-        data.path().to_str().unwrap(),
-        "--port",
-        &port,
-        "--insecure-dev-auth",
-    ])
-    .args(dev_users())
-    .output()
-    .unwrap();
+    let output = exit_output(
+        ferrobase(&[
+            "serve",
+            "--app",
+            app.to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            &port,
+            "--insecure-dev-auth",
+        ])
+        .args(dev_users()),
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     for needle in needles {
@@ -126,18 +126,18 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
     let app = example_copy();
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
-    std::fs::write(app.path().join("packages/notes/migrations/0004_bad.sql"), bad).unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), bad).unwrap();
     let data = tempfile::tempdir().unwrap();
-    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line");
     let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
-    for needle in ["notes", "0004_bad.sql", "no_such_table"] {
+    for needle in ["notes", "0005_bad.sql", "no_such_table"] {
         assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
     }
     // One transaction: no migration of core or notes is applied; only the bookkeeping tables of the database exist.
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .unwrap()
@@ -151,8 +151,8 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
 #[test]
 fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/migrations/0004_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0004_bad.sql", "ferrobase migration"]);
+    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0005_bad.sql", "ferrobase migration"]);
 }
 
 #[test]
@@ -166,11 +166,24 @@ fn serve_names_a_migration_file_with_a_bad_name() {
 /// A shape mismatch prints each difference on its own line and the command to run for the package.
 fn mismatch_stderr(app: &Path) -> String {
     let data = tempfile::tempdir().unwrap();
-    let output = serve_command(app, data.path()).output().unwrap();
+    let output = exit_output(&mut serve_command(app, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     stderr
+}
+
+/// A server that starts where a test expects a refusal fails the test with a named line and does not make it
+/// wait: `exit_output` stops the server, so a second server can then take the same data directory.
+#[test]
+fn a_server_that_starts_fails_a_refusal_test_and_is_stopped() {
+    let data = tempfile::tempdir().unwrap();
+    let failure = std::panic::catch_unwind(|| exit_output(&mut serve_command(Path::new(EXAMPLE), data.path())))
+        .expect_err("a server that starts must fail exit_output");
+    let message = failure.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(message.starts_with("the server started (ready line {"), "{message}");
+    assert!(message.contains("the test expects it to stop with no server"), "{message}");
+    drop(start_on(data.path()));
 }
 
 #[test]
@@ -190,14 +203,32 @@ fn serve_prints_each_difference_and_the_generate_command_when_the_tables_do_not_
     assert_eq!(lines[first + 2], "run: ferrobase migrate generate --package notes --name <name>", "{stderr}");
 }
 
+/// A migration that copies a column that the table lacks is an SQL error that names the file and the column,
+/// and not a copy of the column's name as text (the ruling in the data core spec on double-quoted text).
+#[test]
+fn serve_refuses_a_migration_that_copies_a_missing_column() {
+    let app = example_copy();
+    let first = app.path().join("packages/notes/migrations/0001_init.sql");
+    let sql = std::fs::read_to_string(&first).unwrap();
+    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1\n", "\n");
+    assert_ne!(without_version, sql, "the first example migration declares _version");
+    std::fs::write(&first, without_version).unwrap();
+    // 0004_search.sql is the first up step that rebuilds the table, so it is the first to copy `_version`.
+    serve_fails(app.path(), 0, &["notes", "0004_search.sql", r#"no such column: "_version""#]);
+}
+
 #[test]
 fn serve_names_the_table_and_column_that_the_tables_lack() {
     let app = example_copy();
-    let migration = app.path().join("packages/notes/migrations/0001_init.sql");
+    // The last migration that makes `notes_notes` (the search index rebuilds the table): its up step without `_version`.
+    let migration = app.path().join("packages/notes/migrations/0004_search.sql");
     let sql = std::fs::read_to_string(&migration).unwrap();
-    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1", "");
-    assert_ne!(without_version, sql, "the example migration declares _version");
-    std::fs::write(&migration, without_version).unwrap();
+    let (up, down) = sql.split_at(sql.find("-- down").expect("a down step"));
+    let without_version = up
+        .replace("    \"_version\" INTEGER NOT NULL DEFAULT 1,\n", "")
+        .replace("\"title\", \"_version\", \"_seq\"", "\"title\", \"_seq\"");
+    assert_ne!(without_version, up, "the example migration declares _version");
+    std::fs::write(&migration, format!("{without_version}{down}")).unwrap();
     let stderr = mismatch_stderr(app.path());
     assert!(stderr.lines().any(|l| l == "  the table notes_notes has no column _version"), "{stderr}");
     assert!(stderr.lines().any(|l| l == "run: ferrobase migrate generate --package notes --name <name>"), "{stderr}");
@@ -215,7 +246,7 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     std::fs::remove_dir_all(&journal).unwrap();
-    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
@@ -230,14 +261,13 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
 
 #[test]
 fn dev_user_without_the_insecure_flag_is_an_argument_error() {
-    let output =
-        ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--dev-user", &test_id("alice")]).output().unwrap();
+    let base = ["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"];
+    let alice = test_id("alice");
+    let output = exit_output(&mut ferrobase(&[&base[..], &["--dev-user", &alice]].concat()));
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--dev-user needs --insecure-dev-auth"), "{stderr}");
-    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--insecure-dev-auth", "--dev-user", ""])
-        .output()
-        .unwrap();
+    let output = exit_output(&mut ferrobase(&[&base[..], &["--insecure-dev-auth", "--dev-user", ""]].concat()));
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("a user id cannot be empty"));
 }
@@ -253,7 +283,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
     // be written any more: the hello of that user is refused.
     let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "protocol": 5, "userId": test_id("carol")})).await;
+    carol.send(json!({"t": "hello", "protocol": 6, "userId": test_id("carol")})).await;
     assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
@@ -262,7 +292,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
     drop((bob, again));
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let users: Vec<String> =
         conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(users, [test_id("alice"), test_id("bob")]);
@@ -270,7 +300,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
 
 /// The id and role of each user, read from the database file of a server that has stopped.
 fn roles(data: &Path) -> Vec<(String, String)> {
-    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
     conn.prepare("SELECT id, role FROM users ORDER BY id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -312,7 +342,7 @@ async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a
 
     start_and_stop(data.path(), &["--dev-user", &with_role("carol", "member"), "--dev-user", &with_role("alice", "admin")]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "admin"), ("bob", "member"), ("carol", "member")]));
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let version: i64 = conn.query_row("SELECT _version FROM users WHERE id = ?1", [test_id("carol")], |r| r.get(0)).unwrap();
     assert_eq!(version, 2, "a changed role raises the version of the row");
 }
@@ -346,7 +376,7 @@ fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
             "--insecure-dev-auth",
         ];
         args.extend_from_slice(more);
-        let output = ferrobase(&args).output().unwrap();
+        let output = exit_output(&mut ferrobase(&args));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
         assert!(stderr.contains("--dev-user") && stderr.contains(needle), "{more:?}: {stderr}");
@@ -361,7 +391,7 @@ fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
 fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(data.path().join("db")).unwrap();
-    let mut conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
     let first = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..1].to_vec() };
     ferrobase_migrate::up(&mut conn, &[first]).unwrap();
@@ -384,12 +414,12 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
 }
 
 fn meta(data: &Path, key: &str) -> Option<i64> {
-    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
     conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).ok()
 }
 
 fn note_seqs(data: &Path) -> Vec<(String, i64)> {
-    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
     conn.prepare("SELECT id, _seq FROM notes_notes ORDER BY id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -410,7 +440,7 @@ fn note(id: &str, owner: &str) -> serde_json::Value {
 async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_rows_at_0_and_the_horizon_at_its_number() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(data.path().join("db")).unwrap();
-    let mut conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
     let core_1b = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..2].to_vec() };
     let notes = ferrobase_migrate::PackageMigrations::from_dir(
@@ -451,7 +481,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
         json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
-    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql"]);
+    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql"]);
 }
 
 /// The dev users are written with `with_writer`, which gives no `_seq` and no tombstone: when they add
@@ -481,7 +511,7 @@ fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
     let data = tempfile::tempdir().unwrap();
     for flag in ["--tombstone-retention-days", "--write-key-retention-days"] {
         for bad in ["0", "-1", "x"] {
-            let output = serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")).output().unwrap();
+            let output = exit_output(serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")));
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{flag} {bad}: {stderr}");
             assert!(stderr.contains(flag) && !stderr.contains("unexpected argument"), "{flag} {bad}: {stderr}");
@@ -495,7 +525,7 @@ fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();
     let flag = "--aggregate-interval-ms";
     for bad in ["-1", "x", "0.5"] {
-        let output = serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")).output().unwrap();
+        let output = exit_output(serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{bad}: {stderr}");
         assert!(stderr.contains(flag) && !stderr.contains("unexpected argument"), "{bad}: {stderr}");
@@ -578,18 +608,10 @@ fn printed_once(stderr: &str, needles: &[&str]) {
 /// `serve` and `build` of `app` both fail and name each needle once, and `serve` prints no ready line.
 fn serve_and_build_fail(app: &Path, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
-    let mut serve = serve_command(app, data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // A server that starts prints its ready line and keeps running; one that fails ends its output.
-    let mut line = String::new();
-    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    if !line.is_empty() {
-        let _ = serve.kill();
-        let _ = serve.wait();
-        panic!("the server started: {line}");
-    }
-    let output = serve.wait_with_output().unwrap();
+    let output = exit_output(&mut serve_command(app, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     printed_once(&stderr, needles);
 
     let out = tempfile::tempdir().unwrap();
@@ -753,17 +775,9 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();
-    let mut second = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // A second server that starts prints its ready line and keeps running; one that refuses ends its output.
-    let mut line = String::new();
-    BufReader::new(second.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    if !line.is_empty() {
-        let _ = second.kill();
-        let _ = second.wait();
-        panic!("the second server started: {line}");
-    }
-    let output = second.wait_with_output().unwrap();
+    let output = exit_output(&mut serve_command(Path::new(EXAMPLE), data.path()));
     assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     let stderr = String::from_utf8_lossy(&output.stderr);
     let data_dir = data.path().to_str().unwrap();
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(data_dir) && l.contains("another ferrobase server")), "{stderr}");
@@ -854,11 +868,11 @@ fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
     let page = format!("import missingFile from './no\u{1b}[31m\u{202e}-file'\n{index}\nexport const probe = missingFile\n");
     std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
     let data = tempfile::tempdir().unwrap();
-    let output = ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
-        .arg("--insecure-dev-auth")
-        .args(dev_users())
-        .output()
-        .unwrap();
+    let output = exit_output(
+        ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
+            .arg("--insecure-dev-auth")
+            .args(dev_users()),
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -1024,7 +1038,7 @@ fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
 /// The `ready` of a `hello` from alice.
 async fn ready_of_alice(server: &Server) -> serde_json::Value {
     let mut client = Client::connect_raw(server.port()).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");
     ready
@@ -1082,9 +1096,10 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();
     let missing = data.path().join("no-app");
     // The text of each is the reason that the value is refused, not only the name of the flag.
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 8] = [
         (&["--max-connections", "0"], "0 is not in 1.."),
         (&["--max-connections-per-user", "0"], "0 is not in 1.."),
+        (&["--max-closing-sockets", "0"], "0 is not in 1.."),
         (&["--max-connections", "many"], "invalid digit"),
         (&["--allow-origin", "https://app.example.com/path"], "nothing else"),
         (&["--allow-origin", "*"], "starts with http"),
@@ -1103,7 +1118,7 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
             "--insecure-dev-auth",
         ];
         args.extend_from_slice(more);
-        let output = ferrobase(&args).output().unwrap();
+        let output = exit_output(&mut ferrobase(&args));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
         assert!(stderr.contains(needle), "{more:?}: {stderr}");
@@ -1113,14 +1128,18 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
 #[tokio::test]
 async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit() {
     let data = tempfile::tempdir().unwrap();
-    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "3", "--max-connections-per-user", "2"]);
+    let server = start_app_with(
+        Path::new(EXAMPLE),
+        data.path(),
+        &["--max-connections", "3", "--max-connections-per-user", "2", "--max-closing-sockets", "4"],
+    );
     let port = server.port();
     let (_a1, ready) = Client::connect_resuming(port, &test_id("alice"), None).await;
     assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
     let _a2 = Client::connect(port, &test_id("alice")).await;
     let mut a3 = Client::connect_raw(port).await;
-    a3.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    a3.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
     // The event that a3's place is free: the server frees it before it closes the TCP stream.

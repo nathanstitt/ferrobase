@@ -1,0 +1,12 @@
+{
+    "compilerOptions": {
+        "allowJs": true,
+        "checkJs": true,
+        "noEmit": true,
+        "strict": true,
+        "target": "es2022",
+        "lib": ["es2022", "dom"],
+        "module": "esnext"
+    },
+    "files": ["types.d.ts", "../../crates/ferrobase-build/src/dev/runtime.js", "../../crates/ferrobase/src/dev/shell.js"]
+}

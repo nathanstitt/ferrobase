@@ -478,6 +478,32 @@ async fn a_package_stylesheet_with_its_own_font_builds_and_the_font_is_published
     assert!(css.contains("data:image/png;base64,AA"), "{css}");
 }
 
+/// The Tailwind entry and an `@import` of it are links. Each file's own `@import`s and `url()`s resolve from the
+/// directory of its target, as in the CSS step (review of Task 18, item 5): before, Tailwind's step resolved them from
+/// the directory of the link.
+#[tokio::test]
+async fn a_tailwind_import_that_is_a_link_resolves_from_its_target() {
+    let dir = small_app(
+        &[
+            ("package.json", PLAIN),
+            ("app/_layout.tsx", LAYOUT_WITH_CSS),
+            ("theme/global.css", "@import 'tailwindcss';\n@import './part.css';\n"),
+            ("theme/real/part.css", "@import './inner.css';\n.marker-part { background: url(./p.png) }\n"),
+            ("theme/real/inner.css", ".marker-inner { color: #0a0b0c }\n"),
+        ],
+        false,
+    );
+    let app = app_of(&dir);
+    write(&app, "theme/real/p.png", "PIMAGE");
+    std::os::unix::fs::symlink(app.join("theme/global.css"), app.join("global.css")).unwrap();
+    std::os::unix::fs::symlink(app.join("theme/real/part.css"), app.join("theme/part.css")).unwrap();
+    let (output, files, _out) = build(&app).await.unwrap_or_else(|error| panic!("the build failed: {error}"));
+    let css = stylesheet(&output, &files);
+    assert!(css.contains(".marker-inner") && css.contains(".marker-part"), "{css}");
+    let image = output.files.iter().find(|file| file.starts_with("assets/p-")).unwrap_or_else(|| panic!("{:?}", output.files));
+    assert!(css.contains(&format!("/{image}")), "{css}");
+}
+
 /// A build of `app` with source maps served; the error, or the whole output as text.
 async fn build_served(app: &Path) -> Result<Vec<(String, String)>, BuildError> {
     let out = tempfile::tempdir().unwrap();

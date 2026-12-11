@@ -1,4 +1,6 @@
 //! The SQLite database: one writer thread and a few reader connections.
+mod search_read;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     panic::AssertUnwindSafe,
@@ -11,6 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
@@ -273,6 +276,8 @@ pub enum ResumeRefusal {
     Dependent,
     /// The delta has more than [`MAX_DELTA_ENTRIES`] entries.
     TooLarge,
+    /// The subscription has a search: the feed follows it by query and needs the ids that a snapshot sent (1d spec 10.3).
+    Search,
 }
 
 impl ResumeRefusal {
@@ -284,6 +289,7 @@ impl ResumeRefusal {
             ResumeRefusal::AboveSeq => "above_seq",
             ResumeRefusal::Dependent => "dependent",
             ResumeRefusal::TooLarge => "too_large",
+            ResumeRefusal::Search => "search",
         }
     }
 }
@@ -356,6 +362,17 @@ pub enum QueryError {
     /// is `invalid_keys`.
     #[error("invalid key: {0}")]
     InvalidKey(KeyError),
+    /// The search request does not pass `Collection::checked_search`, or the collection has no search index.
+    #[error("invalid search: {0}")]
+    InvalidSearch(crate::search::SearchError),
+    /// A search passed its budget (spec 8.7). `ops` is the count when the handler stopped it.
+    #[error("the search reads too many rows; narrow the search")]
+    SearchBudget {
+        /// The budget of the answer, in progress-handler operations.
+        budget: u64,
+        /// The operations counted when the handler stopped the statement.
+        ops: u64,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -380,6 +397,8 @@ impl QueryError {
             QueryError::AggregateOverflow { .. } => "aggregate_overflow",
             QueryError::InvalidExpand(_) => "invalid_expand",
             QueryError::InvalidKey(_) => "invalid_keys",
+            QueryError::InvalidSearch(_) => "invalid_search",
+            QueryError::SearchBudget { .. } => "too_many_rows",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }
@@ -628,6 +647,12 @@ pub enum WriterError {
     #[error("a statement on the writer connection failed")]
     Storage(#[source] rusqlite::Error),
 }
+
+/// Why [`Database::shutdown`] failed: the writer thread had panicked. A commit that it ran is still on disk; the database
+/// is closed all the same.
+#[derive(Debug, thiserror::Error)]
+#[error("the writer thread of the database panicked")]
+pub struct WriterPanicked;
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
 fn chain_text(error: &dyn std::error::Error) -> String {
@@ -1393,32 +1418,92 @@ fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
-    Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
-    Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
-    Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
+    Write {
+        user: User,
+        ops: Vec<Op>,
+        key: Option<(WriteKey, PayloadHash)>,
+        span: tracing::Span,
+        reply: Sender<Result<u64, WriteError>>,
+    },
+    Run {
+        job: Box<dyn FnOnce(&mut Connection) + Send>,
+        span: tracing::Span,
+        done: Sender<Result<(), WriterError>>,
+    },
+    Trim {
+        span: tracing::Span,
+        reply: Sender<Result<TrimReport, WriterError>>,
+    },
     Shutdown,
+    /// A test hook: the writer thread panics ([`Database::panic_writer`]).
+    #[cfg(any(test, feature = "test-support"))]
+    Panic,
 }
 
 /// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
 /// (it opens more readers under load, and keeps at most `MAX_IDLE_READERS` idle).
 ///
-/// Dropping it stops the writer thread after the commands that are queued.
+/// [`Database::shutdown`], and the drop, stop the writer thread after the commands that are queued, wait for the
+/// queries that hold a reader, and close every reader.
 pub struct Database {
     dir: PathBuf,
     schema: Arc<Schema>,
     writer: Sender<WriterCommand>,
-    writer_thread: Option<JoinHandle<()>>,
+    /// Taken by the first `shutdown`.
+    writer_thread: Mutex<Option<JoinHandle<Result<(), WriterPanicked>>>>,
     readers: Mutex<Vec<Connection>>,
+    /// The readers that a query holds now, and whether `shutdown` has begun; `use_changed` wakes `shutdown` when the
+    /// count goes down (and a test when `shutdown` begins).
+    use_state: Mutex<ReaderUse>,
+    use_changed: std::sync::Condvar,
+    /// The writer's clock (`Options::clock`).
+    clock: Arc<dyn Clock>,
+}
+
+/// See `Database::use_state`.
+#[derive(Default)]
+struct ReaderUse {
+    in_use: usize,
+    closing: bool,
+}
+
+/// One reader that a query holds, counted in `Database::use_state` on every way out (also a panic of the query).
+struct ReaderInUse<'a> {
+    database: &'a Database,
+}
+
+impl<'a> ReaderInUse<'a> {
+    fn take(database: &'a Database) -> Self {
+        database.lock_use().in_use += 1;
+        ReaderInUse { database }
+    }
+}
+
+impl Drop for ReaderInUse<'_> {
+    fn drop(&mut self) {
+        let mut state = self.database.lock_use();
+        state.in_use -= 1;
+        self.database.use_changed.notify_all();
+    }
+}
+
+/// The value of `mutex`; a value that a panic left is still whole here (a handle, a list of connections).
+fn lock_or_inner<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn db_path(dir: &Path) -> PathBuf {
     dir.join("data.sqlite")
 }
 
+/// Opens the writer connection. It has the pragmas of `search::WRITER_PRAGMAS`, and `SQLITE_DBCONFIG_DEFENSIVE`
+/// (spec 1d section 21.3): SQL on the writer cannot write, empty or drop a shadow table of a virtual table (only FTS5
+/// writes the shadow tables of a search index), nor turn on `writable_schema`. Only the writer has it, not every
+/// connection of `crate::connection`: `data reindex` drops and makes again the shadow tables on a connection of its own.
 fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
-    let mut conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
+    let mut conn = crate::connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -1456,6 +1541,8 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('horizon', (SELECT value FROM _meta WHERE key = 'seq'));",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
     // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
     let stored: Option<i64> = conn
@@ -1482,18 +1569,30 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
 
 fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     let path = db_path(dir);
-    let conn = Connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    let conn = crate::connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(conn)
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
-/// closure: no open transaction, and foreign keys on (else cascades and set-null actions stop with no
-/// error). `Err` says what could not be restored.
+/// closure: no open transaction, the pragmas of `search::WRITER_PRAGMAS`, `SQLITE_DBCONFIG_DEFENSIVE`, and foreign
+/// keys on (else cascades and set-null actions stop with no error). `Err` says what could not be restored.
 fn restore_writer(conn: &Connection) -> Result<(), String> {
     if !conn.is_autocommit() {
         tracing::warn!("a closure on the writer thread left a transaction open; it is rolled back");
         conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
+    }
+    crate::search::restore_write_pragmas(conn)?;
+    let defensive =
+        conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).map_err(|e| format!("the defensive setting cannot be read: {e}"))?;
+    if !defensive {
+        tracing::warn!("a closure on the writer thread turned the defensive setting off; it is turned on again");
+        let now = conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(|e| format!("the defensive setting cannot be turned on: {e}"))?;
+        if !now {
+            return Err("the defensive setting does not turn on".to_owned());
+        }
     }
     let read = || {
         conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).map_err(|e| format!("PRAGMA foreign_keys cannot be read: {e}"))
@@ -1632,6 +1731,8 @@ fn writer_loop(
                 let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
             }
             WriterCommand::Shutdown => break,
+            #[cfg(any(test, feature = "test-support"))]
+            WriterCommand::Panic => panic!("the writer thread panics (a test hook)"),
         }
     }
 }
@@ -2191,6 +2292,7 @@ impl Database {
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
         let wait_for_disk = options.wait_for_disk;
+        let clock = options.clock.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -2207,19 +2309,37 @@ impl Database {
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options)));
                         if let Err(payload) = run {
-                            // The callers see a storage error: their reply channel closes.
+                            // The callers see a storage error: their reply channel closes. `shutdown` reports it.
                             tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
+                            return Err(WriterPanicked);
                         }
+                        Ok(())
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
+                        Ok(())
                     }
                 }
             })
             .map_err(OpenError::Spawn)?;
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
+        Ok(Database {
+            dir: dir.to_path_buf(),
+            schema,
+            writer,
+            writer_thread: Mutex::new(Some(writer_thread)),
+            readers: Mutex::new(readers),
+            use_state: Mutex::default(),
+            use_changed: std::sync::Condvar::new(),
+            clock,
+        })
+    }
+
+    /// The time of the writer's clock, in milliseconds since the Unix epoch: the clock that stamps a write key and that the trim reads.
+    #[must_use]
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns
@@ -2227,8 +2347,8 @@ impl Database {
     ///
     /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
     /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
-    /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys on
-    /// again if `work` turned them off, and reads the table columns again, for the tables that `work`
+    /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
+    /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
     /// made or changed.
     ///
     /// # Errors
@@ -2249,7 +2369,10 @@ impl Database {
 
     /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
     /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
+    ///
+    /// After `shutdown` began, a read still works, on a connection that closes when the read ends.
     fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
+        let _in_use = ReaderInUse::take(self);
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
             Some(conn) => conn,
@@ -2264,7 +2387,7 @@ impl Database {
             Ok(out)
         })();
         // A connection that failed to end its transaction is not safe to reuse.
-        if !conn.is_autocommit() {
+        if !conn.is_autocommit() || self.lock_use().closing {
             return result;
         }
         let mut readers = self.readers.lock().map_err(storage)?;
@@ -2274,6 +2397,26 @@ impl Database {
         }
         drop(readers);
         result
+    }
+
+    fn lock_use(&self) -> std::sync::MutexGuard<'_, ReaderUse> {
+        // Two counters with no invariant that a panic can break half way.
+        self.use_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The connections of the database that are open now: the writer's (while its thread runs), the readers of the
+    /// pool and the readers that a query holds. 0 after `shutdown`, when no read runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_connections(&self) -> usize {
+        let writer = lock_or_inner(&self.writer_thread).as_ref().map_or(0, |thread| usize::from(!thread.is_finished()));
+        writer + lock_or_inner(&self.readers).len() + self.lock_use().in_use
+    }
+
+    /// Waits until `shutdown` has begun (for a test).
+    #[cfg(test)]
+    fn wait_until_closing(&self) {
+        let state = self.lock_use();
+        let _state = self.use_changed.wait_while(state, |state| !state.closing).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     /// The collection's definition, or `UnknownCollection`.
@@ -3129,14 +3272,52 @@ impl Database {
         self.writer.send(WriterCommand::Trim { span: tracing::Span::current(), reply }).map_err(|_| WriterError::Stopped)?;
         answer.recv().map_err(|_| WriterError::Stopped)?
     }
+
+    /// Stops the writer thread after the commands that are queued, and waits for its end; then waits for the queries
+    /// that hold a reader, and closes every reader. After it each write gives its "stopped" error
+    /// ([`WriteError::Storage`], [`WriterError::Stopped`]); a read still works, on a connection that closes when the
+    /// read ends. The drop does the same. A second call does only the wait for the readers.
+    ///
+    /// A process that opens the same data directory again (a restart of the backend in the process) calls it
+    /// first, so that no commit of the old writer comes after the new one has started, and no connection of the old
+    /// database stays open. Do not call it inside a read of the same database: it waits for that read.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterPanicked`] when the writer thread had panicked (the readers are closed all the same). A later call has
+    /// no writer to wait for and gives `Ok`.
+    pub fn shutdown(&self) -> Result<(), WriterPanicked> {
+        let handle = lock_or_inner(&self.writer_thread).take();
+        let mut writer = Ok(());
+        if let Some(handle) = handle {
+            // A writer that stopped by itself has dropped its receiver: nothing is left to stop.
+            let _ = self.writer.send(WriterCommand::Shutdown);
+            // A writer thread that panicked has ended too; the caller gets to know.
+            writer = handle.join().map_err(|_| WriterPanicked).and_then(|ended| ended);
+        }
+        // A query that holds a reader (a task of the server whose socket has closed can still run one) ends first;
+        // its reader then closes (a reader that a query gives back from now on is not kept), and so does each reader of
+        // the pool. No connection of this database stays open, so the same directory can open again in the process
+        // with no old handle.
+        let mut state = self.lock_use();
+        state.closing = true;
+        self.use_changed.notify_all();
+        drop(self.use_changed.wait_while(state, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
+        lock_or_inner(&self.readers).clear();
+        writer
+    }
+
+    /// Makes the writer thread panic, outside the guard of a closure. A test hook for a writer thread that panicked.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn panic_writer(&self) {
+        let _ = self.writer.send(WriterCommand::Panic);
+    }
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
-        let _ = self.writer.send(WriterCommand::Shutdown);
-        if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
-        }
+        // The drop has no one to tell about a writer that panicked; `shutdown` is the call that reports it.
+        let _ = self.shutdown();
     }
 }
 
@@ -3149,7 +3330,7 @@ mod tests {
         let synchronous = |options: Options| {
             let dir = tempfile::tempdir().unwrap();
             let schema =
-                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
+                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
             db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
         };
@@ -3166,10 +3347,25 @@ mod tests {
         assert_eq!(pragma(&open_reader(dir.path()).unwrap()), 1);
     }
 
+    /// Double-quoted text is off on each connection (the ruling in the data core spec): `"x"` is a name only.
+    #[test]
+    fn the_writer_and_each_reader_have_double_quoted_text_off() {
+        use rusqlite::config::DbConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let quotes = |conn: &Connection| {
+            (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
+        };
+        assert_eq!(quotes(&open_writer_connection(dir.path()).unwrap()), (false, false));
+        assert_eq!(quotes(&open_reader(dir.path()).unwrap()), (false, false));
+        let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
+        let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));
+        assert!(matches!(&missing, Err(QueryError::Storage(m)) if m.starts_with(r#"no such column: "missing""#)), "{missing:?}");
+    }
+
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
@@ -3182,7 +3378,7 @@ mod tests {
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
         let all_open = std::sync::Barrier::new(BURST);
@@ -3202,11 +3398,65 @@ mod tests {
         assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
     }
 
+    /// Review of Task 21, item 3: a writer thread that panicked makes `shutdown` fail with `WriterPanicked`, so a
+    /// caller can report it. The second call has nothing to wait for.
+    #[test]
+    fn shutdown_reports_a_writer_thread_that_panicked() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.panic_writer();
+        assert!(matches!(db.shutdown(), Err(WriterPanicked)));
+        assert!(db.shutdown().is_ok(), "the second call");
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        assert!(db.shutdown().is_ok(), "a writer that did not panic");
+    }
+
+    /// Group 4 fixes, item 4: `shutdown` waits for a query that holds a reader, then closes every connection. A read
+    /// after it still works, on a connection that closes when the read ends.
+    #[test]
+    fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
+        let order = Mutex::new(Vec::new());
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (db, order) = (&db, &order);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                db.with_reader(|conn| {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    order.lock().unwrap().push("the query ended");
+                    read_seq(conn)
+                })
+                .unwrap();
+            });
+            has_started.recv().unwrap();
+            scope.spawn(|| {
+                db.shutdown().unwrap();
+                assert_eq!(db.lock_use().in_use, 0, "shutdown returned while a query held a reader");
+                order.lock().unwrap().push("shutdown returned");
+            });
+            // An event, not a time: `shutdown` has stopped the writer and waits for the reader.
+            db.wait_until_closing();
+            release.send(()).unwrap();
+        });
+        assert_eq!(*order.lock().unwrap(), ["the query ended", "shutdown returned"]);
+        assert_eq!(db.open_connections(), 0);
+        assert_eq!(db.seq().unwrap(), 0, "a read after shutdown works");
+        assert_eq!(db.open_connections(), 0, "the connection of a read after shutdown closes with the read");
+    }
+
     /// The constraints of the table are a backstop behind the checks of the write path: their
     /// failures must keep the client's codes.
     #[test]
     fn a_constraint_failure_maps_to_invalid_row_or_conflict_never_to_storage() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE p (id TEXT PRIMARY KEY) STRICT;
@@ -3242,7 +3492,7 @@ mod tests {
 
     /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
     /// row's owner. Its table in the canonical form of the migration generator, with the index on `title`.
-    const WINDOW_SCHEMA: &str = r#"{"formatVersion":4,"collections":{"items":{
+    const WINDOW_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"items":{
         "fields":{
             "title":{"type":"text","required":false},
             "rank":{"type":"int","required":false},
@@ -3336,7 +3586,7 @@ mod tests {
 
     /// `authors`, readable when public or own, with a field that only its owner reads; `comments`, with
     /// the same rules and an index on `note`; `loose`, with no index on `note`.
-    const EXPAND_SCHEMA: &str = r#"{"formatVersion":4,"collections":{
+    const EXPAND_SCHEMA: &str = r#"{"formatVersion":5,"collections":{
         "notes":{"fields":{},"indexes":[],"rules":{"read":{}}},
         "authors":{"fields":{
             "owner":{"type":"text","required":true},
@@ -3471,7 +3721,7 @@ mod tests {
     /// searches the other table's primary key. No scan of either table.
     #[test]
     fn a_key_read_on_a_dependent_collection_searches_by_the_key_and_the_exists_by_primary_key() {
-        const SCHEMA: &str = r#"{"formatVersion":4,"collections":{
+        const SCHEMA: &str = r#"{"formatVersion":5,"collections":{
             "notes":{"fields":{"private":{"type":"bool","required":true}},"indexes":[],"rules":{"read":{}}},
             "tasks":{"fields":{
                 "note":{"type":"relation","target":"notes","onDelete":"cascade","required":true}},

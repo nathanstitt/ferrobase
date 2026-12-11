@@ -48,19 +48,20 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json, KeyField,
-    MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey,
-    effective_filter, is_ulid, read_condition,
+    AggregateQuery, AggregateSnapshot, CheckedSearch, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent,
+    Json, KeyField, MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, SearchError, SearchSpec,
+    Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid, read_condition,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{
     Notify, OwnedSemaphorePermit, Semaphore,
     mpsc::{self, error::TrySendError},
-    oneshot,
+    oneshot, watch,
 };
+use tokio::task::JoinSet;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -201,6 +202,8 @@ struct Slots {
     sockets: AtomicUsize,
     /// The connections that each user holds (only users with at least one).
     users: Mutex<HashMap<UserId, usize>>,
+    #[cfg(feature = "test-support")]
+    probe: Probe,
 }
 
 impl Slots {
@@ -208,10 +211,61 @@ impl Slots {
         // The map has no invariant that a panic can break half way.
         self.users.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Tells the tests that wait in `Hub::until` that a count changed; nothing in a release build.
+    fn changed(&self) {
+        #[cfg(feature = "test-support")]
+        self.probe.changed.notify_waiters();
+    }
 }
 
-/// One place of the total limit. It is taken at the upgrade and held by the connection's task: it is
-/// given back when the task ends, on every way out (a return, an error, a panic or a dropped future).
+/// A test hook: the connection tasks that run, two gates (one just after a close frame is sent, one at the
+/// very end of a task), and an event for each change of the counts, so that a test waits for an event and
+/// not for a time.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Probe {
+    /// Each task takes a read guard at its end; `Hub::hold_task_ends` holds the write guard.
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// Each task takes a read guard just after it sent a close frame; `Hub::hold_closes` holds the write guard.
+    closes: Arc<tokio::sync::RwLock<()>>,
+    tasks: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+/// One connection task in `Probe::tasks`, from the start of `serve` to its end (also a panic or a dropped future).
+#[cfg(feature = "test-support")]
+struct LiveTask(Arc<Slots>);
+
+#[cfg(feature = "test-support")]
+impl LiveTask {
+    fn start(slots: Arc<Slots>) -> LiveTask {
+        slots.probe.tasks.fetch_add(1, Ordering::SeqCst);
+        slots.changed();
+        LiveTask(slots)
+    }
+
+    /// Waits while a test holds the gate of the task ends.
+    async fn wait_at_end(&self) {
+        let _open = self.0.probe.gate.read().await;
+    }
+}
+
+/// Waits while a test holds the gate after the close frames (`Hub::hold_closes`).
+#[cfg(feature = "test-support")]
+async fn wait_after_close_frame(hub: &Hub) {
+    let _open = hub.slots.probe.closes.read().await;
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for LiveTask {
+    fn drop(&mut self) {
+        self.0.probe.tasks.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed();
+    }
+}
+
+/// One place of the total limit. It is taken at the upgrade and held in the connection's [`Places`].
 #[must_use = "dropping the slot gives the place back"]
 struct SocketSlot {
     slots: Arc<Slots>,
@@ -220,11 +274,11 @@ struct SocketSlot {
 impl Drop for SocketSlot {
     fn drop(&mut self) {
         self.slots.sockets.fetch_sub(1, Ordering::SeqCst);
+        self.slots.changed();
     }
 }
 
-/// One place of a user's limit. It is taken at a successful `hello`, kept in the connection's session,
-/// and given back on every way out of the connection's task, as a [`SocketSlot`] is.
+/// One place of a user's limit. It is taken at a successful `hello` and held in the connection's [`Places`].
 #[must_use = "dropping the slot gives the place back"]
 struct UserSlot {
     slots: Arc<Slots>,
@@ -240,22 +294,54 @@ impl Drop for UserSlot {
                 users.remove(&self.user);
             }
         }
+        drop(users);
+        self.slots.changed();
+    }
+}
+
+/// The places of one connection in the limits. They count a connection until the server decides to end
+/// it: they are given back (with all else the connection holds, `Connection::release`) before the close
+/// frame is sent, and, on a way out with no close frame (the client closed or went away, a send failed),
+/// before the socket is dropped. So a client that has read its close frame, or seen the end of its socket,
+/// and connects again at once finds its places free. Only the close frame is ordered so: the frames before
+/// it (the `error` of a refused `hello`, for example) go out while the places are still held. A socket that
+/// still sends its close frame or reads the rest of a frame over the limit (`drain`) does not count here; it
+/// holds a place of the closing budget instead (`Hub::close_places`). Each slot is an `Option` taken once,
+/// so each place comes back exactly once; a panic or a dropped future gives back what is still held, by
+/// the slots' `Drop`.
+struct Places {
+    socket: Option<SocketSlot>,
+    user: Option<UserSlot>,
+}
+
+impl Places {
+    fn give_back(&mut self) {
+        self.user = None;
+        self.socket = None;
     }
 }
 
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
-    /// Dropped with the feed. The connection task then closes its socket: a hub that drops a
-    /// connection must not leave a client that waits for commits that never come.
-    _closer: oneshot::Sender<()>,
+    /// Sent by `Hub::close_all` with the close code and reason; else dropped with the feed. The connection task
+    /// then closes its socket: a hub that drops a connection must not leave a client that waits for commits that
+    /// never come.
+    closer: oneshot::Sender<(u16, &'static str)>,
 }
 
 /// The receiving ends of a connection's `Feed`.
 struct FeedReceiver {
     commits: mpsc::Receiver<Arc<Commit>>,
-    closed: oneshot::Receiver<()>,
+    closed: oneshot::Receiver<(u16, &'static str)>,
 }
+
+/// The close code of a server that starts its backend again: the client connects again and resumes.
+pub const CLOSE_SERVICE_RESTART: u16 = 1012;
+
+/// The close code of a server that stops and does not start again ("going away"): the client connects again with its
+/// back-off, and resumes when a server is there.
+pub const CLOSE_GOING_AWAY: u16 = 1001;
 
 type Connections = Arc<Mutex<HashMap<u64, Feed>>>;
 
@@ -274,7 +360,7 @@ pub struct Hub {
     next_id: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
     /// The schema version of the attached database; set with `database`.
-    schema_version: OnceLock<String>,
+    pub(crate) schema_version: OnceLock<String>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -283,6 +369,16 @@ pub struct Hub {
     sub_permits: Arc<Semaphore>,
     /// The permits of the re-runs of live aggregates: `AGGREGATE_QUERY_PERMITS`, or `Limits::aggregate_queries`.
     pub(crate) aggregate_permits: Arc<Semaphore>,
+    /// The closing budget: one permit for each socket that sends its close frame or drains
+    /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
+    close_places: Arc<Semaphore>,
+    /// The close code and reason of `close_all`, once it was called. Each connection task watches it, also one
+    /// with no `hello` yet. It is set under the lock of `tasks` (no upgrade starts a task after it) and of
+    /// `connections` (no `hello` registers after it).
+    stop: watch::Sender<Option<(u16, &'static str)>>,
+    /// The task of each connection, so that `close_all` can wait for their end. A task that ended is taken out
+    /// at the next upgrade.
+    tasks: Mutex<JoinSet<()>>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -464,6 +560,7 @@ impl Hub {
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
             sub_permits: Arc::new(Semaphore::new(limits.sub_queries)),
             aggregate_permits: Arc::new(Semaphore::new(limits.aggregate_queries)),
+            close_places: Arc::new(Semaphore::new(limits.max_closing_sockets)),
             limits,
             allowed_origins,
             write_key_retention,
@@ -472,7 +569,32 @@ impl Hub {
             schema_version: OnceLock::new(),
             counters: Arc::default(),
             slots: Arc::default(),
+            stop: watch::Sender::new(None),
+            tasks: Mutex::new(JoinSet::new()),
         })
+    }
+
+    /// Closes each socket with `code` and `reason`, takes no new upgrade (503) and no new `hello`, and returns
+    /// when each connection task has ended. For a restart of the backend in the process: after it no task holds
+    /// the database, and a client connects again (to a new hub) and resumes.
+    pub async fn close_all(&self, code: u16, reason: &'static str) {
+        let mut tasks = {
+            let mut tasks = lock_tasks(&self.tasks);
+            let mut connections = locked(&self.connections);
+            self.stop.send_replace(Some((code, reason)));
+            for (_, feed) in connections.drain() {
+                // A task that has ended dropped its receiver: nothing is left to close.
+                let _ = feed.closer.send((code, reason));
+            }
+            std::mem::take(&mut *tasks)
+        };
+        // A task that panicked has ended too, which is all that the call waits for.
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// The close code and reason of `close_all`, once it was called.
+    fn stopped(&self) -> Option<(u16, &'static str)> {
+        *self.stop.borrow()
     }
 
     /// Takes a place of the total limit, or `None` when the hub holds `max_connections` sockets.
@@ -509,25 +631,83 @@ impl Hub {
         }
     }
 
-    /// The sockets that are open now: from the upgrade, before `hello`, to the end of the connection's task.
-    /// A test and diagnostic reading.
+    /// The sockets that count against the total limit now: from the upgrade, before `hello`, until the
+    /// server ends the connection (before its close frame) or sees that the client ended it. A test and
+    /// diagnostic reading.
     #[must_use]
     pub fn open_sockets(&self) -> usize {
         self.slots.sockets.load(Ordering::SeqCst)
     }
 
-    /// The connections that `user` holds now: those with a successful `hello`, until the end of their task.
+    /// The connections that `user` holds now: those with a successful `hello`, until they end, as in
+    /// [`Hub::open_sockets`].
     #[must_use]
     pub fn user_connections(&self, user: &UserId) -> usize {
         self.slots.users().get(user).copied().unwrap_or(0)
     }
 
-    /// Takes every free permit of the queries of `sub` and holds them until the guard is dropped. A test
-    /// hook, to make the `sub` frames wait deterministically.
+    /// Takes every permit of the queries of `sub` and holds them until the guard is dropped: it waits for the
+    /// queries that run now to give theirs back. A test hook, to make the `sub` frames wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.sub_permits.available_permits()).expect("the permit count fits u32");
-        self.sub_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.sub_permits, self.limits.sub_queries).await
+    }
+
+    /// The sockets that the server is closing now: each sends its close frame or drains a frame over the
+    /// limit, and counts neither in [`Hub::open_sockets`] nor in a user's connections. At most
+    /// `Limits::max_closing_sockets`. A test and diagnostic reading.
+    #[must_use]
+    pub fn closing_sockets(&self) -> usize {
+        self.limits.max_closing_sockets.saturating_sub(self.close_places.available_permits())
+    }
+
+    /// Makes every connection task wait at its very end (after its last frame, before its socket is
+    /// dropped) until the guard is dropped. A test hook: a place that a task gives back only at its end
+    /// then never comes in time for a client that reconnects.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_task_ends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.gate.clone().write_owned().await
+    }
+
+    /// Makes every connection task that sent a close frame wait just after the send, until the guard is
+    /// dropped. A test hook: what the task gives back after its close frame then never comes before the
+    /// client reads the close frame.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_closes(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.closes.clone().write_owned().await
+    }
+
+    /// The connection tasks that run now. A test reading.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn live_tasks(&self) -> usize {
+        self.slots.probe.tasks.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `done` is true. It is checked again at each change of the open sockets, of a user's
+    /// connections, of the closing sockets and of the live tasks: an event, not a time.
+    ///
+    /// # Panics
+    ///
+    /// When `done` is not true within `HANG_GUARD`, with `what` in the message: a guard against a hang,
+    /// not a check of time.
+    #[cfg(feature = "test-support")]
+    pub async fn until(&self, what: &str, done: impl Fn(&Hub) -> bool) {
+        let wait = async {
+            loop {
+                let changed = self.slots.probe.changed.notified();
+                tokio::pin!(changed);
+                // Registered before the check: a change between the check and the wait is not lost.
+                changed.as_mut().enable();
+                if done(self) {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        if tokio::time::timeout(crate::test_support::HANG_GUARD, wait).await.is_err() {
+            panic!("`{what}` did not happen within the hang guard");
+        }
     }
 
     /// What the queries of `sub` do now.
@@ -542,20 +722,20 @@ impl Hub {
         }
     }
 
-    /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
-    /// no feed query runs, no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
+    /// Takes every permit of the change-feed queries and holds them until the guard is dropped: it waits for
+    /// the feed queries that run now (of a connection that was just cut, for example) to give theirs back, and
+    /// no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
-        self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.feed_permits, self.limits.feed_queries).await
     }
 
-    /// Takes every free permit of the re-runs of live aggregates and holds them until the guard is dropped: no
-    /// re-run starts its query meanwhile. A test hook, to make the re-runs wait deterministically.
+    /// Takes every permit of the re-runs of live aggregates and holds them until the guard is dropped: it waits
+    /// for the re-runs that run now, and no re-run starts its query meanwhile. A test hook, to make the re-runs
+    /// wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_aggregate_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.aggregate_permits.available_permits()).expect("the permit count fits u32");
-        self.aggregate_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.aggregate_permits, self.limits.aggregate_queries).await
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -641,12 +821,24 @@ impl Hub {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register(self: &Arc<Self>, id: u64) -> (Registration, FeedReceiver) {
+    /// Registers the connection for the commits, or gives the close code and reason of `close_all` when it was
+    /// called: the check and the insert are under the lock that `close_all` takes to drain the connections.
+    fn register(self: &Arc<Self>, id: u64) -> Result<(Registration, FeedReceiver), (u16, &'static str)> {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
-        locked(&self.connections).insert(id, Feed { commits, _closer: closer });
-        (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed })
+        let mut connections = locked(&self.connections);
+        if let Some(stopped) = self.stopped() {
+            return Err(stopped);
+        }
+        connections.insert(id, Feed { commits, closer });
+        drop(connections);
+        Ok((Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }))
     }
+}
+
+fn lock_tasks(tasks: &Mutex<JoinSet<()>>) -> MutexGuard<'_, JoinSet<()>> {
+    // The set has no invariant that a panic can break half way.
+    tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Removes the connection from the hub on every way out of its task.
@@ -692,7 +884,14 @@ pub fn listener(tcp: tokio::net::TcpListener) -> impl axum::serve::Listener<Io =
 /// socket under it, so that after a frame over the limit it can send the close frame and then read and
 /// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
 /// the close frame on the client.
-async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response {
+async fn upgrade(State(hub): State<Arc<Hub>>, request: Request) -> Response {
+    upgrade_on(hub, request).await
+}
+
+/// The upgrade of the sync socket for `hub`, for a router that chooses the hub for each request (a server that
+/// starts its backend again in the process serves a new hub on the same listener). The checks are those of the
+/// endpoint of [`router`]; a hub after [`Hub::close_all`] answers 503.
+pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -724,7 +923,8 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
     let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
     let max = hub.limits.max_frame_bytes;
     let config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
-    tokio::spawn(
+    let task = {
+        let hub = hub.clone();
         async move {
             match on_upgrade.await {
                 Ok(upgraded) => {
@@ -734,8 +934,20 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
         }
-        .instrument(span),
-    );
+        .instrument(span)
+    };
+    {
+        // The check and the spawn are under the lock that `close_all` takes: a task starts before it, and is
+        // waited for, or not at all.
+        let mut tasks = lock_tasks(&hub.tasks);
+        if hub.stopped().is_some() {
+            tracing::debug!(code = "closing", "an upgrade is refused: the hub closes all its sockets");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        // The results of the tasks that ended are taken out, so the set holds about the live tasks only.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
+    }
     let accept = derive_accept_key(key.as_bytes());
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -771,7 +983,8 @@ fn is_websocket_request(headers: &HeaderMap) -> bool {
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
-fn origin_allowed(origin: &str) -> bool {
+#[must_use]
+pub fn origin_allowed(origin: &str) -> bool {
     let Some(authority) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
     };
@@ -827,7 +1040,13 @@ struct Subscription {
     plan: Option<ExpandPlan>,
     /// The set of a key subscription (whose `filter` and `window` are none).
     keys: Option<KeySet>,
+    /// The search of a `sub` with `search`. With it, `tracking` is always `Queried` and `window` is always `Some`: the
+    /// feed asks `Database::search_window` and `search_window_ids`, as no in-memory path can see a match (1d spec 10.1).
+    search: Option<CheckedSearch>,
 }
+
+/// The message of `invalid_search` for a `sub` with `search` that lacks `orderBy` or `limit` (1d spec 8.5).
+const NEEDS_ORDER_AND_LIMIT: &str = "a sub with search needs orderBy and limit";
 
 /// A `sub` as it came, apart from its order.
 struct SubRequest {
@@ -838,6 +1057,7 @@ struct SubRequest {
     keys: Option<KeySpec>,
     since: Option<u64>,
     expand: Option<Vec<String>>,
+    search: Option<SearchSpec>,
 }
 
 /// The order part of a `sub`, as it came.
@@ -905,14 +1125,26 @@ struct SubQuery {
     plan: Option<(ExpandPlan, ExpandLimits)>,
     /// The key field and the values of a `sub` with `keys`: the query reads the rows of the values.
     keys: Option<(KeyField, Vec<RowId>)>,
+    /// The search of a `sub` with `search`, whose `ordered` is always a `limit`: the query is `Database::search`.
+    search: Option<CheckedSearch>,
+    /// The budget of a search, in progress-handler operations (`Limits::search_ops`).
+    search_ops: u64,
 }
 
 /// The query of a `sub`, on a blocking thread: a delta from `resume_from` when the server can give one,
 /// else a snapshot (an ordered window for an ordered `sub`). With a plan, either one reads the nodes of its
-/// rows in the same read transaction.
+/// rows in the same read transaction. A `sub` with a search always gets the snapshot of `Database::search`.
 fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
-    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, keys } = query;
+    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, keys, search, search_ops } = query;
     let (collection, filter) = (&collection, filter.as_ref());
+    if let Some(search) = search {
+        let Some((terms, Extent::Limit(limit))) = ordered else {
+            return Err(QueryError::InvalidSearch(SearchError::Shape(NEEDS_ORDER_AND_LIMIT)));
+        };
+        let snapshot = database.search(user, collection, filter, &search, &terms, limit, search_ops)?;
+        let window = Some(Window { order: terms, end: snapshot.end });
+        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window, nodes: Vec::new() });
+    }
     if let Some((key, values)) = keys {
         let no_delta = if dependent { "dependent" } else { "not_resumed" };
         return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, no_delta, plan })? {
@@ -1017,8 +1249,6 @@ pub(crate) struct Session {
     /// the aggregate of its id and number only, never for a later aggregate that took the same id.
     next_generation: u64,
     _registration: Registration,
-    /// The place of this connection in its user's limit.
-    _user_slot: UserSlot,
 }
 
 impl Session {
@@ -1063,6 +1293,11 @@ impl Session {
     /// The places that `MAX_SUBSCRIPTIONS` counts: the subscriptions and the aggregates.
     fn live(&self) -> usize {
         self.subscriptions.len() + self.aggregates.len()
+    }
+
+    /// The live subscriptions with `search`, which `Limits::search_subscriptions` counts.
+    fn searches(&self) -> usize {
+        self.subscriptions.values().filter(|subscription| subscription.search.is_some()).count()
     }
 
     /// The client's `since` when it may give a delta (spec section 12): the session is resumed, or `since` is
@@ -1110,6 +1345,8 @@ pub(crate) struct PendingSub {
     plan: Option<ExpandPlan>,
     /// The key field and the values of a `sub` with `keys`; the subscription keeps them as its set.
     keys: Option<(KeyField, Vec<RowId>)>,
+    /// The search of a `sub` with `search`; the subscription keeps it.
+    search: Option<CheckedSearch>,
     span: Span,
     work: std::pin::Pin<Box<dyn std::future::Future<Output = SubResult> + Send>>,
 }
@@ -1193,6 +1430,14 @@ pub(crate) struct PendingAgg {
 pub(crate) type QueryOutcome<T> = Option<Result<T, tokio::task::JoinError>>;
 
 /// What the query of a `sub` gives.
+/// Takes all `total` permits of `permits` (the size that the hub gave it), waiting for those that a query
+/// holds now. Taking only the free ones would leave free the permits that a running query gives back later.
+#[cfg(feature = "test-support")]
+async fn hold_every_permit(permits: &Arc<Semaphore>, total: usize) -> OwnedSemaphorePermit {
+    let all = u32::try_from(total).expect("the permit count fits u32");
+    permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+}
+
 type SubResult = QueryOutcome<Result<Answer, QueryError>>;
 
 /// What the query of an `agg` gives.
@@ -1292,6 +1537,10 @@ pub(crate) struct Connection {
     pub(crate) closing: bool,
     /// Set when the task must send a close frame with this code and reason after its frames, and then end.
     close_with: Option<(u16, &'static str)>,
+    /// The places of the connection in the limits: the socket's from the upgrade, the user's from `hello`.
+    places: Places,
+    /// The place of the closing budget, from the close frame until the socket is dropped (`close`).
+    close_place: Option<ClosePlace>,
     /// The message bucket of this connection.
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
@@ -1310,11 +1559,15 @@ pub(crate) fn with_limit(mut frame: ServerMessage, limit: Option<Limit>) -> Serv
     frame
 }
 
-/// The limit of a query that failed: `limit` for `too_many_rows`, none for every other failure. The answer
-/// to a frame passes `Limit::Answer`; a query of the change feed passes `Limit::Subscription`, as there the
-/// rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
+/// The limit of a query that failed: `limit` for `too_many_rows` of rows, `Limit::Search` for `too_many_rows` of a
+/// search's budget (1d spec 8.7), none for every other failure. The answer to a frame passes `Limit::Answer`; a query
+/// of the change feed passes `Limit::Subscription`, as there the rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
 pub(crate) fn query_limit(failure: &QueryError, limit: Limit) -> Option<Limit> {
-    matches!(failure, QueryError::TooManyRows { .. }).then_some(limit)
+    match failure {
+        QueryError::TooManyRows { .. } => Some(limit),
+        QueryError::SearchBudget { .. } => Some(Limit::Search),
+        _ => None,
+    }
 }
 
 /// The error that answers the `keys` frame `n` of the subscription `sub` (spec section 8): it carries both.
@@ -1438,6 +1691,56 @@ fn key_request(
     Ok((key, values))
 }
 
+/// What `checked_search` reads of a `sub` beside its search: whether it has `keys` and `expand`, and its order.
+struct SearchRequest<'a> {
+    keys: bool,
+    expand: bool,
+    order: &'a Order,
+}
+
+/// The checks of a `sub` with `search` (1d spec 8.1, 10.4 and 15), in this order: its shape (`invalid_search`), the
+/// searches of the session (`too_many_subscriptions` at `max`), then the search itself (`Collection::checked_search`). A
+/// shape error is a `SearchError::Shape` through `QueryError::InvalidSearch`, so one path makes each `invalid_search`.
+///
+/// # Errors
+///
+/// The code and the message of the refusal. No message holds the search text.
+fn checked_search(
+    request: SearchRequest<'_>,
+    session: &Session,
+    max: usize,
+    definition: &ferrobase_data::Collection,
+    collection: &CollectionName,
+    spec: &SearchSpec,
+) -> Result<CheckedSearch, (&'static str, String)> {
+    let SearchRequest { keys, expand, order } = request;
+    let shape = if keys {
+        Some("a sub with search has no keys")
+    } else if expand {
+        Some("a sub with search has no expand")
+    } else if order.until.is_some() {
+        Some("a sub with search has no until")
+    } else if order.terms.is_none() || order.limit.is_none() {
+        Some(NEEDS_ORDER_AND_LIMIT)
+    } else {
+        None
+    };
+    let invalid = |failure: SearchError| {
+        let failure = QueryError::InvalidSearch(failure);
+        (failure.code(), failure.to_string())
+    };
+    if let Some(message) = shape {
+        return Err(invalid(SearchError::Shape(message)));
+    }
+    if session.searches() >= max {
+        return Err((
+            "too_many_subscriptions",
+            format!("a connection holds at most {max} subscriptions with search; send unsub for one first"),
+        ));
+    }
+    definition.checked_search(collection, spec).map_err(invalid)
+}
+
 /// Records a failure's code on the current span and logs it once: a storage error or a failed task
 /// is an error; any other code is the client's mistake or a rule, which is normal.
 fn record_failure(code: &str, message: &str) {
@@ -1544,9 +1847,10 @@ impl Connection {
                 }
                 self.hello(protocol, user_id, resume).await
             }
-            ClientMessage::Sub { id, collection, r#where, keys, order_by, limit, until, since, expand } => {
+            ClientMessage::Sub { id, collection, r#where, keys, order_by, limit, until, since, expand, search } => {
                 // The until value is never logged; only the number of terms and whether there is a limit.
-                // Of `expand`, only the number of paths, then of nodes and of their rows.
+                // Of `expand`, only the number of paths, then of nodes and of their rows. Of a search, never the
+                // text: only that there is one, and the numbers of its terms and snippets (after the check).
                 let terms = order_by.as_ref().map_or(0, Vec::len);
                 let span = tracing::debug_span!(
                     "sub",
@@ -1557,6 +1861,9 @@ impl Connection {
                     since = since,
                     paths = expand.as_ref().map(Vec::len),
                     key_values = keys.as_ref().map(|keys| keys.values.len()),
+                    search = search.is_some(),
+                    search.terms = Empty,
+                    search.snippets = Empty,
                     nodes = Empty,
                     node_rows = Empty,
                     answer = Empty,
@@ -1568,7 +1875,7 @@ impl Connection {
                     code = Empty
                 );
                 let order = Order { terms: order_by, limit, until };
-                let request = SubRequest { id, address: collection, filter: r#where, keys, since, expand };
+                let request = SubRequest { id, address: collection, filter: r#where, keys, since, expand, search };
                 // A refusal answers at once; a query becomes the pending `sub`, which the task loop waits for.
                 span.in_scope(|| self.subscribe(request, order, span.clone()))
             }
@@ -1675,9 +1982,23 @@ impl Connection {
             self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
             return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
         };
-        let (registration, commits) = self.hub.register(self.id);
-        let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
-        let (seq, database_id) = match read {
+        let (registration, commits) = match self.hub.register(self.id) {
+            Ok(registered) => registered,
+            // The hub closes all its sockets (`Hub::close_all`): this one gets no `ready`, and the same close.
+            Err(stopped) => {
+                drop(user_slot);
+                self.close_with = Some(stopped);
+                return Vec::new();
+            }
+        };
+        // The time is read after the sequence number: a write key that the client got before this `ready` has a
+        // time at or before it.
+        let read = blocking(move || {
+            let seq = database.seq()?;
+            Ok::<_, QueryError>((seq, database.now_ms(), database.database_id()?))
+        })
+        .await;
+        let (seq, time, database_id) = match read {
             Ok(Ok(read)) => read,
             Ok(Err(failure)) => {
                 tracing::error!(error = %failure, "cannot read the sequence number");
@@ -1703,11 +2024,11 @@ impl Connection {
             rows: 0,
             key_values: 0,
             _registration: registration,
-            _user_slot: user_slot,
         });
+        self.places.user = Some(user_slot);
         self.new_commits = Some(commits);
         // `ready` names the version of the `hello`: the connection is answered in it.
-        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
+        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, time, limits: self.hub.wire_limits() }]
     }
 
     /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it
@@ -1743,8 +2064,12 @@ impl Connection {
     /// Its key field and its values are checked before the query (`invalid_keys`), and its answer is the rows
     /// of the values (`Database::query_keys`), or their delta (`Database::query_keys_delta`), with the nodes
     /// of the plan for a `sub` with `expand`.
+    ///
+    /// A `sub` with `search` (protocol 6, 1d spec section 8) is checked after its collection is found and before its
+    /// filter is read (`checked_search`). Its `since` is ignored: the answer is the snapshot of `Database::search`, and
+    /// the feed follows it by query (`Tracking::Queried`), as a dependent collection.
     fn subscribe(&mut self, request: SubRequest, order: Order, span: Span) -> Vec<ServerMessage> {
-        let SubRequest { id, address, filter, keys, since, expand } = request;
+        let SubRequest { id, address, filter, keys, since, expand, search } = request;
         let shape = match (&filter, &keys) {
             (Some(_), Some(_)) => Some("a sub has where or keys, not both"),
             (None, None) => Some("a sub needs where or keys"),
@@ -1793,6 +2118,23 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
+        let search = match search {
+            None => None,
+            Some(spec) => {
+                let request = SearchRequest { keys: keys.is_some(), expand: expand.is_some(), order: &order };
+                match checked_search(request, session, self.hub.limits.search_subscriptions, definition, &collection, &spec) {
+                    Ok(search) => Some(search),
+                    Err((code, message)) => {
+                        record_failure(code, &message);
+                        return vec![error(code, message, Some(id))];
+                    }
+                }
+            }
+        };
+        if let Some(search) = &search {
+            span.record("search.terms", search.terms());
+            span.record("search.snippets", search.snippets());
+        }
         let keys = match keys.map(|spec| key_request(&database, &collection, &spec, limits)).transpose() {
             Ok(keys) => keys,
             Err(Refused { message, limit }) => return refuse("invalid_keys", message, &id, limit),
@@ -1831,8 +2173,12 @@ impl Connection {
         let definition = definition.clone();
         let user = session.user.clone();
         // `since` is a claim of the client: it is used only on a resumed connection or when it is at or above
-        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now.
-        let resume_from = session.resume_from(since).filter(|_| !dependent);
+        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now. A search
+        // never takes a delta: its feed needs the ids that a snapshot sent (1d spec 10.3).
+        let resume_from = session.resume_from(since).filter(|_| !dependent && search.is_none());
+        if search.is_some() && since.is_some() {
+            span.record("no_delta", ResumeRefusal::Search.reason());
+        }
         let query = SubQuery {
             collection: collection.clone(),
             filter: filter.clone(),
@@ -1842,6 +2188,8 @@ impl Connection {
             dependent,
             plan: plan.clone().map(|plan| (plan, self.hub.limits.expand)),
             keys: keys.clone(),
+            search: search.clone(),
+            search_ops: self.hub.limits.search_ops,
         };
         // The query takes a permit first (`SUB_QUERY_PERMITS`); the task loop waits for the permit and the
         // query and keeps reading the socket and the commits meanwhile.
@@ -1849,7 +2197,7 @@ impl Connection {
             answer_sub(&database, &user, query)
         });
         self.pending =
-            Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, plan, keys, span, work })));
+            Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, plan, keys, search, span, work })));
         Vec::new()
     }
 
@@ -2141,7 +2489,7 @@ impl Connection {
 
     /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
     fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
-        let PendingSub { id, collection, filter, definition, dependent, plan, keys, span, .. } = pending;
+        let PendingSub { id, collection, filter, definition, dependent, plan, keys, search, span, .. } = pending;
         let _entered = span.enter();
         let Some(answer) = result else {
             return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
@@ -2172,8 +2520,9 @@ impl Connection {
         if let Some(window) = window {
             span.record("open", window.end == WindowEnd::Open);
         }
-        // A dependent collection never takes a delta: `sent` holds exactly the rows of the snapshot.
-        if dependent && rows.len() > self.hub.limits.queried_rows {
+        // A dependent collection and a search never take a delta: `sent` holds exactly the rows of the snapshot.
+        let queried = dependent || search.is_some();
+        if queried && rows.len() > self.hub.limits.queried_rows {
             let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
             return refuse(failure.code(), failure.to_string(), &id, Some(Limit::Subscription));
         }
@@ -2188,10 +2537,11 @@ impl Connection {
         // user can read in no row.
         // The values of a key subscription are live after the answer's number.
         let keys = keys.map(|(key, values)| KeySet::new(key, &values, seq, rows));
-        let tracking = if dependent {
-            // A rule with exists is never evaluated in memory: the feed queries the rows again. A
+        let tracking = if queried {
+            // A rule with exists, and a match, are never evaluated in memory: the feed queries the rows again. A
             // dependent collection never takes a delta (`resume_from` is none for it, and `query_delta`
-            // refuses it), so `sent` always holds exactly the rows of a snapshot.
+            // refuses it), nor does a search (`resume_from` is none for it), so `sent` always holds exactly the rows
+            // of a snapshot. `fingerprint` covers `_snippets`: it is a key of the row.
             let held = keys.as_ref().map_or_else(BTreeMap::new, |set| {
                 rows.iter().filter_map(|row| set.value_of(row).map(|value| (id_of(row), value.to_string()))).collect()
             });
@@ -2217,7 +2567,9 @@ impl Connection {
                 };
                 let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
                 span.record("node_rows", node_rows(expanded.as_deref()));
-                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded }, window)
+                // The user's own terms only (1d spec 8.2, decision 30): the member leaks nothing.
+                let ignored = search.as_ref().map(|search| search.ignored().to_vec()).unwrap_or_default();
+                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded, ignored }, window)
             }
             Answer::Delta { since, delta, window } => {
                 let Delta { rows, deletes, seq, nodes } = delta;
@@ -2227,7 +2579,7 @@ impl Connection {
             }
         };
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
-        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys };
+        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys, search };
         session.subscriptions.insert(id, subscription);
         debug_assert!(session.rows_hold(), "the row counts after an answer");
         debug_assert!(session.key_values_hold(), "the key value count after an answer");
@@ -2283,6 +2635,19 @@ impl Connection {
         }
         self.queued_frames.push_back(QueuedFrame::Text(text.to_string()));
         Vec::new()
+    }
+
+    /// Drops all that the connection holds but its socket, when the connection ends: the queues, the pending
+    /// query and the waiting commit (and the permits they wait for), the re-run, the session (its
+    /// subscriptions and its registration in the hub), the channel of commits, and its places in the limits.
+    /// A second call finds nothing left.
+    fn release(&mut self) {
+        self.clear_queues();
+        self.rerun = None;
+        self.session = None;
+        self.new_commits = None;
+        self.commits = None;
+        self.places.give_back();
     }
 
     /// Drops what the queues hold, when the connection ends.
@@ -2460,6 +2825,8 @@ impl Connection {
                             filter: subscription.filter.as_ref(),
                             window: subscription.window.as_ref(),
                             keys: subscription.keys.as_ref(),
+                            search: subscription.search.as_ref(),
+                            search_ops: hub.limits.search_ops,
                             rows_limit: hub.limits.queried_rows,
                             counters: &hub.counters,
                             permits: &hub.feed_permits,
@@ -2717,6 +3084,11 @@ struct Query<'a> {
     /// rows whose value is in it. The read is at or above the `seq` of every `keyed` that the connection
     /// sent, so every value of the set is live for it, also for a commit at or below such a `seq`.
     keys: Option<&'a KeySet>,
+    /// The search of a subscription with `search`, whose `window` is always `Some`: a full query is
+    /// `Database::search_window`, an id query `search_window_ids`.
+    search: Option<&'a CheckedSearch>,
+    /// The budget of each query of a search (`Limits::search_ops`).
+    search_ops: u64,
     /// The most rows that the subscription holds (`Limits::queried_rows`).
     rows_limit: usize,
     counters: &'a Arc<Counters>,
@@ -2751,6 +3123,7 @@ async fn follow(
     let (database, user, collection, filter, window) =
         (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned(), query.window.cloned());
     let keys = query.keys.map(|set| (set.key().clone(), set.values()));
+    let (search, search_ops) = (query.search.cloned(), query.search_ops);
     let (kind, scope) = match requery {
         Requery::Full => ("full", None),
         Requery::Ids(ids) => ("ids", Some(ids)),
@@ -2774,6 +3147,14 @@ async fn follow(
     };
     let result = blocking(move || {
         let answer = match (ids, window) {
+            // A search is always ordered (`subscribe` refuses one with no `orderBy` or no `limit`).
+            (None, Some(window)) if let Some(search) = &search => {
+                database.search_window(&user, &collection, filter.as_ref(), search, &window, search_ops)
+            }
+            (Some(ids), Some(window)) if let Some(search) = &search => {
+                database.search_window_ids(&user, &collection, filter.as_ref(), search, &window, &ids, search_ops)
+            }
+            (_, None) if search.is_some() => Err(QueryError::InvalidSearch(SearchError::Shape(NEEDS_ORDER_AND_LIMIT))),
             (None, _) if let Some((key, values)) = keys => database.query_keys(&user, &key, &values),
             // The key field has no field read rule: the projected rows carry it, and the caller keeps those of the set.
             (Some(ids), _) if keys.is_some() => database.query_ids(&user, &collection, None, &ids),
@@ -2856,18 +3237,33 @@ async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Optio
     }
 }
 
-/// Ends when the hub has dropped the connection.
-async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<()>>) {
+/// Ends when the hub has dropped the connection, with the close code and reason: those of `Hub::close_all`, or
+/// `(CLOSE_TRY_AGAIN, "fell_behind")` for a connection whose commit buffer was full (the hub dropped its feed).
+async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<(u16, &'static str)>>, commit_buffer: usize) -> (u16, &'static str) {
     match closed {
-        Some(receiver) => {
-            let _ = receiver.await;
-        }
+        Some(receiver) => match receiver.await {
+            Ok(sent) => sent,
+            Err(_) => {
+                log_dropped(commit_buffer);
+                (CLOSE_TRY_AGAIN, "fell_behind")
+            }
+        },
         None => std::future::pending().await,
     }
 }
 
 fn log_dropped(commit_buffer: usize) {
     tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
+}
+
+/// Ends when the hub closes all its sockets (`Hub::close_all`), with the close code and reason. It sees a call
+/// that came before the wait began too.
+async fn hub_stopped(stop: &mut watch::Receiver<Option<(u16, &'static str)>>) -> (u16, &'static str) {
+    match stop.wait_for(Option::is_some).await.map(|stopped| *stopped) {
+        Ok(Some(stopped)) => stopped,
+        // The hub lives as long as this task (the task holds it), so its sender is never dropped first.
+        Ok(None) | Err(_) => std::future::pending().await,
+    }
 }
 
 /// How long the server waits to send a close frame to a client that does not read. A client that does
@@ -2894,11 +3290,41 @@ async fn drain(socket: &mut Socket) {
     }
 }
 
-/// Sends the close frame of `code` and `reason`; a client that has gone, or does not read, gets none.
-async fn close(socket: &mut Socket, code: u16, reason: &'static str) {
+/// A place of the closing budget (`Hub::close_places`), held from the close frame until the socket is dropped.
+struct ClosePlace {
+    permit: Option<OwnedSemaphorePermit>,
+    slots: Arc<Slots>,
+}
+
+impl Drop for ClosePlace {
+    fn drop(&mut self) {
+        // The permit goes back before the tests that wait in `Hub::until` look again.
+        drop(self.permit.take());
+        self.slots.changed();
+    }
+}
+
+/// Releases all that the connection holds but its socket (`Connection::release`: its places in the limits,
+/// its session, its queues and the permits it waits for), then sends the close frame of `code` and
+/// `reason`. The release comes first: a client that reads the close frame and connects again at once must
+/// find its places free, and a closing socket holds nothing that the limits bound. The send takes a place
+/// of the closing budget (`connection.close_place`, kept until the socket is dropped); with none free the
+/// server tries the frame once, with no wait, and the task ends and drops the socket. A client that has
+/// gone, or does not read, gets no close frame.
+async fn close(socket: &mut Socket, connection: &mut Connection, code: u16, reason: &'static str) {
+    connection.release();
     let frame = Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }));
+    let Ok(permit) = connection.hub.close_places.clone().try_acquire_owned() else {
+        tracing::debug!(max = connection.hub.limits.max_closing_sockets, "the closing budget is full: the socket is dropped with no wait");
+        // One poll: the frame goes out only when the socket takes it at once.
+        let _ = socket.send(frame).now_or_never();
+        return;
+    };
+    connection.close_place = Some(ClosePlace { permit: Some(permit), slots: connection.hub.slots.clone() });
     // A failed send means the client has gone: nothing is left to do.
     let _ = tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await;
+    #[cfg(feature = "test-support")]
+    wait_after_close_frame(&connection.hub).await;
 }
 
 /// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`.
@@ -2921,6 +3347,8 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
 }
 
 async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
+    #[cfg(feature = "test-support")]
+    let task = LiveTask::start(hub.slots.clone());
     tracing::debug!("connection opened");
     let limits = hub.limits.clone();
     let opened = tokio::time::Instant::now();
@@ -2939,10 +3367,14 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         queued_frames: VecDeque::new(),
         closing: false,
         close_with: None,
+        places: Places { socket: Some(slot), user: None },
+        close_place: None,
         bucket,
         began,
     };
     let mut closed = None;
+    // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
+    let mut stop = connection.hub.stop.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -2961,7 +3393,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         // and no valid `hello` is closed here.
         if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
             tracing::debug!("closing a socket that sent no valid hello in time");
-            close(&mut socket, CLOSE_IDLE, reason).await;
+            close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
             break;
         }
         // Queued work first, one item at a time, so that the frames of one commit go out before the next is
@@ -2994,9 +3426,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         } else {
             tokio::select! {
             biased;
-            () = dropped_by_hub(&mut closed) => {
-                log_dropped(commit_buffer);
-                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
+            (code, reason) = hub_stopped(&mut stop) => {
+                close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
+            (code, reason) = dropped_by_hub(&mut closed, commit_buffer) => {
+                close(&mut socket, &mut connection, code, reason).await;
                 break;
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
@@ -3042,8 +3477,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
                     Some(Err(failure)) => {
                         if frame_too_large(&failure) {
                             tracing::debug!(max = limits.max_frame_bytes, "closing a connection that sent a frame over the limit");
-                            close(&mut socket, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
-                            drain(&mut socket).await;
+                            close(&mut socket, &mut connection, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
+                            // Only a socket with a place of the closing budget drains; another is dropped at once.
+                            if connection.close_place.is_some() {
+                                drain(&mut socket).await;
+                            }
                         }
                         break;
                     }
@@ -3074,7 +3512,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
             }
             () = tokio::time::sleep_until(deadline), if reading => {
                 tracing::debug!(reason, "closing an idle connection");
-                close(&mut socket, CLOSE_IDLE, reason).await;
+                close(&mut socket, &mut connection, CLOSE_IDLE, reason).await;
                 break;
             }
             }
@@ -3089,9 +3527,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile.
         let sent = tokio::select! {
-            () = dropped_by_hub(&mut closed) => {
-                log_dropped(commit_buffer);
-                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
+            (code, reason) = hub_stopped(&mut stop) => {
+                close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
+            (code, reason) = dropped_by_hub(&mut closed, commit_buffer) => {
+                close(&mut socket, &mut connection, code, reason).await;
                 break;
             }
             sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
@@ -3100,17 +3541,20 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
             break;
         }
         if let Some((code, reason)) = connection.close_with.take() {
-            close(&mut socket, code, reason).await;
+            close(&mut socket, &mut connection, code, reason).await;
             break;
         }
     }
-    connection.clear_queues();
+    // The ways out with no close frame: before the socket is dropped, so a client that sees the end of its
+    // socket finds its places free. After a close frame `close` released all already.
+    connection.release();
     tracing::debug!("connection closed");
-    // The places of the connection (the user's and the total one) are free before the socket closes: a client that
-    // sees the end of the TCP stream can count on them.
-    drop(connection);
-    drop(slot);
+    #[cfg(feature = "test-support")]
+    task.wait_at_end().await;
+    // The place of the closing budget goes back only after the socket is dropped: the budget bounds sockets.
+    let close_place = connection.close_place.take();
     drop(socket);
+    drop(close_place);
 }
 
 #[cfg(test)]

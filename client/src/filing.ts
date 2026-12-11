@@ -1143,6 +1143,19 @@ export class Filing {
     private endSet(set: KeySet, error: FerrobaseError) {
         set.sub?.end()
         set.sub = null
+        if (error.code === 'closed') {
+            // The app closed the connection: a load that waits ends with no rows and no error (a rejected load fails
+            // its live queries, and TanStack DB logs each one), and the collection's health does not change. A load
+            // after the close fails at once with `offline`, as every other call of a closed connection does, and does
+            // not wait for ever; `closed` is only for the loads that waited at the close.
+            set.failure = new FerrobaseError('offline', 'The connection is closed')
+            for (const waiter of [...set.waiters]) {
+                waiter.resolve(Promise.resolve())
+            }
+            set.recoveryError = null
+            this.recovered(set)
+            return
+        }
         if (set.failure !== null) {
             this.targetOf(set.spec.address)?.report(set.failure, false)
         }

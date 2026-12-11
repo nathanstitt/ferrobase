@@ -1,0 +1,19 @@
+# Spike S4, part 2 (app/queue.tsx): two writes of the offline queue with no sync server and no app data. The queue
+# counts them (entries:2) and stores them on the device by sqliteQueue(open) (stored:2: each `add` of the SQLite store
+# resolved). The update server of the start link (open.yaml) is the runner's default server, not the sync server of
+# the queue. The flow then stops the app, before the runner starts the sync server: a running app would send the
+# writes as soon as the server listens, and the step queue-read would not read them from the store.
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: open.yaml
+- tapOn:
+    id: "go-queue"
+- tapOn:
+    id: "queue-add"
+- tapOn:
+    id: "queue-add"
+- assertVisible: "entries:2 mode:persistent"
+- assertVisible: "stored:2"
+- runFlow: mark.yaml
+- stopApp

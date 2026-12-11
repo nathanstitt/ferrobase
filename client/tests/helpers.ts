@@ -1,4 +1,28 @@
-import { onTestFinished } from 'vitest'
+import { onTestFinished, vi } from 'vitest'
+
+/**
+ * Records what the code under test writes to stderr from now until the end of the test: `console.error`,
+ * `console.warn` and `process.stderr.write` (TanStack DB logs a failed live query with `console.error`). The result
+ * gives the lines so far.
+ */
+export function stderrLines(): () => string[] {
+    const lines: string[] = []
+    const record = (...args: unknown[]) => {
+        lines.push(args.map(String).join(' '))
+    }
+    const spies = [
+        vi.spyOn(console, 'error').mockImplementation(record),
+        vi.spyOn(console, 'warn').mockImplementation(record),
+        vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+            lines.push(String(chunk))
+            return true
+        }),
+    ]
+    onTestFinished(() => {
+        for (const spy of spies) spy.mockRestore()
+    })
+    return () => [...lines]
+}
 import type { Row } from '../src/index.ts'
 
 /**

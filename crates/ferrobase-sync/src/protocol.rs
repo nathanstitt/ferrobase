@@ -1,5 +1,5 @@
 //! JSON messages of the WebSocket protocol. The TypeScript client is written from the same table.
-use ferrobase_data::{CollectionName, Group, Json, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, UserId};
+use ferrobase_data::{CollectionName, Group, Json, Measure, NameError, Op, OrderTerm, Row, RowId, Scalar, SearchSpec, UserId};
 use serde::{Deserialize, Serialize};
 
 /// The newest protocol version that this server serves. A new message, a new field or a new meaning of a
@@ -8,13 +8,21 @@ use serde::{Deserialize, Serialize};
 /// subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer), and a `sub` must have
 /// exactly one of `where` and `keys`. Version 5 reads a filter with three values: a comparison with a
 /// field that is null is unknown, `_is_null` is the only test for null, and a null literal is refused.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// Version 6 holds the additions of three parts; no release speaks 6 yet, so none of them changes the number:
+/// - 1d, full-text search (1d spec, sections 8 and 13): the `search` member of `sub`, the key `_snippets` of a
+///   row, the member `ignored` of `snapshot`, the code `invalid_search` and the limit name `search` of
+///   `too_many_rows`;
+/// - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
+/// - 3a, the JS runtime (not merged yet): the `field` and the `reason` of the error of a failed write, the write
+///   codes `rejected`, `server_error` and `server_busy`.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
 /// which this server does not read; in version 3 a `sub` could leave out `where`. Version 4 used two
-/// values for null.
-pub const MIN_PROTOCOL_VERSION: u32 = 5;
+/// values for null. Version 5 has no search, and a client of version 5 cannot read `ready.time`, which its
+/// write queue needs.
+pub const MIN_PROTOCOL_VERSION: u32 = 6;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -86,6 +94,11 @@ pub enum ClientMessage {
         /// too. An explicit null is refused: leave the key out.
         #[serde(default, deserialize_with = "present")]
         expand: Option<Vec<String>>,
+        /// A full-text search (protocol 6, 1d spec section 8.1), joined to `where` with "and". A `sub` with it needs
+        /// `orderBy` and `limit`, and has no `keys`, `expand` or `until`; its `since` is ignored. An unknown key of it,
+        /// and an explicit null, make the frame `invalid_message`.
+        #[serde(default, deserialize_with = "present")]
+        search: Option<SearchSpec>,
     },
     /// Changes the set of a key subscription (protocol 4, spec section 9.4). `remove` takes effect at
     /// once and has no answer; `add` is answered with `keyed`.
@@ -558,6 +571,8 @@ pub enum ServerMessage {
         session: String,
         /// True when the `hello`'s `resume` equals `session`.
         resumed: bool,
+        /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
+        time: i64,
         /// The limits of this server that a client can use.
         limits: WireLimits,
     },
@@ -579,6 +594,10 @@ pub enum ServerMessage {
         /// for a `sub` with `expand`; absent for a `sub` with no `expand`, and when `Limits::prefetch` is off.
         #[serde(skip_serializing_if = "Option::is_none")]
         expanded: Option<Vec<ExpandedNode>>,
+        /// The terms of a search text that the analyzer ignores (1d spec 8.2, decision 30: with `trigram`, a term of
+        /// 1 or 2 characters), in the order of the text; absent when there is none, and for a `sub` with no search.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        ignored: Vec<String>,
     },
     /// The answer to a `sub` with `since`, when the server can give what changed after it: the client
     /// applies it to the rows that it holds for the subscription (upsert `rows`, remove `deletes`; a
@@ -714,14 +733,17 @@ pub enum ServerMessage {
 pub enum Limit {
     /// The rows of one answer (`MAX_SNAPSHOT_ROWS`): fewer values in one frame can cure it.
     Answer,
-    /// The rows that one subscription of a dependent collection holds (`MAX_SNAPSHOT_ROWS`): only fewer
-    /// values in the whole set can cure it.
+    /// The rows that one subscription of a dependent collection, or one subscription with `search`, holds
+    /// (`MAX_SNAPSHOT_ROWS`): only fewer values in the whole set can cure it.
     Subscription,
     /// A total of the connection: its rows (`MAX_CONNECTION_ROWS`) or the values of its key subscriptions
     /// (`connectionKeyValues`). Only an `unsub`, or a remove in another subscription, can cure it.
     Connection,
     /// A limit of one key set or one `keys` frame: its values (`keyValues`) or their bytes (`keySetBytes`).
     Set,
+    /// The budget of a search (1d spec 8.7, `Limits::search_ops`): the search reads too many rows. Only another text
+    /// can cure it; the client does not split or send again a `sub` refused with it.
+    Search,
 }
 
 /// The limits that `ready` tells the client, so that it can keep within them.
@@ -769,8 +791,8 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":5,"userId":"{alice}"}}"#)).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 5, user_id, .. } if user_id == alice.as_str()));
+        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#)).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, user_id, .. } if user_id == alice.as_str()));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: Some(None), keys: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(
@@ -805,9 +827,10 @@ mod tests {
             seq: 57,
             until: Some(UntilValue { value: Scalar::Text("e".into()) }),
             expanded: None,
+            ignored: Vec::new(),
         };
         assert_eq!(serde_json::to_string(&snapshot).unwrap(), r#"{"t":"snapshot","sub":"s3","rows":[],"seq":57,"until":{"value":"e"}}"#);
-        let open = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None, expanded: None };
+        let open = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None, expanded: None, ignored: Vec::new() };
         assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3}"#);
         let null_end = ServerMessage::Snapshot {
             sub: "s1".into(),
@@ -815,8 +838,18 @@ mod tests {
             seq: 3,
             until: Some(UntilValue { value: Scalar::Null }),
             expanded: None,
+            ignored: Vec::new(),
         };
         assert_eq!(serde_json::to_string(&null_end).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3,"until":{"value":null}}"#);
+        let short = ServerMessage::Snapshot {
+            sub: "s1".into(),
+            rows: Vec::new(),
+            seq: 3,
+            until: None,
+            expanded: None,
+            ignored: vec!["ox".into(), "zz".into()],
+        };
+        assert_eq!(serde_json::to_string(&short).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3,"ignored":["ox","zz"]}"#);
         let commit = serde_json::to_string(&ServerMessage::Commit { seq: 7 }).unwrap();
         assert_eq!(commit, r#"{"t":"commit","seq":7}"#);
         let failed = ServerMessage::WriteResult {

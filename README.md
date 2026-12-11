@@ -38,6 +38,134 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
+## Develop: `ferrobase dev`
+
+```bash
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --dev-user 0616C696365000000000000000
+```
+
+Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. Required. |
+| `--data <dir>` | The data directory: the database (`<data>/db`) and the React Compiler cache (`<data>/cache`). Required. Nothing goes into `<data>/web`. |
+| `--port <n>` | The port on 127.0.0.1. 8080 by default; 0 is a free port. |
+| `--insecure-dev-auth` | Required, as for `serve`: the server accepts an unverified user id. |
+| `--dev-user <ID[:ROLE]>` | As for `serve`. Give it once for each user. |
+| `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
+| `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+
+There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
+
+Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the backend stops, and the database closes cleanly. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+
+### Events
+
+Stdout has one JSON line for each event; the log goes to stderr. A test or a tool waits on these lines, never on a time.
+
+| Event | Fields | When |
+|---|---|---|
+| `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once. |
+| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` (the counts of the build; a build of the stylesheet only has the `state` and zero counts) | A change gave a good build. Also a first visit of a route that adds CSS: `changed` is empty, `action` is `css` (each open page gets the new stylesheet), and the counts are zero. |
+| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
+| `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
+| `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
+
+`build` is the number of the last good build that a page can see: 1 after a good first build, 0 when the first build failed. A good build whose `action` is not `none` adds 1. A build error has the codes of `ferrobase build` (see "Error codes"). Each error is also one `error:` line on stderr, and each warning one `warning:` line.
+
+### What goes to the page
+
+For each change the server sends at most one message to each open page. The first rule that matches wins.
+
+| # | Condition | Message | `action` |
+|---|---|---|---|
+| 1 | The build or the styles step failed | The error overlay (it covers the page) | (event `failed`) |
+| 2 | A config file, a route file (added or removed) or a file of `public/` changed | Reload | `reload` |
+| 3 | The backend started again with another schema version | Reload | `reload` |
+| 4 | The build cannot update the page | Reload | `reload` |
+| 5 | `--no-fast-refresh` (or the warning `fast_refresh_unavailable`), and a JavaScript module of the page changed | Reload | `reload` |
+| 6 | A JavaScript module of the page changed, or the stylesheet changed | An update: the new code, the new stylesheet, or both | `refresh` when it has code, else `css` |
+| 7 | Else | Nothing | `none` |
+
+An update with both parts loads the new stylesheet first, so a new class is never on the page without its rule. The `action` of `built` is the strongest action that a page got. A module that only a route imports which the page did not open gives `none`: the page gets the new code when it opens that route. Routes compile when a page first opens them, so an error in a route that no page opened shows only then; `ferrobase build` checks each route. A page whose route did not compile shows the overlay and loads again after the fix.
+
+### React Fast Refresh
+
+The page decides what to do with the new code; the server never names a module that takes an update. From each changed module that the page ran, the page walks up through its importers until each path meets a **boundary**: a module whose exports are all React components, or a module that called `import.meta.hot.accept()`. The page then runs those modules again and React renders the changed components with their state. A path that meets the entry, an import cycle or no module that the page ran gives a reload.
+
+What you see:
+
+| Change | Result |
+|---|---|
+| The body of a component, in a file that exports only components | The component renders again; its state stays |
+| The hooks of a component (their order or their kind) | React mounts that component again (its state starts again); no reload |
+| A file with a custom hook, a constant or a helper | Each component file that imports it (directly or through other files) runs again; state stays where the hooks did not change |
+| A file that exports a component and another value | The files that import it run again. When a component file takes the update, the page keeps its state; when the walk reaches the entry (for example a route file that exports a component and another value), the page reloads |
+| The root layout (`app/_layout.tsx`) | Reload: One calls the root layout as a function and keeps its first module, so no hot update reaches it |
+| The module that opens the sync connection (it calls `connect`) | Reload: a second run would open a second connection. A component change keeps the one sync socket and each live query |
+| A module that throws while it runs again | The bar `update_threw`; the page stays as it is, and the next update runs the module again |
+
+When a reload comes while a build or backend error covers the page, the page does not reload: it waits for the next message. A next error keeps it waiting; any other message (the update or the reload of the fix) reloads the page in its place. With `--no-fast-refresh`, each JavaScript change reloads the page. Fast Refresh needs the app's `react-refresh` package (`react-native` brings it) with its development build; else the first build gives the warning `fast_refresh_unavailable` and each JavaScript change reloads the page. React Compiler stays on with Fast Refresh: React clears the memo cache of a component that changed, and the compiled component is memoized again after the update.
+
+The page runs `/__ferrobase/dev/refresh.js` before the entry: it puts React's refresh runtime into React's global hook before any chunk starts React DOM. Source maps are always on: the place of an error in new code is the line of the source file.
+
+### Error codes of dev mode
+
+A build error in `ferrobase dev` has the codes of `ferrobase build` (see "Error codes"). The page can also show these:
+
+| Code | Kind | What is wrong |
+|---|---|---|
+| `route_blocked` | `build` | The route that the page opens cannot compile while another route, which a page holds, has an error. The next errors name that file. |
+| `dev_engine` | `build` | The dev engine ended a build with no output and no error (a fault of the engine). The next change builds again. |
+| `backend_failed` | `backend` | The backend procedure failed: a `server.ts` that throws at load, a migration that fails, or tables that do not match the schemas after the migrations. The last backend runs on, or none (the sync path answers 503). |
+| `schema_pending` | `schema` | A field or a collection in `schema.ts` has no migration file. The bar names the command `ferrobase migrate generate`. |
+| `update_threw` | `update` | A module threw while an update ran it again. The page keeps its state; the next update runs the module again. |
+| `accept_threw` | `update` | An `import.meta.hot.accept` function threw. The update was applied. |
+| `reload_loop` | `update` | The server asked again for a reload for a build for which this tab already reloaded. Reload the page by hand. |
+
+The overlay of the kinds `build` and `backend` covers the page; the bar of the kinds `schema` and `update` can be closed. The warning `fast_refresh_unavailable` comes once for each new dev engine: in the log at start, and in the `built` event of a change that makes a new engine (a config file).
+
+### Server code and schemas
+
+A change of `packages/<p>/server.ts` (or of a file that it imports), of `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
+
+| Change | Backend | Page |
+|---|---|---|
+| `server.ts` or a file that it imports | Starts again | Stays; the sync socket connects again |
+| A rule in `schema.ts` | Starts again; the schema version changes | Reload |
+| A field or a collection in `schema.ts`, with no migration file | Stays, with the old schema (`pending`) | Stays; a bar names the command `ferrobase migrate generate` |
+| A new migration file | Starts again and applies it | Reload when the schema version changed |
+| `packages/<p>/` added or removed | Starts again | Reload |
+
+The dev server never writes a migration and never changes a table outside a migration file. When a check fails (a `server.ts` that throws at load, a migration that fails), the event is `backend failed`, the page shows the error, and the last backend runs on. `ferrobase migrate generate` and `migrate check` run beside the dev server; `migrate down` needs it stopped.
+
+### Security
+
+The dev server gives the source text of the app to each client that can reach it, and it accepts an unverified user id. So:
+
+1. It listens on 127.0.0.1 only. There is no flag for another address.
+2. Each request must have a `Host` of `localhost`, `127.0.0.1` or `[::1]` with the port of the server. Else 403.
+3. A request with an `Origin` header must have the dev server's own origin (a local name and its port). Else 403.
+4. A request with a `Sec-Fetch-Site` other than `same-origin` or `none` gets 403: a link from another site, and a `<script>` on a page of another local port.
+5. Each response has `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and no `Access-Control-Allow-Origin`.
+6. The server starts no program and reads no `vite.config.*`. The log says at start that the server is for development only.
+
+The dev output can hold absolute paths of your machine. It never leaves the machine: the server listens on 127.0.0.1 only.
+
+### Limits
+
+- One build at a time and one backend procedure at a time.
+- At most 32 dev sockets. The server keeps the last 64 updates; a page that asks for an older one reloads.
+- No time limit and no memory limit for a dev build; `ferrobase build` has them.
+- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start.
+- A page that was open during a restart of `ferrobase dev` reloads when its socket connects again.
+- Fast Refresh does not keep the state of the page through a change of the root layout, of a module that the entry imports with no component file between, of a file whose importers lead to the entry with no boundary (for example a route file that exports a component and another value), or of the module that opens the sync connection: these reload the page. A change of the hooks of a component starts the state of that component again.
+- A change of a module runs it again: a side effect at load (a timer, a global listener) runs again too, unless the module removes it in `import.meta.hot.dispose`.
+- The memory grows with the modules that the session builds. On Linux, set `MALLOC_ARENA_MAX=2` for a long session: else the glibc arenas of each thread keep much freed memory.
+
 ## Build for production
 
 ```bash
@@ -107,7 +235,7 @@ The line is a log line at the level `warn` (`serve` writes it to its log).
 
 When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error ends with `; React Compiler was still compiling <files>`. To fix it, put `"use no memo"` at the top of that file: the compiler then does not read the file. A `"use no memo"` in the function does not help, because the compiler compiles the function and then drops the result. Or turn the compiler off.
 
-**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 110 files), by the code: 57 files equal, 26 unchanged by both, 1 equal after the reviewed normalisation, and 26 known differences; by the report: 80 equal and 30 known differences (`differences.json`). The known differences:
+**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 117 files), by the code: 59 files equal, 30 unchanged by both, 1 equal after the reviewed normalisation, and 27 known differences; by the report: 87 equal and 30 known differences (`differences.json`). The known differences:
 
 - A function in which a `catch` parameter is used: the plugin compiles some of them, and the build compiles none (see "Known limits"). Where the plugin's output reads the parameter in a memo block that it tests on the first render only, that output is wrong (a later error shows the first one); else the build loses the memoization only.
 - A function that reads the implicit `arguments` object: the plugin compiles it and memoizes `Array.from(arguments)` on the first render only (a later render with other arguments shows the first ones); the build does not compile it.
@@ -158,8 +286,8 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
-- For React Compiler: dev mode and Fast Refresh with the compiler (part 5e), an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5), a web dev mode with file watch (part 5d), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
+- For React Compiler: an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
+- OTA updates (part 5c of sub-project 5) and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -277,6 +405,7 @@ Warning codes:
 | `react_compiler_failed` | `build` and `build-native`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
+| `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package with its development build (`react-native` brings it), so each JavaScript change reloads the page. Each new dev engine gives it once (at start, in the log). |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
@@ -417,8 +546,10 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
+- The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
+- The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for that local `ws://` server. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 
-Result: a whole run is 24 steps and 212 checks (with the two runner checks of the updates module: `ota patch --check` and the default server). The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. After the fixes of review 19, with binaries built again: `ios: 213 checks ok, 0 failed` and `android: 213 checks ok, 0 failed` (the whole run of the other flows), and `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed` (the flow `ota`). Not proved:
+Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `queue`, and the two runner checks of the updates module: `ota patch --check` and the default server). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);
@@ -445,6 +576,10 @@ To change the tables:
 The server applies pending migrations at the next start. It refuses to start when the tables and the schema disagree.
 
 `--name` is one or more of `a-z`, `0-9` and `_`. `--dry-run` prints the file and writes nothing.
+
+A `search` of a collection (see "Search") is part of the schema. The generator writes its objects: the system column `_doc`, the index and three triggers. A first `search`, a removed one, or a change of its fields, analyzer or prefix index rebuilds the table and the index, and keeps each `_doc`. The index is filled from the rows in the migration, and a fill reads every row of the table, so the generator prints one line for each fill, for example `note: the up step of packages/notes/migrations/0005_search.sql fills the search index of notes_notes: it reads every row of the table`. With `--json`, `fills` names the tables that the up step fills and `downFills` the tables that the down step fills.
+
+SQL in a migration (and any SQL of an app) writes a text value in single quotes: `'draft'`. Ferrobase turns SQLite's double-quoted text off on each connection, so `"draft"` is always a name. A name that does not exist is then an error (`no such column: "draft"`), not a text value. In SQLite's default, a migration that rebuilds a table and copies a column that the table lacks copies the column's name as text into each row, with no error. A migration that wrote a text value in double quotes must use single quotes.
 
 ### Decisions
 
@@ -474,6 +609,7 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 - `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
 - `ferrobase schema print --app example --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
 - `ferrobase data new-id --data <dir>` writes a new database id (see "Restore a data directory").
+- `ferrobase data reindex --app example --data <dir>` checks or makes again the search indexes (see "Check and repair a search index").
 
 ## Use a collection in the app
 
@@ -788,13 +924,177 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 - The server gives each connection a session (`ready.session`). The client sends it back in its next `hello`. `ready.resumed` is true when the session is the same: the same data directory, the same schema, the same user and the same role.
 - When `resumed` is true, the client sends for each subscription the number of the last commit that it applied. The server answers with a `delta`: the rows that changed after that number, and the ids of the rows that left. The client applies it with no flash of an empty list.
 - The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries. A subscription with `expand` and a key subscription of related rows resume with a delta too, except a key subscription of a collection whose read rule has `exists`: it gets a snapshot, as above (see "Related rows").
-- A write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it.
+- Without the offline queue (see "Offline writes"): a write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it. With the queue, a write has no wait limit.
+
+## Offline writes
+
+With the option `queue`, the client stores each write on the device before it sends it. The change stays on the screen, also after a reload of the page or a restart of the app. When the connection comes back, the client sends the stored writes in order, each with its write key, and the server applies each one time. A write that the server refuses leaves the screen, and the app learns why. Design: [part 2c](docs/specs/2026-12-07-sync-2c-offline-design.md).
+
+### Turn it on
+
+Web (IndexedDB):
+
+```ts
+import { connect, indexedDbQueue } from '@ferrobase/client'
+
+export const connection = connect({ url, userId, queue: indexedDbQueue() })
+```
+
+Native (SQLite through op-sqlite):
+
+```ts
+import { sqliteQueue } from '@ferrobase/client/sqlite-queue'
+import { open } from '@op-engineering/op-sqlite'
+
+export const connection = connect({ url, userId, queue: sqliteQueue(open) })
+```
+
+- Use `@op-engineering/op-sqlite` 18.2.5, the version that One 2.24.0 bundles. One autolinks it into every native app, so the JavaScript of the app and the native code of the binary must be the same version. Another version gives a second copy in `node_modules`, and the app then runs JavaScript of another version than the binary's native code.
+- A process has one SQLite queue storage for one location: a second `sqliteQueue` object on the same files is refused.
+- The example app picks the storage by platform: `example/lib/queue-storage.web.ts` and `example/lib/queue-storage.native.ts`.
+- Tests: `memoryQueue()` stores in memory (`mode: 'memory'`). `sqlQueue(driver)` takes any SQLite binding through a small driver.
+- With no usable storage (no IndexedDB or no Web Locks: private mode in some browsers, a page that is not a secure context), the queue runs in `memory` mode and reports `queue_unavailable` one time. The writes then are lost at a reload.
+
+### What changes for a write
+
+- **A collection write settles when it is stored on the device.** The transaction of `collection.insert`, `update` and `delete` (and of `createTransaction` with `writeMutations`) completes after the storage step, online and offline. So a form that waits for `transaction.when('settled')` closes at once, also with no connection. In `memory` mode, "settled" means "in memory": a reload loses it. It never means "the server has the change".
+- **A refusal of the server does not reject the transaction.** It never comes through `when('settled')`, `isPersisted` or a `catch` around a collection write. It comes through `connection.queue.onRefused` and `refused()`, and the change leaves the screen then. The transaction rejects only when the queue does not take the write: `queue_full`, `queue_storage`, `frame_too_large`, or a problem of the ops.
+- **The answer of one write:** `connection.queue.answered(transaction)` (below).
+- **A direct `connection.write(ops)`** keeps its promise: it settles with the answer of the server, however long that takes.
+- **No wait limit.** A write waits until the server answers it.
+- **The lists take the data of the server while a change waits:** a snapshot, a change of another user, a new live query. The change of the queue stays on top of the server's rows until its answer.
+- A row with a change that waits has `$hasPendingWrites === true` (a virtual property of TanStack DB).
+- The change shows again after a restart only in a collection made with `createFerrobaseCollection` (it registers the collection with the connection).
+
+### Without a queue
+
+Nothing changes from part 2a. A write with no answer waits at most 60 s (`MAX_WRITE_WAIT_MS`). Its transaction persists until the answer, and for that time its collections take no data from the server.
+
+### `connection.queue`
+
+`connection.queue` is undefined when `connect` got no `queue`.
+
+```ts
+const queue = connection.queue
+if (queue === undefined) throw new Error('no offline queue')
+
+// The count of unsent writes, the mode, `stalled` and `durable`. The same object until something changes.
+const status = useSyncExternalStore(queue.subscribe, queue.status)
+
+// The writes that the server refused and that the app did not dismiss, oldest first (at most 100).
+const list = await queue.refused()
+
+// Each refusal as it comes. Also read `refused()` at the start: a refusal can come while no screen listens.
+const stop = queue.onRefused((write) => show(`${write.code}: ${write.message}`))
+
+// The user saw the refusal.
+await queue.dismiss(write.key)
+
+// Remove a write that has no answer and is not on the wire (for example a stalled one). Its change leaves the screen.
+await queue.discard(status.stalled.key)
+
+// The answer of the server for one collection write: resolves when the server applied it, rejects with the code.
+const transaction = notes.insert(note)
+await queue.answered(transaction)
+
+// No write waits and no change of the queue is on the screen: "all changes saved", and tests.
+await queue.whenIdle()
+```
+
+- `status().entries` counts a write from its creation, before it is stored on the device. A reload or a closed tab before the store step ends loses that write. An app that shows "saved" waits for the write's `stored` (for a collection write, its transaction settles then), as the example's `queue-saving` count does.
+- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `server_busy`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
+- `status().durable` is false when the browser can delete the store under storage pressure, and null when it is not known.
+- `answered` rejects with `not_queued` for an object that the queue does not know: a transaction of another connection, a transaction that is not committed, or one whose own mutation function returned `connection.write(...)`. After a restart no transaction object exists: `refused()` is the record.
+- `onRefusedDropped(listener)` tells each refused write that the list deleted because it held more than 100 (the oldest goes).
+- `discard` of a write that is on the wire rejects with `discard_refused`. `discard` and `dismiss` of an unknown key resolve.
+
+### Transactions over collections: `writeMutations`
+
+```ts
+import { writeMutations } from '@ferrobase/client'
+import { createTransaction } from '@tanstack/db'
+
+const transaction = createTransaction({ mutationFn: writeMutations(connection) })
+transaction.mutate(() => {
+    authors.insert(author)
+    notes.insert({ ...note, author: author.id })
+})
+```
+
+The mutations of all collections go as one batch: the server applies all or none. With a queue, `writeMutations` resolves when the entry is stored, and the queue keeps the change on the screen, also after a restart.
+
+Do not use a mutation function that returns `connection.write(ops)` with a queue. The write is queued, but the queue does not show its change: the transaction persists until the server answers, and its collections take no data from the server for that time. After a restart, the change is not on the screen until the answer.
+
+### Sign-out and a change of user
+
+- `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too. If the delete fails, `signOut()` rejects with `queue_storage` (also reported to `onProtocolError`) and the store stays: call `signOut()` again to try the delete again.
+- `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
+- A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
+
+### The answers of the server
+
+| Answer | The write | The screen |
+|---|---|---|
+| `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
+| `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large`, `server_error` (a hook that throws throws again) | Leaves the queue, goes to `refused()`; never sent again by the queue (the app can send it again) | The change leaves the screen; `onRefused` |
+| `storage`, `hook_timeout`, `server_busy` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
+| `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
+| A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
+| No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |
+| No answer, and the server's write key retention is over | Refused with `unknown_outcome`: a resend could apply it twice | The change leaves the screen |
+
+A write that was never sent has no age limit: it cannot be applied twice. The age of a sent write is measured with the server's clock (`ready.time`, protocol 6), not the device's.
+
+### Error codes of the queue
+
+| Code | Given to | Meaning |
+|---|---|---|
+| `queue_full` | The write | The queue holds 10 000 writes or 64 MiB |
+| `queue_storage` | The write; `onProtocolError` one time | The storage refused the write (a full quota, a failed transaction), or the open, the load, a removal or a close of the store failed. The stored writes stay for the next start |
+| `signed_out` | The write | `signOut` ended it before the answer |
+| `closed` | The write; a load that waits at `close()` | `close()` ended it before the answer. The stored write stays. A subscription that waits for its first answer at `close()` ends with no rows and no error; a call after `close()` gets `offline` |
+| `discarded` | The write | The app called `discard` |
+| `discard_refused` | `discard` | The write is on the wire |
+| `not_queued` | `answered` | The queue does not know the object |
+| `queue_unavailable` | `onProtocolError` one time | No usable storage: `memory` mode |
+| `queue_format` | `onProtocolError` one time | A store of another format was deleted, with the count of writes |
+| `queue_purged` | `onProtocolError` one time | The stores of other users were deleted, with the count of writes |
+| `unknown_outcome` | The write | A write that was sent, got no answer, and is older than the server's write key retention |
+
+"The write" is the promise of a direct `connection.write` and `queue.answered(transaction)`. With a queue, a write that the app makes while the connection is open never gets `offline`: it waits in the queue. A write that the app makes after `close()` or `signOut()` is not stored, and it rejects with `offline` (also the transaction of a collection write).
+
+### Tabs
+
+Each tab stores its writes in the shared store and sends them on its own socket. A tab does not show the unsent changes of another tab: it gets them from the server after they are applied. The writes of all tabs reach the server in the order in which they were stored: a newer write of one tab waits while an older write of another living tab waits (offline, stalled, or slow in the background). The writes of a tab that closed or crashed go out from the next tab of the origin. In Chromium a tab in the back/forward cache keeps its writes; when another tab must send after them, Chromium drops the cached tab and the other tab sends them.
+
+### `navigator.storage.persist()`
+
+A browser can delete the store under storage pressure, Safari after 7 days with no use of the site, and private browsing at its end. The queued writes are then lost with no error. When `status().durable` is false, an app can call `navigator.storage.persist()`. Call it from a gesture of the user (a button): Firefox asks the user. The client never calls it.
+
+### Known limits
+
+- An offline update overwrites a newer value of the same field that another user wrote meanwhile. An offline delete removes a row that another user edited.
+- A cold start with no network shows the queued changes and no synced rows.
+- A tab does not show the unsent changes of another tab.
+- A row that the server deleted, or an id that the server holds, still shows the queued change until the refusal (`not_found`, `conflict`), with no limit while the device is offline.
+- While a write waits, its row shows the whole row as the user left it: another user's change to another field shows after the answer.
+- An app that commits its transactions in another order than it made them sees the value of the transaction made last until the first answer.
+- The browser can delete the store (above). A power loss can lose the last writes where the storage does not obey strict durability.
+- A write that the server answered `ok` and then lost in a stop that was not clean is lost.
+- A change of user deletes the unsent writes of the user before.
+- The store is plain text on the device.
+- **Order after a crash with two writes on the wire.** Writes w1 and w2 are both on the wire, and the app stops before any answer is stored. After the restart the client sends w1, then w2. If the server had held w1 back and applied w2, it now applies w1 after w2. Only an order check by the server can close this (a later protocol change).
+- **The same, when the transient answer of w1 came** and the app stopped before the queue stored that w1 waits (the mark `heldFor`).
+- **The same, when the store fails:** the mark of w1 cannot be stored, the refusal of w1 cannot be stored either, and the app stops. The restart sends w1, then w2. The app got `queue_storage`.
+- A write whose frame did not leave when the socket closed, and whose clear of the sent mark could not be stored, counts as sent after a restart: past the retention it ends as `unknown_outcome`.
+- The overlay that keeps a change on the screen uses internals of TanStack DB 1.0.0-rc.1.6 (facts tests pin them). A new version of TanStack DB can break them; the version pin stays until the queue follows.
+- While a collection has a write that waits, the queue keeps the collection in memory.
 
 ## Aggregates
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-This client and server speak protocol 5 (see "Sync protocol").
+This client and server speak protocol 6 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -869,6 +1169,138 @@ const byOwner = createCollection(
 ### Cost
 
 Each run reads every row that the user may read in the collection and that the filter keeps. The limit of 1000 groups bounds the answer, not the rows read. An aggregate over a very large collection is expensive, for each aggregate that is live and for each re-run (up to 4 a second). Use a `where` that keeps few rows, and keep few aggregates live.
+
+## Search
+
+A collection can declare the text fields that a user can search. A client subscribes to the rows that match a text. The subscription is live: a row comes in when its text starts to match, and goes out when it stops. A search never gives a row, a field or a number that the user cannot read. The index is SQLite FTS5, in the same database and in the same transaction as the rows. The design is in [data core part 1d](docs/specs/2026-12-07-data-core-1d-fts-design.md).
+
+### Declare a search index
+
+```ts
+const notes = collection({
+    fields: { title: text({ required: true }), body: text(), owner: relation('users', { required: true }) },
+    search: { fields: ['title', 'body'], analyzer: 'words' },
+    rules: { ... },
+})
+```
+
+- `fields`: 1 to 8 `text` fields of the collection, each one time. A collection has at most one search index.
+- `analyzer`: `words` (the default), `english` or `trigram`.
+- `prefixIndex`: `true` by default. It makes a prefix of 2 or 3 characters fast. It has no effect with `trigram`.
+
+| Analyzer | What a term finds | For |
+|---|---|---|
+| `words` | Words of Unicode letters and digits. Case and diacritics do not count: `unicode` finds `Ünïcödé`. `ß` does not find `ss`. | Text with spaces between words |
+| `english` | As `words`, with the Porter stemmer: `foxes` finds `fox`. | English text |
+| `trigram` | Each run of 3 characters: a term finds every text that holds it. A term of 1 or 2 characters is ignored, alone and beside a longer term: `fox zz` finds the rows of `fox`, and `fox -ox` excludes nothing. | Substring search; Chinese, Japanese and Korean text (`words` reads a run of these characters as one word: `東京` does not find `東京都に住んでいます`) |
+
+The schema check (`defineSchema`, and the server at start) refuses, with the collection and the field in the message: a name that is not a `text` field of the collection; a field two times; no field; more than 8 fields; a field that has a read rule (the index is one for all users, so a hidden value could show in a match); an unknown analyzer; an unknown key of `search`.
+
+`migrate generate` writes the index objects. A collection with search has the system column `_doc`, so the first search on a collection rebuilds its table (see "Change the schema").
+
+### Search in the app
+
+```ts
+import { createCollection, useLiveQuery } from '@tanstack/react-db'
+import { ferrobaseSearch } from '@ferrobase/client'
+import { eq } from '@ferrobase/client/schema'
+
+const hits = createCollection(
+    ferrobaseSearch({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        text: '',
+        prefix: true,
+        fields: ['title'],
+        where: (note) => eq(note.archived, false),
+        orderBy: [{ field: 'id', direction: 'desc' }],
+        limit: 50,
+        snippets: [{ field: 'body', tokens: 16 }],
+    })
+)
+await hits.utils.search('quick fo')
+const { data } = useLiveQuery((query) => query.from({ hit: hits }))
+```
+
+- The collection is read-only. Its rows are the rows that match, projected for the user, with the key `id`. Write through the collection of `ferrobaseCollection`: a change shows in the search when the server confirms it.
+- `utils.search(text)` changes the text. The rows of the new text replace the old rows in one step, so the list is never empty between two texts. The promise resolves when the rows of that text are in. When you call it again before the answer, the last call wins, and the earlier promises settle with it: they resolve when its rows are in, and they reject when the server refuses it. A text that the server refuses rejects the promise, and the old rows stay.
+- `utils.ignored()` gives the terms that the server ignored (a `trigram` term of 1 or 2 characters), so that the app can show a hint such as "type 3 or more characters".
+- `orderBy` and `limit` are optional. The defaults are `id` descending (newest first, as an id is a ULID) and 50 (`DEFAULT_SEARCH_LIMIT`). There is no order by relevance.
+- `fields` searches only these fields of the index. Without it, all fields of the index.
+- `snippets`: at most 2, each a field of the index and 1 to 64 tokens. A row then has `_snippets`: for each asked field, a list of strings. The strings at the places 0, 2, 4 and so on are plain text, the strings at 1, 3, 5 are hits. A cut is the ellipsis `…` in the plain text. The strings are text, not markup. A value that holds the characters U+0001 or U+0002 can split wrong.
+- The example app has a search box (`example/app/index.tsx`, `notesSearchCollection` in `example/lib/db.ts`).
+
+### The text that a user types
+
+Every text is valid: no text is a syntax error.
+
+- The text is cut at white space into pieces. A double quote starts a quoted piece, which ends at the next double quote or at the end of the text.
+- A piece is a term. A row matches when it holds every term in the searched fields. A term of more than one word (`"brown fox"`, `foo-bar`) matches the words side by side, in that order.
+- A piece that starts with `-` (and has more characters) is an excluded term: a row that holds it does not match.
+- With `prefix: true`, the last piece is a prefix when it is not excluded, the text does not end with white space or a double quote, and its last run of letters and digits has 2 or more characters.
+- `AND`, `OR`, `NEAR`, `*`, `^`, `:` and parentheses are text. There are no operators.
+- A text with no term (the empty text, white space only, or excluded terms only) matches no row, and the client sends nothing (`hasTerm` is false).
+- A term with no letter or digit (`!!!`) is ignored. A text whose terms all have no letter or digit matches no row too, but it is a text with a term (`hasTerm('!!!')` is true): the client sends it, and the server answers with no row. With `words` and `english`, an emoji is a token, as a letter is: `🦊` finds the rows that hold `🦊`.
+
+| The user types | `prefix` | The search |
+|---|---|---|
+| `quick fo` | true | rows that hold `quick` and a word that starts with `fo` |
+| `"brown fox" -trot -"no way"` | false | rows that hold `brown fox`, and neither `trot` nor `no way` |
+| `say "hi` | false | rows that hold `say` and `hi` |
+| `fox AND (NEAR *` | false | the terms `fox`, `AND`, `(NEAR` and `*` |
+| `fo`, with `fields: ['title']` | true | rows whose title has a word that starts with `fo` |
+| `-fox`, or nothing | any | no row; nothing is sent |
+
+### What a search never gives, and what stays visible
+
+A search gives the rows that the user may read and that match, projected for the user, and snippets of index fields. It gives no count of matches, no rank, and no number that comes from the index. A `delete` names only an id that the server sent to the subscription. An error message and a log line hold no search text.
+
+The time of a search grows with the rows that match, also the rows that the user cannot read. So a user who measures the time can estimate how common a word is in the collection. The budget below tells the same as one bit.
+
+### Limits and the budget
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Text | 256 bytes of UTF-8, no NUL, no lone surrogate | `invalid_search` |
+| Pieces of the text | 16 | `invalid_search` |
+| Index fields | 8 | a schema error |
+| Snippets | 2, each 1 to 64 tokens | `invalid_search` |
+| `limit` | 1 to 1000 (default 50) | `invalid_search` in the client; `invalid_order` on the server |
+| Live searches of one connection | 8 (each also counts as a subscription). While `utils.search` changes the text, a search collection holds 2 (the old text's until the new text's snapshot), so 5 search collections that change their text at the same time can pass 8 | `too_many_subscriptions` |
+| The budget of one answer | 5 000 000 operations | `too_many_rows` with `"limit": "search"` |
+
+`invalid_search` also comes for a collection with no search index, for `search` with `keys`, `expand` or `until`, or without `orderBy` or `limit`, for a name of `fields` or `snippets` that is not a field of the index or is there two times, and for an empty `fields`. The client checks what it can before it sends, and throws a `FerrobaseError` with the code `invalid_search`. No message holds the text.
+
+**The budget.** Each answer of a search (the snapshot, and each query of a live search) runs under a budget of 5 000 000 operations that SQLite's progress handler counts. The count does not depend on the speed of the machine. It limits the rows that SQLite reads, sorts and tests. It does not limit the work that FTS5 does in C before SQLite sees a row, and it is not a time. A search that passes it ends with `too_many_rows`, `"limit": "search"` and the message "the search reads too many rows; narrow the search". A search costs about 24 operations for each row that holds the word, also a row that the user cannot read. So a word in more than about 200 000 rows of the collection gives `too_many_rows`, whatever the order and the limit. A longer text with a rarer term passes. A first search that gets it puts the collection in the status `error`; a refused `utils.search` rejects its promise, and the old rows stay; a live search that passes it later ends, and the error is in `health.failureReason`. The client does not send that search again. The error clears from `health.failureReason` when the rows of another text replace the rows (or a text with no term empties the collection); a later error replaces it, so `failureReason` holds at most one error of the search. The sync server's setting is `Limits::search_ops`.
+
+### Cost of a first search on a table with rows
+
+The migration that adds `search` fills the index inside the migration transaction of the start: when the start ends, the index is complete. The fill reads every row, and `migrate generate` prints a note for each fill. Measured on the Linux build machine, under load, with 200 000 rows of about 105 words each:
+
+| Text | Analyzer | Fill | The index adds |
+|---|---|---|---|
+| Random words (20 000 made-up words, each equally common), table 170 MB | `words`, prefix index | 30.0 s | 210 MB |
+| | `words`, no prefix index | 19.7 s | 133 MB |
+| | `trigram` | 52.6 s | 538 MB |
+| Words with a Zipf distribution (the word of rank k has the weight 1/k, as in real text), from 20 000 short made-up words, table 104 MB | `words`, prefix index | 21.6 s | 201 MB |
+| | `words`, no prefix index | 11.1 s | 95 MB |
+| | `trigram` | 31.2 s | 297 MB |
+
+The second set (`fts_measure.rs`, `the_size_of_an_index_on_text_with_common_words`) stands for a real app: the example has too few notes to measure. The made-up words are short (2 to 4 characters), so the table is small beside its index; with longer words the index is a smaller part of the table. A large table makes the start, and the pause of the writes during a restart, longer by this time. Turn the prefix index off for a large table that does not need search while the user types.
+
+### Known limits
+
+- No order by relevance and no count of matches.
+- A field with a read rule cannot be searched.
+- An optimistic write is not in a search before the server confirms it.
+- `words` and `english` do not split Chinese, Japanese or Korean text into words; use `trigram`. `trigram` cannot find a text of 1 or 2 characters. `ß` does not match `ss`.
+- The first `search` on a collection with rows rebuilds its table and fills the index at the next start.
+- The time of a search depends on all rows that match, also rows that the user cannot read.
+- A word in more than about 200 000 rows of a collection gives `too_many_rows`.
+- A window of a search grows with inserts into its range, as every window.
+- Each live search costs one query for each commit that changes its collection.
+- An operator who writes to the database with another tool, with the triggers dropped, makes the index wrong. `ferrobase data reindex --check` finds it (see "Check and repair a search index").
 
 ## Related rows
 
@@ -1029,7 +1461,7 @@ Limits that an app can see:
 
 - `invalid_expand` refuses the load (its `preload()` rejects). The causes: an unknown field or child collection; a field that is not a relation; a child field that does not point to the parent collection; a back-relation into another package, or from core into a package; a segment that names more than one relation (a name with `_via_` that can be read in two ways); a link field with a read rule; a back-relation over a field that is the first field of no index; more than 3 segments, more than 16 paths, a path over 256 bytes, or an empty path or segment. The message names the path and the segment (but not a path over 256 bytes).
 - `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID, an empty `values` in a `sub`, more than 10 000 values or 1 MiB of value text, a field that may not be a key). The client does not send a value that is not a ULID: it gives the load the same error itself. The message names the field or the limit, never a value.
-- An error of a key subscription shows in the `health` of the related collection, and the other values stay live. Only two codes are transient: for `storage` and `rate_limited` the client sends the values again (`storage` at most `STORAGE_RETRY_ATTEMPTS`, 5, times for one frame, each wait twice the one before; then the values are refused until the next `ready`), and the load waits (also through a closed socket: the values go again at the next `ready`). Every other code rejects the loads that wait on it: for example `invalid_keys`, `too_many_rows`, `forbidden`, `too_many_subscriptions`, `handler_failed`, `frame_too_large` (the client's own refusal of a frame of values that the server would not take), `offline` after `connection.close()`, and `unsupported_protocol` or `unknown_user` when the connection stops for good. A refused value is sent again at the next `ready`; when it is answered, a new load of it resolves. A live query whose load rejected stays in the error state; `reload()` of the live query starts it again.
+- An error of a key subscription shows in the `health` of the related collection, and the other values stay live. Only two codes are transient: for `storage` and `rate_limited` the client sends the values again (`storage` at most `STORAGE_RETRY_ATTEMPTS`, 5, times for one frame, each wait twice the one before; then the values are refused until the next `ready`), and the load waits (also through a closed socket: the values go again at the next `ready`). Every other code rejects the loads that wait on it: for example `invalid_keys`, `too_many_rows`, `forbidden`, `too_many_subscriptions`, `handler_failed`, `frame_too_large` (the client's own refusal of a frame of values that the server would not take), `offline` for a load that starts after `connection.close()`, and `unsupported_protocol` or `unknown_user` when the connection stops for good. When the app calls `close()` or `signOut()`, a load that waits (a key set, a plain subscription or an aggregate) ends with no rows and no error, so a mounted live query logs nothing. A refused value is sent again at the next `ready`; when it is answered, a new load of it resolves. A live query whose load rejected stays in the error state; `reload()` of the live query starts it again.
 - `unregistered_collection` (from the client, before anything is sent): a path goes through a collection that was not made with `createFerrobaseCollection` on this connection.
 - `too_many_rows`: the limits above. The error names its cause in `FerrobaseError.limit`: `answer` (the rows of one answer; the client splits the values, so only a value too large alone is refused), `subscription` (a key subscription on a dependent collection holds at most 10 000 rows in all its values) or `connection` (the 100 000 rows of the connection). For `subscription` and `connection` a split does not help: the values of that frame are refused at once, and go again once at the next `ready`. At the first answer, the load rejects. Later (when writes grow a set past its limits), the subscription ends and the rows stay; see "Sync errors".
 - A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
@@ -1038,19 +1470,19 @@ Limits that an app can see:
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 5. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). The server refuses a `hello` with protocol 1, 2, 3 or 4: it sends `unsupported_protocol` ("this server speaks protocol 5 to 5; the client sent protocol 4") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 6. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds full-text search: the `search` of `sub`, the key `_snippets` of a row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`. Version 6 also adds `ready.time`, the server's clock in milliseconds (the offline queue reads it). The server refuses a `hello` with protocol 1, 2, 3, 4 or 5: it sends `unsupported_protocol` ("this server speaks protocol 6 to 6; the client sent protocol 5") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
 - `Connection.subscribeKeys` is now a required member. A wrapper must pass it through.
 - `Connection.onReady` and `Connection.onClose` stay optional. A wrapper without them loses retry and recovery of related rows: a key set that the server ended does not subscribe again at the next `ready`, and a recovery does not end at a close. The client reports this once, with the code `incomplete_connection`.
 
-The compiled schema has `formatVersion` 4. Format 4 reads a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 3; this server reads formatVersion 4 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
+The compiled schema has `formatVersion` 5. Format 5 adds the `search` of a collection. Format 4 added a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 4; this server reads formatVersion 5 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (4), `userId`, and `resume` (the session of an earlier `ready`) |
-| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch |
+| `hello` | Starts the connection: `protocol` (6), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch; `search` (`text`, and optional `prefix`, `fields`, `snippets`), with `where`, `orderBy` and `limit` and with no `keys`, `expand` or `until` |
 | `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
 | `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
@@ -1059,8 +1491,8 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 
 | Server to client | What it says |
 |---|---|
-| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
-| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`) |
+| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `time` (the server's clock in milliseconds, read after `seq`), `limits` |
+| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`); for a `sub` with `search`, `ignored` (the ignored terms, when there are some), and `_snippets` in each row when the `sub` asked for snippets. A search always answers with a snapshot, also after a reconnect |
 | `delta` | What changed after `since`: `rows` and `deletes`; `expanded` for a `sub` with `expand` |
 | `keyed` | The answer to a `keys` with `add`: `sub`, `n`, `seq`, the new `values`, their `rows`, `full`, `deletes` when it is a delta, and `expanded` |
 | `change`, `commit` | A live change of a subscription (with `expanded` on an insert, or an update that changed a link, when the server computed one), and the end of each commit |
@@ -1079,8 +1511,11 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 | Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
+| Sockets that the server closes at once | 1024 (`--max-closing-sockets`) | The server tries the close frame once with no wait and drops the socket at once: no drain, and the client can see a reset with no close code |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
 | Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
+| Live searches of one connection | 8 (they count as subscriptions too) | `too_many_subscriptions` |
+| The work of one answer of a search | 5 000 000 operations (`MAX_SEARCH_OPS`) | `too_many_rows` with `"limit": "search"` (see "Search") |
 | Rows of one snapshot | 10 000 | `too_many_rows` |
 | Rows of all subscriptions of one connection | 100 000 | `too_many_rows` |
 | `limit` of a window | 1000 | `invalid_order` |
@@ -1091,16 +1526,36 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 | Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
 | Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
 
+The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. When the server ends a connection, it first frees all that the connection holds (its places in the limits, its subscriptions, its queues and the query permits that it waits for), and then sends the close frame. So a client that has read the close frame and connects again at once finds its places free. The frames before the close frame (such as the `error` of a refused `hello`) go out while the places are still held.
+
+A socket that still sends its close frame (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) holds only the socket, and takes one place of the closing budget (`--max-closing-sockets`). So the server holds at most `--max-connections` + `--max-closing-sockets` WebSockets (10 000 + 1024 by default). Ferrobase does not bound the TCP connections before the upgrade; put a proxy in front, or use the file limit of the operating system, to bound them.
+
 Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
 
 Flags of `serve`:
 
 - `--max-connections <n>` and `--max-connections-per-user <n>`: the connection limits above.
-- `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a native app, a script) is always let in.
+- `--max-closing-sockets <n>` (1024 by default, at least 1): the closing budget above.
+- `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a script) is always let in. React Native on Android sends the endpoint's own origin (`https://<host>` for `wss://<host>/ws`; seen on the emulator, and in React Native's `WebSocketModule.kt`), so a server that Android apps reach by another host than `localhost` needs `--allow-origin` with that origin. Whether iOS sends one is not checked.
 - `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
+
+The offline queue's limits and constants (exported by `@ferrobase/client`; see "Offline writes"):
+
+| Constant | Value |
+|---|---|
+| `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES` | 10 000 writes, 64 MiB; past either, `queue_full` |
+| `MAX_REFUSED` | 100 refused writes; the oldest goes (`onRefusedDropped`) |
+| `TRANSIENT_RETRY_DELAYS_MS` | 1000, 2000, 5000, 10 000, 30 000, then 60 000 |
+| `RATE_RETRY_MAX_MS` | 30 000: the longest wait after `rate_limited` answers in a row (from 1000, doubled) |
+| `STALLED_AFTER` | 3 attempts in a row: then `status().stalled` |
+| `EXPIRY_MARGIN_MS` | 3 600 000: a sent write is sent again only when `ready.time` is this much before the end of its key's retention |
+| `QUEUE_FORMAT` | 1: the version of the stored format, in the store's name |
+| `MAX_WRITE_WAIT_MS` | 60 000, only without a queue |
 
 `serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
 
@@ -1116,6 +1571,32 @@ Without it, the commit numbers of the restored database go back, and a client th
 
 A restored data directory also holds `<data>/cache`, the React Compiler cache. It is trusted input: who wrote it can put any code into the next build. If you restore from a copy that you do not trust, delete `<data>/cache` before the server starts. The next start compiles each file again.
 
+## Check and repair a search index: `ferrobase data reindex`
+
+```bash
+ferrobase data reindex --app <app> --data <dir> --check
+ferrobase data reindex --app <app> --data <dir>
+```
+
+Use it after you change the database with another tool. The triggers of a search index keep the index equal to the rows for every write, also a write of raw SQL. A tool that drops a trigger or a table of the index, or writes into the index, makes the index wrong.
+
+The command reads the compiled schema of the app (`--app`), and takes the indexes that the schema declares and those that the database has. It refuses a data directory that a server holds, and it never makes a database.
+
+- **`--check`** writes nothing, also beside a WAL that a crash left. For each index it compares the index table and its three triggers with the schema, checks that each table in which FTS5 keeps the index exists, and then compares the index with the rows.
+- **Without `--check`** it makes each index again: it removes every object of the index (also a damaged or a partial one), makes the index table and the triggers from the schema, and fills the index from the rows. All indexes are in one transaction, each in a savepoint of its own, so an index that fails does not stop the others.
+- **`--collection <address>`** (for example `notes/notes`) takes only that index. A collection with no search index is an error.
+
+Each index gets one line on stdout:
+
+| Line | Meaning |
+|---|---|
+| `ok <table>` | The index agrees with the schema and with the rows (`--check`) |
+| `differs <table>: <reasons>` | What differs, for example `the trigger _notes_notes:fts_au is missing`, `the shadow table _notes_notes:fts_data is missing` or `the index differs from the rows` (`--check`) |
+| `reindexed <table>` | The index was made again |
+| `error <table>: <message>` | The index could not be checked or made again, for example `the table notes_notes does not exist`, or `the schema declares no search index on notes_authors` (a migration decides about such an index, not this command) |
+
+The exit code is 0 when each index is `ok` or `reindexed`, and 1 when one `differs` or has an `error`. `--json` prints one document with the worst status and one entry for each index: `{"status": "differs", "indexes": [{"table": "notes_notes", "status": "differs", "reasons": ["the trigger _notes_notes:fts_au is missing"]}]}`; an `error` entry has `message`. A database with no search index prints no line and exits 0.
+
 ## Sync errors
 
 A sync problem after the first load (for example `too_many_rows` when other users' writes take a live subscription past its limit) does not change the collection's status: it stays `ready`, and the rows stay, but nothing updates them. Read the problem from `collection.health.failureReason`; its `cause` is the `FerrobaseError`. The health of a live query shows the problems of its sources. The connection's `onProtocolError` also gets the error. The problem clears when the live query that read that subscription ends.
@@ -1126,6 +1607,10 @@ notes.on('health:change', () => {/* read health again */})
 ```
 
 Do not read `collection.status` for a sync problem: it stays `ready` after the first load. The example app shows the problem in the element `sync-problem` (`example/app/index.tsx`).
+
+With the offline queue, a problem of the store (`queue_storage`, `queue_unavailable`, `queue_format`, `queue_purged`) goes to `onProtocolError` one time, and a refusal of the server goes to `connection.queue.onRefused` and `refused()`, not to the collection's health (see "Offline writes", "Error codes of the queue"). A load that waits for its first answer when the app calls `close()` or `signOut()` ends with no rows and no error (code `closed`), so a mounted live query logs nothing; a load after the close fails with `offline`.
+
+A search collection (see "Search") follows the same rules. A live search that passes its budget ends with `too_many_rows` and `"limit": "search"` in `health.failureReason`, and its rows stay; the problem clears when the rows of another text come. A search that the server refuses at once has the code `invalid_search` (the message names the reason, never the text). A search whose first text waits when the app calls `close()` or `signOut()` ends with no rows and no error (code `closed`), as a collection does; a later `utils.search` call that waits then rejects with `closed`.
 
 ## Checks
 
@@ -1138,11 +1623,20 @@ cargo build --release -p ferrobase
 (cd e2e && pnpm exec playwright test)
 ```
 
-Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
+Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary.
+
+The client's tests need Node 26 or later (`engines` in `client/package.json`): the tests of the SQL queue use Node's built-in SQLite, which prints a warning before Node 25, and on macOS the undici of Node 25 throws an uncaught `setTypeOfService EINVAL` when a test server restarts. On an older Node the test set-up stops at once with "the client needs Node 26 or later; this is Node X". With an older system Node, run the suite with a newer one through npx: `(cd client && npx -y node@26 node_modules/vitest/vitest.mjs run)`. Each client run (also on a Mac, and also a run of one test file) needs the release binary `target/release/ferrobase`: the test set-up runs it to make the migrations of the test packages. Build it first with `cargo build --release -p ferrobase`. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
 
 The Rust tests of the native build also need the Hermes compiler: run `tools/build-hermesc.sh` first.
 
 CI runs all checks on Linux x64, Linux arm64 and macOS. On macOS it also fails when the linker warns "`__eh_frame` section too large" (see `.cargo/config.toml`).
+
+### Rules for contributors
+
+- **Open a SQLite connection only with `ferrobase_data::connection`** (`open`, `open_with_flags`, `open_in_memory`), also in a test. These functions turn SQLite's double-quoted text off (`SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL`), so `"x"` is always a name and a missing column is an error (decision 33 of the [1d spec](docs/specs/2026-12-07-data-core-1d-fts-design.md)). `clippy.toml` disallows rusqlite's own open functions (`Connection::open` and its relatives), and clippy with warnings denied fails on a call, also through an alias. Only `crates/ferrobase-data/src/connection.rs` may call them. A test that needs SQLite's default settings states why in an `#[expect(clippy::disallowed_methods, reason = "...")]`. Write a text value in SQL in single quotes.
+- **The writer connection has `SQLITE_DBCONFIG_DEFENSIVE`.** SQL on the writer (also in a `with_writer` closure) cannot write, empty or drop a shadow table of a search index (`_<table>:fts_data` and the others): only FTS5 writes them, through the triggers. To repair an index, use `data reindex`, which runs on a connection of its own. The other connections do not have the setting.
+- **A change of the example app needs its React Compiler records again.** The files of `example/app` and `example/lib` are in the corpus of the test `babel_reference` (`crates/ferrobase-react-compiler`), which compares the build's output with the Babel plugin's. After a change of such a file, run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` once, then `node tools/regenerate-react-compiler-expected.mjs` (Node 25 or later), then `cargo test -p ferrobase-react-compiler --test babel_reference`. When the test reports a known difference with new numbers (`differences.json`), read the difference and write the new numbers and hash into that file by hand; the tool does not write it. A new file needs `--scan` first.
+- **A `try`/`catch` whose parameter is used keeps React Compiler from compiling the component or hook** that holds it, at any depth (see "Known limits" of "React Compiler"). It also changes the list of catch clauses that the test `no_stale_catch_value` records. In the example, send an error through a promise rejection handler (`.catch((error) => ...)`), or put the `try`/`catch` into a function at module level. Check the line `react compiler ... skipped_functions=` of `serve`: for the example it is 1 (the rule violation that `app/memo.tsx` shows on purpose).
 
 ## Layout
 
@@ -1157,8 +1651,11 @@ crates/
     ferrobase-build/          # web SPA build, native bundle, fingerprint, server-code bundle and schema bundle
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
+    src/queue.ts              # the offline write queue; storages: memory-queue.ts, idb-queue.ts, sql-storage.ts
+    src/sqlite-queue.ts       # the entry @ferrobase/client/sqlite-queue (sqliteQueue, sqlQueue)
 example/                      # the example One app
-    lib/db.ts                 # the notes collection and the own users row, typed from the schemas
+    lib/db.ts                 # the notes collection, the notes search and the own users row, typed from the schemas
+    lib/queue-storage.*.ts    # the queue's storage: IndexedDB on the web, SQLite on native
     packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
@@ -1175,4 +1672,6 @@ spike/                        # the earlier spike and its answers
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
+- [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
+- [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
 - [Spike summary](spike/answers/SUMMARY.md)

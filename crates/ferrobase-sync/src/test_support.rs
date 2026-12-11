@@ -13,8 +13,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError,
-    Scalar, Schema, SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, MAX_SEARCH_OPS, Op, Options, OrderTerm, PackageName,
+    QueryError, Scalar, Schema, SearchSpec, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
 };
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
@@ -25,7 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use crate::{
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
-    server::{Hub, router},
+    server::{CLOSE_SERVICE_RESTART, Hub, upgrade_on},
 };
 
 /// The longest time that a test waits for an event of the server (a frame, a close, the end of the
@@ -56,6 +56,8 @@ pub struct TestServer {
     pub database: Arc<Database>,
     /// The task that accepts connections.
     serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// The hub that the listener gives each upgrade.
+    current: CurrentHub,
     /// What `restart` needs to open the database again; none for `serve_again`.
     reopen: Option<Reopen>,
     _dir: tempfile::TempDir,
@@ -176,7 +178,112 @@ impl TestServer {
         let snapshot = self.database.query_ordered(user, &collection, filter.as_ref(), &order, &extent)?;
         Ok(snapshot.rows.iter().map(row_json).collect())
     }
+
+    /// The rows of a new query of a live search window (`Database::search_window`, with the budget `MAX_SEARCH_OPS`) of
+    /// `address` for `user`, as JSON by `id`: the JSON `filter`, the JSON `search` of a `sub`, the `orderBy` JSON `order`,
+    /// and the end value `end` that the client holds (`Held::window_end`; `None` for an open window). What a client must
+    /// hold for that search subscription, `_snippets` included.
+    ///
+    /// # Panics
+    ///
+    /// When the address, the filter, the search, the order or the end value does not parse, or the search does not pass
+    /// `Collection::checked_search`.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, such as `too_many_rows`.
+    pub fn search_window_rows_of(
+        &self,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        search: &Value,
+        order: &Value,
+        end: Option<&Value>,
+    ) -> Result<BTreeMap<String, Value>, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter = filter_of(filter);
+        let spec: SearchSpec = serde_json::from_value(search.clone()).unwrap();
+        let checked = self.database.schema().collections[&collection].checked_search(&collection, &spec).unwrap();
+        let order: Vec<OrderTerm> = serde_json::from_value(order.clone()).unwrap();
+        let end = match end {
+            Some(value) => WindowEnd::Until(serde_json::from_value::<Scalar>(value.clone()).unwrap()),
+            None => WindowEnd::Open,
+        };
+        let window = Window { order, end };
+        let snapshot = self.database.search_window(user, &collection, filter.as_ref(), &checked, &window, MAX_SEARCH_OPS)?;
+        Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
+    }
 }
+
+/// A compiled schema of the package `notes` for the tests of search subscriptions (1d spec, sections 8 and 10). `notes`
+/// has a search index of `words` on `title` and `body` and the read rule `private = false OR owner = user.id`; only the
+/// owner reads `secret`. `plain` has no search. `tasks` is dependent (a user reads the tasks of the projects that a
+/// `members` row of the user names) and has a search index on `title`. `grams` has a search index of `trigram`. Every
+/// user may write every row; a project's delete cascades to its members, notes and tasks.
+pub const SEARCH_SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "projects": {
+            "fields": { "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": {} }
+        },
+        "members": {
+            "fields": {
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "user": { "type": "text", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": null, "delete": {} }
+        },
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "body": { "type": "text", "required": false },
+                "archived": { "type": "bool", "required": true },
+                "private": { "type": "bool", "required": true },
+                "rank": { "type": "int", "required": true },
+                "owner": { "type": "text", "required": true },
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {},
+                "update": {},
+                "delete": {}
+            },
+            "search": { "fields": ["title", "body"], "analyzer": "words", "prefixIndex": true }
+        },
+        "plain": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "tasks": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {},
+                "update": {},
+                "delete": {}
+            },
+            "search": { "fields": ["title"], "analyzer": "words", "prefixIndex": false }
+        },
+        "grams": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} },
+            "search": { "fields": ["title"], "analyzer": "trigram", "prefixIndex": false }
+        }
+    }
+}"#;
 
 /// The filter of a test, `null` for none. It is read from its text, as the server reads a frame: the
 /// test built it with `json!`, which keeps only the last entry of a duplicate key, so a duplicate never
@@ -203,7 +310,7 @@ fn id_of(row: &Value) -> String {
 /// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
 /// user creates and deletes rows.
 pub const PROJECTS_SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -707,7 +814,7 @@ pub const PACKAGE: &str = "notes";
 
 /// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":4,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
 /// server. The id of each is [`test_id`] of its name.
@@ -782,11 +889,27 @@ fn test_schema(schema_json: &str) -> Schema {
     schema
 }
 
-/// Accepts connections for `hub` on a free port.
-async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+/// The hub that the listener of a test server gives each upgrade: `TestServer::restart_in_process` puts a new
+/// one in, and the port stays.
+type CurrentHub = Arc<Mutex<Arc<Hub>>>;
+
+/// Accepts connections for `hub` on a free port, through the upgrade of the endpoint of `router`
+/// (`upgrade_on`) with the hub of the returned cell.
+async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>, CurrentHub) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future()))
+    let current: CurrentHub = Arc::new(Mutex::new(hub.clone()));
+    let router = axum::Router::new().route(
+        "/ws",
+        axum::routing::get({
+            let current = current.clone();
+            move |request: axum::extract::Request| {
+                let hub = current.lock().unwrap().clone();
+                upgrade_on(hub, request)
+            }
+        }),
+    );
+    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router).into_future()), current)
 }
 
 async fn start_with_options(
@@ -820,9 +943,9 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
-    let (port, serve) = listen(&hub).await;
+    let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention });
-    TestServer { port, hub, database, serve, reopen, _dir: dir }
+    TestServer { port, hub, database, serve, current, reopen, _dir: dir }
 }
 
 impl TestServer {
@@ -832,8 +955,36 @@ impl TestServer {
     pub async fn serve_again(&self, schema_version: &str) -> TestServer {
         let hub = Hub::new();
         hub.attach(self.database.clone(), schema_version.to_string());
-        let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database: self.database.clone(), serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        let (port, serve, current) = listen(&hub).await;
+        TestServer { port, hub, database: self.database.clone(), serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
+    }
+
+    /// Starts the backend again in the process, as `ferrobase dev` does: the hub closes each socket with
+    /// [`CLOSE_SERVICE_RESTART`] and waits for each connection task, the database stops its writer thread,
+    /// and the same data directory opens under a new hub with the same schema version and limits, which the
+    /// same listener (the same port) serves from then on. A client connects again and resumes.
+    ///
+    /// # Panics
+    ///
+    /// For a server of `serve_again`, or when the database does not open again.
+    pub async fn restart_in_process(&mut self) {
+        let reopen = self.reopen.as_ref().expect("restart a server of start, not of serve_again");
+        self.hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await;
+        self.database.shutdown().expect("the writer thread of the test server panicked");
+        let schema_version = self.hub.schema_version.get().cloned().expect("the hub of a test server has a schema version");
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
+        let options = Options {
+            on_commit: hub.on_commit(),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            wait_for_disk: false,
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version);
+        *self.current.lock().unwrap() = hub.clone();
+        self.hub = hub;
+        self.database = database;
     }
 
     /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
@@ -870,11 +1021,12 @@ impl TestServer {
     /// For a server of `serve_again`, when a connection does not end within `HANG_GUARD`, or when the
     /// database does not open again.
     pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
-        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        let TestServer { hub, database, serve, current, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
         serve.abort();
         // A cancelled task gives a JoinError; nothing else is left to read from it.
         let _ = serve.await;
+        drop(current);
         drop(hub);
         // The tasks of the connections end when their clients have gone; the last one drops the database.
         // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
@@ -910,8 +1062,8 @@ impl TestServer {
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
-        let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
+        let (port, serve, current) = listen(&hub).await;
+        TestServer { port, hub, database, serve, current, reopen: Some(reopen), _dir: dir }
     }
 }
 
@@ -1018,6 +1170,11 @@ impl Client {
     /// Sends a text frame as it is, also one that is not JSON.
     pub async fn send_text(&mut self, text: String) {
         self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    /// Sends a close frame with no code: the client closes the connection.
+    pub async fn send_close(&mut self) {
+        self.socket.send(Message::Close(None)).await.unwrap();
     }
 
     /// Sends a binary frame.
@@ -1189,15 +1346,44 @@ impl Client {
     /// Sends a `write` under `key` and returns its `writeResult`; see [`Client::write`].
     pub async fn write_keyed(&mut self, id: &str, key: &str, ops: Value) -> Value {
         self.send(json!({"t": "write", "id": id, "key": key, "ops": ops})).await;
+        self.read_until(|message| message["t"] == "writeResult" && message["id"] == id).await
+    }
+
+    /// Reads until a message for which `is_answer` is true and returns it. The messages that came before it are kept for the
+    /// next calls of `next`, in arrival order: before the messages that the backlog still holds, which came after them.
+    async fn read_until(&mut self, is_answer: impl Fn(&Value) -> bool) -> Value {
         let mut earlier = Vec::new();
         loop {
             let message = self.next().await;
-            if message["t"] == "writeResult" && message["id"] == id {
-                self.backlog.extend(earlier);
+            if is_answer(&message) {
+                for message in earlier.into_iter().rev() {
+                    self.backlog.push_front(message);
+                }
                 return message;
             }
             earlier.push(message);
         }
+    }
+
+    /// Sends a `sub` with `search` (1d spec, section 8.1), the JSON `filter` as its `where`, `order_by` as its `orderBy`
+    /// and `limit`, and returns its answer: the `snapshot` or the `error` with this id. A message that comes before the
+    /// answer is kept, in order, for the next call of `next`.
+    pub async fn sub_search(&mut self, id: &str, address: &str, filter: Value, search: Value, order_by: Value, limit: usize) -> Value {
+        self.send(
+            json!({"t": "sub", "id": id, "collection": address, "where": filter, "search": search, "orderBy": order_by, "limit": limit}),
+        )
+        .await;
+        self.answer_of(id).await
+    }
+
+    /// Reads until the answer to the `sub` with this id (a `snapshot`, a `delta` or an `error` with the id) and returns it. A
+    /// message that comes before the answer is kept, in order, for the next call of `next`.
+    pub async fn answer_of(&mut self, id: &str) -> Value {
+        self.read_until(|message| {
+            matches!(message["t"].as_str(), Some("snapshot" | "delta")) && message["sub"] == id
+                || message["t"] == "error" && message["id"] == id
+        })
+        .await
     }
 }
 
@@ -1228,7 +1414,7 @@ pub mod notes_harness {
 
     /// The compiled schema of the package `notes` (see the module).
     pub const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": {

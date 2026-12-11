@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -8,13 +8,13 @@ import { testId } from './helpers.ts'
 const repo = resolve(import.meta.dirname, '../..')
 const binary = join(repo, 'target/release/ferrobase')
 
-// The copy of the example app that tests/global-setup.ts makes for the run.
-function exampleApp(): string {
-    const app = process.env.FERROBASE_TEST_APP
-    if (!app) {
-        throw new Error('FERROBASE_TEST_APP is not set: run the tests with vitest, which runs tests/global-setup.ts')
+// The copy of the example app that tests/global-setup.ts makes for the run, and its web build.
+function fromSetup(name: 'FERROBASE_TEST_APP' | 'FERROBASE_TEST_WEB'): string {
+    const value = process.env[name]
+    if (!value) {
+        throw new Error(`${name} is not set: run the tests with vitest, which runs tests/global-setup.ts`)
     }
-    return app
+    return value
 }
 
 // A test run must not leave a server behind, also when it is killed.
@@ -34,6 +34,8 @@ export interface TestServer {
      * for this and each later restart.
      */
     restart(options?: ServerOptions): Promise<void>
+    /** Stops the server, gives its data directory a new database id (`ferrobase data new-id --data <dir>`), and starts it again on the same port. */
+    restartWithNewId(): Promise<void>
 }
 
 interface Started {
@@ -70,7 +72,12 @@ function launch(dataDir: string, port: number, options: ServerOptions): Promise<
         return ['--dev-user', role === undefined ? testId(name) : `${testId(name)}:${role}`]
     })
     const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...interval, ...devUsers], {
+    // `--prebuilt`: the web build of the run, made once by tests/global-setup.ts. A server that built the web app at each
+    // start and restart (hundreds in a run, each with a thread for every core) took the CPU from the test files that
+    // run at the same time, and their tests ran past the time-out.
+    const web = ['--prebuilt', fromSetup('FERROBASE_TEST_WEB')]
+    const app = fromSetup('FERROBASE_TEST_APP')
+    const child = spawn(binary, ['serve', '--app', app, '--data', dataDir, '--port', String(port), '--insecure-dev-auth', ...web, ...interval, ...devUsers], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)
@@ -122,6 +129,13 @@ export async function startServer(options: ServerOptions = {}): Promise<TestServ
         async restart(options) {
             currentOptions = options ?? currentOptions
             await terminate(current.child)
+            current = await launch(dataDir, port, currentOptions)
+        },
+        async restartWithNewId() {
+            await terminate(current.child)
+            await new Promise<void>((resolveRun, rejectRun) => {
+                execFile(binary, ['data', 'new-id', '--data', dataDir], (error) => (error === null ? resolveRun() : rejectRun(error)))
+            })
             current = await launch(dataDir, port, currentOptions)
         },
     }

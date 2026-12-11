@@ -7,21 +7,26 @@
 #   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
 #   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
-# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 (q6 = the 13 uniwind
-# steps; memo = the React Compiler lab page with the compiler on, then with the compiler off). The flow ota must be
-# the only flow of its run: it has its own bundles, servers and checks (the header of lib/ota.sh); the steps below
-# from 2 on are those of the other flows.
+# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue (q6 = the 13
+# uniwind steps; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two
+# steps of op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
+# writes with no server, then a start of the app with the runner's server). The flow ota must be the only flow of its
+# run: it has its own bundles, servers and checks (the header of lib/ota.sh); the steps below from 2 on are those of
+# the other flows.
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example app's node_modules (the default
-# update server is `ferrobase serve --app example`), and the release binary of e2e-native/build-binaries.sh
-# <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
+# update server and the server of the flow queue are `ferrobase serve` of example/), and the release binary of
+# e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
 #
 # What it does:
 #  1. Builds target/release/ferrobase when a source of crates/ or the Hermes compiler is newer than it.
 #  2. Runs `ferrobase fingerprint` and `ferrobase build-native` for the fixture with PATH=/usr/bin:/bin and no other
-#     environment than TMPDIR and FERROBASE_PUBLIC_E2E_NONCE (it stops when node, bun, deno, npm, npx or pnpm is on
-#     that PATH): no Node in the build. The nonce is new for each run; the build inlines it into the bundle's code,
-#     and the app logs it in its start line: so the checks prove that the running app executes THIS run's bundle.
+#     environment than TMPDIR, FERROBASE_PUBLIC_E2E_NONCE and FERROBASE_PUBLIC_E2E_SERVER (it stops when node, bun,
+#     deno, npm, npx or pnpm is on that PATH): no Node in the build. The nonce is new for each run; the build inlines
+#     it into the bundle's code, and the app logs it in its start line: so the checks prove that the running app
+#     executes THIS run's bundle. The server value is the WebSocket address of the server of the flow queue: the
+#     port of the runner's relay (lib/relay.py, bound at the start and held to the end), on the host's loopback as
+#     the device reaches it.
 #     It runs `build-native` two times: with React Compiler on (the bundle of every step) and with
 #     `--no-react-compiler` (the bundle of the step memo-off only). The JSON of each build must show its state.
 #  3. Stale check of the binary: the binary and its record (bin/<binary>.record, written by build-binaries.sh,
@@ -98,6 +103,9 @@ source "$HERE/lib/record.sh"
 expected_checks() {
     case "$1" in
         smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 5 ;;
+        sqlite | sqlite-again) echo 6 ;;
+        queue-write) echo 8 ;;
+        queue-read) echo 9 ;;
         styled | depfix | location-ios | location-android | q6-system-light | q6-ocean-system-dark | q6-ocean-system-light \
             | q6-system | q6-hold | q6-disabled) echo 4 ;;
         assets | q6-system-dark) echo 10 ;;
@@ -108,12 +116,12 @@ expected_checks() {
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6)
-EXPECTED_STEPS_ALL=24
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue)
+EXPECTED_STEPS_ALL=28
 # 10 checks before the device (ota patch --check, bytecode, native.json, warnings, React Compiler on, the build with
-# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 198 of the
-# 24 steps, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=212
+# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 231 of the
+# 28 steps, 1 that the server of the flow queue was ready, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=246
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -224,13 +232,101 @@ NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 [ ${#NONCE} = 16 ] || fail_setup "no nonce from /dev/urandom"
 BUILD_ENV=(env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" FERROBASE_PUBLIC_E2E_NONCE="$NONCE")
 if [ "${FLOWS[*]+"${FLOWS[*]}"}" = ota ]; then
-    # The flow ota has its own bundles, servers, steps and checks (lib/ota.sh).
+    # The flow ota has its own bundles, servers, steps and checks (lib/ota.sh). It has no step of the flow queue, so
+    # its builds get no server of that flow.
     # shellcheck source=lib/ota.sh
     source "$HERE/lib/ota.sh"
     # Not in a `||` list: `set -e` must act inside the function. Its last command fails when a check failed.
     ota_main
     exit 0
 fi
+
+# The server of the flow queue. The build inlines its address, so the address must exist before the build, and no
+# server may run before the step queue-read. The relay (lib/relay.py) binds port 0 at the start of the run, prints
+# the port that it got, and holds it to the end: no other process can take it. Until the server is ready it closes
+# each connection at once (a host with no server); then it relays to the server's own port (`--port 0`, read from
+# the server's ready line), which the runner writes into the relay's target file. This sync server is not the
+# default update server below.
+QUEUE_RELAY_PID=
+QUEUE_SERVER_PID=
+QUEUE_DRAIN_PID=
+QUEUE_TARGET="$RUN/queue-relay.target"
+# queue_relay_start: starts the relay and reads its port (the first line of its output: an event) into QUEUE_PORT.
+queue_relay_start() {
+    local fifo="$RUN/queue-relay.fifo"
+    rm -f "$QUEUE_TARGET"
+    mkfifo "$fifo"
+    python3 -I "$HERE/lib/relay.py" "$QUEUE_TARGET" > "$fifo" 2> "$RUN/queue-relay.err" &
+    QUEUE_RELAY_PID=$!
+    exec 4< "$fifo"
+    IFS= read -r QUEUE_PORT <&4 || QUEUE_PORT=
+    exec 4<&-
+    case "$QUEUE_PORT" in '' | *[!0-9]*) return 1 ;; esac
+}
+queue_relay_stop() {
+    if [ -n "$QUEUE_RELAY_PID" ]; then
+        kill "$QUEUE_RELAY_PID" 2> /dev/null || true
+        wait "$QUEUE_RELAY_PID" 2> /dev/null || true
+        QUEUE_RELAY_PID=
+    fi
+}
+# queue_server_start: starts `ferrobase serve` of the example app (a new data directory, port 0) and waits for its
+# ready line on stdout (an event: the line, or the end of the server's output when it exits first); then the relay
+# forwards to the port of that line. Its output: queue-server.log and queue-server.err in $RUN.
+queue_server_start() {
+    local data fifo="$RUN/queue-server.fifo" line ready='' port
+    data=$(mktemp -d "${TMPDIR:-/tmp}/ferrobase-queue-XXXXXX") || return 1
+    echo "$data" > "$RUN/queue-server.data"
+    mkfifo "$fifo"
+    # --allow-origin: React Native on Android sends the endpoint's own origin (`http://10.0.2.2:<relay port>`) in the
+    # upgrade, and the server lets in only localhost origins and the ones that this flag names.
+    "$FB" serve --app "$REPO/example" --data "$data" --port 0 --insecure-dev-auth \
+        --allow-origin "http://$HOST_LOOPBACK:$QUEUE_PORT" \
+        --dev-user 0616C696365000000000000000 > "$fifo" 2> "$RUN/queue-server.err" &
+    QUEUE_SERVER_PID=$!
+    echo "  waiting for the ready line of the server (pid $QUEUE_SERVER_PID; $RUN/queue-server.err)"
+    exec 3< "$fifo"
+    while IFS= read -r line <&3; do
+        echo "$line" >> "$RUN/queue-server.log"
+        case "$line" in *'"event":"ready"'*) ready=1; break ;; esac
+    done
+    if [ -z "$ready" ]; then
+        exec 3<&-
+        return 1
+    fi
+    # The rest of the server's output, so that a later line never blocks it.
+    cat <&3 >> "$RUN/queue-server.log" &
+    QUEUE_DRAIN_PID=$!
+    exec 3<&-
+    port=$(sed -n 's/.*"url":"http:\/\/127\.0\.0\.1:\([0-9]*\)".*/\1/p' <<< "$line")
+    [ -n "$port" ] || return 1
+    QUEUE_SERVER_PORT=$port
+    # A whole file at once: the relay reads it at each new connection.
+    echo "$port" > "$QUEUE_TARGET.tmp"
+    mv "$QUEUE_TARGET.tmp" "$QUEUE_TARGET"
+}
+# queue_server_stop: the relay closes new connections again; the server ends (SIGTERM); its data directory goes.
+queue_server_stop() {
+    rm -f "$QUEUE_TARGET"
+    if [ -n "$QUEUE_SERVER_PID" ]; then
+        kill "$QUEUE_SERVER_PID" 2> /dev/null || true
+        wait "$QUEUE_SERVER_PID" 2> /dev/null || true
+        QUEUE_SERVER_PID=
+    fi
+    if [ -n "$QUEUE_DRAIN_PID" ]; then
+        wait "$QUEUE_DRAIN_PID" 2> /dev/null || true
+        QUEUE_DRAIN_PID=
+    fi
+    if [ -f "$RUN/queue-server.data" ]; then
+        rm -rf "$(cat "$RUN/queue-server.data")"
+        rm -f "$RUN/queue-server.data"
+    fi
+}
+trap 'queue_server_stop; queue_relay_stop' EXIT
+queue_relay_start || fail_setup "the relay of the flow queue gave no port: $(cat "$RUN/queue-relay.err")"
+echo "the relay of the flow queue listens on port $QUEUE_PORT"
+QUEUE_SERVER="ws://$HOST_LOOPBACK:$QUEUE_PORT/ws"
+BUILD_ENV+=(FERROBASE_PUBLIC_E2E_SERVER="$QUEUE_SERVER")
 # The installed One has the launcher patch: else the binary's launcher would not read the app's URL file.
 if "${BUILD_ENV[@]}" "$FB" ota patch --app "$FIXTURE" --check > "$RUN/ota-patch-check.out" 2>&1; then
     record ok "ota patch --check: $(tail -1 "$RUN/ota-patch-check.out")"
@@ -276,7 +372,7 @@ fi
 # update id of the build with the compiler off. With the compiler on, the compiler skips exactly five functions:
 # Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import), Q6 (a ref in render), and
 # Depfix and LocationScreen (each uses a catch parameter: the stale-catch guard of crates/ferrobase-react-compiler).
-# So the components of app/worklet.tsx and the other parents of the lab page are compiled.
+# So the components of app/worklet.tsx, app/sqlite.tsx and the other parents of the lab page are compiled.
 COMPILER_FACTS=$(python3 -I - "$RUN/build.json" "$RUN/build-off.json" <<'PY'
 import json, sys
 on, off = (json.load(open(path)) for path in sys.argv[1:])
@@ -372,7 +468,7 @@ fi
 (cd "$REPO" && exec "$FB" serve --app example --data "$SERVER_DATA" --port 0 --insecure-dev-auth \
     --prebuilt-native "$RUN/bundle" > "$RUN/server.out" 2> "$RUN/server.log") &
 SERVER_PID=$!
-trap stop_server EXIT
+trap 'stop_server; queue_server_stop; queue_relay_stop' EXIT
 # The first line on stdout is the ready line; the end of the process first is a failure.
 "${ASSERT[@]}" wait "$RUN/server.out" 0 '"event":"ready"' "$SERVER_PID" > /dev/null 2> "$RUN/server-wait.err" \
     || { SERVER_PID=; fail_setup "the default update server ended before its ready line: $(tail -3 "$RUN/server.log")"; }
@@ -385,7 +481,7 @@ print(urlsplit(ready['url']).port, update.get('updateId', 'none'))
 PY
 ) || fail_setup "cannot read the ready line of the default update server ($RUN/server.out)"
 read -r SERVER_PORT SERVED_ID <<< "$SERVER_FACTS"
-SERVER_URL="http://$OTA_SERVER_HOST:$SERVER_PORT"
+SERVER_URL="http://$HOST_LOOPBACK:$SERVER_PORT"
 # The start link's query (maestro/open.yaml): the server URL, percent-encoded.
 QUERY="?server=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SERVER_URL")"
 if [ "$SERVED_ID" = "$UPDATE_ID" ]; then
@@ -396,6 +492,8 @@ fi
 
 echo "== device"
 cleanup() {
+    queue_server_stop
+    queue_relay_stop
     log_reader_stop
     stop_server
     if [ -n "${DEVICE:-}" ]; then
@@ -569,6 +667,36 @@ memo_steps() {
     fi
 }
 
+# Spike S4, part 1 (docs/plans/2026-12-07-sync-2c-offline.md, Task 4): op-sqlite stores rows that stay over a stop of
+# the app. The first step starts with no app data; the second stops the app and starts it with its data.
+sqlite_steps() {
+    step sqlite sqlite 1 -- 'line:^\[fixture\] sqlite rows=0 last=0 journal=wal$' 'line:^\[fixture\] sqlite added n=2$'
+    step sqlite-again sqlite-again 1 -- 'line:^\[fixture\] sqlite rows=1 last=2 journal=wal$' \
+        'line:^\[fixture\] sqlite added n=3$'
+}
+
+# Spike S4, part 2 (docs/plans/2026-12-07-sync-2c-offline.md, Task 19): the offline write queue on SQLite. The step
+# queue-write makes two writes with no server and stops the app (its flow); the runner then starts the server; the
+# step queue-read starts the app with its data. The rows of the subscription come only from the server, so `rows=2`
+# with the two titles proves that the stored writes reached it, each one time.
+queue_steps() {
+    step queue-write queue-write 1 -- 'line:^\[fixture\] queue entries=2 mode=persistent socket=(connecting|closed)$' \
+        'line:^\[fixture\] queue stored=2$' 'noline:^\[fixture\] queue rows=' 'noline:^\[fixture\] queue error'
+    [ -z "$STOPPED" ] || return 0
+    if queue_server_start; then
+        record ok "queue: the server of example/ is ready on port $QUEUE_SERVER_PORT, behind the relay on port $QUEUE_PORT"
+    else
+        record FAIL "queue: the server ended before its ready line: $(tail -3 "$RUN/queue-server.err" | tr '\n' ' ')(see $RUN/queue-server.err); queue-read does not run"
+        queue_server_stop
+        return 0
+    fi
+    # The first status line after the load has the two stored writes; the last, after the server's answers, none.
+    step queue-read queue-read 1 -- 'line:^\[fixture\] queue entries=2 mode=persistent socket=(connecting|open)$' \
+        'line:^\[fixture\] queue entries=0 mode=persistent socket=open$' 'line:^\[fixture\] queue rows=2$' \
+        'line:^\[fixture\] queue titles=native 1,native 2$' 'noline:^\[fixture\] queue error'
+    queue_server_stop
+}
+
 run_flow() {
     case "$1" in
         smoke) step smoke smoke 1 -- 'line:^\[fixture\] env FIXTURE_NOT_SET=undefined$' ;;
@@ -583,7 +711,9 @@ run_flow() {
         location) step "location-$PLATFORM" "location-$PLATFORM" 1 -- ;;
         deep-link) step deep-link deep-link 1 -- 'noline:^\[fixture-gesture\] err' ;;
         q6) q6_steps ;;
-        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix memo worklet location deep-link q6; ota alone)" ;;
+        sqlite) sqlite_steps ;;
+        queue) queue_steps ;;
+        *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]}; ota alone)" ;;
     esac
 }
 

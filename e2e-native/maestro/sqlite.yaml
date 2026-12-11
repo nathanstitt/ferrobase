@@ -1,0 +1,16 @@
+# Spike S4, part 1 (app/sqlite.tsx): op-sqlite with no app data. The page logs an empty table in WAL mode; two taps
+# add the rows 1 and 2 (the second tap deletes row 1). sqlite-again.yaml reads the file after a stop of the app.
+appId: ${APP_ID}
+---
+- clearState
+- runFlow: open.yaml
+- tapOn:
+    id: "go-sqlite"
+- assertVisible: "sqlite ready"
+- tapOn:
+    id: "sqlite-add"
+- assertVisible: "n:1"
+- tapOn:
+    id: "sqlite-add"
+- assertVisible: "n:2"
+- runFlow: mark.yaml

@@ -28,10 +28,11 @@
 # The native app name is `Fixture` in two places that must agree: native.app.name in vite.config.ts (One's
 # prebuild) and ferrobase.nativeAppName in package.json (build-native); crates/ferrobase-build/tests/native.rs
 # checks it. The scheme is `ferrobasefixture`, the bundle identifier `org.ferrobase.e2e.fixture`.
-# Not in this script: a build-time update URL (the app writes its URL at run time) and the Android network config
-# by build type (open decision). The Android binary allows cleartext HTTP (android:usesCleartextTraffic="true",
-# lib/android-cleartext.py) for the local test servers of run.sh ONLY: they are plain HTTP on the host.
-# A product binary must not copy this setting.
+# Not in this script: a build-time update URL (the app writes its URL at run time). The Android binary gets the
+# fixture's network security config (fixture/e2e-network/network_security_config.xml): cleartext only to 10.0.2.2
+# and localhost, for the local test servers of run.sh (plain ws:// and http:// on the host: the sync server of the
+# flow `queue`, the update servers of the flow `ota`). FOR THE FIXTURE ONLY: a product binary or template must not
+# copy it; production apps use wss:// and https://.
 set -euo pipefail
 
 PLATFORM="${1:-}"
@@ -149,8 +150,10 @@ if [ "$PLATFORM" = ios ]; then
              exit 1; }
 fi
 if [ "$PLATFORM" = android ]; then
-    # For the local test server only (see the header).
-    python3 -I "$HERE/lib/android-cleartext.py" set "$FIXTURE/android/app/src/main/AndroidManifest.xml"
+    step "the fixture's network security config (test server only; see the header)"
+    mkdir -p "$FIXTURE/android/app/src/main/res/xml"
+    cp "$FIXTURE/e2e-network/network_security_config.xml" "$FIXTURE/android/app/src/main/res/xml/network_security_config.xml"
+    python3 -I "$HERE/lib/android-network-config.py" set "$FIXTURE/android/app/src/main/AndroidManifest.xml"
 fi
 
 START=$(date +%s)
@@ -258,7 +261,7 @@ GRADLE
     case "$(cat "$LOGS/android-manifest-tree.txt")" in
         *dev.onejs.updates.url*) echo "error: the APK has an update URL" >&2; exit 1 ;;
     esac
-    python3 -I "$HERE/lib/android-cleartext.py" check "$LOGS/android-manifest-tree.txt"
+    python3 -I "$HERE/lib/android-network-config.py" check "$LOGS/android-manifest-tree.txt"
 fi
 echo "native build: $(( $(date +%s) - START )) s"
 

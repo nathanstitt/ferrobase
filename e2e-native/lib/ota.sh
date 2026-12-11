@@ -98,7 +98,7 @@ ota_server_stop() {
 }
 
 ota_server_url() {
-    echo "http://$OTA_SERVER_HOST:${SERVER_PORTS[$1]}"
+    echo "http://$HOST_LOOPBACK:${SERVER_PORTS[$1]}"
 }
 
 # ota_query <n> [<more>]: the query of a start link to server <n>.

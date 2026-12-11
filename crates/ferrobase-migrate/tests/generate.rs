@@ -27,7 +27,7 @@ fn package() -> PackageName {
 /// the JSON text inside its braces or brackets.
 fn schema(collections: &[(&str, &str, &str)]) -> Schema {
     let compiled = |package: &PackageName, body: &str| {
-        Schema::from_compiled(package, &format!(r#"{{"formatVersion":4,"collections":{{{body}}}}}"#)).expect("schema")
+        Schema::from_compiled(package, &format!(r#"{{"formatVersion":5,"collections":{{{body}}}}}"#)).expect("schema")
     };
     let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let body: Vec<String> = collections
@@ -46,7 +46,7 @@ fn notes(fields: &str, indexes: &str) -> Schema {
 
 /// A database at the canonical DDL of `schema`, with foreign keys on, and these rows.
 fn database(schema: &Schema, rows: &str) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for name in schema.collections.keys() {
         for statement in create_statements(schema, &name.table()).expect("ddl") {
             conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
@@ -1335,7 +1335,7 @@ fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the
 
 /// A database made by hand-written DDL: `users` and the table `notes_notes` with this column `v`.
 fn hand_written(column: &str, strict: bool) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let strict = if strict { " STRICT" } else { "" };
     conn.execute_batch(&ids(&format!(
         "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
@@ -1414,4 +1414,176 @@ fn the_last_collection_of_a_package_is_dropped_from_the_part_that_the_caller_giv
     assert_eq!(m.loses_on_up, ["notes_notes"]);
     apply(&conn, &m.up).expect("up");
     assert_shape(&conn, &empty);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The table layout of a collection with search: the document key `_doc` (spec section 6.1).
+
+/// `schema` with a search index on these fields of the collection `notes/<collection>`.
+fn with_search(mut schema: Schema, collection: &str, fields: &[&str]) -> Schema {
+    let name = ferrobase_data::CollectionName::new(&package(), collection).expect("name");
+    let entry = schema.collections.get_mut(&name).expect("the collection");
+    entry.search = Some(ferrobase_data::SearchIndex {
+        fields: fields.iter().map(|field| (*field).to_string()).collect(),
+        analyzer: ferrobase_data::Analyzer::Words,
+        prefix_index: true,
+    });
+    schema
+}
+
+const TITLE_AND_COUNT: &str = r#""title": {"type": "text", "required": true}, "count": {"type": "text", "required": false}"#;
+
+/// The rows of `notes_notes` by id, as (id, title, count, _version, _seq).
+fn note_rows(conn: &Connection) -> Vec<Vec<Sql>> {
+    rows(conn, r#"SELECT "id", "title", "count", "_version", "_seq" FROM "notes_notes" ORDER BY "id""#)
+}
+
+/// The `_doc` of each row of `notes_notes`, by id.
+fn docs(conn: &Connection) -> Vec<Vec<Sql>> {
+    rows(conn, r#"SELECT "id", "_doc" FROM "notes_notes" ORDER BY "id""#)
+}
+
+/// The `INSERT` of the rebuild of `notes_notes`.
+fn rebuild_insert(statements: &[String]) -> &str {
+    statements.iter().find(|s| s.starts_with(r#"INSERT INTO "_new_notes_notes""#)).unwrap_or_else(|| panic!("no copy in {statements:?}"))
+}
+
+/// Three rows, inserted so that the rowid order (n3, n1, n2) is not the id order.
+const THREE_ROWS: &str = r#"
+    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('@n3', 'c', 'z', 4, 7);
+    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('@n1', 'a', NULL, 1, 5);
+    INSERT INTO notes_notes (id, title, count, _version, _seq) VALUES ('@n2', 'b', 'y', 2, 6);"#;
+
+#[test]
+fn a_collection_with_search_gets_the_doc_layout() {
+    let schema = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let statements = create_statements(&schema, "notes_notes").expect("ddl");
+    // The objects of the search index come last (`generate_search.rs` has their text).
+    assert_eq!(statements[2..], ferrobase_migrate::search_statements(&schema, "notes_notes").expect("search statements"));
+    assert_eq!(
+        statements[..2],
+        [
+            "CREATE TABLE \"notes_notes\" (\n    \"id\" TEXT NOT NULL UNIQUE,\n    \"count\" TEXT,\n    \"title\" TEXT NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"_seq\" INTEGER NOT NULL DEFAULT 0,\n    \"_doc\" INTEGER PRIMARY KEY\n) STRICT;",
+            r#"CREATE INDEX "ix_notes_notes:_seq" ON "notes_notes" ("_seq");"#,
+        ]
+    );
+    // A collection without search keeps the layout of part 1a.
+    assert!(create_statements(&notes(TITLE_AND_COUNT, ""), "notes_notes").expect("ddl")[0].contains(r#""id" TEXT PRIMARY KEY NOT NULL"#));
+}
+
+#[test]
+fn search_added_rebuilds_into_the_doc_layout_with_no_decision() {
+    let old = notes(TITLE_AND_COUNT, "");
+    let new = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let conn = database(&old, THREE_ROWS);
+    let before = note_rows(&conn);
+    let m = generated(&conn, &new, &[]).unwrap_or_else(|e| panic!("{e}")).expect("a migration");
+    assert!(!rebuild_insert(&m.up).contains("_doc"), "{:?}", m.up);
+    assert_eq!(m.loses_on_up, Vec::<String>::new());
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(note_rows(&conn), before);
+    // SQLite assigns `_doc` in the order of the copy, which reads the old table in rowid order.
+    assert_eq!(docs(&conn), [[id("n1"), Sql::Integer(2)], [id("n2"), Sql::Integer(3)], [id("n3"), Sql::Integer(1)]]);
+}
+
+#[test]
+fn search_removed_rebuilds_into_the_plain_layout_with_no_decision() {
+    let old = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let new = notes(TITLE_AND_COUNT, "");
+    let conn = database(&old, THREE_ROWS);
+    let before = note_rows(&conn);
+    let m = generated(&conn, &new, &[]).unwrap_or_else(|e| panic!("{e}")).expect("a migration");
+    assert!(!rebuild_insert(&m.up).contains("_doc"), "{:?}", m.up);
+    assert_eq!(m.loses_on_up, Vec::<String>::new());
+    assert_eq!(m.loses_on_down, Vec::<String>::new());
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(note_rows(&conn), before);
+}
+
+#[test]
+fn a_rebuild_for_another_reason_keeps_each_doc() {
+    let old = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let new = with_search(
+        notes(r#""title": {"type": "text", "required": true}, "count": {"type": "int", "required": false}"#, ""),
+        "notes",
+        &["title"],
+    );
+    // Nine rows; the rows with `_doc` 2 to 4 and 6 to 8 are deleted, so the rows keep 1, 5 and 9.
+    let nine: Vec<String> = (1..=9).map(|n| format!("('@n{n}', 't{n}', '{n}')")).collect();
+    let conn = database(
+        &old,
+        &format!(
+            "INSERT INTO notes_notes (id, title, count) VALUES {}; DELETE FROM notes_notes WHERE _doc NOT IN (1, 5, 9);",
+            nine.join(", ")
+        ),
+    );
+    assert_eq!(docs(&conn), [[id("n1"), Sql::Integer(1)], [id("n5"), Sql::Integer(5)], [id("n9"), Sql::Integer(9)]]);
+    let m = migration(&conn, &new, &["--allow-cast notes.count", "--allow-lossy notes.count"]);
+    assert!(rebuild_insert(&m.up).contains(r#""_doc""#), "{:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(docs(&conn), [[id("n1"), Sql::Integer(1)], [id("n5"), Sql::Integer(5)], [id("n9"), Sql::Integer(9)]]);
+    assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(1)], [Sql::Integer(5)], [Sql::Integer(9)]]);
+}
+
+/// Copy rule 4: `_doc` is never added in place. A table that already has the `id` of the `_doc` layout
+/// (`NOT NULL UNIQUE`, as a hand-written migration can leave it) but no `_doc` differs from the wanted table
+/// in the missing `_doc` only; `ALTER TABLE ... ADD COLUMN` cannot add a primary key, so the table is rebuilt.
+#[test]
+fn a_missing_doc_is_never_added_in_place() {
+    let new = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let wanted = create_statements(&new, "notes_notes").expect("ddl");
+    let without_doc = wanted[0].replace(",\n    \"_doc\" INTEGER PRIMARY KEY", "");
+    assert_ne!(without_doc, wanted[0], "the table text has `_doc`");
+    let conn = database(&new, "");
+    conn.execute_batch(r#"DROP TABLE "notes_notes";"#).expect("drop");
+    for statement in [&without_doc, &wanted[1]] {
+        conn.execute_batch(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    conn.execute_batch(&ids(THREE_ROWS)).expect("rows");
+    let before = note_rows(&conn);
+    let m = migration(&conn, &new, &[]);
+    assert!(!m.up.iter().any(|s| s.contains("ADD COLUMN")), "{:?}", m.up);
+    assert!(!rebuild_insert(&m.up).contains("_doc"), "{:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(note_rows(&conn), before);
+    assert_eq!(docs(&conn), [[id("n1"), Sql::Integer(2)], [id("n2"), Sql::Integer(3)], [id("n3"), Sql::Integer(1)]]);
+}
+
+#[test]
+fn a_gone_int_field_is_not_offered_a_rename_to_doc() {
+    let old = notes(r#""title": {"type": "text", "required": true}, "n": {"type": "int", "required": false}"#, "");
+    let new = with_search(notes(TITLE, ""), "notes", &["title"]);
+    let conn = database(&old, "INSERT INTO notes_notes (id, title, n) VALUES ('@n1', 'a', 1);");
+    let needed = match generated(&conn, &new, &[]) {
+        Err(GenerateError::NeedsDecision(needed)) => needed,
+        other => panic!("expected NeedsDecision, got {other:?}"),
+    };
+    let flags: Vec<String> = needed.iter().map(Needed::flag).collect();
+    assert_eq!(flags, ["--allow-drop notes.n"]);
+    let offered: Vec<String> = needed
+        .iter()
+        .flat_map(|n| &n.alternatives)
+        .flat_map(|alternative| &alternative.flags)
+        .filter(|flag| flag.ends_with("_doc"))
+        .cloned()
+        .collect();
+    assert_eq!(offered, Vec::<String>::new());
+}
+
+#[test]
+fn the_down_of_search_added_gives_the_plain_layout_back() {
+    let old = notes(TITLE_AND_COUNT, "");
+    let new = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let conn = database(&old, THREE_ROWS);
+    let (shape, before) = (read_shape(&conn).expect("read"), table_rows(&conn, "notes_notes"));
+    let m = migration(&conn, &new, &[]);
+    apply(&conn, &m.up).expect("up");
+    apply(&conn, down_statements(&m)).expect("down");
+    assert_eq!(read_shape(&conn).expect("read"), shape);
+    assert_eq!(table_rows(&conn, "notes_notes"), before);
 }

@@ -32,7 +32,7 @@ use rolldown_error::BuildDiagnostic;
 use crate::assets::extension;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
-use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
 use crate::react_compiler::{
@@ -944,9 +944,9 @@ pub(crate) async fn bundle_native(
     let target = ClientTarget::Native(options.platform);
     let scan = scan_routes_for(app, target)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, &options.env)?;
+    let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
     let (native_name, name_warning) = native_app_name(app)?;
-    let defines = client_defines(target, &native_name, &public);
+    let defines = client_defines(target, &native_name, &public, EnvMode::Production);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;

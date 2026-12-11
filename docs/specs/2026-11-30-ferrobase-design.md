@@ -166,9 +166,12 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 
 ### FTS
 
-- SQLite FTS5, in the same database and the same transaction as the data. The access rule and the text match are in one SQL query.
-- FTS is behind an engine interface (index, remove, query with a rule filter), so a Tantivy engine can be added later.
-- Collections mark fields for FTS in the schema. The migration generator makes the FTS table and its triggers, and their down steps.
+Built (part 1d, `docs/specs/2026-12-07-data-core-1d-fts-design.md`).
+
+- SQLite FTS5, in the same database and the same transaction as the data. The access rule, the filter and the text match are in one SQL query. Triggers keep the index equal to the rows for every write, also raw SQL.
+- FTS is behind the engine interface `SearchEngine` (`ferrobase_data::search`): `objects` (the SQL objects of an index), `names` (the names and the fill, check and drop statements), `index` (for an engine that does not use triggers; FTS5 does nothing there), `condition` (the match for all rows or for given ids) and `snippet`. Only the file of the FTS5 engine knows the words of FTS5, so a Tantivy engine can be added later.
+- A collection declares `search` in its schema: its text fields (no field with a read rule), the analyzer (`words`, `english` or `trigram`) and a prefix index. The migration generator makes the FTS table, the system column `_doc` and the triggers, fills the index in the migration, and writes the down steps. `ferrobase data reindex` checks and repairs an index.
+- No relevance rank: `bm25` reads counts over rows that the user cannot read. A search is ordered by fields, and each answer has a budget of 5 000 000 operations (`too_many_rows` with the limit `search`).
 
 ### Other services
 
@@ -188,7 +191,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
 - Auth: the client sends its access token in the first message, with its bundle id and schema version.
-- The first message also carries the protocol version. A server serves one version (now 4) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
+- The first message also carries the protocol version. A server serves one version (now 6) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
 
@@ -196,7 +199,8 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
 - Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
-- The protocol version is 4: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec).
+- The protocol version is 6: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec); version 5 reads a `where` with three values for null; version 6 adds search.
+- Full-text search is built (part 1d): a `sub` can have `search` (a text, and optional `prefix`, `fields` and `snippets`) beside its `where`, `orderBy` and `limit`; the answer has the matching rows that the user may read, live, with no rank and no count.
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
@@ -399,8 +403,8 @@ The production build has no module cache: a build of 300 modules takes about 15 
 ### Dev mode
 
 - `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
-- Web: proved with the `rolldown_dev` crate, which has the file watch and the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7).
-- React Fast Refresh: the dev engine gives HMR patches when it is driven from Rust (spike Q7). A Ferrobase client runtime and a WebSocket transport are still necessary.
+- Web: proved with the `rolldown_dev` crate, which has the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7). Built in part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md`): full reload, stylesheet update, the error overlay and the backend restart (stage 1), and React Fast Refresh (stage 2). The file watcher is Ferrobase's own change source (one watcher for the modules, the styles, the config files and the server code, and a seam for tests), not the watcher of `rolldown_dev`, which is off. Routes are lazy compiles in dev mode: a route compiles when a page first opens it.
+- React Fast Refresh on web: built in part 5d, stage 2. The dev engine gives HMR patches when it is driven from Rust (spike Q7). The Ferrobase dev client (a shell and a runtime, two plain JavaScript files in the binary) gets them on its own WebSocket, the dev socket, and the runtime applies them with the rules of Fast Refresh: a component change keeps the state of the page, with React Compiler on. The page runs the app's `react-refresh` from a refresh script before the entry. `--no-fast-refresh` gives a full reload for each JavaScript change.
 - Native dev mode is not proved at all. It needs debug binaries and the React Native dev-server protocol, and gets its own spike before a plan.
 
 ### Build resources
@@ -607,7 +611,7 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1a | Schema file, field types, relations, indexes, migration generator, migration runner, core `users` table | thin slice | built |
 | 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moves to 1c) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
-| 1d | FTS5 behind the engine interface | 1a | |
+| 1d | FTS5 behind the engine interface | 1a | built |
 | 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
 
 ### Spike results (sub-project 0)

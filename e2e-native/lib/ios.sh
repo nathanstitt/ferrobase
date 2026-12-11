@@ -11,8 +11,9 @@ IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
 APP_END_PATTERN=
 # A fatal error of the app (the log has only the app's process and the runner's markers).
 APP_FATAL='FATAL'
-# The host's address as the app sees it (the update servers of run.sh): a simulator app uses the Mac's network.
-OTA_SERVER_HOST=127.0.0.1
+# The host's loopback as the app reaches it (the sync and update servers of run.sh): the simulator shares the host's
+# network.
+HOST_LOOPBACK=127.0.0.1
 
 platform_tools() {
     command -v xcrun > /dev/null || fail_setup "xcrun not found: install Xcode"

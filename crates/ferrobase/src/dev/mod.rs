@@ -1,0 +1,253 @@
+//! `ferrobase dev` (`docs/specs/2026-12-07-build-5d-web-dev-design.md`): the change source of the dev session and the
+//! file watcher that is the change source of the product, the rules of what goes to a page, the events, the frames of
+//! the dev socket, the checks of a request, the site in memory, the dev sockets, the session with its loop, and the
+//! command ([`dev`]).
+pub mod change;
+pub mod classify;
+pub mod clients;
+pub mod events;
+pub mod frames;
+pub mod guard;
+pub mod rules;
+pub mod session;
+pub mod site;
+pub mod watcher;
+
+use std::{
+    io::Write,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    oneshot, watch,
+};
+
+use crate::{Settings, build_command::Interrupt, dev_users::DevUser};
+use change::ChangeSource;
+use events::Event;
+use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions};
+use watcher::{WatchRoots, WatcherSource};
+
+/// What `ferrobase dev` is made from (spec 5).
+pub struct DevArgs {
+    /// The app directory.
+    pub app: PathBuf,
+    /// The data directory.
+    pub data: PathBuf,
+    /// The port on `127.0.0.1` (0 is a free port).
+    pub port: u16,
+    /// The users that `--dev-user` adds.
+    pub dev_users: Vec<DevUser>,
+    /// False with `--no-fast-refresh`.
+    pub fast_refresh: bool,
+    /// The watcher reads the file system at an interval (`--watch-poll`).
+    pub watch_poll: bool,
+    /// The settings of the backend.
+    pub settings: Settings,
+}
+
+/// How `ferrobase dev` stopped in order: a signal came (SIGINT or SIGTERM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stopped {
+    /// The name of the signal.
+    pub signal: &'static str,
+}
+
+impl Stopped {
+    /// The exit code: 128 and the number of the signal, as a shell gives for a process that the signal ended (130 for
+    /// SIGINT, 143 for SIGTERM). Never 0 (spec 5).
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self.signal == "SIGINT" { 130 } else { 143 }
+    }
+}
+
+/// The longest time that a second signal waits for the last close of the database before the process exits.
+const LAST_CLOSE_LIMIT: Duration = Duration::from_secs(1);
+
+/// The listener of `ferrobase dev` until the stop starts: then it drops the socket of the listener, so that a new
+/// connection is refused (review 26: no client gets in after the sockets closed), and tells `closed`.
+struct UntilStop<L> {
+    inner: Option<L>,
+    addr: SocketAddr,
+    stop: watch::Receiver<bool>,
+    closed: Option<oneshot::Sender<()>>,
+}
+
+impl<L> axum::serve::Listener for UntilStop<L>
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+{
+    type Io = L::Io;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let Some(inner) = self.inner.as_mut() else { return std::future::pending().await };
+            let stop = &mut self.stop;
+            let stopped = async move {
+                // A sender that is gone sends no stop.
+                if stop.wait_for(|stopped| *stopped).await.map(|_| ()).is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = stopped => {}
+                accepted = inner.accept() => return accepted,
+            }
+            self.inner = None;
+            if let Some(closed) = self.closed.take() {
+                // The receiver is gone only when the stop no longer waits for it.
+                let _ = closed.send(());
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.addr)
+    }
+}
+
+/// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
+/// once with the code of the first signal. A stop in order that cannot end (a held write, a build that does not end)
+/// then does not hold the developer (review 26).
+async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<RunningDatabase>>, threads: BackendThreads) {
+    interrupt.second().await;
+    let stopped = Stopped { signal: interrupt.received().unwrap_or("SIGINT") };
+    tracing::warn!("a second signal: the server exits now, with no stop in order");
+    let running = async {
+        if let Some(database) = database.get() {
+            database.close_within(LAST_CLOSE_LIMIT).await;
+        }
+    };
+    // Also the database of a start that still runs (review 29): the running database is not that one yet.
+    tokio::join!(running, threads.close_starting_within(LAST_CLOSE_LIMIT));
+    let _ = std::io::stdout().flush();
+    std::process::exit(i32::from(stopped.exit_code()));
+}
+
+/// Writes `line` to stdout and flushes it.
+fn print_line(line: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(line.as_bytes())?;
+    stdout.flush()
+}
+
+/// Prints each event of `events` as one JSON line on stdout, until the session ends. A receiver that falls behind loses
+/// the oldest events: it prints the events that it still has and logs one warning for each loss.
+async fn print_events(mut events: broadcast::Receiver<Event>) {
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                if let Err(error) = print_line(&event.line()) {
+                    tracing::warn!(%error, "the events are not printed: stdout cannot be written");
+                    return;
+                }
+            }
+            Err(RecvError::Lagged(missed)) => tracing::warn!(missed, "the event lines fell behind: some events are not printed"),
+            Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+/// Runs the dev server until SIGINT or SIGTERM. Prints each event as one JSON line on stdout.
+///
+/// The order: SIGINT and SIGTERM are caught (from here on a signal stops the server in order), the file watcher starts
+/// (so that a change during the first build is not lost), the listener binds `127.0.0.1:<port>`, the session starts
+/// (the lock of the data directory, the backend, the first web build), the `ready` line goes to stdout, and then the
+/// server and the loop of the session run.
+///
+/// The first signal starts the stop in order at once (review 26): during the start, the start is cancelled (what it
+/// opened closes as it is dropped), and a start of the backend that runs goes on: `dev` waits for it with the lock of
+/// the data directory held, and stops the backend that it gave (ruling 1 after Task 29). Later, the listener closes,
+/// the running turn of the loop is cancelled, and the loop closes the dev sockets and the engine, stops the backend (the
+/// sync sockets close with 1001 and the database stops), and waits for a start or a stop of a restart that the stop
+/// cancelled, with the lock of the data directory held (review 27, ruling 2 after Task 29). These waits have no time
+/// limit: a second signal exits at once, after a last close of the database.
+///
+/// # Errors
+///
+/// A failure at start that is no build error of the app (the signal handlers, the app directory, the watcher, a port in
+/// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
+/// that does not stop at the end of the loop.
+pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
+    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, settings } = args;
+    tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
+    let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
+    let database = Arc::new(OnceLock::new());
+    let threads = BackendThreads::default();
+    tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone(), threads.clone()));
+    let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
+    let watcher = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
+    let source: Box<dyn ChangeSource> = Box::new(watcher);
+    #[cfg(feature = "test-support")]
+    let (source, end_hook) = crate::test_hooks::dev_end_on_stdin(source);
+    let tcp = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
+    let addr = tcp.local_addr().context("the address of the listener")?;
+    let port = addr.port();
+    let url = format!("http://127.0.0.1:{port}");
+    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone() };
+    let session = tokio::select! {
+        biased;
+        signal = interrupt.wait() => {
+            tracing::info!(signal, "stopped during the start");
+            // The start of the backend runs on with the lock held: wait for it (ruling 1 after Task 29).
+            threads.end().await?;
+            return Ok(Stopped { signal });
+        }
+        session = DevSession::start(options, source) => session?,
+    };
+    let _ = database.set(session.running_database());
+    #[cfg(feature = "test-support")]
+    for hook in end_hook.into_iter().chain(crate::test_hooks::dev_hold_write_on_stdin()) {
+        // A hook whose thread has ended has no one to tell.
+        let _ = hook.send(session.backend_hooks());
+    }
+    // The events of the loop come after `ready`: the receiver exists before the loop runs.
+    let events = session.events();
+    print_line(&session.ready(&url).line()).context("cannot write the ready line to stdout")?;
+    tracing::info!(%url, "listening");
+    tokio::spawn(print_events(events));
+    let router = session.router();
+    let (stop_listener, stop) = watch::channel(false);
+    let (closed, on_closed) = oneshot::channel();
+    let listener = UntilStop { inner: Some(ferrobase_sync::server::listener(tcp)), addr, stop, closed: Some(closed) };
+    let first_signal = {
+        let mut interrupt = interrupt.clone();
+        async move {
+            interrupt.wait().await;
+        }
+    };
+    let close_listener = async move {
+        stop_listener.send_replace(true);
+        // The listener tells when its socket is gone; a listener that is gone already has nothing to close.
+        let _ = on_closed.await;
+        tracing::info!("stopping: the listener is closed");
+    };
+    tokio::select! {
+        served = axum::serve(listener, router) => {
+            // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
+            // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
+            // serve loop has no exit today, so no test reaches this branch.)
+            threads.end().await?;
+            served.context("the server stopped")?;
+            bail!("the server stopped")
+        }
+        ran = session.run_until(first_signal, close_listener) => {
+            ran?;
+            match interrupt.received() {
+                Some(signal) => {
+                    tracing::info!(signal, "stopped");
+                    Ok(Stopped { signal })
+                }
+                None => bail!("the file watcher stopped: start ferrobase dev again"),
+            }
+        }
+    }
+}
