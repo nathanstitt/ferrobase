@@ -80,7 +80,7 @@ expected_checks() {
         start) echo 7 ;;
         refresh) echo 10 ;;
         hooks) echo 10 ;;
-        helper) echo 10 ;;
+        helper) echo 11 ;;
         error) echo 12 ;;
         route) echo 7 ;;
         class) echo 10 ;;
@@ -442,7 +442,12 @@ flow_helper() {
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
         checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
-        checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
+        # The symbolicated stack of the error of the changed module names the line of its `throw` in the source file, which
+        # the patch's map gives.
+        local throw_line
+        throw_line=$(grep -n "throw new Error('N6_DEVICE')" "$FIXTURE/lib/dev-helper.ts" | head -1 | cut -d: -f1)
+        checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" \
+            "line:^\\[fixture\\] dev-stack lib/dev-helper\\.ts:${throw_line:-0}$STACK\$" "noline:$ERRORS"
     fi
     flow_end
 }

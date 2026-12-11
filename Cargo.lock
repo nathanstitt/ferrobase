@@ -952,6 +952,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "nix",
+ "oxc_sourcemap",
  "rolldown",
  "rolldown_common",
  "rolldown_fs_watcher",

@@ -5,13 +5,16 @@
 //  - the helper value (lib/dev-helper.ts), which a component that imports it shows;
 //  - the padding box: its class changes the place of its child, which onLayout reports (`dev-pad <y>`: the top padding);
 //  - the routes of the app, from the sitemap (the flow route adds one);
-//  - the notes of the dev server (package notes), and a button that adds one.
+//  - the notes of the dev server (package notes), and a button that adds one;
+//  - the button `dev-throw`: the stack of an error is symbolicated by the dev server (`dev-stack <file>:<line>`).
 import { newId } from '@ferrobase/client'
 import { useSitemap } from 'one'
 import { useEffect, useState } from 'react'
 import { type LayoutChangeEvent, Pressable, Text, View } from 'react-native'
+import parseErrorStack from 'react-native/Libraries/Core/Devtools/parseErrorStack'
+import symbolicateStackTrace from 'react-native/Libraries/Core/Devtools/symbolicateStackTrace'
 import { log } from '../lib/app-log'
-import { helperValue } from '../lib/dev-helper'
+import { helperValue, throwDeviceError } from '../lib/dev-helper'
 import { useDevNotes } from '../lib/dev-notes'
 
 type DevGlobal = { __devLabMounts?: number }
@@ -45,6 +48,40 @@ function Pad() {
     )
 }
 
+// The place of the first frame of the error of lib/dev-helper.ts, after React Native's own symbolication (a POST to
+// `/symbolicate` of the dev server): `<file>:<line>`.
+async function thrownPlace() {
+    try {
+        throwDeviceError()
+    } catch (error) {
+        try {
+            const { stack } = await symbolicateStackTrace(parseErrorStack(String((error as Error).stack)))
+            return `${stack[0]?.file}:${stack[0]?.lineNumber}`
+        } catch (failure) {
+            return `failed ${String(failure)}`
+        }
+    }
+    return 'no error'
+}
+
+function ThrowButton() {
+    const [place, setPlace] = useState('')
+    const symbolicate = async () => {
+        const found = await thrownPlace()
+        // The log line first: the flow waits for the text on the screen, and the check reads the log after it.
+        log(`dev-stack ${found}`)
+        setPlace(found)
+    }
+    return (
+        <View style={{ alignItems: 'center', gap: 4 }}>
+            <Pressable testID="dev-throw" role="button" onPress={symbolicate} style={{ padding: 8, backgroundColor: '#e5e7eb' }}>
+                <Text>Throw</Text>
+            </Pressable>
+            <Text testID="dev-stack">{`stack:${place}`}</Text>
+        </View>
+    )
+}
+
 function Routes() {
     const sitemap = useSitemap()
     const paths = (sitemap?.children ?? []).map((child) => String(child.href))
@@ -72,6 +109,7 @@ export default function DevLab() {
             <Text testID="dev-text">DEV_LAB_TEXT_A</Text>
             <Text testID="dev-helper">{`helper:${helperValue}`}</Text>
             <Pad />
+            <ThrowButton />
             <Routes />
             <Notes />
         </View>

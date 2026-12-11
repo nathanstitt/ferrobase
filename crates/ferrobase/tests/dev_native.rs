@@ -425,7 +425,6 @@ async fn the_refused_paths_are_404_not_the_page() {
         "/inspector/device?name=x&app=y&device=z&profiling=false",
         "/json/list",
         "/debugger-frontend/index.html",
-        "/symbolicate",
     ] {
         let response = h.get_with(path, Some("text/html")).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");

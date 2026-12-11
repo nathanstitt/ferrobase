@@ -80,6 +80,12 @@ What the developer sees on the device (the rules of "What goes to the page" and 
 
 Two warnings tell you that a change reloads where it could refresh: `fast_refresh_unavailable` (the app has no `react-refresh` package with its development build) and `fast_refresh_two_copies` (a package has its own copy of `react-refresh`, so each JavaScript change of that engine reloads the app; the message names the files). The first is for a web page; the second is for `--native`. `--no-fast-refresh` turns Fast Refresh off for the web page and for each native engine.
 
+#### Stack traces on a phone
+
+LogBox shows the source file and line of an error, not a place in the bundle. The dev server keeps a source map of each native bundle that it serves (the last 4 builds of each platform) and of each patch, in memory, and answers the `POST /symbolicate` request of React Native with them. **No map is served.** No path gives a native map, because a map holds the source text of the app. A frame only gets a map when its file is a bundle URL or a patch URL of this session. The server reads no file from the name in a frame, shows source lines only for a file inside the app that is not hidden (no `.env`, no `..`), and refuses a body over 1 MiB or a stack of more than 500 frames. A file of `node_modules` is mapped, marked `collapse`, and gives no code frame. `/open-stack-frame` and `/open-url` answer 404: the server starts no program.
+
+The server chooses the bundle for a request by the address of the phone that asks: it uses the last bundle that this address loaded (for a request with a `platform`, the last bundle of that platform). Two simulators of one platform on one Mac have the same address, so the later load wins, and a frame of the other can map to a wrong line until that app loads its bundle again.
+
 ```bash
 ./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --port 8081 --native ios --native android
 ```

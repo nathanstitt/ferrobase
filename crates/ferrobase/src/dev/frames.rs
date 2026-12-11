@@ -343,6 +343,12 @@ fn app_file_text(app: &Path, file: &Path) -> Option<String> {
     String::from_utf8(super::read_for_request(&real).ok()?).ok()
 }
 
+/// Whether a source name of a map (`app_path`, relative to the app, with `/`) can give source lines: the rule of the
+/// overlay (`page_errors`). A name with `..`, an absolute name, a Windows form and a hidden part (`.env.local`) cannot.
+pub(crate) fn can_show_source(app_path: &str) -> bool {
+    !app_path.contains(['\\', ':']) && plain_relative(Path::new(app_path))
+}
+
 /// Whether `path` is relative, has only plain parts, and no part is hidden (starts with `.`).
 fn plain_relative(path: &Path) -> bool {
     path.components().all(|part| matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.')))

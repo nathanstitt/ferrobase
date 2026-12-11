@@ -43,7 +43,7 @@ use crate::dev::native_sockets::StockSockets;
 use crate::dev::rules::{Action, Decision, Facts, PageUpdate, decide};
 use crate::dev::secret::SessionSecret;
 use crate::dev::site::DevSite;
-use crate::dev::symbolicate::NativeMaps;
+use crate::dev::symbolicate::{MAX_STACK_FRAMES, MAX_SYMBOLICATE_BODY, NativeMaps, SymbolicateRequest, symbolicate};
 use crate::static_files::{content_type, lookup_key};
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -53,9 +53,6 @@ pub(crate) type NativeGates = Arc<BTreeMap<ClientPlatform, Arc<NativeGate>>>;
 
 /// The order of the native tasks of one batch (spec 6 of 5e: `android`, then `ios`).
 const ORDER: [ClientPlatform; 2] = [ClientPlatform::Android, ClientPlatform::Ios];
-
-/// The paths of the stock binary that a later task answers (Task 27); until then 404.
-const LATER: [&str; 1] = ["/symbolicate"];
 
 /// The query values of a production bundle that the dev server does not follow (spec 7), each with one warning for
 /// each platform.
@@ -251,7 +248,7 @@ impl NativeRoutes {
     /// The answer of a stock React Native path (spec 7), or `None` for a path that the site answers.
     pub(super) async fn answer(&self, method: &Method, uri: &Uri, headers: &HeaderMap, peer: IpAddr) -> Option<Response> {
         let path = uri.path();
-        if is_refused_path(path) || LATER.contains(&path) {
+        if is_refused_path(path) {
             return Some(finish(StatusCode::NOT_FOUND.into_response()));
         }
         if path == "/status" {
@@ -274,6 +271,45 @@ impl NativeRoutes {
             return Some(self.asset(path, platform).await);
         }
         None
+    }
+
+    /// `POST /symbolicate` (spec 17): the frames of the request, mapped with the maps that the session kept for `peer`.
+    /// A session with no native engine answers 404 (LogBox shows the raw stack). The size of the body and the count
+    /// of the frames are limited; no file is read.
+    pub(super) async fn symbolicate(&self, method: &Method, peer: IpAddr, body: Body) -> Response {
+        let bad = |text: &str| {
+            let body = serde_json::json!({ "error": text }).to_string();
+            finish((StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "application/json")], body).into_response())
+        };
+        if self.gates.is_empty() {
+            return finish(StatusCode::NOT_FOUND.into_response());
+        }
+        if method != Method::POST {
+            return finish((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response());
+        }
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_SYMBOLICATE_BODY).await else {
+            return bad("the body is over 1 MiB or cannot be read");
+        };
+        let Ok(request) = serde_json::from_slice::<SymbolicateRequest>(&bytes) else {
+            return bad("the body is no JSON object with a stack of frames");
+        };
+        if request.stack.len() > MAX_STACK_FRAMES {
+            return bad("the stack has more than 500 frames");
+        }
+        let maps = self.maps.clone();
+        // Reading a map of many megabytes is work for a thread of its own, not for the loop.
+        let work = tokio::task::spawn_blocking(move || {
+            symbolicate(request.stack, |file| maps.lock().unwrap_or_else(PoisonError::into_inner).for_frame(peer, file))
+        });
+        let answer = match work.await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::error!(%error, "the symbolication of a stack failed");
+                return finish(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        };
+        let text = serde_json::to_vec(&answer).unwrap_or_default();
+        finish(([(header::CONTENT_TYPE, "application/json")], text).into_response())
     }
 
     /// `GET /<name>.bundle` (spec 7).

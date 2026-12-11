@@ -1190,6 +1190,16 @@ impl DevSession {
                     }
                 }),
             )
+            .route(
+                "/symbolicate",
+                any({
+                    let native = shared.native.clone();
+                    move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, body: axum::body::Body| {
+                        let native = native.clone();
+                        async move { native.symbolicate(&method, peer.ip(), body).await }
+                    }
+                }),
+            )
             .route("/__ferrobase/dev/client.js", get(shell))
             .route(
                 "/__ferrobase/dev/lazy",
