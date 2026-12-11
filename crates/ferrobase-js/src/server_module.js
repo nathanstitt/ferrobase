@@ -12,7 +12,8 @@
 // The native functions:
 // - register(record): the index of the registration, -1 when the table is closed (after the load), -2 past the
 //   largest number of registrations. `record` has no prototype, so Rust reads only its own data properties.
-// - log(level, context, message, extra): one event with the target `ferrobase::server_code`.
+// - log(level, context, message, extra, flags): one event with the target `ferrobase::server_code`; `flags` says that
+//   `extra` was cut (1) or that JSON could not write it (2).
 // - randomBytes(count): an ArrayBuffer of `count` random bytes.
 // - request(text): a promise of the answer of the caller of the call that runs now. Each primitive is one request (the
 //   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
@@ -227,12 +228,71 @@ function logCut(text) {
     return StringToWellFormed(short)
 }
 
-function emit(level, context, message, extra) {
+// The flags of the `extra` of a log call, for Rust.
+const EXTRA_CUT = 1
+const EXTRA_INVALID = 2
+
+/** A `context` or a `message` of `log`: a string, or the value turned into one with `String()`. */
+function logString(value) {
+    if (typeof value === 'string') return value
     try {
-        native.log(level, logCut(logText(context)), logCut(logText(message)), extra === undefined ? undefined : logCut(logText(extra)))
+        return StringConstructor(value)
+    } catch {
+        return '[unprintable]'
+    }
+}
+
+/** The reason of an error of `JSON.stringify`, for the text `[not JSON: <reason>]`. It never throws. */
+function notJsonReason(error) {
+    try {
+        if (error === null) return 'out of memory'
+        const message = error.message
+        if (typeof message !== 'string') return 'unknown'
+        return message.length > 200 ? StringSlice(message, 0, 200) : message
+    } catch {
+        return 'unknown'
+    }
+}
+
+/**
+ * The `extra` of `log` (spec 12.2, item 1): its JSON text and its flags. Text above `MAX_LOG_UNITS` is cut at a
+ * character border (never in a surrogate pair) and gets `EXTRA_CUT`; Rust cuts it again to 8 KiB of UTF-8, at a
+ * character border. A value that JSON cannot write (a cycle, a `bigint`, a function) is `[not JSON: <reason>]` with
+ * `EXTRA_INVALID` (plan 2, E5).
+ */
+function logExtra(extra) {
+    let text
+    try {
+        text = JSONStringify(extra)
+    } catch (error) {
+        return [`[not JSON: ${notJsonReason(error)}]`, EXTRA_INVALID]
+    }
+    if (typeof text !== 'string') return ['[not JSON: the value has no JSON form]', EXTRA_INVALID]
+    if (text.length <= MAX_LOG_UNITS) return [text, 0]
+    let end = MAX_LOG_UNITS
+    const last = StringCharCodeAt(text, end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1
+    return [StringSlice(text, 0, end), EXTRA_CUT]
+}
+
+/** One log call of `log` or `console`. A log call never throws and never changes the result of its call. */
+function emit(level, context, message, extra, fromConsole) {
+    try {
+        if (fromConsole) {
+            native.log(level, 'console', logCut(message), undefined, 0)
+            return
+        }
+        const contextText = logCut(logString(context))
+        const messageText = logCut(logString(message))
+        if (extra === undefined) {
+            native.log(level, contextText, messageText, undefined, 0)
+            return
+        }
+        const pair = logExtra(extra)
+        native.log(level, contextText, messageText, logCut(pair[0]), pair[1])
     } catch {
         try {
-            native.log(level, 'console', '[unprintable log call]', undefined)
+            native.log(level, 'console', '[unprintable log call]', undefined, 0)
         } catch {}
     }
 }
@@ -859,7 +919,7 @@ function consoleCall(...args) {
         // Each part is cut first, so that a call costs no more than the cut of its text.
         line += logCut(logText(args[i]))
     }
-    emit('info', 'console', line, undefined)
+    emit('info', 'console', line, undefined, true)
 }
 
 const console = {

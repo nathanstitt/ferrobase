@@ -626,6 +626,11 @@ impl Pool {
         self.registrations.clone()
     }
 
+    /// The build id of the bundle, for the spans of the calls.
+    pub(crate) fn build_id(&self) -> &str {
+        &self.shared.bundle.build_id
+    }
+
     /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.
     #[must_use]
     pub fn call_limit(&self) -> Duration {
@@ -839,8 +844,15 @@ impl ServerCode for Pool {
     /// Runs the guards of each op, in order, before the transaction (spec section 9.1). The guards of one op have
     /// `guard_limits.guard` together; the guards of the batch have `guard_limits.transaction` together, with their own
     /// count. A guard reads through the attached database as `user`, and cannot write.
-    fn guard(&self, session: &mut dyn HookSession, user: &User, ops: &[Op], old: &[Option<Row>]) -> Result<(), WriteError> {
-        self.guard_ending(session, user, ops, old, None)
+    fn guard(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
+        self.guard_ending(session, user, request_id, (ops, old), None)
     }
 }
 
@@ -856,6 +868,7 @@ impl Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
+        request_id: &str,
         ops: &[Op],
         old: &[Option<Row>],
         until: Instant,
@@ -863,10 +876,10 @@ impl Pool {
         // The deadlines of the guards are on the clock of the session (`session_now`); the rest of the call is read once
         // from the pool's timer. With a held timer the two clocks are one.
         if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) {
-            return self.guard_ending(session, user, ops, old, Some(until));
+            return self.guard_ending(session, user, request_id, (ops, old), Some(until));
         }
         let rest = until.saturating_duration_since(self.shared.timer.now());
-        self.guard_ending(session, user, ops, old, Instant::now().checked_add(rest))
+        self.guard_ending(session, user, request_id, (ops, old), Instant::now().checked_add(rest))
     }
 
     /// The clock of the deadlines that a session gets: the real clock, or the pool's timer when it is held
@@ -880,8 +893,8 @@ impl Pool {
         &self,
         session: &mut dyn HookSession,
         user: &User,
-        ops: &[Op],
-        old: &[Option<Row>],
+        request_id: &str,
+        (ops, old): (&[Op], &[Option<Row>]),
         call_end: Option<Instant>,
     ) -> Result<(), WriteError> {
         let batch_end = match (self.session_now().checked_add(self.guard_limits.transaction), call_end) {
@@ -890,7 +903,7 @@ impl Pool {
             (None, call_end) => call_end,
         };
         let mut reader = Reader { database: self.database(), user };
-        let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
         for (place, op) in ops.iter().enumerate() {
             let collection = collection_of(op);
             let operation = Operation::of(op);

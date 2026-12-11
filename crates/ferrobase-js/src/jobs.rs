@@ -10,14 +10,16 @@
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, Origin, WriteError};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
+use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
+use crate::trace::{Outcome, PACKAGE, record_end};
 use crate::{CallError, CallTarget, Class, Place, Pool, PoolSettings, Registrations, TopCall};
 
 /// The job permits of each shared thread by default (spec 11.3).
@@ -317,9 +319,14 @@ impl Inner {
 
 /// One run of a claimed job on `place`, then the end of its row. The permit and the claim go at the end.
 async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
-    let end = run_on_place(&inner, &job, place).await;
+    let request_id = request_id(inner.clock.now_ms());
+    let span = span_of(&job, &request_id, inner.pool.build_id());
+    let started = Instant::now();
+    let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
+    record_end(&span, started, outcome);
     let (database, id) = (inner.database.clone(), job.id.clone());
-    match blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).await {
+    let ended = blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).instrument(span.clone()).await;
+    span.in_scope(|| match ended {
         Ok(None) => {}
         Ok(Some(twin)) => tracing::warn!(
             job_id = %job.id, by = %twin, name = %job.name,
@@ -329,39 +336,61 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
             job_id = %job.id, name = %job.name, error = %error,
             "the end of a job run was not stored; the row stays running until the next start"
         ),
-    }
+    });
     inner.ended.fetch_add(1, Ordering::SeqCst);
     inner.run_ends.send_modify(|value| *value += 1);
     drop(permit);
     drop(claim);
 }
 
-/// The call of the job on its place, and how its row ends.
-async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place) -> JobEnd {
+/// The span of a job run (spec 12.2, item 2): `info`, with the request id of the run and `enqueued_by`, the request id
+/// of the enqueue; `duration_us`, `outcome` and `reason` are recorded at its end.
+fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span {
+    tracing::info_span!(
+        "ferrobase.job",
+        package = PACKAGE,
+        kind = "job",
+        job = job.name.as_str(),
+        job.id = job.id.as_str(),
+        attempt = job.attempts,
+        request_id,
+        enqueued_by = job.origin.as_deref(),
+        depth = 0_u8,
+        build_id,
+        duration_us = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        reason = tracing::field::Empty,
+    )
+}
+
+/// The call of the job on its place, with the request id of the run: how its row ends, and the outcome of its span.
+async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id: String) -> (JobEnd, Outcome) {
     let Some(index) = inner.registrations.jobs.get(&job.name).copied() else {
         drop(place);
         tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
-        return JobEnd::Failed { error: "unknown_job".to_string() };
+        return (JobEnd::Failed { error: "unknown_job".to_string() }, Outcome::ERROR);
     };
     let payload: serde_json::Value = match serde_json::from_str(&job.payload) {
         Ok(payload) => payload,
         Err(error) => {
             drop(place);
             tracing::error!(job_id = %job.id, name = %job.name, "job_payload_invalid: the stored payload is not JSON; the job fails");
-            return JobEnd::Failed { error: format!("the stored payload is not JSON: {error}") };
+            return (JobEnd::Failed { error: format!("the stored payload is not JSON: {error}") }, Outcome::ERROR);
         }
     };
     let input = json!({ "payload": payload, "job": { "id": job.id, "name": job.name, "attempt": job.attempts } }).to_string();
     let call = TopCall {
         target: CallTarget::Job { index },
         input,
-        origin: Origin { request_id: request_id(inner.clock.now_ms()), caller: None, depth: 0, chain: Vec::new() },
+        origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new() },
         limit: inner.pool.call_limit(),
         job: Some(job.id.clone()),
     };
-    match place.run(call).await {
-        Ok(_) => JobEnd::Done,
-        Err(failure) => failed_attempt(inner, job, &failure),
+    let result = place.run(call).await;
+    let outcome = Outcome::of_result(&result);
+    match result {
+        Ok(_) => (JobEnd::Done, outcome),
+        Err(failure) => (failed_attempt(inner, job, &failure), outcome),
     }
 }
 

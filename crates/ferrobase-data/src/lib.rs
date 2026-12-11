@@ -23,6 +23,7 @@ pub mod schema;
 mod server_read;
 mod session;
 mod stamp;
+mod trace;
 mod tx;
 mod wire;
 mod write_key;
@@ -63,6 +64,7 @@ pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
     Operation, Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
 };
+pub use trace::{Entered, TraceContext};
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};

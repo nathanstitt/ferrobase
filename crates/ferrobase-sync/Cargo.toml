@@ -34,6 +34,8 @@ ferrobase-sync = { path = ".", features = ["test-support"] }
 # The gates of the pool's test server (`__test.wait`) in the tests of hooks.
 ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
 proptest.workspace = true
+# The capture of the log events of a write, with their spans (`tests/logging.rs`).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [lints]
 workspace = true

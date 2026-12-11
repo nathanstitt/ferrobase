@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ferrobase_data::{CollectionName, HookTimer, Operation, PackageName, Schema};
 use ferrobase_js::{Bundle, LoadError, MAX_REGISTRATIONS, RawRegistration, Registrations, RuntimeSettings, RuntimeThread};
+use ferrobase_testlog::Event;
 use tracing_subscriber::layer::SubscriberExt;
 
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
@@ -774,92 +775,11 @@ fn a_panic_in_a_host_function_ends_the_thread_and_not_the_process() {
     assert_eq!(check(GOOD).unwrap().all.len(), 6);
 }
 
-/// One event of the log, with its level, target and fields.
-#[derive(Debug, Clone)]
-struct Event {
-    level: tracing::Level,
-    target: String,
-    fields: Vec<(String, String)>,
-}
-
-impl Event {
-    fn field(&self, name: &str) -> Option<&str> {
-        self.fields.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str())
-    }
-}
-
-#[derive(Clone, Default)]
-struct Collect(Arc<Mutex<Vec<Event>>>);
-
-struct Fields<'a>(&'a mut Vec<(String, String)>);
-
-impl tracing::field::Visit for Fields<'_> {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.push((field.name().to_string(), value.to_string()));
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.push((field.name().to_string(), format!("{value:?}")));
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collect {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let mut fields = Vec::new();
-        event.record(&mut Fields(&mut fields));
-        let metadata = event.metadata();
-        self.0.lock().unwrap().push(Event { level: *metadata.level(), target: metadata.target().to_string(), fields });
-    }
-}
-
 /// The events of the load of `code`; the runtime thread carries the dispatcher of the thread that starts it.
 fn events_of_load(code: &str) -> Vec<Event> {
-    keep_call_sites_open();
-    let collect = Collect::default();
-    let subscriber = tracing_subscriber::registry().with(collect.clone());
-    let started = tracing::subscriber::with_default(subscriber, || start(code).map(|_| ()));
+    let (logs, started) = ferrobase_testlog::capture(|| start(code).map(|_| ()));
     started.unwrap();
-    collect.0.lock().unwrap().clone()
-}
-
-/// A subscriber that wants each call site "sometimes" and no event.
-struct Sometimes;
-
-impl tracing::Subscriber for Sometimes {
-    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-
-    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::TRACE)
-    }
-
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        false
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-/// The tests of this binary run at one time on many threads, most with no subscriber. tracing keeps one interest for
-/// each call site: a call site that a thread with no subscriber reaches while no other dispatcher lives can be cached
-/// as "never", and a later test's subscriber then sees none of its events. A second dispatcher that lives for the
-/// whole run and wants each call site "sometimes" makes tracing ask the current dispatcher at each event.
-fn keep_call_sites_open() {
-    static OPEN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    OPEN.get_or_init(|| tracing::Dispatch::new(Sometimes));
+    logs.events
 }
 
 fn server_code(events: &[Event]) -> Vec<&Event> {
@@ -879,7 +799,7 @@ fn console_and_log_make_events_of_server_code() {
     );
     let events = server_code(&events);
     let shown: Vec<_> =
-        events.iter().map(|event| (event.level, event.field("context"), event.field("message"), event.field("extra"))).collect();
+        events.iter().map(|event| (event.level, event.field("context"), Some(event.message.as_str()), event.field("extra"))).collect();
     assert_eq!(
         shown,
         [
@@ -915,15 +835,14 @@ fn the_log_of_one_load_is_bounded_per_call_and_in_total() {
     let logged = server_code(&events);
     assert!(!logged.is_empty());
     for event in &logged {
-        let message = event.field("message").unwrap();
+        let message = &event.message;
         assert!(message.len() <= 8 * 1024, "{}", message.len());
         assert!(message.starts_with('é'));
     }
-    let total: usize = logged.iter().map(|event| event.field("message").map_or(0, str::len)).sum();
+    let total: usize = logged.iter().map(|event| event.message.len()).sum();
     assert!(total <= 1024 * 1024, "{total}");
     assert!(logged.len() < 4000, "{}", logged.len());
-    let spent: Vec<&Event> =
-        events.iter().filter(|event| event.fields.iter().any(|(_, value)| value.contains("log_budget_spent"))).collect();
+    let spent: Vec<&Event> = events.iter().filter(|event| event.is("log_budget_spent")).collect();
     assert_eq!(spent.len(), 1, "{spent:?}");
     assert_eq!(spent[0].level, tracing::Level::WARN);
 }
@@ -953,7 +872,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
 
 #[test]
 fn a_log_text_with_control_characters_gives_one_line_for_each_call() {
-    keep_call_sites_open();
+    ferrobase_testlog::keep_call_sites_open();
     let buffer = Buffer::default();
     // The fmt layer that the binary uses (`init_tracing`), on a registry as in `events_of_load`.
     let subscriber = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_writer(buffer.clone()).with_ansi(false));

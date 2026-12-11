@@ -19,9 +19,12 @@ use std::time::Duration;
 use ferrobase_data::{CollectionName, Commit, HookTable, OldRow, Operation, Origin, Row, User, Value as RowValue};
 use serde_json::{Map, Value, json};
 
+use tracing::Instrument;
+
 use crate::CallTarget;
 use crate::pool::Shared;
 use crate::shared::{self, CallError, Class, Place, TopCall};
+use crate::trace::{Outcome, PACKAGE, record_end};
 
 /// One `after` hook call that waits or runs.
 pub(crate) struct AfterRun {
@@ -334,6 +337,8 @@ impl Drop for Running {
 /// Runs one `after` hook on its place and logs its end. `running` is the guard of the run, made before the task.
 async fn run_one(place: Place, run: AfterRun, mut running: Running) {
     let shared = running.shared.clone();
+    let span = span_of(&run, &shared.bundle.build_id);
+    let started = std::time::Instant::now();
     let result = match input_text(&run) {
         Ok(input) => {
             let call = TopCall {
@@ -344,7 +349,7 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
                 // An `after` run is not part of a job run: its writes have no key.
                 job: None,
             };
-            place.run(call).await
+            place.run(call).instrument(span.clone()).await
         }
         Err(error) => {
             drop(place);
@@ -355,8 +360,29 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
             })
         }
     };
-    report(&run, &result);
+    record_end(&span, started, Outcome::of_result(&result));
+    span.in_scope(|| report(&run, &result));
     running.ended = true;
+}
+
+/// The span of an `after` run (spec 12.2, item 2): `debug`, with the request id of the write and the sequence number
+/// of its commit; `duration_us`, `outcome` and `reason` are recorded at its end.
+fn span_of(run: &AfterRun, build_id: &str) -> tracing::Span {
+    tracing::debug_span!(
+        "ferrobase.after",
+        package = PACKAGE,
+        kind = "after",
+        collection = %run.collection,
+        operation = run.operation.as_str(),
+        request_id = run.origin.request_id.as_str(),
+        user.id = run.user.as_ref().map(|user| user.id.as_str()),
+        seq = run.seq,
+        depth = run.origin.depth,
+        build_id,
+        duration_us = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        reason = tracing::field::Empty,
+    )
 }
 
 /// Logs the end of a run that did not end well: a run that the end of its thread ended is lost (`after_hook_lost`);

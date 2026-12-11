@@ -2419,7 +2419,7 @@ pub(crate) struct WriteCommand {
     /// The claim of a caller that can end (`Database::write_unless_gone`): the writer runs the write only when it takes
     /// the claim before the caller gives it up.
     claim: Option<Arc<WriteClaim>>,
-    span: tracing::Span,
+    span: crate::TraceContext,
     reply: Sender<Result<Written, WriteError>>,
 }
 
@@ -2497,7 +2497,8 @@ fn claim_commit(claim: Option<&WriteClaim>) -> Result<(), WriteError> {
     }
 }
 
-/// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
+/// Each command carries the caller's `TraceContext` (its dispatcher and its span), so that the writer thread's events,
+/// and the hook calls that the writer makes, keep the caller's context (spec 12.2, item 4).
 pub(crate) enum WriterCommand {
     Write(Box<WriteCommand>),
     /// An explicit transaction of server code: the writer serves its requests until it ends (`crate::tx`).
@@ -2506,18 +2507,18 @@ pub(crate) enum WriterCommand {
     Sql(Box<SqlCommand>),
     Run {
         job: Box<dyn FnOnce(&mut Connection) + Send>,
-        span: tracing::Span,
+        span: crate::TraceContext,
         done: Sender<Result<(), WriterError>>,
     },
     Trim {
-        span: tracing::Span,
+        span: crate::TraceContext,
         reply: Sender<Result<TrimReport, WriterError>>,
     },
     /// A command of the job runner (spec 11.3 and 11.5): a claim, the end of a run, or the recovery after a stop. Each
     /// is its own small transaction on `_jobs`, at the writer's time.
     Jobs {
         command: crate::jobs::JobCommand,
-        span: tracing::Span,
+        span: crate::TraceContext,
         reply: Sender<Result<crate::jobs::JobAnswer, WriteError>>,
     },
     /// Stores a decided refusal under a write key (a guard's refusal, before any transaction), then answers with what
@@ -2525,7 +2526,7 @@ pub(crate) enum WriterCommand {
     StoreRefusal {
         keyed: Keyed,
         error: WriteError,
-        span: tracing::Span,
+        span: crate::TraceContext,
         reply: Sender<Result<Written, WriteError>>,
     },
     /// The orderly stop: the writer removes the mark of an open database (`mark_closed`), closes its connection, and
@@ -2545,7 +2546,7 @@ pub(crate) enum WriterCommand {
         origin: Origin,
         job: crate::jobs::NewJob,
         claim: Option<Arc<WriteClaim>>,
-        span: tracing::Span,
+        span: crate::TraceContext,
         reply: Sender<Result<String, DbError>>,
     },
 }
@@ -3860,7 +3861,7 @@ impl Database {
     /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
     pub fn enqueue_job(&self, origin: &Origin, job: crate::jobs::NewJob, claim: Option<Arc<WriteClaim>>) -> Result<String, DbError> {
         let (reply, answer) = mpsc::channel();
-        let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, span: tracing::Span::current(), reply };
+        let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
         answer.recv().map_err(|_| DbError::from(&writer_gone()))?
     }
@@ -3930,7 +3931,7 @@ impl Database {
     /// Sends one command of the job runner to the writer and waits for its answer.
     fn job_command(&self, command: crate::jobs::JobCommand) -> Result<crate::jobs::JobAnswer, WriteError> {
         let (reply, answer) = mpsc::channel();
-        self.writer.send(WriterCommand::Jobs { command, span: tracing::Span::current(), reply }).map_err(|_| writer_gone())?;
+        self.writer.send(WriterCommand::Jobs { command, span: crate::TraceContext::capture(), reply }).map_err(|_| writer_gone())?;
         answer.recv().map_err(|_| writer_gone())?
     }
 
@@ -4039,7 +4040,7 @@ impl Database {
             return Ok(rows);
         }
         let (reply, answer) = mpsc::channel();
-        let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), claim, span: tracing::Span::current(), reply };
+        let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), claim, span: crate::TraceContext::capture(), reply };
         let stopped = || DbError::from(&writer_gone());
         self.writer.send(WriterCommand::Sql(Box::new(command))).map_err(|_| stopped())?;
         answer.recv().map_err(|_| stopped())?
@@ -4065,7 +4066,7 @@ impl Database {
         let job: Box<dyn FnOnce(&mut Connection) + Send> = Box::new(move |conn| {
             let _ = reply.send(work(conn));
         });
-        self.writer.send(WriterCommand::Run { job, span: tracing::Span::current(), done }).map_err(|_| WriterError::Stopped)?;
+        self.writer.send(WriterCommand::Run { job, span: crate::TraceContext::capture(), done }).map_err(|_| WriterError::Stopped)?;
         status.recv().map_err(|_| WriterError::Stopped)??;
         answer.recv().map_err(|_| WriterError::Stopped)
     }
@@ -4964,7 +4965,7 @@ impl Database {
             session,
             records: true,
             claim: Some(claim),
-            span: tracing::Span::current(),
+            span: crate::TraceContext::capture(),
             reply,
         })?;
         answer.recv().map_err(|_| writer_gone())?
@@ -4999,7 +5000,7 @@ impl Database {
             session,
             records: true,
             claim: Some(claim),
-            span: tracing::Span::current(),
+            span: crate::TraceContext::capture(),
             reply,
         })?;
         answer.recv().map_err(|_| writer_gone())?
@@ -5076,7 +5077,7 @@ impl Database {
             session,
             records,
             claim: None,
-            span: tracing::Span::current(),
+            span: crate::TraceContext::capture(),
             reply,
         })
     }
@@ -5154,7 +5155,7 @@ impl Database {
             return Err(error.clone());
         }
         let (reply, answer) = mpsc::channel();
-        let command = WriterCommand::StoreRefusal { keyed, error: error.clone(), span: tracing::Span::current(), reply };
+        let command = WriterCommand::StoreRefusal { keyed, error: error.clone(), span: crate::TraceContext::capture(), reply };
         self.writer.send(command).map_err(|_| writer_gone())?;
         answer.recv().map_err(|_| writer_gone())?
     }
@@ -5222,7 +5223,7 @@ impl Database {
     /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
     pub fn trim_now(&self) -> Result<TrimReport, WriterError> {
         let (reply, answer) = mpsc::channel();
-        self.writer.send(WriterCommand::Trim { span: tracing::Span::current(), reply }).map_err(|_| WriterError::Stopped)?;
+        self.writer.send(WriterCommand::Trim { span: crate::TraceContext::capture(), reply }).map_err(|_| WriterError::Stopped)?;
         answer.recv().map_err(|_| WriterError::Stopped)?
     }
 }

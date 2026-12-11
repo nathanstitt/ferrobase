@@ -17,7 +17,7 @@ use crate::pool::{Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread,
-    TimeoutOf,
+    TimeoutOf, TraceContext,
 };
 
 /// The class of a call on the shared threads.
@@ -833,6 +833,8 @@ impl Place {
             origin: call.origin.clone(),
             deadline,
             events: EventSink::Tokio(sender),
+            // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
+            trace: TraceContext::capture(),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),

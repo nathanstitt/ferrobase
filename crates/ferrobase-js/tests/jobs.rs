@@ -221,7 +221,7 @@ impl Server {
     }
 
     /// The `job_attempt_failed` events of the job `name`, in order.
-    fn attempts_failed(&self, name: &str) -> Vec<support::Event> {
+    fn attempts_failed(&self, name: &str) -> Vec<ferrobase_testlog::Event> {
         self.events.named("job_attempt_failed").into_iter().filter(|event| event.field("name") == Some(name)).collect()
     }
 }

@@ -27,7 +27,7 @@ use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf}
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
 use crate::runtime::{Budget, Control, JS_STACK_BYTES, Message, Start, State, load_error, note_kept, rejection_tracker, set_natives};
 use crate::table::MAX_REGISTRATIONS;
-use crate::{LoadError, RawRegistration, RegistrationKind};
+use crate::{LoadError, RawRegistration, RegistrationKind, TraceContext};
 
 /// The name of the entry module in each message and stack frame. It is never a path of the host.
 const ENTRY: &str = "server/index.js";
@@ -586,8 +586,9 @@ impl Engine {
         let flow = match message {
             Message::Stop => return false,
             Message::Begin(begun) => self.begin(begun).await,
-            Message::Answer { call, request, text } => self.answer(call, request, text).await,
-            Message::Cut { call } => self.cut(call).await,
+            // Each turn of a call runs in the `TraceContext` of the call (spec 12.2, item 4).
+            Message::Answer { call, request, text } => self.trace_of(call).instrument(self.answer(call, request, text)).await,
+            Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
             #[cfg(feature = "test-support")]
             Message::Eval { script, limit, reply } => {
                 let answer = match &self.write {
@@ -627,10 +628,17 @@ impl Engine {
     async fn begin(&mut self, begun: Begun) -> Flow {
         let nested = self.start.kind == RuntimeKind::Write && begun.parent.is_some_and(|parent| self.calls.contains_key(&parent));
         if nested {
-            return self.start_write(begun).await;
+            let trace = begun.trace.clone();
+            return trace.instrument(self.start_write(begun)).await;
         }
         self.waiting.push_back(begun);
         Flow::Go
+    }
+
+    /// The `TraceContext` of the call `id`, which started or waits; none for a call that the thread does not hold.
+    fn trace_of(&self, id: u64) -> TraceContext {
+        let begun = self.calls.get(&id).map(|call| &call.begun).or_else(|| self.waiting.iter().find(|begun| begun.id == id));
+        begun.map_or_else(TraceContext::none, |begun| begun.trace.clone())
     }
 
     /// The runtimes of a shared thread: its started calls, its idle runtimes and the runtimes that it kept.
@@ -655,9 +663,10 @@ impl Engine {
             let Some(begun) = self.waiting.pop_front() else {
                 return Flow::Go;
             };
+            let trace = begun.trace.clone();
             let flow = match self.start.kind {
-                RuntimeKind::Write => self.start_write(begun).await,
-                RuntimeKind::Shared { .. } => self.start_shared(begun).await,
+                RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
+                RuntimeKind::Shared { .. } => trace.instrument(self.start_shared(begun)).await,
             };
             if flow == Flow::Stop {
                 return Flow::Stop;

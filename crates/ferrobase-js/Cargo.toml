@@ -27,7 +27,9 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
 # The throwaway harness of the pool model (`examples/pool_model`): a writer thread on SQLite.
 rusqlite.workspace = true
-# The tests of the log of server code collect the events of a load.
+# The capture of the log events of the tests, with their fields and their spans.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+# The fmt layer of the binary, for the test of one log line for each call (`tests/load.rs`).
 tracing-subscriber.workspace = true
 
 # The tests of the harness hold the evidence for criteria 1 and 2 of spec 7.8 (the cancel states), so a

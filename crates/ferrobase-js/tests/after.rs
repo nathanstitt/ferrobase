@@ -155,7 +155,7 @@ impl Server {
         let mut session = self.pool.session(&ops).map_err(|_| WriteError::Busy)?;
         if let Some(session) = session.as_mut() {
             let old = vec![None; ops.len()];
-            self.pool.guard(session.as_mut(), user, &ops, &old)?;
+            self.pool.guard(session.as_mut(), user, "after-test", &ops, &old)?;
         }
         let origin = Origin { request_id: "after-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
@@ -186,7 +186,7 @@ impl Server {
     }
 
     /// The events of the log whose message starts with `name`.
-    fn events(&self, name: &str) -> Vec<support::Event> {
+    fn events(&self, name: &str) -> Vec<ferrobase_testlog::Event> {
         self.events.named(name)
     }
 }
@@ -199,7 +199,7 @@ async fn settle(pool: &Pool) {
 }
 
 /// The value of the field `name` of `event`.
-fn field(event: &support::Event, name: &str) -> String {
+fn field(event: &ferrobase_testlog::Event, name: &str) -> String {
     event.field(name).unwrap_or_else(|| panic!("the event has no field {name}: {event:?}")).to_string()
 }
 

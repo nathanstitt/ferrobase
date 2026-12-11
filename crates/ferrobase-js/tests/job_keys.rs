@@ -20,7 +20,7 @@ use ferrobase_data::{
     Value, WriteError, Written, test_id,
 };
 use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
-use support::{Events, TestTimer, bundle, collect_events, on_thread, seen, tokio_runtime, wait_for, within_guard};
+use support::{Events, TestTimer, bundle, collect_events, on_thread, seen, tokio_runtime, tokio_runtime_with, wait_for, within_guard};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
@@ -138,7 +138,7 @@ impl Server {
 
     /// `run`, on a runtime whose threads send their events to `events`.
     fn run_logged(&self, events: &Events, name: &str, payload: &str) -> Result<String, CallError> {
-        let runtime = events.tokio_runtime();
+        let runtime = tokio_runtime_with(events);
         within_guard(&self.job_run(&runtime, JOB, name, payload), &format!("the end of a run of {name}"))
     }
 

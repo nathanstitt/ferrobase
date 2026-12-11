@@ -293,7 +293,7 @@ pub(crate) struct TransactionCommand {
     /// Why the transaction ended when it ended by itself (the limit, a fatal error, a failed commit): the
     /// handle puts it in the `reason` of `transaction_closed`.
     pub(crate) ended: Arc<OnceLock<&'static str>>,
-    pub(crate) span: tracing::Span,
+    pub(crate) span: crate::TraceContext,
 }
 
 /// The parts of a [`TransactionCommand`] that `serve_transaction` uses, and the time of its tombstones.
@@ -571,7 +571,8 @@ impl Database {
         let (requests, inbox) = mpsc::channel();
         let (begun, started) = mpsc::channel();
         let ended = Arc::new(OnceLock::new());
-        let command = TransactionCommand { origin, session, requests: inbox, begun, ended: ended.clone(), span: tracing::Span::current() };
+        let command =
+            TransactionCommand { origin, session, requests: inbox, begun, ended: ended.clone(), span: crate::TraceContext::capture() };
         self.writer.send(WriterCommand::Transaction(Box::new(command))).map_err(|_| WriteError::Busy)?;
         started.recv().map_err(|_| WriteError::Busy)??;
         Ok(TxHandle { requests, ended })

@@ -23,7 +23,8 @@ use crate::pool::Shared;
 use crate::primitives::error_text;
 use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
 use crate::queue::Kind;
-use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, Registrations, RuntimeThread, ThreadGone};
+use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, Registrations, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
 
 /// One write runtime, held for one transaction: the session of a client batch, or a server session (the write or the
 /// transaction of a call on a shared thread). Dropping it frees the runtime, and for a server session one server
@@ -160,13 +161,83 @@ impl HookSession for Lease {
     /// returns `HookError::Timeout` with no wait for the JS to stop. With a held timer (`HookTimer::held`) the deadline
     /// is on the timer's clock, and the call gets it as it is.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError> {
+        let span = self.span_of(&call);
+        let started = Instant::now();
+        let (result, outcome) = span.in_scope(|| self.call_in_span(call, tx, deadline));
+        record_end(&span, started, outcome);
+        result
+    }
+}
+
+impl Lease {
+    /// The span of a hook call (spec 12.2, item 2): `debug`, with the fields of the call; `duration_us`, `outcome` and
+    /// `reason` are recorded at its end. Its parent is the current span: the `write` of the batch.
+    fn span_of(&self, call: &HookCall) -> tracing::Span {
+        let user = match &call.input {
+            HookInput::Guard { user, .. } => Some(user),
+            _ => call.origin.caller.as_ref(),
+        };
+        let user = user.map(|user| user.id.as_str());
+        let (collection, operation) = (&call.collection, call.operation.map(Operation::as_str));
+        let (request_id, depth, build_id) = (call.origin.request_id.as_str(), call.origin.depth, self.shared.bundle.build_id.as_str());
+        macro_rules! hook_span {
+            ($name:literal, $kind:literal) => {
+                tracing::debug_span!(
+                    $name,
+                    package = PACKAGE,
+                    kind = $kind,
+                    collection = %collection,
+                    operation,
+                    request_id,
+                    user.id = user,
+                    depth,
+                    build_id,
+                    duration_us = tracing::field::Empty,
+                    outcome = tracing::field::Empty,
+                    reason = tracing::field::Empty,
+                )
+            };
+        }
+        match call.kind {
+            HookKind::Guard => hook_span!("ferrobase.guard", "guard"),
+            HookKind::Before => hook_span!("ferrobase.before", "before"),
+            HookKind::BeforeCommit => hook_span!("ferrobase.before_commit", "before_commit"),
+        }
+    }
+
+    /// The body of `HookSession::call`, in the span of the call: the result and the outcome of the span. A rejection
+    /// is a normal answer: a `debug` event (spec 12.2, item 5).
+    fn call_in_span(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Outcome) {
+        let (result, outcome) = self.call_now(call, tx, deadline);
+        let outcome = match (&result, outcome) {
+            (_, Some(outcome)) => outcome,
+            (Ok(_), None) => Outcome::OK,
+            (Err(HookError::Rejected { reason, .. }), None) => {
+                tracing::debug!(reason = %reason, "hook_rejected: the hook rejected the write");
+                Outcome::REJECTED
+            }
+            // A refusal of a rule or of a value that the hook did not catch: a normal answer to the client too.
+            (Err(HookError::Denied | HookError::InvalidRow { .. }), None) => Outcome::REJECTED,
+            (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
+            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::Failed(_)), None) => Outcome::ERROR,
+        };
+        (result, outcome)
+    }
+
+    /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
+    /// thread that ended).
+    fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
         let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
         if now >= deadline {
-            return Err(HookError::Timeout);
+            return (Err(HookError::Timeout), None);
         }
         let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
-        let input = input_text(&call).map_err(|error| HookError::Failed(format!("the input of the hook cannot be sent: {error}")))?;
+        let input = match input_text(&call) {
+            Ok(input) => input,
+            Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
+        };
         let id = self.shared.call_id();
         let (sender, events) = std::sync::mpsc::channel();
         let start = CallStart {
@@ -177,9 +248,11 @@ impl HookSession for Lease {
             origin: call.origin.clone(),
             deadline: call_deadline,
             events: EventSink::Std(sender),
+            trace: TraceContext::capture(),
         };
+        let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
         if self.on_thread(|thread| thread.begin(start)).is_err() {
-            return Err(HookError::Failed("the runtime thread of the session ended".to_string()));
+            return (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended);
         }
         self.active.push(id);
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
@@ -201,20 +274,42 @@ impl HookSession for Lease {
         };
         match waited {
             Waited::Ended(end) => {
-                if matches!(end, CallEnd::Recreated(_)) {
-                    self.gone = true;
-                }
-                result_of(call.kind, call.operation, end)
+                let outcome = match end_of(&end) {
+                    CallEnd::Recreated(reason) => {
+                        self.gone = true;
+                        Some(Outcome { outcome: "recreated", reason: Some(reason) })
+                    }
+                    CallEnd::Timeout(of) => Some(Outcome { outcome: "timeout", reason: Some(timeout_reason(*of)) }),
+                    _ => None,
+                };
+                (result_of(call.kind, call.operation, end), outcome)
             }
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
-                Err(HookError::Timeout)
+                (Err(HookError::Timeout), None)
             }
             Waited::Gone => {
                 self.gone = true;
-                Err(HookError::Failed("the runtime thread of the session ended".to_string()))
+                (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended)
             }
         }
+    }
+}
+
+/// The end inside a `Floating` end.
+fn end_of(end: &CallEnd) -> &CallEnd {
+    match end {
+        CallEnd::Floating(inner) => end_of(inner),
+        other => other,
+    }
+}
+
+/// The `reason` of a time-out in the span of a call.
+pub(crate) fn timeout_reason(of: TimeoutOf) -> &'static str {
+    match of {
+        TimeoutOf::Call => "call",
+        TimeoutOf::Turn => "turn",
+        TimeoutOf::Load => "load",
     }
 }
 

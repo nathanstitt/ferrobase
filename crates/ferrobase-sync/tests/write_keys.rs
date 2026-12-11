@@ -51,7 +51,7 @@ impl ServerCode for Counting {
         Ok(Some(Box::new(CountingSession { calls: self.0.clone(), table })))
     }
 
-    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _id: &str, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
         Ok(())
     }
 }

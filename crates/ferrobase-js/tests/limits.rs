@@ -162,13 +162,13 @@ hooks.guard('notes/notes', 'delete', () => { throw rejectWith('no', 'refused') }
     ];
     for (op, expected) in cases {
         let mut session = lease(&pool);
-        match pool.guard(&mut session, &user, &[op], &[None]) {
+        match pool.guard(&mut session, &user, "limits-test", &[op], &[None]) {
             Err(WriteError::ServerError(message)) => assert!(message.contains(expected), "{message}"),
             other => panic!("expected a server error with {expected:?}, got {other:?}"),
         }
     }
     let mut session = lease(&pool);
-    let refused = pool.guard(&mut session, &user, &[Op::Delete { collection: notes(), id: id.into() }], &[None]);
+    let refused = pool.guard(&mut session, &user, "limits-test", &[Op::Delete { collection: notes(), id: id.into() }], &[None]);
     assert!(matches!(refused, Err(WriteError::Rejected { ref reason, .. }) if reason == "no"), "{refused:?}");
 }
 
@@ -185,7 +185,7 @@ hooks.guard('notes/notes', 'create', () => { __test.mark('loop'); for (;;) {} })
     let guards = pool.clone();
     let running = on_thread(move || {
         let mut session = session;
-        guards.guard(&mut session, &alice(), &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None])
+        guards.guard(&mut session, &alice(), "limits-test", &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None])
     });
     // The second guard loops: the timer moves past the one guard limit of the op.
     seen(&pool, "mark:loop");
@@ -221,7 +221,7 @@ fn a_guard_reads_as_the_user_and_cannot_write() {
     );
     pool.attach(database_with_two_notes(dir.path()));
     let mut session = lease(&pool);
-    let result = pool.guard(&mut session, &alice(), &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None]);
+    let result = pool.guard(&mut session, &alice(), "limits-test", &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None]);
     match result {
         Err(WriteError::Rejected { reason, message, .. }) => {
             assert_eq!(reason, "seen");
@@ -243,7 +243,7 @@ fn a_guard_gets_the_user_the_values_and_the_old_record() {
     let mut session = lease(&pool);
     let op = Op::Update { collection: notes(), id: test_id("n").into(), set: [("title".to_string(), Value::Text("new".into()))].into() };
     let old = Some(note("n", "stored"));
-    match pool.guard(&mut session, &alice(), &[op], &[old]) {
+    match pool.guard(&mut session, &alice(), "limits-test", &[op], &[old]) {
         Err(WriteError::Rejected { message, .. }) => assert_eq!(message, format!("{} new stored", test_id("alice"))),
         other => panic!("expected the rejection of the guard, got {other:?}"),
     }

@@ -484,6 +484,7 @@ impl ferrobase_data::ServerCode for Panicking {
         &self,
         _session: &mut dyn ferrobase_data::HookSession,
         _user: &User,
+        _request_id: &str,
         _ops: &[ferrobase_data::Op],
         _old: &[Option<ferrobase_data::Row>],
     ) -> Result<(), ferrobase_data::WriteError> {

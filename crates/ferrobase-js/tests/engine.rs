@@ -281,15 +281,12 @@ fn the_log_budget_is_for_each_call() {
     let spent = events.named("log_budget_spent");
     assert_eq!(spent.len(), 1, "{spent:?}");
     assert_eq!(spent[0].level, tracing::Level::WARN);
-    let after = events.all().into_iter().filter(|event| event.field("message") == Some("after the budget")).count();
+    let after = events.all().into_iter().filter(|event| event.message == "after the budget").count();
     assert_eq!(after, 0, "a log call after the budget was spent was not dropped");
     driver.begin(&thread, 2, job(1));
     assert_eq!(driver.run(2), done("null"));
-    let line_of_b = events
-        .all()
-        .into_iter()
-        .filter(|event| event.target == "ferrobase::server_code" && event.field("message") == Some("the line of b"))
-        .count();
+    let line_of_b =
+        events.all().into_iter().filter(|event| event.target == "ferrobase::server_code" && event.message == "the line of b").count();
     assert_eq!(line_of_b, 1);
 }
 

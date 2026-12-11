@@ -19,7 +19,7 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
-use crate::error::{Thrown, cut, escape_control};
+use crate::error::{Thrown, cut, escape_control, escape_cut};
 use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
 use crate::{Bundle, LoadError, RawRegistration, RegistrationKind};
 
@@ -543,10 +543,10 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         self.control.state().senders.insert(id, events);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline }));
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace }));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -858,6 +858,25 @@ fn cut_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<String>>
     Ok(Some(String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]).into_owned()))
 }
 
+/// The text `value` cut to at most `limit` bytes at a character border, with no copy of the rest, and true when it was
+/// cut. `None` when `value` is not a text.
+fn log_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<(String, bool)>> {
+    let Some(text) = value.as_string() else {
+        return Ok(None);
+    };
+    let converted = text.clone().to_cstring()?;
+    let bytes = converted.as_bytes();
+    let cut = bytes.len() > limit;
+    let head = &bytes[..bytes.len().min(limit)];
+    let text = match std::str::from_utf8(head) {
+        Ok(text) => text.to_string(),
+        // The limit fell inside a character: the text ends before it.
+        Err(error) if error.error_len().is_none() => String::from_utf8_lossy(&head[..error.valid_up_to()]).into_owned(),
+        Err(_) => String::from_utf8_lossy(head).into_owned(),
+    };
+    Ok(Some((text, cut)))
+}
+
 /// The text of a field that must be a short text, or a native error.
 fn field_text(record: &Object<'_>, name: &'static str) -> rquickjs::Result<String> {
     match bounded(&record.get::<_, Value>(name)?, MAX_FIELD_NAME_BYTES)? {
@@ -947,14 +966,22 @@ impl State {
     }
 
     /// The native `log`: one event with the target `ferrobase::server_code`, inside the log budget of the call. Each
-    /// text is cut, and its control characters are escaped, so that one call gives one line of the log.
-    fn log(&self, level: &str, context: &Value<'_>, message: &Value<'_>, extra: &Value<'_>) -> rquickjs::Result<()> {
-        let field = |value: &Value<'_>| -> rquickjs::Result<Option<String>> {
-            Ok(cut_text(value, MAX_LOG_TEXT_BYTES)?.map(|text| escape_control(&text, MAX_LOG_TEXT_BYTES)))
+    /// text is cut at a character border, and its control characters are escaped, so that one call gives one line of
+    /// the log. `flags` comes from `server_module.js`: 1 when it cut `extra`, 2 when JSON could not write it. An `extra`
+    /// that either side cut gets the field `extra_cut = true`; one that JSON could not write gets `extra_invalid = true`.
+    fn log(&self, level: &str, (context, message, extra): (&Value<'_>, &Value<'_>, &Value<'_>), flags: i32) -> rquickjs::Result<()> {
+        let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> {
+            Ok(log_text(value, MAX_LOG_TEXT_BYTES)?.map(|(text, cut)| {
+                let (escaped, escape_cut) = escape_cut(&text, MAX_LOG_TEXT_BYTES);
+                (escaped, cut || escape_cut)
+            }))
         };
-        let context = field(context)?.unwrap_or_default();
-        let message = field(message)?.unwrap_or_default();
+        let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
+        let message = field(message)?.map(|(text, _)| text).unwrap_or_default();
         let extra = field(extra)?;
+        let extra_cut = (extra.as_ref().is_some_and(|(_, cut)| *cut) || flags & 1 != 0).then_some(true);
+        let extra_invalid = (flags & 2 != 0).then_some(true);
+        let extra = extra.map(|(text, _)| text);
         let size = context.len() + message.len() + extra.as_ref().map_or(0, String::len);
         let mut budget = self.budget.get();
         // After the budget is spent, each later log call of the call is dropped, also a short one that would fit.
@@ -976,11 +1003,13 @@ impl State {
         budget.logged = logged;
         self.budget.set(budget);
         let (context, message, extra) = (context.as_str(), message.as_str(), extra.as_deref());
+        // The target is a fixed text, not the module path: `RUST_LOG=ferrobase::server_code=debug` sets the level of
+        // server code alone.
         match level {
-            "debug" => tracing::debug!(target: "ferrobase::server_code", context, message, extra),
-            "info" => tracing::info!(target: "ferrobase::server_code", context, message, extra),
-            "warn" => tracing::warn!(target: "ferrobase::server_code", context, message, extra),
-            "error" => tracing::error!(target: "ferrobase::server_code", context, message, extra),
+            "debug" => tracing::debug!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "info" => tracing::info!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "warn" => tracing::warn!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
+            "error" => tracing::error!(target: "ferrobase::server_code", context, message, extra, extra_cut, extra_invalid),
             _ => return Err(native_error("log", "an unknown log level")),
         }
         Ok(())
@@ -1108,8 +1137,8 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let log = state.clone();
     natives.set(
         "log",
-        Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>| {
-            log.log(&level, &context, &message, &extra)
+        Function::new(ctx.clone(), move |level: String, context: Value<'_>, message: Value<'_>, extra: Value<'_>, flags: Value<'_>| {
+            log.log(&level, (&context, &message, &extra), flags.as_int().unwrap_or(0))
         })?,
     )?;
     natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;

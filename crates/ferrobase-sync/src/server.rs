@@ -1340,11 +1340,12 @@ fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> Se
     ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None, limit: None }
 }
 
-/// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
-/// (and the writer thread's, which takes the span on) keep the connection's context.
+/// Runs blocking database work on tokio's blocking pool, in the current span and with the current dispatcher (a
+/// `TraceContext`), so that its events (and the writer thread's, which takes the context on) keep the connection's
+/// context.
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
-    let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(work)).await
+    let context = ferrobase_data::TraceContext::capture();
+    tokio::task::spawn_blocking(move || context.run(work)).await
 }
 
 /// A new request id for the log: a ULID of the time now and 80 random bits. When the system gives no random bytes, a
@@ -1403,7 +1404,7 @@ fn write_batch(
         // read, gets `None` from `stored_rows`.
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        if let Err(refusal) = code.guard(held.as_mut(), user, &ops, &old) {
+        if let Err(refusal) = code.guard(held.as_mut(), user, &request_id, &ops, &old) {
             drop(session);
             return database.store_refusal_for(user, key, &ops, &refusal);
         }

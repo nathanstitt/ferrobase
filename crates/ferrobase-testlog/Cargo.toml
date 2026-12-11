@@ -1,0 +1,15 @@
+[package]
+name = "ferrobase-testlog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Test support: captures the tracing events of a piece of work, with their fields and their spans."
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

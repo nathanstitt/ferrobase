@@ -263,6 +263,9 @@ impl Queue {
             return Ok(grant);
         }
         if kind == Kind::Client && state.clients_waiting() >= limit {
+            drop(state);
+            // A full queue is a `warn` event (spec 12.2, item 5); the client gets `server_busy`.
+            tracing::warn!(limit, "runtime_queue_full: the queue of client sessions for a write runtime is full; the write is refused");
             return Err(Busy);
         }
         let ticket = state.next_ticket;

@@ -255,7 +255,7 @@ fn write_of(pool: &Arc<Pool>, db: &Database, user: &User, ops: Vec<Op>) -> Resul
         let stored = db.stored_rows(user, &ids).unwrap();
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        pool.guard(session.as_mut(), user, &ops, &old)?;
+        pool.guard(session.as_mut(), user, "primitives-test", &ops, &old)?;
     }
     let origin = Origin { request_id: "primitives-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
     db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)

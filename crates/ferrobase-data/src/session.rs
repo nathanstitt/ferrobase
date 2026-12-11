@@ -433,11 +433,19 @@ pub trait ServerCode: Send + Sync {
 
     /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op,
     /// from `Database::stored_rows` for `user`: `None` for a row that does not exist and for a row that `user` cannot read.
+    /// `request_id` is the id of the write: the guards are hooks of its batch (spec 12.2, item 3).
     ///
     /// # Errors
     ///
     /// The refusal of a guard, as the write's error.
-    fn guard(&self, session: &mut dyn HookSession, user: &User, ops: &[Op], old: &[Option<Row>]) -> Result<(), WriteError>;
+    fn guard(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+    ) -> Result<(), WriteError>;
 }
 
 /// No server code: no session, no guard.
@@ -448,7 +456,14 @@ impl ServerCode for NoServerCode {
         Ok(None)
     }
 
-    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        _user: &User,
+        _request_id: &str,
+        _ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
         Ok(())
     }
 }

@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{HookKind, Origin};
 
+use crate::TraceContext;
+
 /// How a runtime thread gives runtimes to its calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeKind {
@@ -77,6 +79,9 @@ pub struct CallStart {
     pub deadline: Instant,
     /// The channel of the events of the call.
     pub events: EventSink,
+    /// The `tracing` context of the caller, in the span of the call: the thread enters it at each turn of the call
+    /// (spec 12.2, item 4).
+    pub trace: TraceContext,
 }
 
 /// The sending end of the events of one call. A send never blocks: both channels are unbounded. A send to a caller
@@ -197,4 +202,5 @@ pub(crate) struct Begun {
     pub(crate) target: CallTarget,
     pub(crate) input: String,
     pub(crate) deadline: Instant,
+    pub(crate) trace: TraceContext,
 }

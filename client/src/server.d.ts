@@ -268,7 +268,11 @@ declare module 'ferrobase:server' {
         readonly field?: string
     }
 
-    /** Log events with the target `ferrobase::server_code`. `context` is a short dotted text, the same for one call site. */
+    /**
+     * Log events with the target `ferrobase::server_code`. `context` is a short dotted text, the same for one call site.
+     * `extra` is logged as its JSON text, at most 8 KiB (longer text is cut, and the event has `extra_cut`); a value that
+     * JSON cannot write is logged as `[not JSON: <reason>]` with `extra_invalid`. A log call never throws.
+     */
     export const log: {
         debug(context: string, message: string, extra?: unknown): void
         info(context: string, message: string, extra?: unknown): void

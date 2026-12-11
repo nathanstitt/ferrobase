@@ -236,6 +236,11 @@ pub(crate) fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
 /// character of the C0 and C1 sets, DEL, U+2028 and U+2029 becomes `\u{..}`. The result has at most `limit` bytes; it
 /// never ends in a part of an escape.
 pub(crate) fn escape_control(text: &str, limit: usize) -> String {
+    escape_cut(text, limit).0
+}
+
+/// `escape_control`, and true when the limit cut the text.
+pub(crate) fn escape_cut(text: &str, limit: usize) -> (String, bool) {
     let mut escaped = String::with_capacity(text.len().min(limit));
     for character in text.chars() {
         let piece = match character {
@@ -244,11 +249,11 @@ pub(crate) fn escape_control(text: &str, limit: usize) -> String {
             c => c.to_string(),
         };
         if escaped.len() + piece.len() > limit {
-            break;
+            return (escaped, true);
         }
         escaped.push_str(&piece);
     }
-    escaped
+    (escaped, false)
 }
 
 /// `text` with its control characters escaped, for the `Display` of an error.

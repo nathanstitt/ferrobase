@@ -1,6 +1,6 @@
 //! Test support for the call engine of a runtime thread and for the pool: a driver of the events of calls, a timer
-//! that only the test moves, the gates and flags of `__test`, a capture of the log, and a transaction server over a
-//! map of rows (`MemoryTx`).
+//! that only the test moves, the gates and flags of `__test`, the capture of the log (`ferrobase_testlog`), and a
+//! transaction server over a map of rows (`MemoryTx`).
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,6 @@ use ferrobase_js::{
     Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, Pool, PoolCounts, PoolSettings, RuntimeKind, RuntimeSettings,
     RuntimeThread, SharedTestCounts, TopCall,
 };
-use tracing_subscriber::layer::SubscriberExt;
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
 pub const HANG_GUARD: Duration = Duration::from_secs(60);
@@ -127,6 +126,8 @@ impl Driver {
             origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new() },
             deadline,
             events: events.into(),
+            // The context of the test thread: the events of the turns of the call go to its capture.
+            trace: ferrobase_js::TraceContext::capture(),
         }
     }
 
@@ -246,131 +247,27 @@ impl TestFlags<'_> {
     }
 }
 
-/// One event of the log, with its level, target and fields.
-#[derive(Debug, Clone)]
-pub struct Event {
-    pub level: tracing::Level,
-    pub target: String,
-    pub fields: Vec<(String, String)>,
-}
-
-impl Event {
-    /// The value of the field `name`.
-    pub fn field(&self, name: &str) -> Option<&str> {
-        self.fields.iter().find(|(field, _)| field == name).map(|(_, value)| value.as_str())
-    }
-
-    /// True when the message of the event starts with `name`.
-    pub fn is(&self, name: &str) -> bool {
-        self.field("message").is_some_and(|message| message.starts_with(name))
-    }
-}
-
-#[derive(Clone, Default)]
-struct Collect(Arc<Mutex<Vec<Event>>>);
-
-struct Fields<'a>(&'a mut Vec<(String, String)>);
-
-impl tracing::field::Visit for Fields<'_> {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.push((field.name().to_string(), value.to_string()));
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0.push((field.name().to_string(), format!("{value:?}")));
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collect {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        let mut fields = Vec::new();
-        event.record(&mut Fields(&mut fields));
-        let metadata = event.metadata();
-        self.0.lock().unwrap().push(Event { level: *metadata.level(), target: metadata.target().to_string(), fields });
-    }
-}
-
-/// The events of the log from the call of `collect_events` until the drop of the value. A runtime thread that starts
-/// in that time sends its events here too: it takes the dispatcher of the thread that starts it.
-pub struct Events {
-    collect: Collect,
-    dispatch: tracing::Dispatch,
-    _guard: tracing::dispatcher::DefaultGuard,
-}
-
-impl Events {
-    /// A tokio runtime whose threads (its workers and its blocking pool) send their events here too.
-    pub fn tokio_runtime(&self) -> tokio::runtime::Runtime {
-        let dispatch = self.dispatch.clone();
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .on_thread_start(move || {
-                // The guard lives as long as the thread: each thread of the runtime keeps this dispatcher.
-                std::mem::forget(tracing::dispatcher::set_default(&dispatch));
-            })
-            .build()
-            .unwrap()
-    }
-
-    /// Each event so far.
-    pub fn all(&self) -> Vec<Event> {
-        self.collect.0.lock().unwrap().clone()
-    }
-
-    /// Each event so far whose message starts with `name`.
-    pub fn named(&self, name: &str) -> Vec<Event> {
-        self.all().into_iter().filter(|event| event.is(name)).collect()
-    }
-}
+/// The capture of the log of a test (`ferrobase_testlog`), from `collect_events` until its drop. A runtime thread that
+/// starts in that time sends its events there too: it takes the dispatcher of the thread that starts it.
+pub use ferrobase_testlog::Capturing as Events;
 
 /// Starts a capture of the log of this thread.
 pub fn collect_events() -> Events {
-    keep_call_sites_open();
-    let collect = Collect::default();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(collect.clone()));
-    let guard = tracing::dispatcher::set_default(&dispatch);
-    Events { collect, dispatch, _guard: guard }
+    Events::start()
 }
 
-/// A subscriber that wants each call site "sometimes" and no event.
-struct Sometimes;
-
-impl tracing::Subscriber for Sometimes {
-    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-
-    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::TRACE)
-    }
-
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        false
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-    fn event(&self, _: &tracing::Event<'_>) {}
-
-    fn enter(&self, _: &tracing::span::Id) {}
-
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
-/// The tests of one binary run at one time on many threads, most with no subscriber. tracing keeps one interest for
-/// each call site: a call site that a thread with no subscriber reaches while no other dispatcher lives can be cached
-/// as "never". A dispatcher that lives for the whole run and wants each call site "sometimes" makes tracing ask the
-/// current dispatcher at each event.
-fn keep_call_sites_open() {
-    static OPEN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    OPEN.get_or_init(|| tracing::Dispatch::new(Sometimes));
+/// A tokio runtime whose threads (its workers and its blocking pool) send their events to `events` too.
+pub fn tokio_runtime_with(events: &Events) -> tokio::runtime::Runtime {
+    let dispatch = events.dispatch().clone();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .on_thread_start(move || {
+            // The guard lives as long as the thread: each thread of the runtime keeps this dispatcher.
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()
+        .unwrap()
 }
 
 /// The environment variable that names the case that a child process of a test binary runs.

@@ -699,7 +699,7 @@ pub(crate) struct SqlCommand {
     pub(crate) params: Vec<SqlValue>,
     /// The claim of a raw write of a call (`WriteClaim`): taken at the start and at the commit step.
     pub(crate) claim: Option<Arc<WriteClaim>>,
-    pub(crate) span: tracing::Span,
+    pub(crate) span: crate::TraceContext,
     pub(crate) reply: Sender<Result<Vec<SqlRow>, DbError>>,
 }
 
