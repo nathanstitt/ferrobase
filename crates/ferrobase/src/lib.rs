@@ -17,6 +17,7 @@ pub mod memory;
 pub mod migrate;
 mod schema;
 pub mod schema_version;
+mod server_code_settings;
 mod static_files;
 pub mod types_command;
 
@@ -27,13 +28,14 @@ use app::App;
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer};
-use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, PoolSettings};
+use ferrobase_js::{Bundle, Jobs, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig, Limits},
     server::Hub,
 };
 pub use schema::load_schema;
+pub use server_code_settings::{LogFormat, ServerCodeFlags, ServerCodeSettings};
 use sha2::Digest;
 use static_files::StaticSite;
 
@@ -101,7 +103,7 @@ impl Default for StorageSettings {
 }
 
 /// The settings of `serve` that have a default: how long the database keeps its records, what the sync server
-/// limits, and the ceiling of the WAL.
+/// limits, the ceiling of the WAL, and the limits of server code.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     /// Tombstones and write keys.
@@ -110,6 +112,8 @@ pub struct Settings {
     pub sync: SyncSettings,
     /// The writer and the disk.
     pub storage: StorageSettings,
+    /// The pool, the hooks and the jobs (spec section 13).
+    pub server_code: ServerCodeSettings,
     /// The seams of the tests (feature `test-support`).
     #[cfg(feature = "test-support")]
     pub test: TestSeams,
@@ -482,9 +486,9 @@ async fn start(
     settings: Settings,
 ) -> anyhow::Result<Started> {
     #[cfg(feature = "test-support")]
-    let Settings { retention, sync, storage, test } = settings;
+    let Settings { retention, sync, storage, server_code, test } = settings;
     #[cfg(not(feature = "test-support"))]
-    let Settings { retention, sync, storage } = settings;
+    let Settings { retention, sync, storage, server_code } = settings;
     // The timer of the limits of the pool and of the writer: one frozen timer for `--test-held-limits`.
     #[cfg(feature = "test-support")]
     let timer: Arc<dyn HookTimer> = if test.held_limits { Arc::new(ferrobase_data::FrozenTimer::new()) } else { Arc::new(SystemTimer) };
@@ -530,8 +534,8 @@ async fn start(
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes = server.code.len();
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
-    let pool_settings = PoolSettings::default();
-    let job_settings = JobSettings::for_pool(&pool_settings);
+    let (pool_settings, hook_limits, job_settings) = (server_code.pool(), server_code.hooks(), server_code.jobs());
+    log_server_code_settings(&server_code);
     let pool = start_pool_with_timer(server, app.schema.clone(), pool_settings, timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
@@ -558,6 +562,7 @@ async fn start(
         failed_job_retention: job_settings.failed_retention,
         durability: Durability::Normal,
         wal_ceiling: storage.wal_ceiling,
+        hook_limits,
         hook_timer: timer,
         ..Options::default()
     };
@@ -615,6 +620,40 @@ async fn start(
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     Ok(Started { lock, database, pool, jobs, hub, site, listener, seq, build_id })
+}
+
+/// One `info` event with the settings of server code that the start gives to the pool, the writer and the job runner.
+fn log_server_code_settings(settings: &ServerCodeSettings) {
+    let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        event = "server_code_settings",
+        write_runtimes = settings.write_runtimes,
+        shared_threads = settings.shared_threads,
+        runtime_memory_mb = settings.runtime_memory_mb,
+        shared_call_memory_mb = settings.shared_call_memory_mb,
+        shared_thread_memory_mb = settings.shared_thread_memory_mb,
+        shared_turn_limit_ms = ms(settings.shared_turn_limit),
+        shared_idle_runtimes = settings.shared_idle_runtimes,
+        server_sessions = settings.server_sessions,
+        after_hook_concurrency = settings.after_hook_concurrency,
+        runtime_load_limit_ms = ms(settings.runtime_load_limit),
+        hook_limit_ms = ms(settings.hook_limit),
+        before_commit_limit_ms = ms(settings.before_commit_limit),
+        transaction_hook_limit_ms = ms(settings.transaction_hook_limit),
+        guard_limit_ms = ms(settings.guard_limit),
+        call_limit_ms = ms(settings.call_limit),
+        transaction_limit_ms = ms(settings.transaction_limit),
+        hook_depth = settings.hook_depth,
+        runtime_queue_limit = settings.runtime_queue_limit,
+        runtime_queue_wait_ms = ms(settings.runtime_queue_wait),
+        after_hook_backlog = settings.after_hook_backlog,
+        job_concurrency = settings.job_concurrency,
+        job_attempts = settings.job_attempts,
+        job_retry_base_ms = ms(settings.job_retry_base),
+        job_retry_max_ms = ms(settings.job_retry_max),
+        failed_job_retention_s = settings.failed_job_retention.as_secs(),
+        "the settings of server code"
+    );
 }
 
 /// The first SIGTERM or SIGINT from the call on, by its name. On a system with no Unix signals: Ctrl-C.

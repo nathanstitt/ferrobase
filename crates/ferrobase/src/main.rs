@@ -184,6 +184,14 @@ enum Command {
         /// file back to it.
         #[arg(long, value_name = "MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
         wal_ceiling_mb: u64,
+        /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
+        /// commands as large.
+        #[command(flatten)]
+        server_code: Box<ferrobase::ServerCodeFlags>,
+        /// The format of the log on stderr: text (one line for each event) or json (one object for each event, with
+        /// the current span and the span list). The ready line on stdout does not change.
+        #[arg(long, value_enum, default_value_t = ferrobase::LogFormat::Text)]
+        log_format: ferrobase::LogFormat,
         /// A test setting (feature `test-support`): after the database opened, the start waits for a line on stdin.
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
@@ -357,23 +365,54 @@ impl Command {
             | Command::Types { .. } => "warn",
         }
     }
+
+    /// The log format: `serve --log-format`; text for the other commands.
+    fn log_format(&self) -> ferrobase::LogFormat {
+        match self {
+            Command::Serve { log_format, .. } => *log_format,
+            _ => ferrobase::LogFormat::Text,
+        }
+    }
 }
 
 /// Logs go to stderr: stdout carries only the JSON ready line of `serve`, or the result of a command.
 /// `RUST_LOG` sets the filter (for example `RUST_LOG=debug`); the default is `default` (see
-/// `Command::default_log_filter`). A span's fields (a build's duration, a write's result) show on the
-/// line that closes it.
-fn init_tracing(default: &str) {
+/// `Command::default_log_filter`).
+///
+/// Text: one line for each event; a span's fields (a build's duration, a write's result) show on the line that closes
+/// it. JSON (spec 12.2 item 7): one object for each event, with the current span and the span list. Each span passes
+/// the filter, so that an event has the fields of its spans also when `RUST_LOG` names only the target of the event.
+fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     use std::io::IsTerminal;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{Layer, filter::FilterExt};
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        // The message of server code is a quoted field, never the bare message of a line (`log_format`).
-        .fmt_fields(ferrobase::log_format::LogFields)
-        .with_env_filter(filter)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    match format {
+        ferrobase::LogFormat::Text => tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::stderr().is_terminal())
+            // The message of server code is a quoted field, never the bare message of a line (`log_format`).
+            .fmt_fields(ferrobase::log_format::LogFields)
+            .with_env_filter(filter)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .init(),
+        ferrobase::LogFormat::Json => {
+            let spans = tracing_subscriber::filter::filter_fn(is_span);
+            let layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(true)
+                .with_span_list(true)
+                .with_writer(std::io::stderr)
+                .with_filter(filter.or(spans));
+            tracing_subscriber::registry().with(layer).init();
+        }
+    }
+}
+
+/// The filter that lets each span pass, in the JSON format.
+fn is_span(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_span()
 }
 
 /// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
@@ -439,7 +478,7 @@ fn main() -> ExitCode {
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
     }
-    init_tracing(cli.command.default_log_filter());
+    init_tracing(cli.command.default_log_filter(), cli.command.log_format());
     let json = cli.command.json();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
         let result = runtime.block_on(run(cli.command));
@@ -514,6 +553,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             idle_timeout_ms,
             aggregate_interval_ms,
             wal_ceiling_mb,
+            server_code,
+            log_format: _,
             #[cfg(feature = "test-support")]
             test_hold_start,
             #[cfg(feature = "test-support")]
@@ -544,6 +585,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 retention,
                 sync,
                 storage: storage_settings(wal_ceiling_mb),
+                server_code: server_code.settings()?,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams { hold_start: test_hold_start, kill_writer: test_kill_writer, held_limits: test_held_limits },
             };

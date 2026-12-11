@@ -12,7 +12,8 @@ test-support = ["ferrobase-data/test-support"]
 
 [dependencies]
 tracing.workspace = true
-tracing-subscriber.workspace = true
+# `json`: `serve --log-format json` (spec 12.2 item 7).
+tracing-subscriber = { workspace = true, features = ["json"] }
 anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
