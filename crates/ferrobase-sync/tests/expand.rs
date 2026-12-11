@@ -22,6 +22,7 @@ use ferrobase_sync::{
     server::MAX_CONNECTION_ROWS,
     test_support::{Client, TestServer, start, start_with_back_relation_rows, start_with_config},
 };
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 
 /// Package `notes`:
@@ -1027,6 +1028,32 @@ async fn with_no_free_feed_permit_a_change_has_no_expanded_and_the_answers_keep_
     assert_eq!(
         next_named(&mut client).await,
         json!({"t": "keyed", "sub": "k", "n": 1, "seq": next, "values": ["n1"], "rows": rows_as(&server, &alice(), "notes", &["n1"]), "full": true, "expanded": author_of(&["alice"])})
+    );
+}
+
+/// The hold of the feed permits takes every permit, also those that a feed query holds when the hold
+/// starts: it waits for that query to end. Then no permit is free while the hold lasts, and a `change`
+/// goes out with no `expanded`. The first hold stands for the feed queries that run when the second hold
+/// starts (those of a connection that was just cut, for example).
+#[tokio::test]
+async fn the_hold_of_the_feed_permits_also_takes_the_permits_that_a_running_feed_query_gives_back() {
+    let server = serve().await;
+    fill(&server);
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(sub(&mut client, "s", json!(["author"])).await["t"], "snapshot");
+    let running = server.hub.hold_feed_permits().await;
+    let mut hold = Box::pin(server.hub.hold_feed_permits());
+    // One poll puts the hold in the queue of the semaphore before the running query gives its permits back.
+    let early = hold.as_mut().now_or_never();
+    drop(running);
+    let _held = match early {
+        Some(held) => held,
+        None => hold.await,
+    };
+    let next = write(&server, &alice(), json!([note("n4", "d", "alice", false, Some("bob"))])).unwrap();
+    assert_eq!(
+        frames_until_commit(&mut client, next).await,
+        [json!({"t": "change", "sub": "s", "seq": next, "event": "insert", "row": row_as(&server, &alice(), "notes", "n4")}), commit(next)]
     );
 }
 
