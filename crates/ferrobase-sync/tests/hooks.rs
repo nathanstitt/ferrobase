@@ -317,7 +317,8 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     await db.create('notes/authors', { name: `after:${record.title}` })
 })
 ";
-    let (server, pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    // Two write runtimes: a bundle with an `after` hook needs a server session (review 8 of 3a, item 3).
+    let (server, pool) = start_with_pool(SCHEMA, bundle, settings(2)).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
     let snapshot = loop {
