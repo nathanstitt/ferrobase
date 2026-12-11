@@ -3,7 +3,7 @@
 //! identity, so the user cannot sign in. Each check of a manager on a target runs again inside the write (review 20,
 //! item 1).
 use ferrobase_data::{Op, Row, UserId, Value as DataValue, WriteError};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -341,8 +341,21 @@ impl Auth {
                 let refusal = Refusal::default();
                 let kept = refusal.clone();
                 let target = user.clone();
+                // Before any write (review 21, item 2): a disabled invitee gets no password, and the token stays.
+                let first = {
+                    let (kept, id) = (refusal.clone(), user.clone());
+                    move |tx: &Transaction<'_>| {
+                        let disabled: Option<bool> =
+                            tx.query_row("SELECT disabled FROM users WHERE id = ?1", [&id], |row| row.get(0)).optional()?;
+                        match disabled {
+                            None => Err(kept.refuse(mail_tokens::invalid_token())),
+                            Some(true) => Err(kept.refuse(AuthError::new("user_disabled", 403, "the user is disabled"))),
+                            Some(false) => Ok(()),
+                        }
+                    }
+                };
                 auth.db
-                    .system_write(vec![Op::Update { collection: users()?, id: user.clone().into(), set }], move |tx| {
+                    .system_write_checked(first, vec![Op::Update { collection: users()?, id: user.clone().into(), set }], move |tx| {
                         let used = mail_tokens::consume(tx, MailTokenKind::Invite, &token, now).map_err(|error| kept.refuse(error))?;
                         if used.user != target {
                             return Err(kept.refuse(mail_tokens::invalid_token()));

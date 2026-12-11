@@ -376,3 +376,91 @@ async fn deleted_user_leftovers() {
     assert_eq!(same_id.status, 200, "{same_id:?}");
     assert!(version(&auth, &id) > before, "the version of the id goes up: {} after {before}", version(&auth, &id));
 }
+
+/// An invite op of a manager, as the routes R40, R41 and R42 run it, on the invited user `id` (R40 makes it).
+type InviteOp = fn(&ferrobase_auth::Auth, &ferrobase_auth::Actor, &str) -> ferrobase_auth::AuthResult<()>;
+
+/// Review 21, item 1: the checks of R40, R41 and R42 inside the write. Each op is held after its reads and before its
+/// write; the CLI demotes the admin actor to a member; then the op goes on and is `forbidden`, and nothing changes. The
+/// positive control: the same op with no change in between passes.
+#[tokio::test]
+async fn invite_checks_run_inside_the_write() {
+    let auth = TestAuth::start(tinycld()).await;
+    let create: InviteOp = |auth, actor, id| {
+        let args = serde_json::from_value(json!({"id": id, "email": format!("{}@example.test", id.to_lowercase()), "role": "member"}))
+            .expect("the args");
+        auth.invite(actor, args).map(|_| ())
+    };
+    let again: InviteOp = |auth, actor, id| auth.invite_again(actor, id, ferrobase_auth::invite::SendMail::default()).map(|_| ());
+    let revoke: InviteOp = |auth, actor, id| auth.invite_revoke(actor, id);
+    let cli = ferrobase_auth::Actor::Cli { uid: 0 };
+    let mut n = 0;
+    for (what, op) in [("R40", create), ("R41", again), ("R42", revoke)] {
+        for demote in [true, false] {
+            n += 1;
+            let admin = auth.make_user("admin").await;
+            let signed = auth.sign_in(&admin).await;
+            let actor = auth.auth().actor_of(&signed.session).expect("a read").expect("the actor");
+            let id = test_id(&format!("invitee{n}"));
+            if what != "R40" {
+                create(auth.auth(), &cli, &id).expect("the invited user");
+            }
+            let tokens_before = invite_tokens(&auth, &id);
+            let (reached, release) = auth.auth().hold_admin_write();
+            let acting = {
+                let (service, actor, id) = (auth.auth().clone(), actor.clone(), id.clone());
+                std::thread::spawn(move || op(&service, &actor, &id))
+            };
+            tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
+            if demote {
+                let (service, admin_id, cli) = (auth.auth().clone(), admin.id.clone(), cli.clone());
+                tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_role(&service, &cli, &admin_id, "member"))
+                    .await
+                    .expect("the change ends")
+                    .expect("a demotion");
+            }
+            release.send(()).expect("the op waits");
+            let result = tokio::task::spawn_blocking(move || acting.join().expect("the op ends")).await.expect("the wait ends");
+            if demote {
+                let error = result.expect_err(what);
+                assert_eq!(error.code, "forbidden", "{what}: {error:?}");
+                assert_eq!(exists(&auth, &id), what != "R40", "{what}: no user is made");
+                assert_eq!(invite_tokens(&auth, &id), tokens_before, "{what}: the invite token did not change");
+            } else {
+                result.unwrap_or_else(|error| panic!("{what} with no change: {error:?}"));
+            }
+        }
+    }
+}
+
+/// The hashes of the invite tokens of `id`.
+fn invite_tokens(auth: &TestAuth, id: &str) -> Vec<Vec<u8>> {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.prepare("SELECT hash FROM _auth_tokens WHERE user = ?1 AND kind = 'invite'")?
+                .query_map([id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<Vec<u8>>>>()
+        })
+        .expect("a read")
+}
+
+/// Review 21, item 2: R20 for a disabled invitee is `user_disabled`; no password is set and the token stays unused.
+/// The positive control: after the user is enabled again, the same token accepts.
+#[tokio::test]
+async fn invite_accept_refuses_a_disabled_user() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let invite_token = invited(&auth, &token, "frozen", "member").await;
+    let id = test_id("frozen");
+    let cli = ferrobase_auth::Actor::Cli { uid: 0 };
+    ferrobase_auth::ops::user_set_disabled(auth.auth(), &cli, &id, true).expect("a disable");
+    let refused = accept(&auth, &invite_token).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (403, "user_disabled"), "{refused:?}");
+    assert_eq!(auth.stored_password(&id), None, "no password is set");
+    assert!(!auth.events().iter().any(|event| event.event == "invite.accepted"), "no accept is recorded");
+    assert_eq!(inspect(&auth, &invite_token).await.status, 200, "the token stays unused");
+    ferrobase_auth::ops::user_set_disabled(auth.auth(), &cli, &id, false).expect("an enable");
+    let accepted = accept(&auth, &invite_token).await;
+    assert_eq!(accepted.status, 200, "{accepted:?}");
+}

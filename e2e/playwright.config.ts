@@ -18,6 +18,8 @@ export default defineConfig({
         command: './start-server.sh',
         url: `http://127.0.0.1:${port}`,
         reuseExistingServer: false,
+        // SIGTERM, not the default SIGKILL: start-server.sh then removes its directories (review 21, item 3).
+        gracefulShutdown: { signal: 'SIGTERM', timeout: 10_000 },
         // The server builds the web app on each start.
         timeout: 300_000,
     },

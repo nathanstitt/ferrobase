@@ -6,6 +6,14 @@
 set -e
 PORT="${FERROBASE_E2E_PORT:-4200}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Each directory that this script makes goes at each exit, also when Playwright stops the script with SIGTERM
+# (`gracefulShutdown` of playwright.config.ts; review 21, item 3). The trap is set before the first one is made.
+EMPTY=
+DATA=
+TEST_HOME=
+WEB_DIR=
+trap 'rm -rf ${EMPTY:+"$EMPTY"} ${DATA:+"$DATA"} ${TEST_HOME:+"$TEST_HOME"} ${WEB_DIR:+"$WEB_DIR"}' EXIT
+trap 'exit 143' TERM INT
 EMPTY="$(mktemp -d)"
 if [ -n "$(ls -A "$EMPTY")" ]; then
     echo "error: the PATH directory is not empty" >&2
@@ -16,9 +24,6 @@ DATA="$(mktemp -d)"
 # a directory of this run in /tmp (a short path, so that a control socket fits below it).
 TEST_HOME="$(mktemp -d /tmp/fbhome.XXXXXX)"
 mkdir -m 700 "$TEST_HOME/run"
-# The home goes at each exit, also when Playwright stops the script with a signal.
-trap 'rm -rf "$TEST_HOME"' EXIT
-trap 'exit 143' TERM INT
 # Makes one user with `ferrobase auth create-user` while no server runs (the direct path): the id, the email, the role,
 # the name, and the password (on stdin).
 make_user() {
@@ -32,7 +37,8 @@ make_user 0626F620000000000000000000 bob@example.test member Bob 'bob example pa
 make_user 06361726F6C000000000000000 carol@example.test admin Carol 'carol example password 333'
 # FERROBASE_E2E_PREBUILT=1: build into a directory first and serve it with --prebuilt (playwright.prebuilt.config.ts).
 if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
-    WEB="$(mktemp -d)/web"
+    WEB_DIR="$(mktemp -d)"
+    WEB="$WEB_DIR/web"
     env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
     set -- --prebuilt "$WEB"
 fi

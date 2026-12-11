@@ -642,6 +642,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - R21 with the token makes the first user: `superuser` true, the role `auth.firstRole`, the password from the body. The write checks "no superuser exists" inside its transaction, so two requests cannot both pass. The user is signed in.
 - 5 wrong tokens lock R21 for 10 minutes (class S). After the first superuser, R21 answers `not_found` and the server makes no setup token.
 - The risk stays: a person who reads the server's stderr before the owner can take the server.
+- **Accepted risk (review of Task 21, item 4; the owner can veto).** Class S counts the wrong tokens of each client together, so any person who can reach R21 can keep it locked: 5 wrong tokens every 10 minutes. This is the design of class S: a lock for each client address would let a person with many addresses try more tokens. The way around the lock is the CLI path (section 16.3): `ferrobase auth create-user --superuser` makes the first superuser with no setup token and no route, also while the server runs.
 
 ### 16.3 The CLI path (D20)
 
