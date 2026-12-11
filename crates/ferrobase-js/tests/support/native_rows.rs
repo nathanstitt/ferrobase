@@ -161,7 +161,10 @@ pub fn code_of(row: &str) -> Option<String> {
 /// - `abandoned` (KNOWN OPEN): a native loop with no interrupt poll; the host abandons the thread.
 /// - `out_of_memory_or_timeout`: the call fills memory, and the heap at the failure decides the form of the error
 ///   (facts file, section 13.5). The uncatchable `InternalError` ends it at the memory limit (`out_of_memory`); the
-///   `null` form is caught by the call itself, which goes on until its time limit (`timeout`).
+///   `null` form is caught by the call itself, which goes on until its time limit (`timeout`). A loop that polls the
+///   interrupt handler and grows memory at each step (`Iterator.prototype.join` of an endless iterator) has this class
+///   too: the speed of the build decides whether the memory limit or the time limit comes first (a release build
+///   reaches the memory limit).
 pub const NOT_QUICK: &[(&str, &str)] = &[
     ("Array.from (sparse)", "out_of_memory"),
     ("Array.prototype.concat (sparse)", "abandoned"),
@@ -233,7 +236,7 @@ pub const NOT_QUICK: &[(&str, &str)] = &[
     ("Iterator.prototype.forEach (sparse array iterator)", "timeout"),
     ("Iterator.prototype.includes (endless iterator)", "timeout"),
     ("Iterator.prototype.includes (sparse array iterator)", "abandoned"),
-    ("Iterator.prototype.join (endless iterator)", "timeout"),
+    ("Iterator.prototype.join (endless iterator)", "out_of_memory_or_timeout"),
     ("Iterator.prototype.join (sparse array iterator)", "abandoned"),
     ("Iterator.prototype.reduce (endless iterator)", "timeout"),
     ("Iterator.prototype.reduce (sparse array iterator)", "timeout"),
