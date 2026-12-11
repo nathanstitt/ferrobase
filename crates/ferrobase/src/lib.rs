@@ -469,7 +469,7 @@ where
             tracing::info!(event = "job_ends_released", "the held job runs go on");
         });
     }
-    let served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future();
+    let served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub.clone(), site)).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);
     let kept_full = loop {
@@ -499,9 +499,18 @@ where
             () = hangups.next() => reloader.request(),
         }
     };
-    // The listener stops with the dropped server. No connection and no call of server code is waited for (spec
-    // section 8.10): the writer ends the command that runs and removes the mark of an open database. The runner stops
-    // first, so that it claims no job; a run that it cuts stays `running` and the next start recovers it (spec 11.5).
+    // The listener stops with the dropped server; first each sync socket closes with 1001 (the hub takes no new upgrade
+    // from then on), as at the final stop of `dev`: a write on the way gets its real answer or none (the client sends it again with its key), never the
+    // `server_busy` of a closed writer, which makes a queued write with a later write on the wire end as overtaken
+    // (spec 2c). The wait is bounded: a hook ends within its limits, and a socket that does not close in time is cut
+    // when the process ends. No call of server code is waited for (spec section 8.10): the writer ends the command that
+    // runs and removes the mark of an open database. The runner stops first, so that it claims no job; a run that it
+    // cuts stays `running` and the next start recovers it (spec 11.5).
+    if tokio::time::timeout(backend::STOP_LIMIT, hub.close_all(ferrobase_sync::server::CLOSE_GOING_AWAY, "the server stops")).await.is_err()
+    {
+        tracing::warn!(event = "sockets_not_closed", "the sync sockets did not close in time; the database closes now");
+    }
+    drop(hub);
     drop(jobs);
     tokio::task::spawn_blocking(move || database.close())
         .await

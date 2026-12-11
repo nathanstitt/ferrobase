@@ -536,6 +536,22 @@ fn stop_with_sigterm(mut server: Server) {
     assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
 }
 
+/// The merge of 3a and 2c: an orderly stop closes each sync socket with 1001 before the database closes, as the final
+/// stop of `dev` does. A write on the way then gets its real answer or none (the client sends it again with its key
+/// after the next `ready`), never the `server_busy` of a closed writer: a queued write that gets a transient answer
+/// while a later write is on the wire ends as overtaken (spec 2c), so each restart would refuse such writes.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_closes_each_sync_socket_with_1001_before_the_database_closes() {
+    let (mut server, _data) = start();
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert_eq!(alice.write("w1", note("n1", "alice")).await["ok"], true);
+    sigterm(&server.child);
+    assert_eq!(alice.read_close().await, Some((1001, "the server stops".to_string())));
+    let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
+    assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
+}
+
 /// Spec section 8.10: SIGTERM during the start, after the database opened and before the ready line, is an orderly
 /// stop too: the process ends with success, the mark of an open database is gone, and the next start keeps the id.
 /// The seam is the hidden test flag `--test-hold-start`: after the event "database open", the start waits for a line
