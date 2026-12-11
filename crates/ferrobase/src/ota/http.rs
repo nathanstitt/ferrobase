@@ -136,9 +136,8 @@ impl Inner {
 
     /// One load: the generation file, then the index and its updates. Installs the result: a good index, or none.
     fn load_now(&self) {
-        let file = self.store.generation();
         let cache = Arc::clone(&self.shared().cache);
-        let built = build(&self.store, self.plain_js, &cache);
+        let (file, built) = build(&self.store, self.plain_js, &cache);
         let mut shared = self.shared();
         match (file, built) {
             (Ok(file), Ok(loaded)) => {
@@ -534,12 +533,20 @@ fn verified(
     Ok(Arc::new(Verified { native, manifest: Bytes::from(manifest) }))
 }
 
-/// The loaded index of `store`, with its own generation. Only an index that does not read fails the load; each line is
-/// checked on its own ([`line_state`]).
-fn build(store: &Store, plain_js: PlainJs, cache: &Loaded) -> Result<Loaded, OtaError> {
-    load_hold();
-    // One shared lock over the read of the index and the verification of its updates: no sweep comes between.
-    store.read_index_lenient_with(|index, damaged| Ok(build_from(store, plain_js, cache, &index, &damaged)))
+/// The file `generation` and the loaded index of `store`, with its own generation. Only an index that does not read
+/// fails the load; each line is checked on its own ([`line_state`]).
+fn build(store: &Store, plain_js: PlainJs, cache: &Loaded) -> (Result<Generation, OtaError>, Result<Loaded, OtaError>) {
+    load_hold(store.root());
+    // One shared lock over the read of the file `generation` (final review, S7), the read of the index and the
+    // verification of its updates: no change comes between.
+    let mut file = None;
+    let built = store.read_index_lenient_with(|index, damaged| {
+        file = Some(store.generation());
+        Ok(build_from(store, plain_js, cache, &index, &damaged))
+    });
+    // An index that did not read: the file only names the failure in the log.
+    let file = file.unwrap_or_else(|| store.generation());
+    (file, built)
 }
 
 fn build_from(store: &Store, plain_js: PlainJs, cache: &Loaded, index: &Index, damaged: &[Damage]) -> Loaded {
@@ -681,21 +688,28 @@ fn live_line(
     Ok((kind, assets))
 }
 
-/// A hook of the unit tests: a load reports that it started and waits until the test lets it go.
+/// A hook of the unit tests: a load of the store at the path reports that it started and waits until the test lets it
+/// go. Only a load of that store takes the hold, so a test that runs beside it is not held.
 #[cfg(test)]
-static LOAD_HOLD: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+type LoadHold = (PathBuf, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[cfg(test)]
-fn load_hold() {
-    let hold = LOAD_HOLD.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some((held, release)) = hold {
+static LOAD_HOLD: Mutex<Vec<LoadHold>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn load_hold(root: &Path) {
+    let hold = {
+        let mut holds = LOAD_HOLD.lock().unwrap_or_else(PoisonError::into_inner);
+        holds.iter().position(|(at, ..)| at == root).map(|index| holds.remove(index))
+    };
+    if let Some((_, held, release)) = hold {
         let _ = held.send(());
         let _ = release.recv();
     }
 }
 
 #[cfg(not(test))]
-fn load_hold() {}
+fn load_hold(_root: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -722,7 +736,7 @@ mod tests {
         write_index(data.path(), 2);
         let (held_sender, held) = std::sync::mpsc::channel();
         let (release, release_receiver) = std::sync::mpsc::channel();
-        *LOAD_HOLD.lock().unwrap() = Some((held_sender, release_receiver));
+        LOAD_HOLD.lock().unwrap().push((data.path().join("ota"), held_sender, release_receiver));
         let path = format!("/ota/v1/production/hbc-99/android/{}/manifest.json", "0".repeat(20));
         let first = Arc::clone(&service);
         let first_path = path.clone();
@@ -734,6 +748,28 @@ mod tests {
         let status = service.respond(&Method::GET, &path, &HeaderMap::new()).await.status();
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(service.loaded_generation(), Some(2), "the load of the dropped request was kept");
+    }
+
+    /// Final review, S7: a load reads the file `generation` under the shared lock, with the index: a change between the
+    /// two reads cannot give a load the file of one change and the index of another.
+    #[test]
+    fn a_load_reads_the_generation_file_with_the_index() {
+        let data = tempfile::tempdir().unwrap();
+        write_index(data.path(), 1);
+        let service = OtaService::load(data.path(), PlainJs::Refuse);
+        let (held_sender, held) = std::sync::mpsc::channel();
+        let (release, release_receiver) = std::sync::mpsc::channel();
+        LOAD_HOLD.lock().unwrap().push((data.path().join("ota"), held_sender, release_receiver));
+        let inner = Arc::clone(&service.inner);
+        let load = std::thread::spawn(move || inner.load_now());
+        held.recv().unwrap();
+        // A change while the load waits for its lock.
+        write_index(data.path(), 2);
+        release.send(()).unwrap();
+        load.join().unwrap();
+        let shared = service.inner.shared();
+        assert_eq!(shared.served.as_ref().map(|served| served.generation.number), Some(2));
+        assert_eq!(shared.file_at_load.as_ref().map(|file| file.number), Some(2), "the file of the loaded index");
     }
 
     #[test]

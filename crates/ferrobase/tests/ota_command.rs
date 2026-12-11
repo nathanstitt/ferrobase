@@ -454,6 +454,40 @@ fn register_replace_with_all_warns() {
     }
 }
 
+/// Final review, S8: `ota register` with the record `"all"` (no `--replace`) writes the same warning line as
+/// `--replace` does.
+#[test]
+fn register_with_all_warns() {
+    let work = tempfile::tempdir().unwrap();
+    let all = work.path().join("all.json");
+    std::fs::write(&all, "\"all\"").unwrap();
+    let data = work.path().join("data");
+    let output = ota(&["register", "--data", text(&data), "--fingerprint", OTHER_FINGERPRINT, "--record", text(&all)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    let warned: Vec<&str> = err.lines().filter(|line| line.contains("every group")).collect();
+    assert_eq!(warned.len(), 1, "{err}");
+    assert!(warned[0].contains("WARN") && warned[0].contains(OTHER_FINGERPRINT), "{warned:?}");
+}
+
+/// Final review, S7: `ota register` of the record that the store holds moves the generation. A register that stopped
+/// after the write of the record and before its commit is then committed by the next register of the same record, so
+/// that a running server loads the record.
+#[test]
+fn register_again_moves_the_generation() {
+    let work = tempfile::tempdir().unwrap();
+    let record = work.path().join("record.json");
+    std::fs::write(&record, r#"{"groups": ["maps"], "frameworks": []}"#).unwrap();
+    let data = work.path().join("data");
+    let args = ["register", "--data", text(&data), "--fingerprint", OTHER_FINGERPRINT, "--record", text(&record)];
+    assert_eq!(ota(&args).status.code(), Some(0));
+    let first = status(&data).generation;
+    // What a register that stopped before its commit leaves: the record file of the same record, no new generation.
+    let output = ota(&args);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(status(&data).generation, first + 1);
+}
+
 /// Each file and directory below `dir` (a link is not followed), with the bytes of each file: a snapshot that shows
 /// any write or deletion.
 fn tree(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {

@@ -973,24 +973,25 @@ fn each_change_bumps_the_generation() {
     };
     store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
     generation(1);
+    // Final review, S7: the same record again is a change too (it commits a register that stopped before its commit).
     store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
-    generation(1);
+    generation(2);
     let [a, b, _] = three_releases(&store, work.path());
-    generation(4);
+    generation(5);
     // A serve release of a listed update and a rollback to the current one change nothing.
     store.release(&production(), &b, Source::Serve, NOW).unwrap();
     let current = store.read_index().unwrap().channels["production"]["android"][FINGERPRINT].current.clone();
     store.rollback(&production(), Platform::Android, None, Some(&current)).unwrap();
-    generation(4);
-    store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap();
     generation(5);
-    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap();
     generation(6);
     store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
-    generation(6);
+    generation(7);
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    generation(7);
     // An import alone changes no release.
     import(&store, work.path(), "android", FINGERPRINT, "d");
-    generation(6);
+    generation(7);
 }
 
 /// A change that stopped after the rename of the index, before the generation file was written, leaves the file
@@ -1223,10 +1224,11 @@ fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
     let first = pair(&store);
     assert_eq!(first.number, 1);
     // No change: the same pair.
-    store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
-    assert_eq!(pair(&store), first);
-    let [a, ..] = three_releases(&store, work.path());
-    let later = pair(&store);
+    let [a, b, _] = three_releases(&store, work.path());
+    let three = pair(&store);
+    store.release(&production(), &b, Source::Serve, NOW).unwrap();
+    assert_eq!(pair(&store), three);
+    let later = three;
     assert_eq!(later.number, 4);
     assert_ne!(later.nonce, first.nonce);
     // The reconcile: a file of the same number and another nonce is written again from the index.

@@ -1439,7 +1439,8 @@ impl Store {
 
     /// Keeps the link-set record of an iOS binary of `fingerprint` (spec section 6): the JSON of
     /// [`ferrobase_build::LinkedSet`] in `<root>/binaries/ios/<fingerprint>.json`, written under the lock by a file
-    /// beside it and a rename. The same record again is no change.
+    /// beside it and a rename. The same record again writes no record, and commits the index with the next generation
+    /// (final review, S7). The record `"all"` is one `warn` line (S8).
     ///
     /// # Errors
     ///
@@ -1452,21 +1453,27 @@ impl Store {
         let _lock = self.lock()?;
         // A record changes what a server may serve: the change bumps the generation of the index.
         let (mut index, _) = self.read_index_unlocked(Strict::No)?;
-        if let Some(held) = self.ios_binary(fingerprint)? {
-            if held == record {
-                return self.repair_generation(&index);
+        match self.ios_binary(fingerprint)? {
+            // Final review, S7: the same record again is committed again (a new generation, no write of the record). A
+            // register that stopped after the rename of its record and before its commit left the record with no new
+            // generation; this commit makes a running server load it.
+            Some(held) if held == record => {}
+            Some(held) => {
+                return Err(OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid {
+                    file: format!("the link-set record of {fingerprint}"),
+                    reason: format!(
+                        "the store has the record {} for this fingerprint, not {}: one binary has one record",
+                        held.to_json(),
+                        record.to_json()
+                    ),
+                }));
             }
-            return Err(OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid {
-                file: format!("the link-set record of {fingerprint}"),
-                reason: format!(
-                    "the store has the record {} for this fingerprint, not {}: one binary has one record",
-                    held.to_json(),
-                    record.to_json()
-                ),
-            }));
+            None => {
+                self.check_live_releases(&index, fingerprint, &record)?;
+                self.write_record(&path, &record)?;
+            }
         }
-        self.check_live_releases(&index, fingerprint, &record)?;
-        self.write_record(&path, &record)?;
+        warn_of_all(fingerprint, &record);
         self.commit(&mut index)
     }
 
@@ -1532,14 +1539,7 @@ impl Store {
         };
         self.check_live_releases(&index, fingerprint, &record)?;
         self.write_record(&path, &record)?;
-        if record == LinkedSet::All {
-            // Review of Task 15, item 3: only a debug binary links every group; with "all" an iOS update of any set
-            // passes the record of this fingerprint.
-            tracing::warn!(
-                fingerprint,
-                "the link-set record of {fingerprint} is now \"all\": it says that the binary links every group, which only a debug binary does, so an iOS update of any set passes for this fingerprint"
-            );
-        }
+        warn_of_all(fingerprint, &record);
         if let Some(old) = &old {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
             let line = format!(
@@ -1726,6 +1726,17 @@ impl Store {
         for error in errors {
             tracing::warn!(store = %self.root.display(), %error, "the sweep of the update store left an entry; the next change sweeps again");
         }
+    }
+}
+
+/// The warning of a record `"all"` (review of Task 15, item 3; final review, S8: for `register` and `--replace`): only
+/// a debug binary links every group, so with "all" an iOS update of any set passes the record of this fingerprint.
+fn warn_of_all(fingerprint: &str, record: &LinkedSet) {
+    if *record == LinkedSet::All {
+        tracing::warn!(
+            fingerprint,
+            "the link-set record of {fingerprint} is now \"all\": it says that the binary links every group, which only a debug binary does, so an iOS update of any set passes for this fingerprint"
+        );
     }
 }
 
