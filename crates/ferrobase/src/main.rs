@@ -332,6 +332,41 @@ enum OtaCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Write the launcher patch of One into <app>/patches/ and print the patchedDependencies lines for
+    /// pnpm-workspace.yaml. With --check: exit 0 and `ok` when the installed One has the patch (or the app has no One),
+    /// exit 1 with ota_patch_missing when it does not. Both warn (worklets_reload_crash) when the app's
+    /// react-native-worklets is below 0.14.
+    Patch {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// Only check the installed One; write nothing.
+        #[arg(long)]
+        check: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the embedded manifest of a bundle for the binary build: {"id","createdAt","runtimeVersion"} and a line
+    /// feed. The installed One of the app must have the launcher patch. For an iOS bundle it also writes the binary's
+    /// link-set record to --record-out: what the Release pod compiled (from ios/Pods), or "all" with --debug.
+    Embed {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// A build-native output directory, built with --fingerprint.
+        #[arg(long)]
+        bundle: PathBuf,
+        /// The binary is a debug build: its pod compiles every group, so its record is "all" (iOS only).
+        #[arg(long)]
+        debug: bool,
+        /// The file of the binary's link-set record (iOS only; `ota register --record` reads it).
+        #[arg(long, value_name = "FILE")]
+        record_out: Option<PathBuf>,
+        /// Print an error as one JSON object (the manifest is the same).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -656,6 +691,11 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 OtaCommand::Status { data, json } => ota::status(&data, json),
                 OtaCommand::Register { data, fingerprint, record, replace, json } => {
                     ota::register(&data, &fingerprint, &record, replace, json)
+                }
+                OtaCommand::Patch { app, check, json } => ota::patch(&app, check, json),
+                OtaCommand::Embed { app, bundle, debug, record_out, json } => {
+                    let binary = if debug { ferrobase::ota::embed::Binary::Debug } else { ferrobase::ota::embed::Binary::Release };
+                    ota::embed(&app, &bundle, binary, record_out.as_deref(), json)
                 }
             })
         }

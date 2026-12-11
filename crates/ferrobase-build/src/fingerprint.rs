@@ -83,6 +83,29 @@ pub struct NativePackage {
     pub native_files: usize,
 }
 
+/// A package that Node finds from the app ([`installed_package`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPackage {
+    /// The canonical root of the package.
+    pub root: PathBuf,
+    /// The version in its `package.json`.
+    pub version: String,
+}
+
+/// The root and the version of the package `name` as Node finds it from `app` (the first
+/// `<ancestor>/node_modules/<name>/package.json` that is a file); `None` when it is not installed.
+///
+/// # Errors
+///
+/// A [`BuildError::Io`] when a place cannot be read (an error other than not-found); a `BuildError::Fingerprint` when
+/// the package's `package.json` is not JSON or has no version.
+pub fn installed_package(app: &Path, name: &str) -> Result<Option<InstalledPackage>, BuildError> {
+    let root = sources::node_package_root(app, name).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+    let Some(root) = root else { return Ok(None) };
+    let version = version(app, &root)?;
+    Ok(Some(InstalledPackage { root, version }))
+}
+
 /// The output directories of Gradle and CocoaPods that have no dot ([`is_build_output`]). (`.cxx/`, `.gradle/` and
 /// `.build/` are hidden names, skipped anywhere; `DerivedData/` is skipped anywhere. The app's own trees keep build
 /// names: op-sqlite compiles every `*.cpp` and `*.h` below `c_sources/`.)

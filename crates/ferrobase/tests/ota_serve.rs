@@ -82,9 +82,12 @@ fn run(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// The release fingerprint of the app's binary (`ferrobase fingerprint`).
+/// The release fingerprint of the app's binary. The generated app has One as published, which the `ferrobase
+/// fingerprint` command refuses (`ota_patch_missing`); the library function computes the same value with no patch
+/// check, as `serve` does.
 fn binary_fingerprint(app: &Path, platform: &str) -> String {
-    run(&["fingerprint", "--app", text(app), "--platform", platform]).trim().to_string()
+    let platform = platform.parse::<ferrobase_build::Platform>().unwrap();
+    ferrobase_build::fingerprint(app, platform, ferrobase_build::BYTECODE_VERSION).unwrap().value
 }
 
 /// The iOS fingerprint of a release binary of `app` that links what the app's bundle uses, and that link set: a

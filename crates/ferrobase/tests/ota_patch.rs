@@ -1,0 +1,479 @@
+//! `ferrobase ota patch`, `ferrobase ota embed` and the patch check of `ferrobase fingerprint` (spec sections 6, 9, 10
+//! and 12; plan Task 16): the real binary on the example app (One as published), on the native e2e fixture (One with
+//! the patch), and on stand-in apps that the test writes.
+#[allow(dead_code, reason = "the helpers of all the tests of the binary; this file uses some of them")]
+mod common;
+#[path = "common/ota.rs"]
+#[allow(dead_code, reason = "the bundles of the store tests; this file uses the plain ones")]
+mod ota_support;
+
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use common::{EXAMPLE, ferrobase};
+use ferrobase::ota::patch::{LAUNCHERS, LOCK, MARKER, ONE_VERSION, PATCH, PATCH_FILE};
+use ferrobase_build::IosLinkSet;
+use ota_support::{plain_bundle, write_manifest};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const FINGERPRINT: &str = "5e9a21c0075632d98638";
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The native e2e fixture: its `node_modules/one` has the patch.
+fn fixture() -> PathBuf {
+    let dir = repo_root().join("e2e-native/fixture");
+    installed(&dir);
+    dir
+}
+
+/// The example app: its `node_modules/one` is One as published.
+fn example() -> PathBuf {
+    let dir = PathBuf::from(EXAMPLE);
+    installed(&dir);
+    dir
+}
+
+/// Fails with the command to run when `dir` has no installed One.
+fn installed(dir: &Path) {
+    assert!(
+        dir.join("node_modules/one/package.json").is_file(),
+        "{} has no node_modules/one: run pnpm install --frozen-lockfile in {}",
+        dir.display(),
+        dir.display()
+    );
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn run(args: &[&str]) -> Output {
+    ferrobase(args).output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+/// The one JSON object of stdout.
+fn json(output: &Output) -> Value {
+    let out = stdout(output);
+    assert_eq!(out.lines().count(), 1, "one line: {out:?} (stderr {})", stderr(output));
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out:?}"))
+}
+
+/// The error code of a failed `--json` command (exit 1).
+fn error_code(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(1), "stdout {} stderr {}", stdout(output), stderr(output));
+    json(output)["error"]["code"].as_str().unwrap().to_string()
+}
+
+fn sha256(path: &Path) -> String {
+    Sha256::digest(std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The lines of the lock after its first: (path, published SHA-256, patched SHA-256).
+fn lock_entries() -> Vec<(&'static str, &'static str, &'static str)> {
+    let entries: Vec<_> = LOCK
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 3, "{line:?}");
+            (fields[0], fields[1], fields[2])
+        })
+        .collect();
+    assert_eq!(entries.len(), 11, "the lock has the eleven files of the patch");
+    entries
+}
+
+/// A stand-in app in `dir` whose packages are the files `packages` (name, version), each with only a `package.json`.
+fn stand_in_app(dir: &Path, packages: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name":"stand-in"}"#).unwrap();
+    for (name, version) in packages {
+        let package = dir.join("node_modules").join(name);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("package.json"), format!(r#"{{"name":"{name}","version":"{version}"}}"#)).unwrap();
+    }
+}
+
+/// An app in `dir` with the fixture's `package.json` and its `node_modules` (One with the patch), and no `ios/` files:
+/// the test writes them.
+fn patched_app(dir: &Path) {
+    let fixture = fixture();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(fixture.join("package.json"), dir.join("package.json")).unwrap();
+    std::os::unix::fs::symlink(fixture.join("node_modules").canonicalize().unwrap(), dir.join("node_modules")).unwrap();
+}
+
+/// A plain JavaScript bundle of `platform` in `<work>/<label>`.
+fn bundle(work: &Path, label: &str, platform: &str, fingerprint: Option<&str>) -> (PathBuf, ferrobase_build::NativeManifest) {
+    let dir = work.join(label);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = plain_bundle(&dir, platform, fingerprint, label);
+    (dir, manifest)
+}
+
+/// An iOS bundle whose `iosLinkSet` has `groups` and `frameworks`.
+fn ios_bundle(work: &Path, label: &str, groups: &[&str], frameworks: &[&str]) -> PathBuf {
+    let (dir, mut manifest) = bundle(work, label, "ios", Some(FINGERPRINT));
+    manifest.ios_link_set = Some(IosLinkSet::new(groups.iter().map(ToString::to_string), frameworks.iter().map(ToString::to_string)));
+    write_manifest(&dir, &manifest);
+    dir
+}
+
+/// The compiled output of `pod install` in the app: One's release xcconfig with the flags of `groups` (and one flag of
+/// a group that the catalog does not have, which One's `compiledGroups` leaves out), and the SDK bindings' xcconfig
+/// with `frameworks` (none: no such file).
+fn pods(app: &Path, groups: &[&str], frameworks: Option<&[&str]>) {
+    let support = app.join("ios/Pods/Target Support Files");
+    std::fs::create_dir_all(support.join("One")).unwrap();
+    let flags: Vec<String> = groups.iter().map(|g| format!("ONE_GROUP_{}", g.to_uppercase())).collect();
+    std::fs::write(
+        support.join("One/One.release.xcconfig"),
+        format!(
+            "CONFIGURATION_BUILD_DIR = ${{PODS_CONFIGURATION_BUILD_DIR}}/One\nSWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) {} ONE_GROUP_NOT_A_GROUP\nSWIFT_VERSION = 5.0\n",
+            flags.join(" ")
+        ),
+    )
+    .unwrap();
+    // A debug xcconfig with every group: a release record must not read it.
+    std::fs::write(
+        support.join("One/One.debug.xcconfig"),
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) ONE_GROUP_MEDIA ONE_GROUP_MAPS ONE_GROUP_WALLET\n",
+    )
+    .unwrap();
+    if let Some(frameworks) = frameworks {
+        std::fs::create_dir_all(support.join("OneSDKBindings")).unwrap();
+        std::fs::write(
+            support.join("OneSDKBindings/OneSDKBindings.release.xcconfig"),
+            format!("OTHER_LDFLAGS = $(inherited)\nONE_IOS_SDK_FRAMEWORKS = {}\n", frameworks.join(" ")),
+        )
+        .unwrap();
+    }
+}
+
+/// The app's `ios/one-link-set.json`, as `one prebuild` writes it.
+fn link_set_file(app: &Path, groups: &[&str], frameworks: &[&str]) {
+    std::fs::create_dir_all(app.join("ios")).unwrap();
+    std::fs::write(app.join("ios/one-link-set.json"), serde_json::json!({"groups": groups, "frameworks": frameworks}).to_string()).unwrap();
+}
+
+#[test]
+fn the_lock_holds_the_hashes_of_the_published_files() {
+    let one = example().join("node_modules/one");
+    assert_eq!(LOCK.lines().next(), Some(format!("one {ONE_VERSION}").as_str()));
+    assert_eq!(ONE_VERSION, "2.24.0");
+    let package: Value = serde_json::from_slice(&std::fs::read(one.join("package.json")).unwrap()).unwrap();
+    assert_eq!(package["version"], ONE_VERSION);
+    for (path, published, _) in lock_entries() {
+        assert_eq!(sha256(&one.join(path)), published, "{path} of the published one");
+    }
+}
+
+#[test]
+fn the_fixture_has_the_embedded_patch() {
+    let fixture = fixture();
+    assert!(std::fs::read(fixture.join(PATCH_FILE)).unwrap() == PATCH.as_bytes(), "{PATCH_FILE} of the fixture is not the embedded patch");
+    let one = fixture.join("node_modules/one");
+    for (path, _, patched) in lock_entries() {
+        assert_eq!(sha256(&one.join(path)), patched, "{path} of the fixture's one");
+    }
+    assert_eq!(LAUNCHERS.len(), 2);
+    for launcher in LAUNCHERS {
+        let code = std::fs::read_to_string(one.join(launcher)).unwrap();
+        assert!(code.lines().any(|line| line.trim() == MARKER), "{launcher} has no line {MARKER}");
+    }
+}
+
+/// The patch changes the files of the lock and no other (spec section 10: the two launcher files, and the three copies
+/// each of One's link-set analysis, its plugin and its member rewrite). Each launcher is one of them.
+#[test]
+fn the_patch_changes_the_files_of_the_lock_only() {
+    let changed: Vec<&str> = PATCH
+        .lines()
+        .filter_map(|line| line.strip_prefix("diff --git "))
+        .map(|rest| {
+            let (a, b) = rest.split_once(' ').unwrap();
+            let path = a.strip_prefix("a/").unwrap();
+            assert_eq!(b.strip_prefix("b/"), Some(path), "{rest}");
+            path
+        })
+        .collect();
+    let mut locked: Vec<&str> = lock_entries().iter().map(|(path, _, _)| *path).collect();
+    let mut sorted = changed.clone();
+    sorted.sort_unstable();
+    locked.sort_unstable();
+    assert_eq!(sorted, locked);
+    for launcher in LAUNCHERS {
+        assert!(changed.contains(&launcher), "the patch does not change {launcher}");
+    }
+}
+
+#[test]
+fn ota_patch_writes_the_file_and_prints_the_lines() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.24.0")]);
+    let output = run(&["ota", "patch", "--app", text(&app)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "patchedDependencies:\n    one@2.24.0: patches/one@2.24.0.patch\nadd these lines to pnpm-workspace.yaml and run pnpm install\n"
+    );
+    let file = app.join("patches/one@2.24.0.patch");
+    assert!(std::fs::read(&file).unwrap() == PATCH.as_bytes(), "the written patch is not the embedded one");
+    let inode = std::fs::metadata(&file).unwrap().ino();
+
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        json(&output),
+        serde_json::json!({"patch": "patches/one@2.24.0.patch", "patchedDependencies": {"one@2.24.0": "patches/one@2.24.0.patch"}})
+    );
+    assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode, "a second run wrote the file again");
+
+    // A file with other bytes is written again.
+    std::fs::write(&file, "old\n").unwrap();
+    assert_eq!(run(&["ota", "patch", "--app", text(&app)]).status.code(), Some(0));
+    assert!(std::fs::read(&file).unwrap() == PATCH.as_bytes());
+}
+
+#[test]
+fn ota_patch_refuses_another_one_version() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("one", "2.25.0")]);
+    let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+    assert_eq!(error_code(&output), "unsupported_version");
+    assert!(stderr(&output).contains("2.25.0"), "{}", stderr(&output));
+    assert!(!app.join("patches").exists(), "a refused patch wrote a file");
+}
+
+#[test]
+fn ota_patch_check_reads_the_marker() {
+    let output = run(&["ota", "patch", "--app", text(&fixture()), "--check"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "ok\n");
+
+    let output = run(&["ota", "patch", "--app", text(&example()), "--check", "--json"]);
+    assert_eq!(error_code(&output), "ota_patch_missing");
+    let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+    assert!(message.contains("OneUpdatesLauncher.swift"), "{message}");
+    assert!(message.contains("ferrobase ota patch --app"), "{message}");
+    let output = run(&["ota", "patch", "--app", text(&example()), "--check"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).starts_with("error: "), "{}", stderr(&output));
+}
+
+#[test]
+fn fingerprint_refuses_an_app_whose_one_has_no_patch() {
+    for platform in ["ios", "android"] {
+        let output = run(&["fingerprint", "--app", text(&example()), "--platform", platform, "--json"]);
+        assert_eq!(error_code(&output), "ota_patch_missing", "{platform}");
+    }
+    let output = run(&["fingerprint", "--app", text(&fixture()), "--platform", "android"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim().len(), 20, "{}", stdout(&output));
+}
+
+#[test]
+fn ota_embed_prints_the_embedded_manifest() {
+    let work = tempfile::tempdir().unwrap();
+    let (dir, manifest) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
+    let id = ferrobase_build::update_id(&manifest).unwrap();
+    let expected = format!("{{\"id\":\"{id}\",\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"runtimeVersion\":\"{FINGERPRINT}\"}}\n");
+    let fixture = fixture();
+    for more in [&[][..], &["--json"][..]] {
+        let mut args = vec!["ota", "embed", "--app", text(&fixture), "--bundle", text(&dir)];
+        args.extend_from_slice(more);
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(stdout(&output), expected);
+        let value = json(&output);
+        assert_eq!((value["id"].as_str(), value["runtimeVersion"].as_str()), (Some(id.as_str()), Some(FINGERPRINT)));
+        assert_eq!(value["createdAt"], ferrobase_build::UPDATE_CREATED_AT);
+    }
+    // An Android binary has no link-set record.
+    let output = run(&["ota", "embed", "--app", text(&fixture), "--bundle", text(&dir), "--record-out", text(&work.path().join("r"))]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(!work.path().join("r").exists());
+}
+
+#[test]
+fn ota_embed_refuses_a_bundle_with_no_fingerprint() {
+    let work = tempfile::tempdir().unwrap();
+    let (dir, _) = bundle(work.path(), "a", "android", None);
+    let output = run(&["ota", "embed", "--app", text(&fixture()), "--bundle", text(&dir), "--json"]);
+    assert_eq!(error_code(&output), "ota_no_fingerprint");
+    assert_eq!(
+        error_code(&run(&["ota", "embed", "--app", text(&fixture()), "--bundle", text(&work.path().join("none")), "--json"])),
+        "ota_bundle_invalid"
+    );
+}
+
+#[test]
+fn ota_embed_refuses_an_app_with_no_patch() {
+    let work = tempfile::tempdir().unwrap();
+    let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
+    let output = run(&["ota", "embed", "--app", text(&example()), "--bundle", text(&dir), "--json"]);
+    assert_eq!(error_code(&output), "ota_patch_missing");
+    let output = run(&["ota", "embed", "--app", text(&example()), "--bundle", text(&dir)]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+}
+
+#[test]
+fn ota_embed_warns_for_worklets_0_13() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    stand_in_app(&app, &[("react-native-worklets", "0.13.1")]);
+    let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
+    let warns = |output: &Output| {
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
+        let lines: Vec<String> = stderr(output).lines().filter(|line| line.contains("worklets_reload_crash")).map(String::from).collect();
+        assert_eq!(lines.len(), 1, "{}", stderr(output));
+        let line = &lines[0];
+        assert!(line.starts_with("warning: "), "{line}");
+        assert!(line.contains("0.13.1"), "{line}");
+        assert!(line.contains("update react-native-worklets to 0.14 or later (and react-native-reanimated to 4.8 or later)"), "{line}");
+    };
+    warns(&run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir)]));
+    warns(&run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--json"]));
+    // `ota patch` warns too (also with --check); the app has no One, so the check passes and the write is refused.
+    warns(&run(&["ota", "patch", "--app", text(&app), "--check"]));
+    let output = run(&["ota", "patch", "--app", text(&app)]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("worklets_reload_crash"), "{}", stderr(&output));
+}
+
+#[test]
+fn ota_embed_does_not_warn_for_worklets_0_14() {
+    let work = tempfile::tempdir().unwrap();
+    let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
+    for (name, packages) in [("new", &[("react-native-worklets", "0.14.1")][..]), ("none", &[][..])] {
+        let app = work.path().join(name);
+        stand_in_app(&app, packages);
+        for args in
+            [vec!["ota", "embed", "--app", text(&app), "--bundle", text(&dir)], vec!["ota", "patch", "--app", text(&app), "--check"]]
+        {
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+            assert!(stderr(&output).is_empty(), "{name}: {}", stderr(&output));
+        }
+    }
+}
+
+#[test]
+fn ota_embed_writes_the_compiled_record() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    patched_app(&app);
+    pods(&app, &["media", "maps"], Some(&["ARKit", "AVFAudio"]));
+    link_set_file(&app, &["media", "maps"], &["AVFAudio", "ARKit"]);
+    let dir = ios_bundle(work.path(), "b", &["maps", "media"], &["ARKit", "AVFAudio"]);
+    let record = work.path().join("ferrobase-link-set.json");
+    let args = ["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record)];
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(json(&output)["runtimeVersion"], FINGERPRINT);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "{\"groups\":[\"maps\",\"media\"],\"frameworks\":[\"ARKit\",\"AVFAudio\"]}\n");
+    // The store takes the record as it is (`ota register`).
+    let data = work.path().join("data");
+    let output = run(&["ota", "register", "--data", text(&data), "--fingerprint", FINGERPRINT, "--record", text(&record), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+
+    // With no SDK bindings xcconfig the record has no framework.
+    std::fs::remove_dir_all(app.join("ios/Pods/Target Support Files/OneSDKBindings")).unwrap();
+    link_set_file(&app, &["media", "maps"], &[]);
+    let dir = ios_bundle(work.path(), "c", &["maps", "media"], &[]);
+    let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "{\"groups\":[\"maps\",\"media\"],\"frameworks\":[]}\n");
+
+    // An iOS bundle needs --record-out: a usage error.
+    let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir)]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn ota_embed_writes_all_for_a_debug_binary() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    patched_app(&app);
+    // No compiled xcconfig and no ios/one-link-set.json: a debug binary compares no file.
+    let dir = ios_bundle(work.path(), "b", &["media"], &["ARKit"]);
+    let record = work.path().join("record.json");
+    let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--debug", "--record-out", text(&record)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "\"all\"\n");
+    assert_eq!(json(&output)["runtimeVersion"], FINGERPRINT);
+}
+
+#[test]
+fn ota_embed_with_no_compiled_xcconfig_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    patched_app(&app);
+    link_set_file(&app, &["maps"], &[]);
+    let dir = ios_bundle(work.path(), "b", &["maps"], &[]);
+    let record = work.path().join("record.json");
+    let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
+    assert_eq!(error_code(&output), "ios_link_set_missing");
+    let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+    assert!(message.contains("pod install"), "{message}");
+    assert!(message.contains("One.release.xcconfig"), "{message}");
+    assert!(!record.exists(), "a refused embed wrote a record");
+}
+
+#[test]
+fn ota_embed_refuses_a_link_set_file_that_is_not_the_compiled_set() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    patched_app(&app);
+    pods(&app, &["maps", "media"], None);
+    link_set_file(&app, &["maps"], &[]);
+    let dir = ios_bundle(work.path(), "b", &["maps", "media"], &[]);
+    let record = work.path().join("record.json");
+    let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
+    assert_eq!(error_code(&output), "ios_link_set_mismatch");
+    let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+    assert!(message.contains("ios/one-link-set.json"), "{message}");
+    assert!(message.contains(r#"["maps","media"]"#) && message.contains(r#"["maps"]"#), "{message}");
+    assert!(message.contains("pod install"), "{message}");
+    assert!(!record.exists(), "a refused embed wrote a record");
+    // A framework of the file that the pod did not compile is a mismatch too.
+    link_set_file(&app, &["maps", "media"], &["ARKit"]);
+    let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
+    assert_eq!(error_code(&output), "ios_link_set_mismatch");
+}
+
+#[test]
+fn ota_embed_refuses_a_bundle_that_is_not_the_compiled_set() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    patched_app(&app);
+    pods(&app, &["maps", "media"], None);
+    link_set_file(&app, &["maps", "media"], &[]);
+    let record = work.path().join("record.json");
+    // A bundle that uses less than the binary links is refused too: its fingerprint is not the binary's.
+    for (label, groups) in [("less", &["maps"][..]), ("more", &["maps", "media", "wallet"][..])] {
+        let dir = ios_bundle(work.path(), label, groups, &[]);
+        let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
+        assert_eq!(error_code(&output), "ios_link_set_mismatch", "{label}");
+        let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains("bundle"), "{message}");
+        assert!(!record.exists(), "a refused embed wrote a record");
+    }
+}

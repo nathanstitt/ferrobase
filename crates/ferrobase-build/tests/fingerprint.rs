@@ -1804,3 +1804,21 @@ async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
         assert_eq!(given.manifest, computed.manifest, "{platform}: a computed value is a given value");
     }
 }
+
+/// `installed_package`: the root and the version of a package as Node finds it from the app (also in an ancestor's
+/// `node_modules`); `None` when no ancestor has it; an error for a `package.json` with no version.
+#[test]
+fn installed_package_finds_the_package_as_node_does() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("workspace/app");
+    std::fs::create_dir_all(&app).unwrap();
+    package(&work.path().join("workspace"), "hoisted", "1.2.3", &[]);
+    package(&app, "own", "0.14.1", &[]);
+    let own = ferrobase_build::installed_package(&app, "own").unwrap().unwrap();
+    assert_eq!((own.root, own.version.as_str()), (app.join("node_modules/own").canonicalize().unwrap(), "0.14.1"));
+    let hoisted = ferrobase_build::installed_package(&app, "hoisted").unwrap().unwrap();
+    assert_eq!(hoisted.version, "1.2.3");
+    assert_eq!(ferrobase_build::installed_package(&app, "absent").unwrap(), None);
+    write(&app, "node_modules/bad/package.json", r#"{"name":"bad"}"#);
+    assert!(ferrobase_build::installed_package(&app, "bad").is_err());
+}

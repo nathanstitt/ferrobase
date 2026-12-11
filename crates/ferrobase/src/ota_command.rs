@@ -1,9 +1,9 @@
 //! `ferrobase ota publish | rollback | retire | status | register` (spec section 9): the commands of the update store
-//! of a data directory.
+//! of a data directory; and `ota patch` and `ota embed`, the commands of an app's binary build (sections 10 and 12).
 //!
-//! Each command takes only the lock of the store (`<data>/ota/lock`), never the lock of the data directory, so it works
-//! beside a running server. It never asks a question. Exit 0: one result line, or with `--json` one JSON object.
-//! Exit 1: `error: <message>` on stderr, and with `--json` `{"error": {"code", "message"}}` on stdout.
+//! Each store command takes only the lock of the store (`<data>/ota/lock`), never the lock of the data directory, so it
+//! works beside a running server. Each command never asks a question. Exit 0: one result line, or with `--json` one
+//! JSON object. Exit 1: `error: <message>` on stderr, and with `--json` `{"error": {"code", "message"}}` on stdout.
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{LinkedSet, Platform};
@@ -11,6 +11,8 @@ use serde_json::json;
 
 use crate::build_command::{json_line, printable_lines};
 use crate::migrate::Outcome;
+use crate::ota::embed::{Binary, EmbedError};
+use crate::ota::patch::{ONE_VERSION, PATCH_FILE, PatchError};
 use crate::ota::{Channel, Damage, Index, OtaError, PlainJs, Released, Source, Store};
 
 /// What `ota publish` releases.
@@ -43,9 +45,60 @@ fn done(json: bool, value: &serde_json::Value, line: &str) -> Outcome {
 
 /// Exit 1 with the error on stderr, and with `json` the error object on stdout.
 fn failed(json: bool, error: &OtaError) -> Outcome {
-    let message = error.to_string();
-    let stdout = if json { json_line(&json!({"error": {"code": error.code(), "message": message}})) } else { String::new() };
-    Outcome { code: 1, stdout, stderr: format!("error: {}\n", printable_lines(&message)) }
+    failed_with(json, error.code(), &error.to_string())
+}
+
+/// Exit 1 with the message on stderr, and with `json` the error object of `code` on stdout.
+fn failed_with(json: bool, code: &str, message: &str) -> Outcome {
+    let stdout = if json { json_line(&json!({"error": {"code": code, "message": message}})) } else { String::new() };
+    Outcome { code: 1, stdout, stderr: format!("error: {}\n", printable_lines(message)) }
+}
+
+/// The outcome of `ota patch` and `ota embed` with the worklets warning of the app (if any) before its stderr.
+fn with_worklets_warning(app: &Path, outcome: Outcome) -> Outcome {
+    match crate::ota::patch::worklets_warning(app) {
+        Some(warning) => Outcome { stderr: format!("{}\n{}", printable_lines(warning.trim_end()), outcome.stderr), ..outcome },
+        None => outcome,
+    }
+}
+
+/// `ota patch`: writes the patch of One into `<app>/patches/` and prints the `patchedDependencies` lines; with `check`,
+/// checks that the installed One has the patch (spec section 10). Both print the worklets warning.
+#[must_use]
+pub fn patch(app: &Path, check: bool, json: bool) -> Outcome {
+    let failed = |error: &PatchError| failed_with(json, error.code(), &error.to_string());
+    let outcome = if check {
+        match crate::ota::patch::check_installed(app) {
+            Ok(()) => done(json, &json!({"ok": true}), "ok"),
+            Err(error) => failed(&error),
+        }
+    } else {
+        match crate::ota::patch::write_patch(app) {
+            Ok(_) => {
+                let key = format!("one@{ONE_VERSION}");
+                let value = json!({"patch": PATCH_FILE, "patchedDependencies": {key.clone(): PATCH_FILE}});
+                let lines =
+                    format!("patchedDependencies:\n    {key}: {PATCH_FILE}\nadd these lines to pnpm-workspace.yaml and run pnpm install");
+                done(json, &value, &lines)
+            }
+            Err(error) => failed(&error),
+        }
+    };
+    with_worklets_warning(app, outcome)
+}
+
+/// `ota embed`: prints the embedded manifest of the bundle (the same bytes with and without `--json`; `--json` changes
+/// only the form of an error), and for an iOS bundle writes the binary's link-set record to `record_out` (spec
+/// sections 6 and 12). A usage error (an iOS bundle with no `--record-out`, an Android bundle with it or with
+/// `--debug`) is exit 2.
+#[must_use]
+pub fn embed(app: &Path, bundle: &Path, binary: Binary, record_out: Option<&Path>, json: bool) -> Outcome {
+    let outcome = match crate::ota::embed::embed(app, bundle, binary, record_out) {
+        Ok(line) => Outcome { code: 0, stdout: line, stderr: String::new() },
+        Err(EmbedError::Usage(message)) => Outcome { code: 2, stdout: String::new(), stderr: format!("error: {message}\n") },
+        Err(error) => failed_with(json, error.code(), &error.to_string()),
+    };
+    with_worklets_warning(app, outcome)
 }
 
 /// The JSON of a release or a rollback, and its text line.

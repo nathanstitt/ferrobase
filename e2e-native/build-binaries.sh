@@ -16,9 +16,10 @@
 # section 6) and the `createdAt` 1970-01-01T00:00:00.000Z, so that a server that names this bundle names the
 # binary's own bundle (e2e-native/ota-spike.sh, N2).
 # iOS: the fingerprint reads the committed ios/one-link-set.json (the One feature groups and SDK frameworks that the
-# Release pod links); `one prebuild` must write the same file again, and the pod's compiled set must be the set of the
-# embedded bundle. The app gets that set as its link-set record, ferrobase-link-set.json (spec F18), and the binary
-# record (lib/record.sh) gets it too.
+# Release pod links); `one prebuild` must write the same file again. `ferrobase ota embed` reads what the Release pod
+# compiled (ios/Pods/Target Support Files), refuses a compiled set that is not the set of that file or of the embedded
+# bundle, and writes the app's link-set record, ferrobase-link-set.json (spec section 6); the binary record
+# (lib/record.sh) gets the bundle's set too.
 # The fixture's node_modules has the launcher patch of One (patches/one@2.24.0.patch, part 5c): updates are on in
 # the release binary, with no build-time update URL.
 #
@@ -160,13 +161,14 @@ if [ "$PLATFORM" = ios ]; then
     cp "$OUT/bundle.hbc" "$DST/main.jsbundle"
     [ ! -d "$OUT/assets" ] || cp -R "$OUT/assets" "$DST/"
     printf '%s' "$EMBEDDED" > "$DST/one-updates-embedded.json"
-    # The binary's link-set record (spec F18): what the Release pod compiled. It must be the link set of the bundle
-    # that the binary embeds (both are in the fingerprint, so a difference is a defect of the port of One's analysis).
-    LINKED=$(python3 -I "$HERE/lib/ios-link-set.py" linked "$FIXTURE/ios" "$FIXTURE/node_modules/one")
-    BUNDLE_SET=$(python3 -I "$HERE/lib/ios-link-set.py" bundle "$OUT")
-    [ "$LINKED" = "$BUNDLE_SET" ] \
-        || { echo "error: the binary links $LINKED, and its bundle uses $BUNDLE_SET" >&2; exit 1; }
-    printf '%s\n' "$LINKED" > "$DST/ferrobase-link-set.json"
+    # The binary's link-set record (spec section 6): what the Release pod compiled. `ota embed` refuses it when it is
+    # not the set of ios/one-link-set.json or of the bundle that the binary embeds (ios_link_set_mismatch). Its
+    # embedded manifest must be the one above.
+    EMBED_OUT=$(env PATH=/usr/bin:/bin "$FERROBASE" ota embed --app "$FIXTURE" --bundle "$OUT" \
+        --record-out "$DST/ferrobase-link-set.json")
+    [ "$EMBED_OUT" = "$EMBEDDED" ] \
+        || { echo "error: ota embed gives the manifest $EMBED_OUT, not $EMBEDDED" >&2; exit 1; }
+    LINKED=$(cat "$DST/ferrobase-link-set.json")
     echo "link set (ios): $LINKED"
     # The files above changed the app after Xcode signed it: sign it again (ad hoc, as Xcode does for the simulator).
     codesign --force --sign - --timestamp=none "$DST" > /dev/null

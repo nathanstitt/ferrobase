@@ -7,7 +7,7 @@
 //! and an `error:` line on stderr. Exit 0: done. Exit 1: failed. Exit 2: a usage error (clap).
 use std::path::PathBuf;
 
-use ferrobase_build::{BYTECODE_VERSION, Fingerprint, Platform};
+use ferrobase_build::{BYTECODE_VERSION, Diagnostic, Fingerprint, Platform};
 
 use crate::build_command::{BuildFailure, render_failure};
 use crate::migrate::Outcome;
@@ -34,9 +34,15 @@ pub struct FingerprintArgs {
     pub json: bool,
 }
 
-/// Computes the fingerprint and gives the text for stdout and stderr and the exit code.
+/// Checks the launcher patch of the app's One, computes the fingerprint, and gives the text for stdout and stderr and
+/// the exit code. An app whose installed One has no patch is refused (`ota_patch_missing`, spec section 10): no binary
+/// is built without it. (The library function does not check: `serve` builds updates for any app.)
 #[must_use]
 pub fn run(args: &FingerprintArgs) -> Outcome {
+    if let Err(error) = crate::ota::patch::check_installed(&args.app) {
+        let errors = vec![Diagnostic::new(error.code(), error.to_string())];
+        return render_failure(args.json, &BuildFailure { errors, ..BuildFailure::default() });
+    }
     let found = match args.configuration {
         Configuration::Release => ferrobase_build::fingerprint(&args.app, args.platform, BYTECODE_VERSION),
         Configuration::Debug => ferrobase_build::debug_fingerprint(&args.app, args.platform, BYTECODE_VERSION),

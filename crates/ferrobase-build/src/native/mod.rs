@@ -61,7 +61,10 @@ mod worklet_sites;
 use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
-pub use link_set::{IosLinkSet, LinkCatalog, LinkUsage, LinkedSet, SdkManifest, check_linked, is_dom_component};
+pub use link_set::{
+    IosLinkSet, LinkCatalog, LinkUsage, LinkedSet, SdkManifest, app_ios_link_set, app_link_catalog, check_linked, compiled_link_set,
+    is_dom_component,
+};
 pub use output::{
     Bytecode, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report,
     read_native_manifest, read_native_manifest_allowing,

@@ -144,6 +144,12 @@ impl LinkCatalog {
         self.groups.iter().any(|g| g == group)
     }
 
+    /// The groups, in the order of the catalog.
+    #[must_use]
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
     /// Whether a module can use a group (One's `mightUseGroups`): it names a `one` entry point, or a key of a group
     /// is a whole word of it.
     #[must_use]
@@ -386,6 +392,53 @@ pub(crate) fn binary_link_set(app: &Path, catalog: &LinkCatalog) -> Result<IosLi
         return Err(invalid(format!("names the group {unknown}, which One's catalog does not have")));
     }
     Ok(IosLinkSet::new(groups, frameworks))
+}
+
+/// The app's `ios/one-link-set.json` by the rule of One's pod: the set that `ferrobase fingerprint` reads for a release
+/// binary.
+///
+/// # Errors
+///
+/// [`BuildError::IosLinkSetMissing`] when the file does not exist; [`BuildError::IosLinkSetInvalid`] when it cannot be
+/// read, has another form, or names a group that `catalog` does not have.
+pub fn app_ios_link_set(app: &Path, catalog: &LinkCatalog) -> Result<IosLinkSet, BuildError> {
+    binary_link_set(app, catalog)
+}
+
+/// The catalog of groups of the One that the app finds; `None` when the app has no One, or its One has no catalog.
+///
+/// # Errors
+///
+/// A [`BuildError::IosLinkSetInvalid`] when the catalog or One's SDK manifest cannot be read or has another form.
+pub fn app_link_catalog(app: &Path) -> Result<Option<LinkCatalog>, BuildError> {
+    Ok(OneLinkFiles::of_app(app)?.map(|files| LinkCatalog::clone(&files.catalog)))
+}
+
+/// What a Release pod of One compiled, read from the build settings that CocoaPods wrote at `pod install` (One's
+/// `compiledGroups` and `assertLinkSet`): the groups of `catalog` whose flag `ONE_GROUP_<GROUP>` is on the line
+/// `SWIFT_ACTIVE_COMPILATION_CONDITIONS =` of `one_xcconfig` (`One.release.xcconfig`), and the frameworks of the line
+/// `ONE_IOS_SDK_FRAMEWORKS =` of `sdk_xcconfig` (`OneSDKBindings.release.xcconfig`; none when there is no such file).
+#[must_use]
+pub fn compiled_link_set(catalog: &LinkCatalog, one_xcconfig: &str, sdk_xcconfig: Option<&str>) -> IosLinkSet {
+    let line = one_xcconfig.split('\n').find(|line| line.starts_with("SWIFT_ACTIVE_COMPILATION_CONDITIONS =")).unwrap_or("");
+    let is_flag_char = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+    // One's `line.match(/ONE_GROUP_[A-Z0-9_]+/g)`: each match runs to the first character that is not [A-Z0-9_].
+    let mut flags = BTreeSet::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("ONE_GROUP_") {
+        let tail = &rest[at + "ONE_GROUP_".len()..];
+        let end = tail.find(|c: char| !is_flag_char(c)).unwrap_or(tail.len());
+        if end > 0 {
+            flags.insert(format!("ONE_GROUP_{}", &tail[..end]));
+        }
+        rest = &tail[end..];
+    }
+    let groups = catalog.groups().iter().filter(|group| flags.contains(&format!("ONE_GROUP_{}", group.to_uppercase()))).cloned();
+    let frameworks = sdk_xcconfig
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("ONE_IOS_SDK_FRAMEWORKS =")))
+        .map(|list| list.split_whitespace().map(String::from).collect::<Vec<_>>())
+        .unwrap_or_default();
+    IosLinkSet::new(groups.collect::<Vec<_>>(), frameworks)
 }
 
 /// The files of One that the analysis reads, for the app's One (One's `readCatalog` and its SDK manifest).

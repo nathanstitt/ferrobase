@@ -31,6 +31,21 @@ fn app(work: &Path) -> PathBuf {
     app
 }
 
+/// An app in `work/app` with the `package.json` of the native e2e fixture and its `node_modules` (One with the
+/// launcher patch), and no `ios/` files.
+fn patched_app(work: &Path) -> PathBuf {
+    let fixture = repo_root().join("e2e-native/fixture");
+    assert!(
+        fixture.join("node_modules/one/package.json").is_file(),
+        "e2e-native/fixture has no node_modules: run pnpm install --frozen-lockfile in e2e-native/fixture"
+    );
+    let app = work.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::copy(fixture.join("package.json"), app.join("package.json")).unwrap();
+    std::os::unix::fs::symlink(fixture.join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
+    app
+}
+
 /// `ferrobase build-native --app <app> --out <out>` with more arguments, an empty environment and an empty `PATH`.
 fn build_native(app: &Path, out: &Path, more: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrobase"))
@@ -147,8 +162,10 @@ fn the_json_has_the_update_id_with_a_fingerprint_and_null_without() {
     assert!(value.get("updateId").is_some_and(Value::is_null), "{value}");
 }
 
-/// An iOS `--fingerprint` is the value of the app's native tree with the bundle's link set: the value of
-/// `ferrobase fingerprint` (the binary that links the bundle's groups) builds, another value is refused.
+/// An iOS `--fingerprint` is the value of the app's native tree with the bundle's link set: the value of the binary
+/// that links the bundle's groups builds, another value is refused. The generated app has One as published, so the
+/// `ferrobase fingerprint` command refuses it (`ota_patch_missing`); the value comes from the library, which does not
+/// check the patch.
 #[test]
 fn ios_fingerprint_is_checked() {
     let work = tempfile::tempdir().unwrap();
@@ -160,8 +177,8 @@ fn ios_fingerprint_is_checked() {
     let set = ferrobase_build::read_native_manifest(&out).unwrap().ios_link_set.expect("an iOS build records its link set");
     std::fs::create_dir_all(app.join("ios")).unwrap();
     std::fs::write(app.join("ios/one-link-set.json"), serde_json::to_string(&set).unwrap()).unwrap();
-    let value = String::from_utf8(fingerprint(&["--app", app.to_str().unwrap(), "--platform", "ios"]).stdout).unwrap();
-    let value = value.trim();
+    let value = ferrobase_build::fingerprint(&app, ferrobase_build::Platform::Ios, ferrobase_build::BYTECODE_VERSION).unwrap().value;
+    let value = value.as_str();
     assert_eq!(value.len(), 20, "{value:?}");
     let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", value, "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -171,11 +188,12 @@ fn ios_fingerprint_is_checked() {
 }
 
 /// `--configuration debug`: a debug binary links every group, so it has its own iOS value and needs no
-/// `ios/one-link-set.json` (review of Task 20a, finding 3).
+/// `ios/one-link-set.json` (review of Task 20a, finding 3). The app is the native fixture's `package.json` with its
+/// `node_modules` (One with the launcher patch), so the command's patch check passes.
 #[test]
 fn a_debug_configuration_has_its_own_ios_fingerprint() {
     let work = tempfile::tempdir().unwrap();
-    let app = app(work.path());
+    let app = patched_app(work.path());
     let app_text = app.to_str().unwrap();
     let value = |output: &Output| String::from_utf8(output.stdout.clone()).unwrap().trim().to_string();
     let output = fingerprint(&["--app", app_text, "--platform", "ios", "--configuration", "debug"]);
@@ -293,6 +311,8 @@ fn fingerprint_command_prints_the_value() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
     fingerprint_app(&app);
+    // The stand-in app has no One, so the patch check of the command passes (an app with no One has no launcher).
+    assert_eq!(ferrobase_build::installed_package(&app, "one").unwrap(), None);
     let app_text = app.to_str().unwrap();
     for platform in [ferrobase_build::Platform::Ios, ferrobase_build::Platform::Android] {
         let expected = ferrobase_build::fingerprint(&app, platform, ferrobase_build::BYTECODE_VERSION).unwrap();
