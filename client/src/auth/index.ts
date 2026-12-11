@@ -173,13 +173,20 @@ export function createAuth(options: CreateAuthOptions): Auth {
 
     const route = (request: RouteRequest) => callRoute(fetcher, base, request)
 
+    // The read of `lastUserId` has ended (also with a failure).
+    let lastUserReadDone = false
     // The id of the last user, read at once: an offline cold start has it before the first refresh answers.
     const lastUserRead = (async () => {
-        const id = await plainStorage.get(keys.user)
-        if (!lastUserSet && id !== null) {
-            store.update({ lastUserId: id })
+        try {
+            const id = await plainStorage.get(keys.user)
+            if (!lastUserSet && id !== null) {
+                store.update({ lastUserId: id })
+            }
+        } finally {
+            lastUserReadDone = true
         }
     })()
+    const queueUserNow = () => store.fields.user?.id ?? store.fields.lastUserId
 
     async function rememberUser(id: string | null): Promise<void> {
         lastUserSet = true
@@ -426,6 +433,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return reason === 'refused' ? refresh() : accessToken()
         },
         sessionEnded: ended,
+        queueUser() {
+            if (lastUserReadDone) {
+                return queueUserNow()
+            }
+            // A failed read leaves the user that a sign-in gave, if any; `start()` reports the failure.
+            return lastUserRead.then(queueUserNow, queueUserNow)
+        },
     })
     return made
 }

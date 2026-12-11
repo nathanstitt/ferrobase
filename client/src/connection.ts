@@ -41,7 +41,7 @@ import {
     transientDelay,
     type WriteQueue,
 } from './queue.ts'
-import type { QueueStorage, StoredMutation } from './queue-storage.ts'
+import type { QueueScope, QueueStorage, StoredMutation } from './queue-storage.ts'
 import type { Auth } from './auth/index.ts'
 import { type AuthLink, authLinkOf, type TokenReason } from './auth/link.ts'
 
@@ -658,16 +658,25 @@ export function connect(options: ConnectOptions): Connection {
     const tokenSource: TokenSource | null =
         typeof options.auth === 'function' ? options.auth : auth === null ? null : (link?.tokenFor ?? (() => auth.accessToken()))
     // The user of the queue's store, fixed for the life of the connection (plan Correction 4): the dev user id, else the
-    // signed-in user, else the last one (an offline cold start). A queue with no user opens no store.
-    const scopeUser = options.userId ?? auth?.user?.id ?? auth?.lastUserId ?? null
-    if (options.queue !== undefined && scopeUser === null) {
+    // signed-in user, else the last one (an offline cold start). A queue with no user opens no store. While an `Auth` of
+    // `createAuth` still reads `lastUserId`, the user is a promise: the connection waits for it, with no socket (the ruling
+    // after Task 16), and stops with `signed_out` when the read gives no user.
+    const knownUser: string | null | Promise<string | null> =
+        options.userId ?? (options.queue === undefined || auth === null ? null : link === null ? (auth.user?.id ?? auth.lastUserId) : link.queueUser())
+    if (options.queue !== undefined && knownUser === null) {
         throw new FerrobaseError('signed_out', 'The offline queue needs a user: sign in first, or wait for auth.lastUserId')
     }
+    let scopeUser: string | null = typeof knownUser === 'string' ? knownUser : null
+    const userRead: Promise<string | null> | null = typeof knownUser === 'string' || knownUser === null ? null : knownUser
+    const scope: QueueScope | Promise<QueueScope | null> | null =
+        typeof knownUser === 'string'
+            ? { server: options.url, user: knownUser }
+            : knownUser === null
+              ? null
+              : knownUser.then((user) => (user === null ? null : { server: options.url, user }))
     // The offline write queue (sync 2c), when `options.queue` is given.
     const core: QueueCore | null =
-        options.queue === undefined || scopeUser === null
-            ? null
-            : createQueue({ storage: options.queue, scope: { server: options.url, user: scopeUser }, owner: newWriteKey(), now, report })
+        options.queue === undefined || scope === null ? null : createQueue({ storage: options.queue, scope, owner: newWriteKey(), now, report })
     // The answers of `requestToken`, by the id of the `token` frame.
     const tokenRequests = new Map<string, { resolve(answer: { token: string; expiresAt: number }): void; reject(error: FerrobaseError): void }>()
     // The user and the session of the last `ready`.
@@ -2691,7 +2700,24 @@ export function connect(options: ConnectOptions): Connection {
         })
     }
 
-    open()
+    if (userRead === null) {
+        open()
+    } else {
+        // The socket opens when the user of the queue is known, so that the check of `ready` has the user to compare.
+        void userRead.then((user) => {
+            if (stopped) {
+                return
+            }
+            if (user === null) {
+                const error = new FerrobaseError('signed_out', 'No user is signed in and no last user is known: the offline queue has no user')
+                endQueuedWrites(error)
+                failPermanently(error)
+                return
+            }
+            scopeUser = user
+            open()
+        })
+    }
 
     const made: Connection = {
         ...(core === null ? {} : { queue: core.api }),

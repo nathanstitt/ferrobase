@@ -10,6 +10,11 @@ export interface AuthLink {
     tokenFor(reason: TokenReason): Promise<string | null>
     /** The server ended the session (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId` kept. */
     sessionEnded(): Promise<void>
+    /**
+     * The user of an offline queue: the signed-in user, else `lastUserId`. While the read of `lastUserId` from the plain
+     * storage has not ended, a promise of the value after it (an offline cold start: the app may call `connect` at once).
+     */
+    queueUser(): string | null | Promise<string | null>
 }
 
 const links = new WeakMap<object, AuthLink>()

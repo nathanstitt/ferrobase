@@ -248,8 +248,40 @@ describe('the queue and the user (plan Correction 4)', () => {
         await second.sentFrame((frame) => frame.t === 'write')
     })
 
-    it('with a queue and no user, connect throws signed_out', () => {
+    it('connect right after createAuth waits for the read of lastUserId and loads the queue of that user', async () => {
+        const plainStorage = memoryStorage()
+        const storage = memoryQueue()
+        const first = await signedIn('alice', memoryStorage(), plainStorage)
+        const fake = socketsWithEvents()
+        const connection = connect({ url: URL, auth: first, queue: storage, webSocketFactory: fake.factory })
+        connections.push(connection)
+        connection.write(insert('n1', 'alice')).catch(() => {})
+        await untilEntries(queueOf(connection), 1)
+        connection.close()
+        // The offline cold start: the read of `lastUserId` has not ended when the app calls `connect`.
+        const cold = createAuth({ url: server.url, storage: memoryStorage(), plainStorage })
+        expect(cold.lastUserId).toBeNull()
+        const next = connect({ url: URL, auth: cold, queue: storage, webSocketFactory: fake.factory })
+        connections.push(next)
+        await untilEntries(queueOf(next), 1)
+        expect(cold.lastUserId).toBe(alice)
+    })
+
+    it('with a queue and no user after the read, the connection stops with signed_out and opens no socket', async () => {
         const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        const fake = socketsWithEvents()
+        const connection = connect({ url: URL, auth, queue: memoryQueue(), webSocketFactory: fake.factory })
+        connections.push(connection)
+        await expect(connection.write(insert('n1', 'alice'))).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+        expect(connection.status()).toBe('closed')
+        expect(fake.sockets).toHaveLength(0)
+    })
+
+    it('with a queue and no user, connect after the read of lastUserId throws signed_out', async () => {
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        // `start` waits for the read; the server has no session for this client (`signedOut`).
+        await auth.start()
+        expect(auth.state).toBe('signedOut')
         const made = (() => {
             try {
                 return connect({ url: URL, auth, queue: memoryQueue(), webSocketFactory: socketsWithEvents().factory })
