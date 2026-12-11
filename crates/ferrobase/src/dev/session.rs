@@ -1699,11 +1699,16 @@ impl DevSession {
             } else {
                 // A `Delete` of a path that is no module of the engine (a directory with no known file below it, a
                 // file that no build read) is nothing for the engine: its build would scan the path as an entry and
-                // fail with "Cannot resolve entry module" (the correction after Task 15).
+                // fail with "Cannot resolve entry module" (the correction after Task 15). So is a file of a native
+                // platform that is no module of the engine: the engine would scan it as an entry, and it would join the
+                // web build, which the production web build never does (`DevWeb::native_only`).
                 let modules = web.module_files();
                 let changes: Vec<FileChange> = classified
                     .iter()
-                    .filter(|(change, c)| c.web && (change.kind != ChangeKind::Delete || modules.contains(&change.path)))
+                    .filter(|(change, c)| {
+                        c.web
+                            && (modules.contains(&change.path) || (change.kind != ChangeKind::Delete && !DevWeb::native_only(&change.path)))
+                    })
                     .map(|(change, _)| change.clone())
                     .collect();
                 if changes.is_empty() { None } else { Some(web.change(&changes).await) }

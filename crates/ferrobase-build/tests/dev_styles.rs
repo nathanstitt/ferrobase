@@ -234,6 +234,36 @@ async fn a_uniwind_entry_runs_the_adapter_again_only_for_a_css_change() {
     unchanged(styles.run(&app.root, std::slice::from_ref(&entry)).await);
 }
 
+/// Dev mode loads each route file (each layout too) when a page opens it, so the first build of a uniwind app has no CSS
+/// file yet: that is no stylesheet, not the error of an app with no uniwind entry. The entry then comes with the
+/// route that imports it.
+#[tokio::test]
+async fn a_uniwind_app_with_no_css_file_yet_has_no_stylesheet() {
+    let app = App::uniwind();
+    let mut styles = DevStyles::default();
+    match styles.run(&app.root, &[]).await {
+        Ok(StyleStep::Changed(None) | StyleStep::Unchanged) => {}
+        other => panic!("{:?}", other.map(|_| "a stylesheet")),
+    }
+    let entry = app.root.join("global.css");
+    changed(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+}
+
+/// The first CSS file that a page loads need not be uniwind's entry (the entry is imported by a nested layout that no
+/// page opened yet): the production build, which reads each route, builds such an app, so dev must too. The entry rule
+/// applies when the entry's CSS is part of the build.
+#[tokio::test]
+async fn a_uniwind_app_whose_first_css_file_is_not_the_entry_has_a_stylesheet() {
+    let app = App::uniwind();
+    let plain = app.root.join("plain.css");
+    std::fs::write(&plain, ".plain-rule { color: rgb(1, 2, 3); }\n").unwrap();
+    let mut styles = DevStyles::default();
+    let sheet = changed(styles.run(&app.root, std::slice::from_ref(&plain)).await);
+    assert!(String::from_utf8_lossy(&sheet.code).contains("plain-rule"));
+    let entry = app.root.join("global.css");
+    changed(styles.run(&app.root, &[plain, entry]).await);
+}
+
 /// The bytes of a small PNG file.
 const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 

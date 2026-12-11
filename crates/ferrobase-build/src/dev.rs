@@ -533,6 +533,15 @@ impl DevWeb {
         lock(&self.core.held).entry(client.to_string()).or_default();
     }
 
+    /// Whether `path` is a source file of a native platform (`*.native.*`, `*.ios.*`, `*.android.*`), which the web
+    /// build resolves for no import with no suffix. A change of one that [`DevWeb::module_files`] does not hold is
+    /// nothing for the engine: the engine scans each changed file as an entry, and the file would join the web build,
+    /// which the production web build never does (Review 16, item 7).
+    #[must_use]
+    pub fn native_only(path: &Path) -> bool {
+        crate::resolve::is_native_source(path)
+    }
+
     /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
     /// query. The session merges the changes of a batch with these (a `Delete` of a directory is a `Delete` of each).
     #[must_use]
