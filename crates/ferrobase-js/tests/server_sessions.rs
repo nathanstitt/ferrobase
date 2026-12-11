@@ -483,7 +483,20 @@ fn the_cap_holds_while_many_server_sessions_come_and_go() {
     }
     assert!(*most.lock().unwrap() <= 2, "most {}", most.lock().unwrap());
     assert!(*most.lock().unwrap() >= 1, "no server session was held");
-    assert!(give_ups.load(std::sync::atomic::Ordering::SeqCst) >= 1, "no wait was given up");
+    // The churn can give a wait up or not, as the threads race (`give_ups` counts it, for a failure message only). The
+    // give-up path is forced here, with a held step (review 4 of 3a, item 6): the cap is full, a third session waits for
+    // it, and the test moves the timer past the end of that wait.
+    let churn_give_ups = give_ups.load(std::sync::atomic::Ordering::SeqCst);
+    let full = [pool.server_session(SessionFor::Transaction, far()), pool.server_session(SessionFor::Transaction, far())];
+    assert!(full.iter().all(|session| matches!(session, Ok(Some(_)))), "the cap of 2 is free after the churn");
+    let until = timer.now() + Duration::from_millis(1);
+    let waiter = pool.clone();
+    let third = on_thread(move || waiter.server_session(SessionFor::Transaction, until).is_err());
+    pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
+    timer.advance(Duration::from_millis(1));
+    pool.wake_limits_for_tests();
+    assert!(within_guard(&third, "the answer of the third server session"), "the wait was not given up ({churn_give_ups} in the churn)");
+    drop(full);
     let counts = pool.counts();
     assert_eq!((counts.server_sessions, counts.waiting_server_sessions, counts.free_write), (0, 0, 4), "{counts:?}");
 }
