@@ -735,7 +735,7 @@ Checked with `git merge-tree --write-tree` on 2026-12-10, against `fts-1d` at `2
 
 **Protocol 6 in all three parts.** Each part takes version 6 for its additions, and no release speaks 6. The merged `PROTOCOL_VERSION` doc comment in `crates/ferrobase-sync/src/protocol.rs` keeps three lists in version 6: 1d (the `search` member of `sub`, the key `_snippets` of a row, `snapshot.ignored`, the code `invalid_search`, the limit name `search` of `too_many_rows`); 2c (`ready.time`); 3a (`field` and `reason` of the error of a write; the codes `rejected`, `server_error`, `server_busy`; the hooks' refusal code is gone). `MIN_PROTOCOL_VERSION` stays 6, and its comment names what version 5 lacks in all three parts. `client/src/protocol.ts` takes the same union (`PROTOCOL_VERSION = 6`, `ReadyMessage.time`, the search fields, `ErrorBody.field` and `reason`). The protocol tests (`crates/ferrobase-sync/tests/protocol.rs`, `client/tests/protocol.test.ts`) keep the cases of all three.
 
-**The merge with 1d: 14 files in conflict.**
+**The merge with 1d: 14 files in conflict.** Done on 2026-12-10: 1d merged into `main` first (`442afa2`), and `main` was merged into this branch (`e89bfbf`) as below. The merge also removed a second `messageOf` that both parts added to `example/app/index.tsx`; the 1d text of the search's `closed` case is in the README ("A search collection ... `closed`") and in `client/tests/search.test.ts` (two tests). `MIN_PROTOCOL_VERSION` keeps 6; the comments list the additions of 3a too, marked "not merged yet".
 
 | File | What the merge keeps |
 |---|---|
