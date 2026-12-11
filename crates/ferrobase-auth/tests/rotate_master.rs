@@ -235,6 +235,34 @@ async fn rotate_master_key_to_env() {
     assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
 }
 
+/// Review 13, item 2 (probe R6): after a rotation with `toEnv`, `secret.key` holds the marker and the key is in
+/// `FERROBASE_SECRET_KEY`: the key is not lost, so `reset-secrets` refuses, names the variable, and changes nothing.
+/// The positive control: a file with a key that does not fit is a lost key, and the reset runs.
+#[tokio::test]
+async fn reset_secrets_refuses_the_env_marker() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let _signed = auth.sign_in(&user).await;
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(6)}})).await;
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    let stopped = auth.stop().await;
+    {
+        let (db, clock) = stopped.open_database();
+        let before = files(stopped.data_dir());
+        let refused = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect_err("the key is in the environment");
+        assert_eq!(refused.code, "invalid_request");
+        assert!(refused.message.contains("FERROBASE_SECRET_KEY"), "{}", refused.message);
+        assert_eq!(files(stopped.data_dir()), before, "nothing changed");
+        let ended: i64 = db
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM _sessions WHERE ended_at IS NOT NULL", [], |row| row.get(0)))
+            .expect("a count");
+        assert_eq!(ended, 0);
+    }
+    write_key(&stopped.data_dir().join("secret.key"), &[4_u8; 32]);
+    let (db, clock) = stopped.open_database();
+    ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset of a lost key");
+}
+
 /// Review 12, item 1 (probe R2): with `toEnv` the caller holds the key before it sends the op, so an answer that is
 /// never read loses nothing: the rotation commits, the client goes away without a read, and a start with the key
 /// that the client sent opens the data.

@@ -217,6 +217,12 @@ pub(crate) fn key_file_fits(data: &Path, db: &Database) -> AuthResult<bool> {
     Ok(bool::from(MasterKey::from_bytes(&key)?.check.ct_eq(&stored)))
 }
 
+/// True when `<data>/secret.key` holds [`ENV_MARKER`] (review 13, item 2): a rotation with `--to-env` moved the key to
+/// `FERROBASE_SECRET_KEY`, so the key is not lost. A missing or unreadable file, or a key, is false.
+pub(crate) fn key_file_is_env_marker(data: &Path) -> bool {
+    matches!(read_key_or_marker(&data.join(SECRET_KEY_FILE)), Ok(KeyFile::EnvMarker))
+}
+
 /// The length of the nonce of a wrapped value.
 const NONCE_BYTES: usize = 24;
 

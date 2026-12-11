@@ -594,9 +594,17 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 ///
 /// # Errors
 ///
-/// `invalid_request` when `secret.key` holds a key that fits the check value (review 12, item 8: the key is not lost);
+/// `invalid_request` when `secret.key` holds a key that fits the check value (review 12, item 8: the key is not lost),
+/// or holds the marker of a rotation with `--to-env` (review 13, item 2: the key is in `FERROBASE_SECRET_KEY`);
 /// `storage` when the database or a file cannot be written. Nothing changes then.
 pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<()> {
+    if crate::secrets::key_file_is_env_marker(data) {
+        return Err(invalid_request(
+            "secret.key holds the marker of a rotation with --to-env: the master key is not lost, it is in the variable \
+             FERROBASE_SECRET_KEY (the --key-out file of that rotation holds it). Nothing was changed; start the server \
+             with that variable set",
+        ));
+    }
     if crate::secrets::key_file_fits(data, db)? {
         return Err(invalid_request(
             "the master key in secret.key fits this database: it is not lost, and a reset would only delete the TOTP \
