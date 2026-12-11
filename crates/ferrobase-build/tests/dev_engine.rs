@@ -736,3 +736,84 @@ async fn no_page_file_chunk_patch_or_lazy_id_holds_the_app_path() {
     }
     dev.close().await.unwrap();
 }
+
+/// Makes `node_modules` of `app` a directory of links to each entry of the example's, and a link `name` to `target`:
+/// a workspace package that is linked from a place outside the app (as TinyCld's packages are).
+fn link_package(app: &App, name: &str, target: &Path) {
+    let modules = app.root.join("node_modules");
+    let example = std::fs::read_link(&modules).unwrap();
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(&example).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    std::os::unix::fs::symlink(target, modules.join(name)).unwrap();
+}
+
+/// Each string literal of `code` that ends with the lazy query or starts with `@ext/` (a lazy id as a page sees it).
+fn lazy_literals(code: &str) -> Vec<String> {
+    code.split('"')
+        .skip(1)
+        .step_by(2)
+        .filter(|text| text.ends_with("?rolldown-lazy=1") || text.starts_with("@ext/"))
+        .map(String::from)
+        .collect()
+}
+
+/// The ruling after Task 22 (D31): a lazy id of a file outside the app (a dynamic import of a linked workspace
+/// package) reaches a page as an opaque token of the session (`@ext/<n>`), padded with spaces to the length of the
+/// engine's id so that no column moves; `lazy` maps the token back. No page file, patch, chunk or map holds the
+/// package's absolute path, and `lazy` refuses that path and a token that it did not give.
+#[tokio::test]
+async fn a_lazy_id_outside_the_app_is_an_opaque_token() {
+    let app = App::new();
+    let outside = tempfile::tempdir().unwrap();
+    let package = outside.path().canonicalize().unwrap().join("linkedpkg");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("package.json"), "{ \"name\": \"linkedpkg\", \"version\": \"1.0.0\" }\n").unwrap();
+    std::fs::write(package.join("later.js"), "export const later = 'ENGINE_LINKED_LATER'\n").unwrap();
+    link_package(&app, "linkedpkg", &package);
+    let outside_root = package.parent().unwrap().display().to_string();
+    let root = app.root.display().to_string();
+    let held_by_page = |name: &str, bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        for path in [&outside_root, &root] {
+            if let Some(at) = text.find(path.as_str()) {
+                panic!("{name} holds the path {path}:\n{}", &text[at.saturating_sub(200)..(at + 300).min(text.len())]);
+            }
+        }
+    };
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let index =
+        app.write("app/index.tsx", format!("{}export const load = () => import('linkedpkg/later.js')\n", app.read("app/index.tsx")));
+    let task = dev.change(&[update(index)]).await;
+    for (name, bytes) in &output(&task).files {
+        held_by_page(name, bytes);
+    }
+    let patch = patch_of(&task, "c1");
+    held_by_page(&patch.file, patch.code.as_bytes());
+    held_by_page("the map of the patch", patch.map.as_deref().unwrap_or("").as_bytes());
+    let tokens: Vec<String> = lazy_literals(&patch.code).into_iter().filter(|id| id.starts_with("@ext/")).collect();
+    let [id] = tokens.as_slice() else { panic!("one token in the patch: {tokens:?}\n{}", patch.code) };
+    let engine_id = format!("{}/later.js?rolldown-lazy=1", package.display());
+    let padded = format!("\"{id}\"{}", " ".repeat(engine_id.len() - id.len()));
+    assert!(patch.code.contains(&padded), "the token is padded to the length of the engine's id: {padded:?}\n{}", patch.code);
+    dev.delivered(&patch.file).await;
+    let chunk = match dev.lazy(id.as_str(), "c1").await {
+        Ok(chunk) => chunk,
+        Err(error) => panic!("the lazy compile of {id} failed: {error:#?}"),
+    };
+    assert!(chunk.code.contains("ENGINE_LINKED_LATER"), "{}", chunk.code);
+    held_by_page(&chunk.file, chunk.code.as_bytes());
+    held_by_page("the map of the lazy chunk", chunk.map.as_deref().unwrap_or("").as_bytes());
+    for (name, bytes) in &chunk.output.files {
+        held_by_page(name, bytes);
+    }
+    for refused in [engine_id.as_str(), "@ext/999", "@ext/", "@ext/0/../x"] {
+        assert!(matches!(dev.lazy(refused, "c1").await, Err(LazyError::Unknown)), "{refused}");
+    }
+    dev.close().await.unwrap();
+}
