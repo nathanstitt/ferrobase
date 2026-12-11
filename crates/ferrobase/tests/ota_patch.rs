@@ -99,6 +99,12 @@ fn stand_in_app(dir: &Path, packages: &[(&str, &str)]) {
         let package = dir.join("node_modules").join(name);
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(package.join("package.json"), format!(r#"{{"name":"{name}","version":"{version}"}}"#)).unwrap();
+        if *name == "react-native" {
+            // The Hermes version, which the fingerprint of a binary reads.
+            let hermes = package.join("sdks/hermes-engine");
+            std::fs::create_dir_all(&hermes).unwrap();
+            std::fs::write(hermes.join("version.properties"), "HERMES_VERSION_NAME=260318099.0.4\n").unwrap();
+        }
     }
 }
 
@@ -120,9 +126,20 @@ fn bundle(work: &Path, label: &str, platform: &str, fingerprint: Option<&str>) -
     (dir, manifest)
 }
 
-/// An iOS bundle whose `iosLinkSet` has `groups` and `frameworks`.
-fn ios_bundle(work: &Path, label: &str, groups: &[&str], frameworks: &[&str]) -> PathBuf {
-    let (dir, mut manifest) = bundle(work, label, "ios", Some(FINGERPRINT));
+/// The fingerprint of the app's binary (`ferrobase fingerprint`): release, or debug.
+fn binary_value(app: &Path, platform: ferrobase_build::Platform, debug: bool) -> String {
+    let version = ferrobase_build::BYTECODE_VERSION;
+    let found = if debug {
+        ferrobase_build::debug_fingerprint(app, platform, version)
+    } else {
+        ferrobase_build::fingerprint(app, platform, version)
+    };
+    found.unwrap_or_else(|e| panic!("the fingerprint of {}: {e}", app.display())).value
+}
+
+/// An iOS bundle of `fingerprint` whose `iosLinkSet` has `groups` and `frameworks`.
+fn ios_bundle(work: &Path, label: &str, fingerprint: &str, groups: &[&str], frameworks: &[&str]) -> PathBuf {
+    let (dir, mut manifest) = bundle(work, label, "ios", Some(fingerprint));
     manifest.ios_link_set = Some(IosLinkSet::new(groups.iter().map(ToString::to_string), frameworks.iter().map(ToString::to_string)));
     write_manifest(&dir, &manifest);
     dir
@@ -286,10 +303,11 @@ fn fingerprint_refuses_an_app_whose_one_has_no_patch() {
 #[test]
 fn ota_embed_prints_the_embedded_manifest() {
     let work = tempfile::tempdir().unwrap();
-    let (dir, manifest) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
-    let id = ferrobase_build::update_id(&manifest).unwrap();
-    let expected = format!("{{\"id\":\"{id}\",\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"runtimeVersion\":\"{FINGERPRINT}\"}}\n");
     let fixture = fixture();
+    let binary = binary_value(&fixture, ferrobase_build::Platform::Android, false);
+    let (dir, manifest) = bundle(work.path(), "a", "android", Some(&binary));
+    let id = ferrobase_build::update_id(&manifest).unwrap();
+    let expected = format!("{{\"id\":\"{id}\",\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"runtimeVersion\":\"{binary}\"}}\n");
     for more in [&[][..], &["--json"][..]] {
         let mut args = vec!["ota", "embed", "--app", text(&fixture), "--bundle", text(&dir)];
         args.extend_from_slice(more);
@@ -297,7 +315,7 @@ fn ota_embed_prints_the_embedded_manifest() {
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert_eq!(stdout(&output), expected);
         let value = json(&output);
-        assert_eq!((value["id"].as_str(), value["runtimeVersion"].as_str()), (Some(id.as_str()), Some(FINGERPRINT)));
+        assert_eq!((value["id"].as_str(), value["runtimeVersion"].as_str()), (Some(id.as_str()), Some(binary.as_str())));
         assert_eq!(value["createdAt"], ferrobase_build::UPDATE_CREATED_AT);
     }
     // An Android binary has no link-set record.
@@ -333,8 +351,9 @@ fn ota_embed_refuses_an_app_with_no_patch() {
 fn ota_embed_warns_for_worklets_0_13() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
-    stand_in_app(&app, &[("react-native-worklets", "0.13.1")]);
-    let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
+    stand_in_app(&app, &[("react-native", "0.88.0"), ("react-native-worklets", "0.13.1")]);
+    let binary = binary_value(&app, ferrobase_build::Platform::Android, false);
+    let (dir, _) = bundle(work.path(), "a", "android", Some(&binary));
     let warns = |output: &Output| {
         assert_eq!(output.status.code(), Some(0), "{}", stderr(output));
         let lines: Vec<String> = stderr(output).lines().filter(|line| line.contains("worklets_reload_crash")).map(String::from).collect();
@@ -356,10 +375,13 @@ fn ota_embed_warns_for_worklets_0_13() {
 #[test]
 fn ota_embed_does_not_warn_for_worklets_0_14() {
     let work = tempfile::tempdir().unwrap();
-    let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
-    for (name, packages) in [("new", &[("react-native-worklets", "0.14.1")][..]), ("none", &[][..])] {
+    // Each stand-in app has react-native: the fingerprint of its binary needs it.
+    let react_native = ("react-native", "0.88.0");
+    for (name, packages) in [("new", &[react_native, ("react-native-worklets", "0.14.1")][..]), ("none", &[react_native][..])] {
         let app = work.path().join(name);
         stand_in_app(&app, packages);
+        let binary = binary_value(&app, ferrobase_build::Platform::Android, false);
+        let (dir, _) = bundle(work.path(), &format!("bundle-{name}"), "android", Some(&binary));
         for args in
             [vec!["ota", "embed", "--app", text(&app), "--bundle", text(&dir)], vec!["ota", "patch", "--app", text(&app), "--check"]]
         {
@@ -377,22 +399,24 @@ fn ota_embed_writes_the_compiled_record() {
     let _fixture = patched_app(&app);
     pods(&app, &["media", "maps"], Some(&["ARKit", "AVFAudio"]));
     link_set_file(&app, &["media", "maps"], &["AVFAudio", "ARKit"]);
-    let dir = ios_bundle(work.path(), "b", &["maps", "media"], &["ARKit", "AVFAudio"]);
+    let binary = binary_value(&app, ferrobase_build::Platform::Ios, false);
+    let dir = ios_bundle(work.path(), "b", &binary, &["maps", "media"], &["ARKit", "AVFAudio"]);
     let record = work.path().join("ferrobase-link-set.json");
     let args = ["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record)];
     let output = run(&args);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(json(&output)["runtimeVersion"], FINGERPRINT);
+    assert_eq!(json(&output)["runtimeVersion"], binary.as_str());
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "{\"groups\":[\"maps\",\"media\"],\"frameworks\":[\"ARKit\",\"AVFAudio\"]}\n");
     // The store takes the record as it is (`ota register`).
     let data = work.path().join("data");
-    let output = run(&["ota", "register", "--data", text(&data), "--fingerprint", FINGERPRINT, "--record", text(&record), "--json"]);
+    let output = run(&["ota", "register", "--data", text(&data), "--fingerprint", &binary, "--record", text(&record), "--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
 
     // With no SDK bindings xcconfig the record has no framework.
     std::fs::remove_dir_all(app.join("ios/Pods/Target Support Files/OneSDKBindings")).unwrap();
     link_set_file(&app, &["media", "maps"], &[]);
-    let dir = ios_bundle(work.path(), "c", &["maps", "media"], &[]);
+    let binary = binary_value(&app, ferrobase_build::Platform::Ios, false);
+    let dir = ios_bundle(work.path(), "c", &binary, &["maps", "media"], &[]);
     let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record)]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "{\"groups\":[\"maps\",\"media\"],\"frameworks\":[]}\n");
@@ -409,12 +433,51 @@ fn ota_embed_writes_all_for_a_debug_binary() {
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     // No compiled xcconfig and no ios/one-link-set.json: a debug binary compares no file.
-    let dir = ios_bundle(work.path(), "b", &["media"], &["ARKit"]);
+    let debug = binary_value(&app, ferrobase_build::Platform::Ios, true);
+    let dir = ios_bundle(work.path(), "b", &debug, &["media"], &["ARKit"]);
     let record = work.path().join("record.json");
     let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--debug", "--record-out", text(&record)]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "\"all\"\n");
-    assert_eq!(json(&output)["runtimeVersion"], FINGERPRINT);
+    assert_eq!(json(&output)["runtimeVersion"], debug.as_str());
+}
+
+/// Review of Task 16, item 1: the embedded bundle must have the fingerprint of the binary that `ota embed` writes for
+/// (release, or debug with `--debug`): else the launcher of that binary refuses the bundle that it embeds.
+/// `runtimeVersion` is the binary's value.
+#[test]
+fn ota_embed_refuses_a_bundle_of_another_fingerprint() {
+    let work = tempfile::tempdir().unwrap();
+    let fixture = fixture();
+    let android = binary_value(&fixture, ferrobase_build::Platform::Android, false);
+    let (dir, _) = bundle(work.path(), "a", "android", Some(FINGERPRINT));
+    let output = run(&["ota", "embed", "--app", text(&fixture), "--bundle", text(&dir), "--json"]);
+    assert_eq!(error_code(&output), "ota_fingerprint_mismatch");
+    let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+    assert!(message.contains(FINGERPRINT) && message.contains(&android), "{message}");
+    let output = run(&["ota", "embed", "--app", text(&fixture), "--bundle", text(&dir)]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+
+    // iOS: a bundle of the release value is refused for a debug binary, and the reverse; no record is written.
+    let app = work.path().join("app");
+    let _fixture = patched_app(&app);
+    pods(&app, &["maps"], None);
+    link_set_file(&app, &["maps"], &[]);
+    let release = binary_value(&app, ferrobase_build::Platform::Ios, false);
+    let debug = binary_value(&app, ferrobase_build::Platform::Ios, true);
+    assert_ne!(release, debug);
+    let record = work.path().join("record.json");
+    for (label, value, more, binary) in [("r", &release, &["--debug"][..], &debug), ("d", &debug, &[][..], &release)] {
+        let dir = ios_bundle(work.path(), label, value, &["maps"], &[]);
+        let mut args = vec!["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"];
+        args.extend_from_slice(more);
+        let output = run(&args);
+        assert_eq!(error_code(&output), "ota_fingerprint_mismatch", "{label}");
+        let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains(value.as_str()) && message.contains(binary.as_str()), "{message}");
+        assert!(!record.exists(), "a refused embed wrote a record");
+    }
 }
 
 #[test]
@@ -423,7 +486,7 @@ fn ota_embed_with_no_compiled_xcconfig_is_refused() {
     let app = work.path().join("app");
     let _fixture = patched_app(&app);
     link_set_file(&app, &["maps"], &[]);
-    let dir = ios_bundle(work.path(), "b", &["maps"], &[]);
+    let dir = ios_bundle(work.path(), "b", FINGERPRINT, &["maps"], &[]);
     let record = work.path().join("record.json");
     let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
     assert_eq!(error_code(&output), "ios_link_set_missing");
@@ -440,7 +503,7 @@ fn ota_embed_refuses_a_link_set_file_that_is_not_the_compiled_set() {
     let _fixture = patched_app(&app);
     pods(&app, &["maps", "media"], None);
     link_set_file(&app, &["maps"], &[]);
-    let dir = ios_bundle(work.path(), "b", &["maps", "media"], &[]);
+    let dir = ios_bundle(work.path(), "b", FINGERPRINT, &["maps", "media"], &[]);
     let record = work.path().join("record.json");
     let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
     assert_eq!(error_code(&output), "ios_link_set_mismatch");
@@ -465,7 +528,7 @@ fn ota_embed_refuses_a_bundle_that_is_not_the_compiled_set() {
     let record = work.path().join("record.json");
     // A bundle that uses less than the binary links is refused too: its fingerprint is not the binary's.
     for (label, groups) in [("less", &["maps"][..]), ("more", &["maps", "media", "wallet"][..])] {
-        let dir = ios_bundle(work.path(), label, groups, &[]);
+        let dir = ios_bundle(work.path(), label, FINGERPRINT, groups, &[]);
         let output = run(&["ota", "embed", "--app", text(&app), "--bundle", text(&dir), "--record-out", text(&record), "--json"]);
         assert_eq!(error_code(&output), "ios_link_set_mismatch", "{label}");
         let message = json(&output)["error"]["message"].as_str().unwrap().to_string();

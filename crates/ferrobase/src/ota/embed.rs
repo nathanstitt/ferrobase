@@ -57,6 +57,21 @@ pub enum EmbedError {
     /// `ferrobase_build`.
     #[error("{0}")]
     LinkSet(ferrobase_build::BuildError),
+    /// The fingerprint of the app's binary cannot be computed: the code and the message of `ferrobase_build`.
+    #[error("{0}")]
+    Fingerprint(ferrobase_build::BuildError),
+    /// The bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`).
+    #[error(
+        "the bundle has the fingerprint {bundle}, and the {configuration} binary of the app has {binary}: the launcher of that binary refuses the bundle that it embeds. Build the bundle with `build-native --fingerprint {binary}`"
+    )]
+    FingerprintMismatch {
+        /// The fingerprint of the bundle (`native.json`).
+        bundle: String,
+        /// The fingerprint of the binary (`ferrobase fingerprint --configuration <configuration>`).
+        binary: String,
+        /// `release` or `debug`.
+        configuration: &'static str,
+    },
     /// A file operation failed.
     #[error("{action} {path}: {source}")]
     Io {
@@ -80,7 +95,8 @@ impl EmbedError {
             EmbedError::NoFingerprint { .. } => "ota_no_fingerprint",
             EmbedError::CompiledMissing => "ios_link_set_missing",
             EmbedError::Mismatch(_) => "ios_link_set_mismatch",
-            EmbedError::LinkSet(error) => error.code(),
+            EmbedError::LinkSet(error) | EmbedError::Fingerprint(error) => error.code(),
+            EmbedError::FingerprintMismatch { .. } => "ota_fingerprint_mismatch",
             EmbedError::Io { .. } => "io_error",
         }
     }
@@ -102,7 +118,9 @@ fn shown(set: &IosLinkSet) -> String {
 /// [`EmbedError::Patch`] first, when the app's One has no patch ([`check_installed`]); then
 /// [`EmbedError::BundleInvalid`], [`EmbedError::NoFingerprint`], [`EmbedError::Usage`] (an iOS bundle with no
 /// `record_out`, or an Android bundle with `record_out` or [`Binary::Debug`]), [`EmbedError::CompiledMissing`],
-/// [`EmbedError::Mismatch`], [`EmbedError::LinkSet`] and [`EmbedError::Io`]. Nothing is written on an error.
+/// [`EmbedError::Mismatch`], [`EmbedError::LinkSet`], [`EmbedError::Fingerprint`], [`EmbedError::FingerprintMismatch`]
+/// (the bundle's fingerprint is not the binary's: `ferrobase fingerprint` of the app, release or debug as `binary`
+/// says) and [`EmbedError::Io`]. Nothing is written on an error. `runtimeVersion` is the binary's fingerprint.
 pub fn embed(app: &Path, bundle: &Path, binary: Binary, record_out: Option<&Path>) -> Result<String, EmbedError> {
     check_installed(app)?;
     let invalid = |reason: String| EmbedError::BundleInvalid { dir: bundle.to_path_buf(), reason };
@@ -129,11 +147,21 @@ pub fn embed(app: &Path, bundle: &Path, binary: Binary, record_out: Option<&Path
         }
         (_, None) => None,
     };
+    // Review of Task 16, item 1: the binary's launcher accepts only a bundle of its own runtime version.
+    let version = ferrobase_build::BYTECODE_VERSION;
+    let (binary_value, configuration) = match binary {
+        Binary::Release => (ferrobase_build::fingerprint(app, platform, version), "release"),
+        Binary::Debug => (ferrobase_build::debug_fingerprint(app, platform, version), "debug"),
+    };
+    let binary_value = binary_value.map_err(EmbedError::Fingerprint)?.value;
+    if binary_value != fingerprint {
+        return Err(EmbedError::FingerprintMismatch { bundle: fingerprint, binary: binary_value, configuration });
+    }
     if let Some((out, record)) = record {
         let text = format!("{}\n", record.to_json());
         std::fs::write(out, text).map_err(|source| EmbedError::Io { action: "write", path: out.to_path_buf(), source })?;
     }
-    let manifest = serde_json::json!({"id": id, "createdAt": ferrobase_build::UPDATE_CREATED_AT, "runtimeVersion": fingerprint});
+    let manifest = serde_json::json!({"id": id, "createdAt": ferrobase_build::UPDATE_CREATED_AT, "runtimeVersion": binary_value});
     Ok(format!("{manifest}\n"))
 }
 
