@@ -1,6 +1,6 @@
 //! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
-//! builds, migrates and serves it; `dev` (experimental) serves it for development and builds it again when a file
+//! builds, migrates and serves it; `dev` serves it for development and builds it again when a file
 //! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
 //! prints a compiled schema.
 //!

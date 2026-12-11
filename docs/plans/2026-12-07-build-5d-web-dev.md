@@ -1,6 +1,6 @@
 # Build Pipeline 5d: Web Dev Mode Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> Do the tasks of this plan one at a time, in order. Each step has a checkbox (`- [ ]`) for tracking.
 
 **Goal:** `ferrobase dev` serves an app for development: it watches the files, builds only what changed, and the open page shows the result with no manual reload (stage 1: full reload, stylesheet update, error overlay, backend restart; stage 2: React Fast Refresh).
 
@@ -25,7 +25,7 @@ The owner has not answered the rows with the mark `Owner` of spec 20. The plan u
 
 ## Global Constraints
 
-- Work in the worktree `/Users/nas/code/ferrobase-5d`, branch `web-dev-5d`. Use absolute paths in each command: the working directory of the shell resets to another project. Do not write in `/Users/nas/code/ferrobase`, in another `/Users/nas/code/ferrobase-*` directory, or in `/Users/nas/code/tinycld`. Ignore the `CLAUDE.md` of TinyCld.
+- Work in the worktree `/Users/nas/code/ferrobase-5d`, branch `web-dev-5d`. Use absolute paths in each command: the working directory of the shell resets to another project. Do not write in `/Users/nas/code/ferrobase`, in another `/Users/nas/code/ferrobase-*` directory, or in `/Users/nas/code/tinycld`. The instructions of the TinyCld repository do not apply here.
 - **Heavy commands run on the Linux machine.** Each Cargo build, each Cargo test suite and each Playwright run uses `BURI="/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-5d --"`. Run `/Users/nas/code/vendor/bin/buri-setup /Users/nas/code/ferrobase-5d` one time first. The machine has Rust 1.100.1, Node 25 and pnpm 12. One time for each suite: `$BURI sh -c 'cd example && pnpm install --frozen-lockfile'`, `$BURI sh -c 'cd e2e && pnpm install --frozen-lockfile && pnpm exec playwright install --with-deps chromium'`. Playwright runs with `FERROBASE_E2E_PORT=4320`. The specs of this plan use the ports `base + 9` to `base + 12` (`base + 7` and `base + 8` belong to `e2e/react-compiler.spec.ts`).
 - **The file watcher is also tested on macOS.** A local Mac run is allowed only for the watcher tests: `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test --manifest-path /Users/nas/code/ferrobase-5d/Cargo.toml -p ferrobase --test dev_watcher`. Do not set `RUSTFLAGS`. CI runs them on macOS too.
 - Tests are written first. Each task records the failure that the test gave before the code (the text of the failure, in the task report).
@@ -43,7 +43,7 @@ The owner has not answered the rows with the mark `Owner` of spec 20. The plan u
 - Each new `BuildError` variant gets a code in `BuildError::code` and a row in the README table.
 - Documents, comments and messages use ASD-STE100 Simplified Technical English.
 - A commit message and each tracked text name no AI tool and have no attribution line. An agent does not push. One commit for each task, with the prefix of the repository (`Dev:`, `Build:`, `Sync:`, `Data:`, `Docs:`, `CI:`).
-- An implementer dispatches no subagent.
+- An implementer gives no part of its task to another agent.
 - The last commands of each task: the tests of the crates that the task touched; `$BURI cargo fmt --all --check`; `$BURI env CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`. Each must pass. A task that changes a `.js` file of the dev client also runs `$BURI sh -c 'cd e2e && pnpm exec tsc --noEmit -p ../tools/dev-client'` (from Task 14).
 - **Small PRs.** The line "PR group" after a task says that the branch can go to a PR there and merge when CI is green. Each group leaves `main` working. Before Task 25, `ferrobase dev` is absent. Task 25 adds it with a help text that starts with "Experimental:". Task 26 removes the word.
 

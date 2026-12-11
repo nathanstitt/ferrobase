@@ -1,7 +1,7 @@
 //! The logic of the `ferrobase` command: [`build_command`] builds an app, [`build_native_command`] builds
 //! its React Native bundle, [`fingerprint_command`] prints the runtime fingerprint of its native binary,
 //! `serve` builds, migrates and serves it, and [`migrate`] holds the commands that write, check, list and
-//! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev` (now: its change source).
+//! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev`.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
 mod backend;
