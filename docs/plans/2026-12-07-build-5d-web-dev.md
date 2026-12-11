@@ -1605,6 +1605,12 @@ State of the runtime: `currentModule` (cleared by `registerModule(id)`, set by `
 - [ ] **Step 4: Run** the command of Step 2 and `$BURI sh -c 'cd client && pnpm exec tsc --noEmit'`. Expected: all pass.
 - [ ] **Step 5: Commit.** `git commit -m "Client: tell the dev runtime when a sync connection opens"`.
 
+**Corrections after Task 29 (as built; later tasks use these):**
+- Ruling 1 (after Task 28): when a boundary of an update throws, each module of that update's set that is not in the module cache after the throw (the boundaries that did not run, and the modules that only they would have run) is stale (`stale` of the runtime). A changed id that is stale, or a walk that meets a stale importer, reloads with the reason `<id> did not run again after an update that threw`. A new run of the module (`registerModule`) clears the mark. The module that threw stays in the cache (rule 9: the next update runs it again).
+- Ruling 2 (after Task 28): `shell.reload` called while `applyJs` runs is held; the shell sends `applied` with `reload` (and the `ferrobase:dev` event), then reloads. A reload asked during an update (for example `invalidate` in an `accept` function) makes the result `reload` though `applyJs` gave another one. The contract `applyJs({url, seq, changedIds})` and its use of `shell.reload` are unchanged.
+- The client calls the global in `open()` of `connection.ts` (not at line 1065: the file grew), before the socket is made.
+- Review 27 fix: `DevSession::run_until` waits for each backend start that the stop cancelled (a drop guard on the start's `JoinHandle`), with the data-dir lock held, and stops a backend that such a start gave as the final stop. Test hooks `BackendHooks::hold_start` and `until_cancelled_start_awaited`; the dev test harness runs `run_until` with a stop (`Harness::signal`, `until_listener_closed`). The first start (in `DevSession::start`, cancelled by `dev`) is not waited for.
+
 ### Task 30: The session sends hot updates
 
 **Files:**
