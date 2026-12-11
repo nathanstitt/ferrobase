@@ -209,6 +209,55 @@ fn an_asset_is_served_with_its_headers() {
     }
 }
 
+/// Final review, S6: before an asset is served, the stamp of its file (size, modification time, inode) is compared with
+/// the stamp of its verification. A file that changed is hashed again: other bytes fail closed (503), the same bytes
+/// (only a new time) are served.
+#[test]
+fn an_asset_file_that_changed_after_its_verification_is_not_served() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    let manifest = get(&server, &manifest_path("android", FP)).json();
+    let url = format!("/ota/v1/production/hbc-99/android/{FP}/{}", manifest["assets"][0]["url"].as_str().unwrap());
+    let file = data.join("ota/updates").join(&id).join(asset_path("android"));
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(get(&server, &url).body, bytes);
+    // The same bytes, written again: a new modification time.
+    std::fs::write(&file, &bytes).unwrap();
+    let answer = get(&server, &url);
+    assert_eq!((answer.status, answer.body), (200, bytes.clone()));
+    // Other bytes of the same size.
+    let mut other = bytes.clone();
+    other[0] ^= 0xff;
+    std::fs::write(&file, &other).unwrap();
+    refusal(&get(&server, &url), 503, "ota_unavailable");
+    assert_eq!(request(&server, "HEAD", &url, &[]).status, 503);
+    assert!(!log_lines(&log, &["ERROR", &id]).is_empty(), "{}", std::fs::read_to_string(&log).unwrap());
+}
+
+/// Final review, S6: a load that keeps a verified update of the last load checks the stamps of its files: a file
+/// that changed with other bytes closes the line (503).
+#[test]
+fn a_load_does_not_keep_an_update_whose_file_changed() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    let file = data.join("ota/updates").join(&id).join("bundle.hbc");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    // A change of a line of another channel: a new load, which keeps the verified updates of the last one.
+    let other = bundle(work.path(), "o", "android", OTHER_FP);
+    ota(&["publish", "--data", text(&data), "--bundle", text(&other), "--allow-plain-js", "--channel", "beta"]);
+    refusal(&get(&server, &manifest_path("android", FP)), 503, "ota_unavailable");
+    assert_eq!(get(&server, &format!("/ota/v1/beta/hbc-99/android/{OTHER_FP}/manifest.json")).status, 200);
+}
+
 #[test]
 fn head_has_the_headers_and_no_body() {
     let work = tempfile::tempdir().unwrap();

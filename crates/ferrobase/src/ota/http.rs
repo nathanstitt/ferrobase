@@ -18,6 +18,10 @@
 //!
 //! **One load at a time (item 5).** A load runs in a task of its own; the requests that need it wait for its end, and a
 //! request that is dropped does not stop it. No lock is held across the load.
+//!
+//! **Stamps (final review, S6).** A verified update keeps the stamp of each file (size, modification time, inode). A
+//! load that keeps it, and each asset answer, check the stamp; a file that changed is hashed again, and other bytes
+//! fail closed.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -52,6 +56,38 @@ const BLOCK: usize = 64 * 1024;
 struct Verified {
     native: NativeManifest,
     manifest: Bytes,
+    /// The stamp of each file of `native.files` (by its path), taken before the file was hashed (final review, S6).
+    stamps: HashMap<String, Stamp>,
+}
+
+/// The stamp of a file: its size, its modification time and its inode (final review, S6). A write or a replacement of
+/// the file changes it; then the file is hashed again before it is served or kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    inode: u64,
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(meta);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Stamp { len: meta.len(), modified: meta.modified().ok(), inode }
+    }
+}
+
+/// One file of a line, by its asset hash.
+struct AssetFile {
+    /// Its path in the store.
+    path: PathBuf,
+    size: u64,
+    /// The stamp of its verification.
+    stamp: Stamp,
+    /// The SHA-256 of `native.json`, in lower-case hex.
+    sha256: String,
 }
 
 /// What a line answers.
@@ -80,8 +116,8 @@ struct LineState {
     assets: Assets,
 }
 
-/// The files of a line by asset hash: the path in the store and the size.
-type Assets = HashMap<String, (PathBuf, u64)>;
+/// The files of a line by asset hash.
+type Assets = HashMap<String, AssetFile>;
 
 /// The loaded index.
 #[derive(Default)]
@@ -362,8 +398,8 @@ impl OtaService {
         let Some(loaded) = self.index().await else { return unavailable(head) };
         let key = (request.channel.as_str().to_string(), request.platform, request.fingerprint.to_string());
         if let Some(hash) = request.asset {
-            let Some((file, size)) = loaded.lines.get(&key).and_then(|line| line.assets.get(hash)) else { return no_update(head) };
-            return asset(file, *size, hash, headers, head).await;
+            let Some(file) = loaded.lines.get(&key).and_then(|line| line.assets.get(hash)) else { return no_update(head) };
+            return asset(file, hash, headers, head).await;
         }
         if !loaded.platforms.contains(&(key.0.clone(), request.platform)) {
             return no_update(head);
@@ -471,8 +507,10 @@ impl OtaService {
 
 /// An asset answer: a stream of blocks of the file, with its size as `Content-Length`. The file is opened before the
 /// answer starts, so a sweep that deletes it does not cut the answer. A file that is gone before the open is 404
-/// (review of Task 14, item 6).
-async fn asset(file: &Path, size: u64, hash: &str, headers: &HeaderMap, head: bool) -> (Response, usize) {
+/// (review of Task 14, item 6). Final review, S6: before the answer (also for HEAD) the stamp of the opened file is
+/// compared with the stamp of its verification; a file that changed is hashed again, and other bytes are 503
+/// `ota_unavailable` (fail closed), with one `ERROR` line.
+async fn asset(file: &AssetFile, hash: &str, headers: &HeaderMap, head: bool) -> (Response, usize) {
     let etag = HeaderValue::from_str(&format!("\"{hash}\"")).unwrap_or_else(|_| HeaderValue::from_static("\"\""));
     let builder = axum::http::Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -482,21 +520,37 @@ async fn asset(file: &Path, size: u64, hash: &str, headers: &HeaderMap, head: bo
     if matches_etag(headers, &etag) {
         return (builder.status(StatusCode::NOT_MODIFIED).body(Body::empty()).unwrap_or_else(|_| server_error()), 0);
     }
+    let shown = || printable(&file.path.display().to_string());
+    let mut opened = match tokio::fs::File::open(&file.path).await {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(file = %shown(), "an asset of the update store is gone (a sweep)");
+            return no_update(head);
+        }
+        Err(error) => {
+            tracing::error!(file = %shown(), %error, "an asset of the update store cannot be read");
+            return (server_error(), 0);
+        }
+    };
+    match unchanged(&mut opened, file).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::error!(
+                file = %shown(),
+                "an asset of the update store changed after its verification: it is not served until the store is repaired"
+            );
+            return unavailable(head);
+        }
+        Err(error) => {
+            tracing::error!(file = %shown(), %error, "an asset of the update store cannot be read");
+            return (server_error(), 0);
+        }
+    }
+    let size = file.size;
     let builder = builder.header(header::CONTENT_LENGTH, size);
     if head {
         return (builder.body(Body::empty()).unwrap_or_else(|_| server_error()), 0);
     }
-    let opened = match tokio::fs::File::open(file).await {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!(file = %printable(&file.display().to_string()), "an asset of the update store is gone (a sweep)");
-            return no_update(head);
-        }
-        Err(error) => {
-            tracing::error!(file = %printable(&file.display().to_string()), %error, "an asset of the update store cannot be read");
-            return (server_error(), 0);
-        }
-    };
     let blocks = futures_util::stream::unfold(Some(opened), |state| async move {
         let mut opened = state?;
         let mut block = vec![0u8; BLOCK];
@@ -514,8 +568,35 @@ async fn asset(file: &Path, size: u64, hash: &str, headers: &HeaderMap, head: bo
     (builder.body(Body::from_stream(blocks)).unwrap_or_else(|_| server_error()), length)
 }
 
+/// Whether the opened asset file still has the bytes of its verification: its stamp is the stamp of the verification,
+/// or (a write or a replacement since then) its bytes have the SHA-256 again. The file is at its start after the call.
+async fn unchanged(opened: &mut tokio::fs::File, file: &AssetFile) -> std::io::Result<bool> {
+    use sha2::Digest;
+    use tokio::io::AsyncSeekExt;
+    if Stamp::of(&opened.metadata().await?) == file.stamp {
+        return Ok(true);
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut block = vec![0u8; BLOCK];
+    loop {
+        let read = opened.read(&mut block).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&block[..read]);
+    }
+    opened.seek(std::io::SeekFrom::Start(0)).await?;
+    Ok(hex(&hasher.finalize()) == file.sha256)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// An update of the store, verified (the files of its `native.json`, its `manifest.json`), and refused when it is
-/// plain JavaScript without `plain_js`. A verified update of `cache` (or of this load) is not verified again.
+/// plain JavaScript without `plain_js`. An update of this load is not verified again. An update of `cache` (the last
+/// good load) is kept when the stamp of each of its files is the stamp of its verification; a file whose stamp changed
+/// is hashed again, and other bytes do not verify (final review, S6).
 fn verified(
     store: &Store,
     id: &str,
@@ -523,14 +604,70 @@ fn verified(
     cache: &Loaded,
     this_load: &HashMap<String, Arc<Verified>>,
 ) -> Result<Arc<Verified>, OtaError> {
-    if let Some(verified) = cache.verified.get(id).or_else(|| this_load.get(id)) {
+    if let Some(verified) = this_load.get(id) {
         return Ok(Arc::clone(verified));
     }
+    if let Some(verified) = cache.verified.get(id) {
+        return still_verified(store, id, verified);
+    }
+    let dir = store.update_dir(id);
+    // The stamps before the hashes: a write during the verification changes the stamp, so the next check hashes the
+    // file again. The list of files comes from `native.json`, which the verification then reads again.
+    let listed: Vec<(String, Option<std::fs::Metadata>)> = std::fs::read_to_string(dir.join("native.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<NativeManifest>(&text).ok())
+        .map_or_else(Vec::new, |native| {
+            native.files.keys().map(|path| (path.clone(), std::fs::symlink_metadata(dir.join(path)).ok())).collect()
+        });
     let (native, manifest) = store.verify_update(id)?;
     if native.launch == "bundle.js" && plain_js == PlainJs::Refuse {
-        return Err(OtaError::PlainJsRefused { dir: store.update_dir(id) });
+        return Err(OtaError::PlainJsRefused { dir });
     }
-    Ok(Arc::new(Verified { native, manifest: Bytes::from(manifest) }))
+    let stamps: HashMap<String, Stamp> = listed.into_iter().filter_map(|(path, meta)| Some((path, Stamp::of(&meta?)))).collect();
+    if native.files.keys().any(|path| !stamps.contains_key(path)) {
+        return Err(OtaError::StoreInvalid { dir, reason: "a file changed while it was verified".into() });
+    }
+    Ok(Arc::new(Verified { native, manifest: Bytes::from(manifest), stamps }))
+}
+
+/// A verified update of the last load, after a check of the stamp of each of its files (final review, S6).
+fn still_verified(store: &Store, id: &str, verified: &Arc<Verified>) -> Result<Arc<Verified>, OtaError> {
+    let dir = store.update_dir(id);
+    let invalid = |reason: String| OtaError::StoreInvalid { dir: dir.clone(), reason };
+    let mut stamps = verified.stamps.clone();
+    let mut changed = false;
+    for (path, entry) in &verified.native.files {
+        let file = dir.join(path);
+        let meta = std::fs::symlink_metadata(&file).map_err(|error| invalid(format!("{path}: {error}")))?;
+        let stamp = Stamp::of(&meta);
+        if verified.stamps.get(path) == Some(&stamp) {
+            continue;
+        }
+        // The stamp before the hash, as at the verification.
+        if !meta.is_file() {
+            return Err(invalid(format!("{path} is no longer a regular file")));
+        }
+        let (size, found) = std::fs::File::open(&file)
+            .and_then(|mut opened| {
+                use sha2::Digest;
+                let mut hasher = sha2::Sha256::new();
+                let size = std::io::copy(&mut opened, &mut hasher)?;
+                Ok((size, hex(&hasher.finalize())))
+            })
+            .map_err(|error| invalid(format!("{path}: {error}")))?;
+        if size != entry.bytes || found != entry.sha256 {
+            return Err(invalid(format!(
+                "{path} changed after its verification: its sha256 is {found}, and native.json says {}",
+                entry.sha256
+            )));
+        }
+        stamps.insert(path.clone(), stamp);
+        changed = true;
+    }
+    if !changed {
+        return Ok(Arc::clone(verified));
+    }
+    Ok(Arc::new(Verified { native: verified.native.clone(), manifest: verified.manifest.clone(), stamps }))
 }
 
 /// The file `generation` and the loaded index of `store`, with its own generation. Only an index that does not read
@@ -679,7 +816,12 @@ fn live_line(
                 dir: store.update_dir(id),
                 reason: format!("the SHA-256 of {path} has another form"),
             })?;
-            assets.insert(hash, (store.update_dir(id).join(path), entry.bytes));
+            let stamp = verified.stamps.get(path).copied().ok_or_else(|| OtaError::StoreInvalid {
+                dir: store.update_dir(id),
+                reason: format!("{path} has no stamp of its verification"),
+            })?;
+            let file = AssetFile { path: store.update_dir(id).join(path), size: entry.bytes, stamp, sha256: entry.sha256.clone() };
+            assets.insert(hash, file);
         }
     }
     let etag = HeaderValue::from_str(&format!("\"{}\"", line.current))
