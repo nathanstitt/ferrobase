@@ -288,6 +288,9 @@ pub struct Auth {
     /// The held step of the tests in an op of a user on another user: after the op's reads, before its write.
     #[cfg(feature = "test-support")]
     admin_write_hold: Mutex<Option<HeldStep>>,
+    /// The held steps of the tests in R21: after the checks outside the write, before the write. One for each request.
+    #[cfg(feature = "test-support")]
+    setup_write_hold: Mutex<Vec<HeldStep>>,
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
@@ -367,6 +370,8 @@ impl Auth {
             user_change_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             admin_write_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            setup_write_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
@@ -540,6 +545,34 @@ impl Auth {
         {
             // The lock ends before the wait: another op must not wait for it.
             let step = self.admin_write_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Holds the next `count` R21 requests after their checks outside the write (no superuser, the token, the body,
+    /// the hash) and before their write. Each request that reaches the step sends one value on the receiver; a send on
+    /// each sender releases one request.
+    #[cfg(feature = "test-support")]
+    pub fn hold_setup_write(&self, count: usize) -> (std::sync::mpsc::Receiver<()>, Vec<std::sync::mpsc::Sender<()>>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let mut releases = Vec::with_capacity(count);
+        let mut steps = self.setup_write_hold.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..count {
+            let (release_tx, release) = std::sync::mpsc::channel();
+            steps.push(HeldStep { reached: reached.clone(), release });
+            releases.push(release_tx);
+        }
+        (reached_rx, releases)
+    }
+
+    /// The step of a test before the write of R21: it waits there when a test holds it.
+    pub(crate) fn setup_write_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The lock ends before the wait: the other request must reach its own step.
+            let step = self.setup_write_hold.lock().unwrap_or_else(PoisonError::into_inner).pop();
             if let Some(step) = step {
                 step.wait();
             }

@@ -175,6 +175,7 @@ impl Auth {
         .collect();
         let (id, source) = (args.id.clone(), source_of(request));
         self.blocking(move |auth| {
+            auth.setup_write_step();
             let now = auth.timer.now_ms();
             let refusal = Refusal::default();
             let kept = refusal.clone();

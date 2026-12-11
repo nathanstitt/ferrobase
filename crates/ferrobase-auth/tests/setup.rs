@@ -152,6 +152,46 @@ async fn setup_token_changes_at_restart() {
     assert_eq!(new.status, 200, "{new:?}");
 }
 
+/// Spec 28 `setup_once`, the part of two requests at once, forced (the follow-up of Task 21): two R21 requests with the
+/// right token are held after each check outside the write, then released together. Exactly one makes the first
+/// superuser; the other is `not_found`, and no second user is made. Only the check inside the write can refuse the
+/// second one here.
+#[tokio::test]
+async fn setup_once_held_at_the_write() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = auth.setup_token().expect("a setup token while no superuser exists");
+    let (reached, releases) = auth.auth().hold_setup_write(2);
+    let requests: Vec<_> = ["owner", "rival"]
+        .into_iter()
+        .map(|name| {
+            let (http, body) = (auth.http(), body(&token, name));
+            tokio::spawn(async move { http.post("/api/auth/setup", &body).await })
+        })
+        .collect();
+    let reached = tokio::task::spawn_blocking(move || {
+        reached.recv().expect("the first request reached its write");
+        reached.recv().expect("the second request reached its write");
+    });
+    reached.await.expect("the wait ends");
+    assert!(superusers(&auth).is_empty(), "no write ran while both requests are held");
+    for release in releases {
+        release.send(()).expect("a request waits");
+    }
+    let mut replies = Vec::new();
+    for request in requests {
+        replies.push(request.await.expect("the request ends"));
+    }
+    let mut statuses: Vec<u16> = replies.iter().map(|reply| reply.status).collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 404], "{replies:?}");
+    let loser = replies.iter().find(|reply| reply.status == 404).expect("a refused request");
+    assert_eq!(code(loser), "not_found", "{loser:?}");
+    let all = superusers(&auth);
+    assert_eq!(all.len(), 1, "{all:?}");
+    let count: i64 = auth.database().auth_read(|conn| conn.query_row("SELECT count(*) FROM users", [], |row| row.get(0))).expect("a read");
+    assert_eq!(count, 1, "the refused request made no user");
+}
+
 /// Spec 28 `no_setup_with_a_superuser`: a start with a superuser makes no setup token, and R21 is `not_found`; a
 /// superuser made while the server runs (the CLI path, spec 16.3) also ends the route. The positive control is the first
 /// start, with no superuser.
