@@ -540,8 +540,15 @@ class IdbStore implements QueueStore {
 
     async destroy(): Promise<void> {
         this.guard()
-        this.end()
-        await deleteDatabase(this.name)
+        // The locks of this owner go only after the delete: the delete closes every other open store of the scope first
+        // (`versionchange`), so a waiting `clearOlder` there rejects with the closed error. A lock that went first let
+        // such a store adopt this owner's entries and resolve its `clearOlder` (seen in Firefox, contract case 25).
+        this.end(false)
+        try {
+            await deleteDatabase(this.name)
+        } finally {
+            this.releaseLocks()
+        }
     }
 
     close(): void {
@@ -549,8 +556,8 @@ class IdbStore implements QueueStore {
         this.end()
     }
 
-    /** Ends the store: its waits reject, its requests end, the channel and the database close, the locks go. */
-    private end(): void {
+    /** Ends the store: its waits reject, its requests end, the channel and the database close, the locks go (`release`). */
+    private end(release = true): void {
         if (this.closed) return
         this.closed = true
         if (typeof removeEventListener === 'function') {
@@ -567,7 +574,11 @@ class IdbStore implements QueueStore {
         this.watched.clear()
         this.channel?.close()
         this.db.close()
-        for (const each of this.holds) {
+        if (release) this.releaseLocks()
+    }
+
+    private releaseLocks(): void {
+        for (const each of this.holds.splice(0)) {
             releasing.add(each.released)
             each.released.then(
                 () => releasing.delete(each.released),

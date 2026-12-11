@@ -145,6 +145,8 @@ test('a reload shows the stored notes',async ({ open }) => {
     const alice = await open('alice')
     await add(alice, 'Note six stays')
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()
+    // The row shows before the write is stored (the offline queue's overlay): a reload before the store loses it.
+    await expect(alice.getByTestId('queue-saving')).toHaveText('0')
     await alice.reload()
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()
 })

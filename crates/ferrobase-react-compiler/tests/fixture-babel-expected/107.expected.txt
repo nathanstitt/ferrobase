@@ -300,15 +300,16 @@ function _temp4(t0) {
   return eq(author.id, userId);
 }
 function useNotes() {
-  const $ = _c(21);
+  const $ = _c(22);
   const {
     isAdmin
   } = useCurrentUser();
   const [error, setError] = useState("");
   const hasError = error !== "";
+  const [saving, setSaving] = useState(0);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = createSettle(setError);
+    t0 = createSettle(setError, delta => setSaving(count => count + delta));
     $[0] = t0;
   } else {
     t0 = $[0];
@@ -388,7 +389,7 @@ function useNotes() {
   }
   const renameNote = t5;
   let t6;
-  if ($[10] !== addNote || $[11] !== author || $[12] !== error || $[13] !== hasError || $[14] !== isAdmin || $[15] !== isPrivate || $[16] !== isReady || $[17] !== notes || $[18] !== renameNote || $[19] !== title) {
+  if ($[10] !== addNote || $[11] !== author || $[12] !== error || $[13] !== hasError || $[14] !== isAdmin || $[15] !== isPrivate || $[16] !== isReady || $[17] !== notes || $[18] !== renameNote || $[19] !== saving || $[20] !== title) {
     t6 = {
       notes,
       isReady,
@@ -400,6 +401,7 @@ function useNotes() {
       setIsPrivate,
       error,
       hasError,
+      saving,
       addNote,
       deleteNote,
       togglePrivate,
@@ -415,10 +417,11 @@ function useNotes() {
     $[16] = isReady;
     $[17] = notes;
     $[18] = renameNote;
-    $[19] = title;
-    $[20] = t6;
+    $[19] = saving;
+    $[20] = title;
+    $[21] = t6;
   } else {
-    t6 = $[20];
+    t6 = $[21];
   }
   return t6;
 }
@@ -1180,7 +1183,7 @@ function PublicCount(t0) {
   return t1;
 }
 export default function NotesScreen() {
-  const $ = _c(100);
+  const $ = _c(104);
   const {
     notes,
     isReady,
@@ -1192,6 +1195,7 @@ export default function NotesScreen() {
     setIsPrivate,
     error,
     hasError,
+    saving,
     addNote,
     deleteNote,
     togglePrivate,
@@ -1412,88 +1416,104 @@ export default function NotesScreen() {
   }
   let t21;
   if ($[65] === Symbol.for("react.memo_cache_sentinel")) {
-    t21 = <Text>Sign out</Text>;
+    t21 = <Text>Saving:</Text>;
     $[65] = t21;
   } else {
     t21 = $[65];
   }
   let t22;
-  if ($[66] !== queue.signOut) {
-    t22 = <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">{t21}</Pressable>;
-    $[66] = queue.signOut;
+  if ($[66] !== saving) {
+    t22 = <Text testID="queue-saving">{saving}</Text>;
+    $[66] = saving;
     $[67] = t22;
   } else {
     t22 = $[67];
   }
   let t23;
-  if ($[68] !== queue.signedOut) {
-    t23 = <SignedOut isVisible={queue.signedOut} />;
-    $[68] = queue.signedOut;
-    $[69] = t23;
+  if ($[68] === Symbol.for("react.memo_cache_sentinel")) {
+    t23 = <Text>Sign out</Text>;
+    $[68] = t23;
   } else {
-    t23 = $[69];
+    t23 = $[68];
   }
   let t24;
-  if ($[70] !== t19 || $[71] !== t20 || $[72] !== t22 || $[73] !== t23) {
-    t24 = <View style={styles.form}>{t18}{t19}{t20}{t22}{t23}</View>;
-    $[70] = t19;
-    $[71] = t20;
-    $[72] = t22;
-    $[73] = t23;
-    $[74] = t24;
+  if ($[69] !== queue.signOut) {
+    t24 = <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">{t23}</Pressable>;
+    $[69] = queue.signOut;
+    $[70] = t24;
   } else {
-    t24 = $[74];
+    t24 = $[70];
   }
   let t25;
-  if ($[75] !== firstFive) {
-    t25 = <FirstFive notes={firstFive} />;
-    $[75] = firstFive;
-    $[76] = t25;
+  if ($[71] !== queue.signedOut) {
+    t25 = <SignedOut isVisible={queue.signedOut} />;
+    $[71] = queue.signedOut;
+    $[72] = t25;
   } else {
-    t25 = $[76];
+    t25 = $[72];
   }
   let t26;
-  if ($[77] !== publicCount.isReady || $[78] !== publicCount.total) {
-    t26 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
-    $[77] = publicCount.isReady;
-    $[78] = publicCount.total;
-    $[79] = t26;
+  if ($[73] !== t19 || $[74] !== t20 || $[75] !== t22 || $[76] !== t24 || $[77] !== t25) {
+    t26 = <View style={styles.form}>{t18}{t19}{t20}{t21}{t22}{t24}{t25}</View>;
+    $[73] = t19;
+    $[74] = t20;
+    $[75] = t22;
+    $[76] = t24;
+    $[77] = t25;
+    $[78] = t26;
   } else {
-    t26 = $[79];
+    t26 = $[78];
   }
   let t27;
-  if ($[80] !== isReady || $[81] !== notes.length) {
-    t27 = <NotesCount isVisible={isReady} count={notes.length} />;
-    $[80] = isReady;
-    $[81] = notes.length;
-    $[82] = t27;
+  if ($[79] !== firstFive) {
+    t27 = <FirstFive notes={firstFive} />;
+    $[79] = firstFive;
+    $[80] = t27;
   } else {
-    t27 = $[82];
+    t27 = $[80];
   }
   let t28;
-  if ($[83] !== refusedRows || $[84] !== rows || $[85] !== t10 || $[86] !== t11 || $[87] !== t12 || $[88] !== t13 || $[89] !== t14 || $[90] !== t15 || $[91] !== t16 || $[92] !== t17 || $[93] !== t24 || $[94] !== t25 || $[95] !== t26 || $[96] !== t27 || $[97] !== t3 || $[98] !== t9) {
-    t28 = <View style={styles.screen}>{t2}{t3}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t24}{refusedRows}{t25}{t26}{t27}{rows}</View>;
-    $[83] = refusedRows;
-    $[84] = rows;
-    $[85] = t10;
-    $[86] = t11;
-    $[87] = t12;
-    $[88] = t13;
-    $[89] = t14;
-    $[90] = t15;
-    $[91] = t16;
-    $[92] = t17;
-    $[93] = t24;
-    $[94] = t25;
-    $[95] = t26;
-    $[96] = t27;
-    $[97] = t3;
-    $[98] = t9;
-    $[99] = t28;
+  if ($[81] !== publicCount.isReady || $[82] !== publicCount.total) {
+    t28 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[81] = publicCount.isReady;
+    $[82] = publicCount.total;
+    $[83] = t28;
   } else {
-    t28 = $[99];
+    t28 = $[83];
   }
-  return t28;
+  let t29;
+  if ($[84] !== isReady || $[85] !== notes.length) {
+    t29 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[84] = isReady;
+    $[85] = notes.length;
+    $[86] = t29;
+  } else {
+    t29 = $[86];
+  }
+  let t30;
+  if ($[87] !== refusedRows || $[88] !== rows || $[89] !== t10 || $[90] !== t11 || $[91] !== t12 || $[92] !== t13 || $[93] !== t14 || $[94] !== t15 || $[95] !== t16 || $[96] !== t17 || $[97] !== t26 || $[98] !== t27 || $[99] !== t28 || $[100] !== t29 || $[101] !== t3 || $[102] !== t9) {
+    t30 = <View style={styles.screen}>{t2}{t3}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t26}{refusedRows}{t27}{t28}{t29}{rows}</View>;
+    $[87] = refusedRows;
+    $[88] = rows;
+    $[89] = t10;
+    $[90] = t11;
+    $[91] = t12;
+    $[92] = t13;
+    $[93] = t14;
+    $[94] = t15;
+    $[95] = t16;
+    $[96] = t17;
+    $[97] = t26;
+    $[98] = t27;
+    $[99] = t28;
+    $[100] = t29;
+    $[101] = t3;
+    $[102] = t9;
+    $[103] = t30;
+  } else {
+    t30 = $[103];
+  }
+  return t30;
 }
 const styles = StyleSheet.create({
   screen: {

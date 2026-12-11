@@ -18,7 +18,8 @@ export async function runContract(index: number): Promise<{ name: string; ok: bo
         await contractCase.run({ storage: () => indexedDbQueue(), server: () => `https://contract-${crypto.randomUUID()}.test` })
         return { name: contractCase.name, ok: true, message: '' }
     } catch (error) {
-        return { name: contractCase.name, ok: false, message: error instanceof Error ? (error.stack ?? error.message) : String(error) }
+        // Firefox's and WebKit's `stack` holds no message (Chromium's does): the message goes first, then the stack.
+        return { name: contractCase.name, ok: false, message: error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error) }
     }
 }
 

@@ -195,6 +195,8 @@ test('a reload with a queue that is not empty shows the changes before a socket 
     await add(alice.page, one)
     await add(alice.page, two)
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('2')
+    // `queue-entries` counts a write from its creation; a reload before its store step ends would lose it.
+    await expect(alice.page.getByTestId('queue-saving')).toHaveText('0')
 
     const before = alice.sockets.length
     await alice.page.reload()
@@ -220,6 +222,7 @@ test('a new page in the same context gets the queue of a page that closed', asyn
     await add(alice.page, one)
     await add(alice.page, two)
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('2')
+    await expect(alice.page.getByTestId('queue-saving')).toHaveText('0')
     await alice.page.close()
 
     const again = await open(context, proxied(), 'alice', { wait: 'none' })
@@ -298,6 +301,7 @@ test('a tab that closes with unsent notes: the other tab shows them and sends th
     await add(tabA.page, one)
     await add(tabA.page, two)
     await expect(tabA.page.getByTestId('queue-entries')).toHaveText('2')
+    await expect(tabA.page.getByTestId('queue-saving')).toHaveText('0')
     await tabA.page.close()
 
     await expect(rowWithTitle(tabB.page, one)).toBeVisible()

@@ -128,7 +128,9 @@ function useNotes() {
     // the queue does not take the write (a full queue, a storage error, a write the client refuses), and then the change
     // reverts; that rejection is the message to show. A refusal of the server is in the refused list (`useQueue`). A late
     // success of an older write does not clear a newer rejection (see `createSettle`).
-    const settle = useMemo(() => createSettle(setError), [])
+    // `saving`: the changes on the screen whose store step has not ended (a reload now would lose them).
+    const [saving, setSaving] = useState(0)
+    const settle = useMemo(() => createSettle(setError, (delta) => setSaving((count) => count + delta)), [])
     const author = useAuthor(settle)
 
     // The view asks the server for the author of each note with the notes (`expand`, a prefetch). The client keeps the
@@ -187,6 +189,7 @@ function useNotes() {
         setIsPrivate,
         error,
         hasError,
+        saving,
         addNote,
         deleteNote,
         togglePrivate,
@@ -522,6 +525,7 @@ export default function NotesScreen() {
         setIsPrivate,
         error,
         hasError,
+        saving,
         addNote,
         deleteNote,
         togglePrivate,
@@ -580,6 +584,8 @@ export default function NotesScreen() {
                 <Text>Unsent changes:</Text>
                 <Text testID="queue-entries">{queue.status.entries}</Text>
                 <Text testID="queue-mode">{queue.status.mode}</Text>
+                <Text>Saving:</Text>
+                <Text testID="queue-saving">{saving}</Text>
                 <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">
                     <Text>Sign out</Text>
                 </Pressable>
