@@ -152,6 +152,17 @@ Run on 2026-12-11 by the implementer of Task 21, under the device lock; iOS simu
 | `run.sh android ota` | `android: 156 checks ok, 0 failed` (`a whole ota run: 19 steps and 155 checks`); `ota-reconnect`: `order E, A`, the fetch of A, one `200` for A's launch file |
 | Not run | The mutation "delete `state.selected = kept.selected`" of the launch glue on a device (a mutated binary of each platform); a host run of the glue (it calls Nitro, the state file and Android's `Context`, which the host harness only type-checks) |
 
+## The fix pass after the final review (2026-12-11)
+
+Run on 2026-12-11 under the device lock; iOS simulator "iPhone 17 Pro Max" (iOS 26.5), Android emulator AVD
+`Medium_Phone`; "Dev iPhone" not touched.
+
+| Item | Evidence |
+|---|---|
+| The patch moves the glue into the pure block (S1, S2, S5): new fingerprints | Lock: Swift `2db2b550…`, Kotlin `4842d2a3…`; `tools/ota-patch-check.sh`: `swift: 433 checks of 201 vectors ok`, `kotlin: 433 checks of 201 vectors ok`. The mutation "pass the manifest's own `runtimeVersion`" fails on both (`served vector "other-runtime": got "ok"`). `build-binaries.sh ios`: `runtimeVersion=faf5111b832cbe032131 bundleId=bb9a8f95f19a50496338 updateId=ad8e49747998ba3f96ce4a586c59ab11`; `build-binaries.sh android`: `runtimeVersion=d27b2967a2c8dbb9e795 bundleId=e72b6e5091a747d571e9 updateId=f96e4838e0f1e26b28e802feddb5e34b` |
+| `run.sh ios`, `run.sh android` | `247 checks ok, 0 failed` on each |
+| `run.sh ios ota`, `run.sh android ota` | `156 checks ok, 0 failed` on each (`a whole ota run: 19 steps and 155 checks`). `ota-throws`, `ota-again` and `ota-killed` are `offline code=E_UPDATES_BAD_UPDATE usable=true` (S1: E is the last current pair). S3 has A in the channel `elsewhere` only (S10: a server with no native flag and no line does not reserve `/ota/v1`) |
+
 ## Concerns
 
 - iOS: an in-session reload with `react-native-worklets` 0.13.x can crash the app (N3). Fixed in the fixture by 0.14.1; an app with OTA updates needs 0.14 or later (plan Task 16 warning `worklets_reload_crash`, Task 21 README).

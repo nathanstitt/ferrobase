@@ -14,7 +14,8 @@
 #     `ota embed`. Two checks.
 #  3. Three servers `ferrobase serve --app example --data <dir> --port 0 --insecure-dev-auth`, with
 #     RUST_LOG=info,ota=debug,rolldown=warn (stderr to server-<n>.log; each request below /ota/v1 is one debug line):
-#     S1 (data-1, `--prebuilt-native` A), S2 (data-2, C), S3 (data-3, an empty store). On iOS each store has the
+#     S1 (data-1, `--prebuilt-native` A), S2 (data-2, C), S3 (data-3, A in the channel `elsewhere` only: no update for
+#     the channel production; the native flag reserves /ota/v1, final review S10). On iOS each store has the
 #     binary's link-set record (`ota register`). The runner reads each port from the ready line. Check: the three
 #     servers are ready, and `ota status` of data-1 names A.
 #  4. The device, the copy installed clean, then the steps of ota_steps. Each step: the runner's actions, one Maestro
@@ -194,7 +195,7 @@ ota_setup() {
     for n in 1 2 3; do
         mkdir -p "$RUN/data-$n"
         : > "$RUN/server-$n.log"
-        if [ "$PLATFORM" = ios ] && [ "$n" != 3 ]; then
+        if [ "$PLATFORM" = ios ]; then
             # The store imports an iOS update only for a fingerprint with the binary's link-set record (spec section 6).
             "$FB" ota register --data "$RUN/data-$n" --fingerprint "$RV" --record "$BINARY/ferrobase-link-set.json" \
                 > "$RUN/register-$n.log" 2>&1 || fail_setup "ota register in data-$n failed: $(tail -3 "$RUN/register-$n.log")"
@@ -202,7 +203,9 @@ ota_setup() {
     done
     ota_server_start 1 0 --prebuilt-native "${DIR[A]}" || fail_setup "S1 ended before its ready line: $(tail -3 "$RUN/server-1.log")"
     ota_server_start 2 0 --prebuilt-native "${DIR[C]}" || fail_setup "S2 ended before its ready line: $(tail -3 "$RUN/server-2.log")"
-    ota_server_start 3 0 || fail_setup "S3 ended before its ready line: $(tail -3 "$RUN/server-3.log")"
+    # S3 serves updates (a native flag reserves /ota/v1: final review, S10) but has none for the channel production.
+    ota_server_start 3 0 --prebuilt-native "${DIR[A]}" --native-channel elsewhere \
+        || fail_setup "S3 ended before its ready line: $(tail -3 "$RUN/server-3.log")"
     local status_current
     status_current=$("$FB" ota status --data "$RUN/data-1" --json 2> "$RUN/status-1.err" | python3 -I -c '
 import json, sys
