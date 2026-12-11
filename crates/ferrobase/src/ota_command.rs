@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::build_command::{json_line, printable_lines};
 use crate::migrate::Outcome;
 use crate::ota::embed::{Binary, EmbedError};
-use crate::ota::patch::{ONE_VERSION, PATCH_FILE, PatchError};
+use crate::ota::patch::{ONE_VERSION, PatchError};
 use crate::ota::{Channel, Damage, Index, OtaError, PlainJs, Released, Source, Store};
 
 /// What `ota publish` releases.
@@ -74,11 +74,11 @@ pub fn patch(app: &Path, check: bool, json: bool) -> Outcome {
         }
     } else {
         match crate::ota::patch::write_patch(app) {
-            Ok(_) => {
-                let key = format!("one@{ONE_VERSION}");
-                let value = json!({"patch": PATCH_FILE, "patchedDependencies": {key.clone(): PATCH_FILE}});
+            Ok(written) => {
+                let (key, entry) = (format!("one@{ONE_VERSION}"), written.entry);
+                let value = json!({"patch": entry, "patchedDependencies": {key.clone(): entry}});
                 let lines =
-                    format!("patchedDependencies:\n    {key}: {PATCH_FILE}\nadd these lines to pnpm-workspace.yaml and run pnpm install");
+                    format!("patchedDependencies:\n    {key}: {entry}\nadd these lines to pnpm-workspace.yaml and run pnpm install");
                 done(json, &value, &lines)
             }
             Err(error) => failed(&error),
@@ -112,11 +112,28 @@ fn released(json: bool, released: &Released, copied: Option<bool>, verb: &str) -
     });
     if let Some(copied) = copied {
         value["copied"] = json!(copied);
+        // Review of Task 16, item 2: a publish names the lines that it set inactive.
+        value["retired"] = json!(released.retired);
     }
     let no_change = if released.changed { "" } else { " (no change)" };
-    let line =
-        format!("{} {} {}: {verb} {}{no_change}", released.channel, released.platform.as_str(), released.fingerprint, released.current);
-    done(json, &value, &line)
+    let (channel, platform, fingerprint) = (&released.channel, released.platform.as_str(), &released.fingerprint);
+    let line = format!("{channel} {platform} {fingerprint}: {verb} {}{no_change}", released.current);
+    let outcome = done(json, &value, &line);
+    if json {
+        return outcome;
+    }
+    // The text form says it on stderr also when RUST_LOG hides the log's warning.
+    let stderr: String = released
+        .retired
+        .iter()
+        .map(|other| {
+            let text = format!(
+                "warning: the publish of the new line {channel} {platform} {fingerprint} set {channel} {platform} {other} inactive (its binaries now get 426; publish to it to set it active again)"
+            );
+            format!("{}\n", printable_lines(&text))
+        })
+        .collect();
+    Outcome { stderr, ..outcome }
 }
 
 /// `ota publish`: imports the bundle (or takes an update of the store) and releases it to `channel` (source `publish`).

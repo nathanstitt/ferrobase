@@ -964,9 +964,9 @@ fn a_call_under_the_lock_repairs_a_stale_generation_file() {
 }
 
 /// Review of Task 14 (the reconcile): each command and each server start reconciles the file `generation` with the
-/// index. When the index's own `generation` is newer than the file (a change that stopped between its two renames),
-/// the file is written again; a file that does not read is written again too. A file that is not older stays, and a
-/// store that does not exist is not made.
+/// index. When the file is not the index's own pair (older: a change that stopped between its two renames; newer:
+/// only index.json was put back), the file is written again; a file that does not read is written again too. A store
+/// that does not exist is not made.
 #[test]
 fn the_reconcile_writes_a_generation_file_that_is_older_than_the_index() {
     let work = tempfile::tempdir().unwrap();
@@ -983,10 +983,11 @@ fn the_reconcile_writes_a_generation_file_that_is_older_than_the_index() {
     std::fs::write(store.root().join("generation"), "x").unwrap();
     store.reconcile_generation().unwrap();
     assert_eq!(store.generation().unwrap().number, 3);
-    // A file that is newer than the index is not the window of a stopped change: it stays.
+    // Review of Task 16, item 3: a file that is newer than the index (the operator put back only index.json from a
+    // backup) is written again too, so that a server loads the index that is on the disk.
     std::fs::write(store.root().join("generation"), format!("9 {}\n", "1".repeat(16))).unwrap();
     store.reconcile_generation().unwrap();
-    assert_eq!(store.generation().unwrap().number, 9);
+    assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), format!("3 {nonce}\n"));
     assert_eq!(store.read_index().unwrap().generation, 3);
 }
 
@@ -1222,6 +1223,31 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
     // A publish to an existing line retires nothing.
     import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "d", Source::Publish);
     assert!(active(FINGERPRINT) && active(THIRD_FINGERPRINT));
+}
+
+/// Review of Task 16, item 2: `Released` names the lines that a publish retired, and the warning comes only after the
+/// commit: a publish whose index write fails warns nothing (it retired nothing).
+#[test]
+fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a", Source::Publish);
+    let other = import(&store, work.path(), "ios", OTHER_FINGERPRINT, "b");
+    // The index cannot be written: the store directory is read-only (its lock file exists).
+    let root = store.root().to_path_buf();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (result, warned) = warnings(|| store.release(&production(), &other, Source::Publish, NOW));
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(result.unwrap_err().code(), "io_error");
+    assert!(warned.is_empty(), "a failed publish warned: {warned:?}");
+    assert!(store.read_index().unwrap().channels["production"]["ios"][FINGERPRINT].active);
+
+    let (released, warned) = warnings(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());
+    assert_eq!(released.retired, [FINGERPRINT.to_string()]);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    let (released, _) = warnings(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());
+    assert!(released.retired.is_empty());
 }
 
 /// Review of Task 15, item 3: a rollback to a release that the link-set record of its iOS fingerprint does not hold

@@ -276,6 +276,19 @@ pub struct Released {
     pub current: String,
     /// False when the call changed nothing (a `serve` release of an update that is in the list).
     pub changed: bool,
+    /// The fingerprints of the lines of this channel and platform that the call set inactive (a publish of a new line);
+    /// empty for each other call.
+    pub retired: Vec<String>,
+}
+
+/// The text of the warning of a publish that set lines inactive: the new line and each retired line
+/// (`<channel> <platform> <fingerprint>`).
+fn retired_text(channel: &str, platform: Platform, fingerprint: &str, retired: &[String]) -> String {
+    let lines: Vec<String> = retired.iter().map(|other| format!("{channel} {platform} {other}")).collect();
+    format!(
+        "ota: the publish of the new line {channel} {platform} {fingerprint} set these lines inactive (their binaries now get 426; publish to a line to set it active again): {}",
+        lines.join(", ")
+    )
 }
 
 /// `2026-12-07T09:30:00Z` for 1 796 635 800: the UTC time of `seconds` since 1970, to the second.
@@ -1150,15 +1163,15 @@ impl Store {
         let lines = index.channels.entry(channel.as_str().to_string()).or_default().entry(platform.as_str().to_string()).or_default();
         let release = Release { update_id: update_id.to_string(), bundle_id: native.bundle_id, released_at: rfc3339(now), source };
         // `serve` owns the lines that it builds (ruling of 2026-12-10): a release of either source sets its own line
-        // active. This can undo an operator's `ota retire`, so a serve release that does it says so.
-        let activate = |line: &mut Line| {
-            if !line.active && source == Source::Serve {
-                tracing::warn!("ota: serve set the line {} {platform} {fingerprint} active again", channel.as_str());
-            }
+        // active. This can undo an operator's `ota retire`, so a serve release that does it says so (after the commit).
+        let mut served_again = false;
+        let mut activate = |line: &mut Line| {
+            served_again = !line.active && source == Source::Serve;
             let was = line.active;
             line.active = true;
             !was
         };
+        let mut retired = Vec::new();
         let changed = match lines.get_mut(&fingerprint) {
             Some(line) if line.releases.iter().any(|listed| listed.update_id == update_id) => {
                 // Only a publish moves `current`: a restart of the server never undoes a release rollback.
@@ -1182,35 +1195,34 @@ impl Store {
                 // A new line of `publish` retires the other lines of its channel and platform (review of Task 15, item
                 // 2); a `serve` release never sets another line inactive.
                 if source == Source::Publish {
-                    let retired: Vec<String> = lines
+                    retired = lines
                         .iter_mut()
                         .filter(|(_, other)| other.active)
                         .map(|(other, line)| {
                             line.active = false;
-                            format!("{} {platform} {other}", channel.as_str())
+                            other.clone()
                         })
                         .collect();
-                    if !retired.is_empty() {
-                        tracing::warn!(
-                            "ota: the publish of the new line {} {platform} {fingerprint} set these lines inactive (their binaries now get 426; publish to a line to set it active again): {}",
-                            channel.as_str(),
-                            retired.join(", ")
-                        );
-                    }
                 }
                 lines.insert(fingerprint.clone(), Line { active: true, current: update_id.to_string(), releases: vec![release] });
                 true
             }
         };
         let current = lines.get(&fingerprint).map_or_else(String::new, |line| line.current.clone());
-        let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current, changed };
         if changed {
             self.commit(&mut index)?;
+            // The warnings say what the store holds now: they come after the commit.
+            if served_again {
+                tracing::warn!("ota: serve set the line {} {platform} {fingerprint} active again", channel.as_str());
+            }
+            if !retired.is_empty() {
+                tracing::warn!("{}", retired_text(channel.as_str(), platform, &fingerprint, &retired));
+            }
             self.sweep(&index);
         } else {
             self.repair_generation(&index)?;
         }
-        Ok(released)
+        Ok(Released { channel: channel.as_str().to_string(), platform, fingerprint, current, changed, retired })
     }
 
     /// Section 8, "Release rollback": the release before `current` in the list becomes `current`, or the release `to`.
@@ -1294,7 +1306,8 @@ impl Store {
         }
         let changed = line.current != target;
         line.current.clone_from(&target);
-        let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current: target, changed };
+        let released =
+            Released { channel: channel.as_str().to_string(), platform, fingerprint, current: target, changed, retired: Vec::new() };
         if changed {
             self.commit(&mut index)?;
             self.sweep(&index);
@@ -1541,8 +1554,8 @@ impl Store {
     }
 
     /// Reconciles the file `generation` with the index, under the lock (each `ota` command and each server start): when
-    /// the index's own generation is newer than the file (a change that stopped between its two renames) or the file
-    /// does not read, the file is written again. A store that does not exist is not made. An index that does not read
+    /// the file is not the index's own pair (older: a change that stopped between its two renames; newer: only
+    /// `index.json` was put back from a backup) or does not read, the file is written again. A store that does not exist is not made. An index that does not read
     /// is not reconciled: the command or the server start that comes next reads it and reports it.
     ///
     /// # Errors
@@ -1569,13 +1582,13 @@ impl Store {
     }
 
     /// For a call under the lock that changes nothing: writes the file `generation` again when it is not the pair of
-    /// the index and its number is not newer (a change that stopped between its two renames leaves an older number; a
-    /// file of the same number and another nonce is not the index's either). A newer number is not the window of a
-    /// stopped change (a backup of the index put back), and stays; the next change writes the file with its own pair.
+    /// the index, in either direction (review of Task 16, item 3): a change that stopped between its two renames leaves
+    /// an older number, a file of the same number and another nonce is not the index's either, and an `index.json`
+    /// put back from a backup leaves a newer number. The index is what the store holds, so a server must load it.
     fn repair_generation(&self, index: &Index) -> Result<(), OtaError> {
         let own = index.generation_pair();
         match self.generation() {
-            Ok(file) if file == own || file.number > own.number => Ok(()),
+            Ok(file) if file == own => Ok(()),
             // A store with no change has no pair to write: its file goes (an absent file is the pair of no change).
             Ok(_) | Err(OtaError::StoreInvalid { .. }) if own.nonce.is_empty() => {
                 let path = self.root.join(GENERATION);

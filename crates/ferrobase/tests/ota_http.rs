@@ -656,6 +656,23 @@ fn a_generation_file_equal_to_the_loaded_index_loads_nothing() {
     assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
 }
 
+/// Review of Task 16, item 3 (P14): the operator puts back only `index.json` from a backup (an older generation). The
+/// next command writes the file `generation` with the index's own pair, and the running server then serves the index
+/// that is on the disk.
+#[test]
+fn an_index_put_back_from_a_backup_is_served_after_the_next_command() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let a = publish(&data, work.path(), "a", FP);
+    let backup = std::fs::read(data.join("ota/index.json")).unwrap();
+    let b = publish(&data, work.path(), "b", FP);
+    let server = start(&data, &work.path().join("log"));
+    assert_eq!(manifest_id(&server), b);
+    std::fs::write(data.join("ota/index.json"), &backup).unwrap();
+    ota(&["status", "--data", text(&data)]);
+    assert_eq!(manifest_id(&server), a);
+}
+
 #[test]
 fn an_empty_store_answers_404() {
     let work = tempfile::tempdir().unwrap();

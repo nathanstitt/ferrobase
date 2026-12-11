@@ -79,7 +79,7 @@ fn publish_status_rollback_and_retire_work_with_json() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     let a = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
-    assert_eq!(keys(&a), ["changed", "channel", "copied", "fingerprint", "platform", "updateId"]);
+    assert_eq!(keys(&a), ["changed", "channel", "copied", "fingerprint", "platform", "retired", "updateId"]);
     assert_eq!(
         (a["channel"].as_str(), a["platform"].as_str(), a["fingerprint"].as_str()),
         (Some("production"), Some("android"), Some(FINGERPRINT))
@@ -385,6 +385,33 @@ fn a_publish_of_a_new_line_names_each_line_that_it_retires() {
     }
     let line = |fingerprint: &str| status(&data).channels["production"]["android"][fingerprint].active;
     assert!(!line(FINGERPRINT) && !line(OTHER_FINGERPRINT) && line(THIRD));
+}
+
+/// Review of Task 16, item 2: the result of a publish names the lines that it retired. `--json` has the list
+/// `retired` (fingerprints; empty when it retired none); the text form prints one stderr line for each, also when
+/// `RUST_LOG=error` hides the log's warning.
+#[test]
+fn the_result_of_a_publish_names_the_lines_that_it_retired() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let first = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
+    assert_eq!(first["retired"], serde_json::json!([]), "{first}");
+    let second = publish(&data, &bundle(work.path(), "b", "android", Some(OTHER_FINGERPRINT)), &[]);
+    assert_eq!(second["retired"], serde_json::json!([FINGERPRINT]), "{second}");
+
+    const THIRD: &str = "fedcba9876543210fedc";
+    let dir = bundle(work.path(), "c", "android", Some(THIRD));
+    let output = ferrobase(&["ota", "publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"])
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    assert!(!err.contains("WARN"), "RUST_LOG=error hides the log: {err}");
+    let lines: Vec<&str> = err.lines().filter(|line| line.starts_with("warning: ")).collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].contains(&format!("production android {OTHER_FINGERPRINT}")) && lines[0].contains("inactive"), "{err}");
+    assert!(stdout(&output).contains(THIRD), "{}", stdout(&output));
 }
 
 /// Review of Task 15, item 3: `register --replace` with the record `"all"` writes a warning line: only a debug binary
