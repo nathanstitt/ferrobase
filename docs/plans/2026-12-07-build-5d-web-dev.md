@@ -1339,6 +1339,17 @@ The loop, for one merged batch (`merge(waiting, &known)`, see "Corrections after
 - [ ] **Step 4: Run.** Expected: all tests of `dev_session` pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the session, one loop from a change batch to the pages"`.
 
+**Corrections after Task 23 (as built; later tasks use these):**
+- `SessionOptions::port`: the caller binds the listener first and gives its port (the guard and `Clients::new` need it); `DevSession::clients()` gives the sockets (their test hooks). Task 25 binds `127.0.0.1:<port>`, then starts the session, then serves `router()`.
+- The loop is one `select!`, biased: the socket events first, then the lazy requests, then the batches. A page's `Joined` is in the channel before its `ready`, so a test that waits for `ready` and then sends a batch sees the page registered.
+- A lazy compile that adds a route to the build updates the site's files (its assets); when it changes the CSS files, the styles step runs, and a changed stylesheet is a good build with no changed path (`built` with `changed: []`, an `update` with `css` to each page).
+- A lazy compile that fails answers 500 and sends the page an `error` frame of the kind `build`; when an error is in another route that a page holds, the first error is `route_blocked` ("The route <asked> cannot open while <file> has an error: <file> is another route, …"). The page reloads after the next good build.
+- A `Delete` of a path that is no module of the engine (after the merge) does not go to the engine: its build would scan the path as an entry ("Cannot resolve entry module").
+- Spec D34 (review of Task 22): `Gone` keeps the client in the engine; after a good batch that raised the build number, or that gave a closed page an update, the loop removes each closed page from the engine; such a page that connects again gets `reload` ("a build happened while the page was away"). A new engine registers each open page.
+- `run` ends by closing the engine and stopping the backend (`Backend::stop`), so a second session on the same data directory can open it in the process.
+- The fixture of `tests/dev_session.rs` is `e2e/fixture-dev` with files written into the copy (the list is at the top of the test file); `node_modules` of the copy links the example's packages and `tailwindcss` of `crates/ferrobase-build/tests/fixture-uniwind`.
+- Not done in Task 23 (reported to the controller): the malloc arena limit on Linux (it needs `unsafe` for `mallopt`, which the workspace forbids, or a new allocator crate, an owner decision; and its measurement needs Linux).
+
 ### Task 24: The backend procedure of the session
 
 **Files:**

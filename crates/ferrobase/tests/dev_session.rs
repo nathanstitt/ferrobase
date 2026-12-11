@@ -1,0 +1,524 @@
+//! The dev session (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, sections 6, 10, 12 to 14 and 17): one loop
+//! from a change batch to the events and the frames of the pages. Each test drives a `ChannelSource` and waits on the
+//! events of the session, the frames of a dev socket and HTTP answers, never on time.
+//!
+//! The app is a copy of `e2e/fixture-dev` with these files added in the copy (the fixture itself does not change):
+//! - `global.css`: Tailwind and one rule, imported by `app/_layout.tsx` (which the copy writes again with the import);
+//! - `public/hello.txt`: a public file;
+//! - `app/about.tsx`: a second route;
+//! - `lib/env.ts`: a public env value, imported by `app/index.tsx` (which the copy writes again with the import).
+#[path = "common/dev.rs"]
+mod dev;
+
+use std::path::{Path, PathBuf};
+
+use dev::{DevSocket, Harness, repo};
+use ferrobase::dev::events::{BuildState, Event};
+use ferrobase::dev::rules::Action;
+use serde_json::{Value, json};
+
+const GLOBAL_CSS: &str = "@import 'tailwindcss';\n\n.dev-rule {\n    margin: 7px;\n}\n";
+const LAYOUT: &str = "import { Slot } from 'one'\nimport '../global.css'\n\nexport default function Layout() {\n    return <Slot />\n}\n";
+const INDEX: &str = "import { Counter } from './Counter'\nimport { envValue } from '../lib/env'\n\nexport default function Home() {\n    return (\n        <div data-env={envValue}>\n            <Counter />\n        </div>\n    )\n}\n";
+const ABOUT: &str = "export default function About() {\n    return <p>ABOUT_PAGE</p>\n}\n";
+const ENV: &str = "export const envValue = process.env.FERROBASE_PUBLIC_X ?? 'none'\n";
+
+/// The files that the tests add to the copy of the fixture.
+const ADDED: [(&str, &str); 6] = [
+    ("global.css", GLOBAL_CSS),
+    ("app/_layout.tsx", LAYOUT),
+    ("public/hello.txt", "HELLO_ONE\n"),
+    ("app/about.tsx", ABOUT),
+    ("lib/env.ts", ENV),
+    ("app/index.tsx", INDEX),
+];
+
+fn fixture() -> PathBuf {
+    repo().join("e2e/fixture-dev")
+}
+
+async fn start() -> Harness {
+    Harness::start(&fixture(), &ADDED, |_| {}).await
+}
+
+async fn start_with_fast_refresh() -> Harness {
+    Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = true).await
+}
+
+/// The `built` event, or a panic with the event that came.
+fn built(event: Event) -> (u64, Vec<String>, Action, Value) {
+    match event {
+        Event::Built { build, changed, action, react_compiler, .. } => {
+            (build, changed, action, serde_json::to_value(react_compiler).unwrap())
+        }
+        other => panic!("not built: {other:?}"),
+    }
+}
+
+/// The `failed` event's errors as JSON, or a panic.
+fn failed(event: Event) -> Vec<Value> {
+    match event {
+        Event::Failed { errors, .. } => errors.iter().map(|e| serde_json::to_value(e).unwrap()).collect(),
+        other => panic!("not failed: {other:?}"),
+    }
+}
+
+/// `Counter.tsx` of the fixture with `marker` in place of `count:`.
+fn counter(_h: &Harness, marker: &str) -> String {
+    std::fs::read_to_string(fixture().join("app/Counter.tsx")).unwrap().replace("count:", marker)
+}
+
+/// A socket that opened the home page.
+async fn page_on_home(h: &mut Harness) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "app/index.tsx").await;
+    socket
+}
+
+#[tokio::test]
+async fn the_first_build_is_served() {
+    let h = start().await;
+    match &h.ready {
+        Event::Ready { mode, build, state, url, session, .. } => {
+            assert_eq!((*mode, *build, *state), ("dev", 1, BuildState::Ok));
+            assert_eq!(url, &format!("http://127.0.0.1:{}", h.port));
+            let (status, html) = h.get("/").await;
+            assert_eq!(status, 200);
+            assert!(html.contains("/assets/entry.js"), "{html}");
+            assert!(html.contains(session.as_str()), "{html}");
+        }
+        other => panic!("not ready: {other:?}"),
+    }
+    let (status, shell) = h.get("/__ferrobase/dev/client.js").await;
+    assert_eq!(status, 200);
+    assert_eq!(shell, ferrobase::dev::clients::DEV_SHELL);
+}
+
+#[tokio::test]
+async fn a_component_change_gives_built_and_the_page_reloads_in_stage_one() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let change = h.write("app/Counter.tsx", &counter(&h, "SESSION_CHANGED:"));
+    h.send_one(change);
+    let (build, changed, action, compiler) = built(h.event().await);
+    assert_eq!((build, changed.as_slice(), action), (2, &["app/Counter.tsx".to_string()][..], Action::Reload));
+    assert_eq!(compiler["compiledFiles"], 1, "{compiler}");
+    assert_eq!(socket.next().await, json!({"t": "reload", "build": 2, "reason": "no fast refresh"}));
+    // A page that loads now gets the new code.
+    let (other, _) = h.socket().await;
+    let (status, code) = h.lazy("app/index.tsx?rolldown-lazy=1", &other.client).await;
+    assert_eq!(status, 200);
+    assert!(code.contains("SESSION_CHANGED:"), "{code}");
+}
+
+#[tokio::test]
+async fn the_same_bytes_give_none_and_no_frame() {
+    let mut h = start().await;
+    let socket = page_on_home(&mut h).await;
+    let text = counter(&h, "SESSION_SAME:");
+    h.send_one(h.write("app/Counter.tsx", &text));
+    assert_eq!(built(h.event().await).0, 2);
+    // The page reloads, as a page does: a new page opens the home page again.
+    socket.close().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &text));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!((build, action), (2, Action::None));
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_LATER:")));
+    assert_eq!(built(h.event().await).0, 3);
+    assert_eq!(socket.next().await["build"], 3, "the first frame is that of the later change");
+}
+
+#[tokio::test]
+async fn a_syntax_error_gives_failed_and_the_fix_gives_built() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let good = h.read("app/Counter.tsx");
+    h.send_one(h.write("app/Counter.tsx", "export function Counter( {\n"));
+    let errors = failed(h.event().await);
+    let error = &errors[0];
+    assert_eq!(error["file"], "app/Counter.tsx", "{errors:#?}");
+    assert!(error["line"].is_u64() && error["column"].is_u64(), "{errors:#?}");
+    let frame = socket.next().await;
+    assert_eq!((frame["t"].as_str(), frame["kind"].as_str()), (Some("error"), Some("build")), "{frame}");
+    // The site keeps the last good build, and a new page's `ready` has the error.
+    assert_eq!(h.page_meta().await.1, 1);
+    let (_, ready) = h.socket().await;
+    assert_eq!(ready["error"]["kind"], "build", "{ready}");
+    h.send_one(h.write("app/Counter.tsx", &good.replace("count:", "SESSION_FIXED:")));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!((build, action), (2, Action::Reload));
+    assert_eq!(socket.next().await, json!({"t": "clear", "kind": "build"}));
+    assert_eq!(socket.next().await["t"], "reload");
+}
+
+/// A page that opened the layout (which imports `global.css`) and the home page; the stylesheet that the visit of the
+/// layout made is taken.
+async fn page_with_stylesheet(h: &mut Harness) -> DevSocket {
+    let (mut socket, _) = h.socket().await;
+    let (_, events) = h.visit(&mut socket, "app/_layout.tsx").await;
+    let [event] = events.as_slice() else { panic!("one event for the first stylesheet: {events:#?}") };
+    assert_eq!(built(event.clone()).2, Action::Css);
+    let (frame, _) = socket.next_of("update").await;
+    assert!(frame["css"]["href"].as_str().is_some_and(|href| href.starts_with("/assets/app-")), "{frame}");
+    h.visit(&mut socket, "app/index.tsx").await;
+    socket
+}
+
+#[tokio::test]
+async fn a_css_change_gives_css_with_a_new_url() {
+    let mut h = start().await;
+    let mut socket = page_with_stylesheet(&mut h).await;
+    h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "9px")));
+    let (_, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["global.css".to_string()][..], Action::Css));
+    let frame = socket.next().await;
+    assert_eq!(frame["t"], "update", "{frame}");
+    assert!(frame.get("js").is_none(), "{frame}");
+    let href = frame["css"]["href"].as_str().unwrap();
+    assert!(href.starts_with("/assets/app-"), "{frame}");
+    let (status, css) = h.get(href).await;
+    assert_eq!(status, 200);
+    assert!(css.contains("9px"), "{css}");
+}
+
+#[tokio::test]
+async fn a_new_class_in_a_component_gives_a_stylesheet_too() {
+    let mut h = start().await;
+    let mut socket = page_with_stylesheet(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &h.read("app/Counter.tsx").replace("<div>", "<div className=\"mt-[13px]\">")));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Reload);
+    assert_eq!(socket.next().await["t"], "reload");
+    let (_, html) = h.get("/").await;
+    let at = html.find("/assets/app-").expect("the page links a stylesheet");
+    let href = &html[at..at + html[at..].find('"').unwrap()];
+    let (_, css) = h.get(href).await;
+    assert!(css.contains("13px"), "{css}");
+}
+
+#[tokio::test]
+async fn a_new_route_file_gives_reload_and_the_entry_has_it() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/extra.tsx", ABOUT));
+    let (_, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/extra.tsx\""));
+}
+
+#[tokio::test]
+async fn a_deleted_route_file_gives_reload_and_the_entry_does_not_have_it() {
+    let mut h = start().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"/app/about.tsx\""));
+    h.send_one(h.remove("app/about.tsx"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(!entry.contains("\"/app/about.tsx\""));
+}
+
+/// Each path under `/assets/` that `text` names.
+fn asset_paths(text: &str) -> Vec<String> {
+    text.match_indices("/assets/")
+        .filter_map(|(at, _)| {
+            let rest = &text[at..];
+            let end = rest.find(['"', '\'', ')', ' ', '\n'])?;
+            Some(rest[..end].to_string())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_change_of_env_development_gives_a_new_engine() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    h.send_one(h.write(".env.development", "FERROBASE_PUBLIC_X=two\nSECRET=abc123xyz\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    let (other, _) = h.socket().await;
+    let (_, chunk) = h.lazy("app/index.tsx?rolldown-lazy=1", &other.client).await;
+    assert!(chunk.contains("\"two\""), "{chunk}");
+    assert!(!chunk.contains("abc123xyz"));
+    let (_, html) = h.get("/").await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    let mut paths = asset_paths(&html);
+    paths.extend(asset_paths(&entry));
+    paths.push("/assets/entry.js.map".into());
+    for path in paths {
+        let (_, text) = h.get(&path).await;
+        assert!(!text.contains("abc123xyz"), "{path} holds the secret");
+    }
+}
+
+#[tokio::test]
+async fn the_lock_file_gives_a_new_engine_and_a_reload() {
+    let mut h = start_with_fast_refresh().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert_eq!(socket.next().await["reason"], "config, routes or public");
+    socket.close().await;
+    // The new engine has the number 2: its patches are under its own path.
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_ENGINE_TWO:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let frame = socket.next().await;
+    assert!(frame["js"]["url"].as_str().is_some_and(|url| url.starts_with("/__ferrobase/dev/payload/2/")), "{frame}");
+}
+
+#[tokio::test]
+async fn the_react_compiler_key_is_read_again_by_the_new_engine() {
+    let mut h = start().await;
+    let package =
+        h.read("package.json").replace("\"type\": \"module\"", "\"type\": \"module\", \"ferrobase\": { \"reactCompiler\": false }");
+    h.send_one(h.write("package.json", &package));
+    let (_, _, action, compiler) = built(h.event().await);
+    assert_eq!(action, Action::Reload);
+    assert_eq!(compiler["state"], "off (package.json)", "{compiler}");
+}
+
+#[tokio::test]
+async fn a_config_file_that_is_broken_then_fixed_gives_a_new_engine() {
+    let mut h = start().await;
+    let good = h.read("package.json");
+    h.send_one(h.write("package.json", "{"));
+    let errors = failed(h.event().await);
+    assert_eq!(errors[0]["code"], "react_compiler_config", "{errors:#?}");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_NO_ENGINE:")));
+    assert_eq!(failed(h.event().await), errors);
+    h.send_one(h.write("package.json", &good));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+}
+
+#[tokio::test]
+async fn a_public_file_change_gives_reload_and_the_new_bytes() {
+    let mut h = start().await;
+    assert_eq!(h.get("/hello.txt").await, (200, "HELLO_ONE\n".to_string()));
+    h.send_one(h.write("public/hello.txt", "HELLO_TWO\n"));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert_eq!(h.get("/hello.txt").await, (200, "HELLO_TWO\n".to_string()));
+}
+
+#[tokio::test]
+async fn a_path_in_no_class_gives_no_event() {
+    let mut h = start().await;
+    h.send_one(h.write(".x.swp", "swap"));
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AFTER_SWAP:")));
+    assert_eq!(built(h.event().await).1, ["app/Counter.tsx"]);
+}
+
+#[tokio::test]
+async fn two_batches_that_wait_are_one_build() {
+    let mut h = start().await;
+    let counter_change = h.write("app/Counter.tsx", &counter(&h, "SESSION_TWO:"));
+    let label = h.write("lib/label.ts", "export const label = () => 'LABEL_TWO'\n");
+    h.send(vec![vec![counter_change], vec![label]]);
+    assert_eq!(built(h.event().await).1, ["app/Counter.tsx", "lib/label.ts"]);
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_THREE:")));
+    assert_eq!(built(h.event().await).1, ["app/Counter.tsx"]);
+}
+
+#[tokio::test]
+async fn fifty_batches_that_wait_are_one_build_and_one_frame() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    let mut waiting = Vec::new();
+    for n in 0..49 {
+        waiting.push(vec![h.write("app/Counter.tsx", &counter(&h, &format!("SESSION_FIFTY_{n}:")))]);
+    }
+    waiting.push(vec![h.write("lib/new.ts", "export const fresh = 1\n")]);
+    h.send(waiting);
+    let (build, changed, _, _) = built(h.event().await);
+    assert_eq!(changed, ["app/Counter.tsx", "lib/new.ts"]);
+    assert_eq!(socket.next().await["build"], build);
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_FIFTY_LATER:")));
+    let (later, _, _, _) = built(h.event().await);
+    assert_eq!(socket.next().await["build"], later, "exactly one frame came for the 50 batches");
+}
+
+#[tokio::test]
+async fn a_module_deleted_while_a_build_runs_fails_and_its_restore_builds() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    let label = h.read("lib/label.ts");
+    let index = h.write("app/index.tsx", &h.read("app/index.tsx"));
+    let deleted = h.remove("lib/label.ts");
+    h.send(vec![vec![index], vec![deleted]]);
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    h.send_one(h.write("lib/label.ts", &label));
+    built(h.event().await);
+}
+
+/// The correction after Task 15: the merge knows the modules of the engine, so the one `Delete` of a directory (as the
+/// watcher gives it for `rm -rf lib`) is a `Delete` of each module below it; a directory with no known file below it
+/// stays one `Delete`, and the session goes on.
+#[tokio::test]
+async fn a_deleted_directory_deletes_its_modules_and_an_unknown_one_is_one_delete() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    std::fs::create_dir_all(h.path("lib/gen")).unwrap();
+    h.send_one(h.remove("lib/gen"));
+    built(h.event().await);
+    let label = h.read("lib/label.ts");
+    let env = h.read("lib/env.ts");
+    h.send_one(h.remove("lib"));
+    let errors = failed(h.event().await);
+    assert!(errors.iter().any(|e| e["code"] == "unresolved_import"), "{errors:#?}");
+    let restored = [h.write("lib/label.ts", &label), h.write("lib/env.ts", &env)];
+    h.send(vec![restored.to_vec()]);
+    built(h.event().await);
+}
+
+#[tokio::test]
+async fn a_page_that_joins_gets_nothing_and_loads_the_current_output() {
+    let mut h = start().await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BEFORE_JOIN:")));
+    let (build, ..) = built(h.event().await);
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready, json!({"t": "ready", "build": build}));
+    let (code, _) = h.visit(&mut socket, "app/index.tsx").await;
+    assert!(code.contains("SESSION_BEFORE_JOIN:"), "{code}");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AFTER_JOIN:")));
+    let (later, ..) = built(h.event().await);
+    assert_eq!(socket.next().await["build"], later, "the first frame is that of the later change");
+}
+
+#[tokio::test]
+async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404() {
+    let h = start().await;
+    let (_, entry) = h.get("/assets/entry.js").await;
+    assert!(entry.contains("\"app/index.tsx?rolldown-lazy=1\""));
+    let (socket, _) = h.socket().await;
+    let (status, code) = h.lazy("app/index.tsx?rolldown-lazy=1", &socket.client).await;
+    assert_eq!(status, 200);
+    assert!(code.contains("registerFactory("));
+    assert_eq!(h.lazy("/etc/passwd?rolldown-lazy=1", &socket.client).await.0, 404);
+    assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", &h.new_client()).await.0, 404, "a client that is no page");
+    assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
+}
+
+/// Required by the review of Task 2: a page holds the home page, a change breaks it, another page asks for another
+/// route: its `error` frame names the file of the other route and says so.
+#[tokio::test]
+async fn a_route_that_cannot_open_while_another_route_is_broken_says_so() {
+    let mut h = start().await;
+    let _holder = page_on_home(&mut h).await;
+    h.send_one(h.write("app/index.tsx", "export default function Home( {\n"));
+    failed(h.event().await);
+    let (mut other, _) = h.socket().await;
+    let (status, _) = h.lazy("app/about.tsx?rolldown-lazy=1", &other.client).await;
+    assert_eq!(status, 500);
+    let (frame, _) = other.next_of("error").await;
+    let first = &frame["errors"][0];
+    assert_eq!(first["file"], "app/index.tsx", "{frame}");
+    assert!(first["message"].as_str().is_some_and(|m| m.contains("app/about.tsx") && m.contains("another route")), "{frame}");
+}
+
+/// The review of Task 22 (spec D34): a page whose socket closed and connected again with its id, with no build in the
+/// gap, keeps its state in the engine; after a build in the gap, its `hello` gets `reload`.
+#[tokio::test]
+async fn a_page_that_connects_again_keeps_its_state_until_a_build() {
+    let mut h = start().await;
+    let socket = page_on_home(&mut h).await;
+    let client = socket.client.clone();
+    socket.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AGAIN:")));
+    assert_eq!(built(h.event().await).2, Action::Reload);
+    assert_eq!(again.next().await["reason"], "no fast refresh", "the engine kept the page's modules");
+    again.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    // A build while the page is away: the page reloads when it connects again.
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AWAY:")));
+    built(h.event().await);
+    let (session, _) = h.page_meta().await;
+    let (_, first) = h.socket_hello(&client, &session, 2).await;
+    assert_eq!(first["t"], "reload", "{first}");
+}
+
+/// Each answer of the dev server, a refusal too, has the headers of spec 17 rule 5.
+fn protected(headers: &[(String, String)]) -> bool {
+    let has = |name: &str, value: &str| headers.iter().any(|(n, v)| n == name && v.eq_ignore_ascii_case(value));
+    has("cross-origin-resource-policy", "same-origin") && has("x-content-type-options", "nosniff")
+}
+
+const UPGRADE: &str =
+    "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+
+/// The paths of the dev server, with the headers that a request of each needs.
+fn each_path(client: &str) -> Vec<(String, &'static str)> {
+    vec![
+        ("/".into(), ""),
+        ("/assets/entry.js".into(), ""),
+        ("/__ferrobase/dev/client.js".into(), ""),
+        (format!("/__ferrobase/dev/lazy?id={}&client={client}", dev::encode("app/index.tsx?rolldown-lazy=1")), ""),
+        ("/ws".into(), UPGRADE),
+        ("/__ferrobase/dev/ws".into(), UPGRADE),
+    ]
+}
+
+#[tokio::test]
+async fn a_request_with_another_host_is_403_for_each_path() {
+    let h = start().await;
+    let (socket, _) = h.socket().await;
+    for (path, extra) in each_path(&socket.client) {
+        for host in ["evil.com".to_string(), format!("localhost:{}", h.port + 1), format!("127.0.0.1.nip.io:{}", h.port)] {
+            let extra = if extra.is_empty() { String::new() } else { format!("\r\n{extra}") };
+            let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\nHost: {host}{extra}")).await;
+            assert_eq!(status, 403, "{path} with Host {host}");
+            assert!(protected(&headers), "{path}: {headers:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cross_site_request_is_403() {
+    let h = start().await;
+    let (socket, _) = h.socket().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    for (path, _) in each_path(&socket.client) {
+        for header in ["Sec-Fetch-Site: cross-site", "Sec-Fetch-Site: same-site", "Origin: http://evil.com"] {
+            let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}\r\n{header}")).await;
+            assert_eq!(status, 403, "{path} with {header}");
+            assert!(protected(&headers), "{path}: {headers:?}");
+        }
+    }
+}
+
+/// The review of Task 20: the router's layer gives each answer the headers of spec 17 rule 5, also the answers that are
+/// no file (a refused upgrade, a 404 of the lazy path).
+#[tokio::test]
+async fn each_answer_has_corp_and_nosniff() {
+    let h = start().await;
+    let (socket, _) = h.socket().await;
+    let host = format!("Host: 127.0.0.1:{}", h.port);
+    let mut paths: Vec<String> = each_path(&socket.client).into_iter().map(|(path, _)| path).collect();
+    paths.push(format!("/__ferrobase/dev/lazy?id=x&client={}", h.new_client()));
+    for path in paths {
+        // A GET of `/ws` or of the dev socket with no upgrade is refused by the handler.
+        let (status, headers) = h.raw(&format!("GET {path} HTTP/1.1\r\n{host}")).await;
+        assert!(protected(&headers), "{path} ({status}): {headers:?}");
+    }
+}
+
+#[tokio::test]
+async fn react_compiler_has_cache_hits_in_a_second_session_on_the_same_data() {
+    let mut h = start().await;
+    let _socket = page_on_home(&mut h).await;
+    let app = h.app.clone();
+    let data = h.data.clone();
+    let dirs = h.stop().await;
+    let cache = data.join("cache/react-compiler");
+    let count = |dir: &Path| walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count();
+    let before = count(&cache);
+    assert!(before > 0, "the first session wrote no cache entry");
+    let mut second = Harness::start_on(&app, &data, dirs, |_| {}).await;
+    let _socket = page_on_home(&mut second).await;
+    assert_eq!(count(&cache), before, "each file of the second session was a hit");
+}

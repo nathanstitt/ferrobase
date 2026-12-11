@@ -448,6 +448,22 @@ impl DevWeb {
         lock(&self.core.held).entry(client.to_string()).or_default();
     }
 
+    /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
+    /// query. The session merges the changes of a batch with these (a `Delete` of a directory is a `Delete` of each).
+    #[must_use]
+    pub fn module_files(&self) -> BTreeSet<PathBuf> {
+        self.core
+            .engine
+            .get_module_ids()
+            .iter()
+            .map(ToString::to_string)
+            .filter_map(|id| {
+                let file = id.split_once('?').map_or(id.as_str(), |(file, _)| file);
+                Path::new(file).is_absolute().then(|| PathBuf::from(file))
+            })
+            .collect()
+    }
+
     /// Whether the build prepares React Fast Refresh (the option of the start).
     #[must_use]
     pub fn fast_refresh(&self) -> bool {

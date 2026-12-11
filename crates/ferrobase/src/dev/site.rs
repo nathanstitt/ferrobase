@@ -94,6 +94,12 @@ impl DevSite {
         self.build
     }
 
+    /// The `href` of the stylesheet (`/assets/<name>`), if the site has one.
+    #[must_use]
+    pub fn stylesheet(&self) -> Option<&str> {
+        self.stylesheet.as_deref()
+    }
+
     /// The files of a good build replace those of the build before; the page gets the entry, the stylesheet, the
     /// session and `build`. The kept payloads stay: a page of the build before can still ask for its patch.
     pub fn set_build(&mut self, output: &DevOutput, stylesheet: Option<&DevStylesheet>, build: u64) {

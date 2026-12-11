@@ -20,6 +20,8 @@ serde_json.workspace = true
 # The JSON events of `ferrobase dev`.
 serde.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The random session id of `ferrobase dev` (the version that `ferrobase-data` pins; no new crate).
+getrandom = { version = "=0.3.4", features = ["std"] }
 ferrobase-js = { path = "../ferrobase-js" }
 ferrobase-sync = { path = "../ferrobase-sync" }
 ferrobase-build = { path = "../ferrobase-build" }

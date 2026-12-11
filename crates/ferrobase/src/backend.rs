@@ -32,7 +32,6 @@ pub(crate) struct BackendInputs {
     pub migrations: Vec<PackageMigrations>,
     /// Each file that the schema bundles and the server bundle read, canonical (with the paths that a missing
     /// relative import would have read).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the dev session reads it (Tasks 23 and 24)"))]
     pub read: BTreeSet<PathBuf>,
 }
 
@@ -87,7 +86,6 @@ pub(crate) struct Backend {
     /// The sync hub, attached to the database.
     pub hub: Arc<Hub>,
     /// The database.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
     pub database: Arc<Database>,
     /// The schema version that the hub gives its clients.
     #[cfg_attr(not(test), expect(dead_code, reason = "the dev session reports it (Tasks 23 and 24)"))]
@@ -121,7 +119,6 @@ impl Backend {
     /// # Errors
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
-    #[expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24); the tests use `stop_until`")]
     pub(crate) async fn stop(self) -> Result<(), StopError> {
         self.stop_until(tokio::time::sleep(STOP_LIMIT)).await
     }
