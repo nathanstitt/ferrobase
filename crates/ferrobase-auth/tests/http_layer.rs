@@ -1,0 +1,485 @@
+//! The HTTP layer of `/api/auth` (spec 11, 14.2): the error form, the 404 of other API paths, the checks of spec 11.1,
+//! the client address, the throttle, and odd input (Review Focus 3). The requests go to the test route
+//! `POST /api/auth/_test/echo` of `TestAuth`; no test waits on real time.
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::response::IntoResponse as _;
+use ferrobase_auth::{
+    AuthError,
+    http::address::{client_address, limit_key, stored},
+    settings::{AuthSettings, Sources},
+    test_support::{SettingsPatch, TestAuth},
+    throttle::{LimitClass, MAX_KEYS, Throttle, ThrottleKey},
+};
+use ferrobase_sync::test_support::TestClock;
+use ipnet::IpNet;
+use serde_json::{Value, json};
+
+/// The codes of spec 11.3.
+const CODES: &[&str] = &[
+    "invalid_request",
+    "invalid_credentials",
+    "invalid_code",
+    "invalid_token",
+    "token_expired",
+    "invalid_refresh",
+    "session_ended",
+    "pending_expired",
+    "user_disabled",
+    "reauth_required",
+    "mfa_required",
+    "forbidden",
+    "not_allowed",
+    "insufficient_scope",
+    "origin_refused",
+    "insecure_transport",
+    "identity_not_linked",
+    "not_found",
+    "conflict",
+    "identity_in_use",
+    "already_enrolled",
+    "last_superuser",
+    "last_sign_in_method",
+    "too_large",
+    "unsupported_media_type",
+    "weak_password",
+    "invalid_email",
+    "invalid_username",
+    "invalid_role",
+    "invalid_scope",
+    "invalid_target",
+    "too_many_tokens",
+    "rate_limited",
+    "busy",
+    "not_configured",
+    "provider_error",
+    "storage",
+];
+
+const ECHO: &str = "/api/auth/_test/echo";
+
+fn echo_body() -> Value {
+    json!({"name": "alice@example.test", "password": "a long enough password"})
+}
+
+/// The error object of an answer, after the checks that each error answer passes: JSON with `error.code` and
+/// `error.message`, `no-store` and `nosniff`.
+fn error_of(reply: &ferrobase_auth::test_support::Reply) -> (String, String, Option<u64>) {
+    assert_eq!(reply.header("cache-control"), Some("no-store"), "{reply:?}");
+    assert_eq!(reply.header("x-content-type-options"), Some("nosniff"), "{reply:?}");
+    assert!(reply.header("content-type").is_some_and(|value| value.starts_with("application/json")), "{reply:?}");
+    let body = reply.json();
+    let error = &body["error"];
+    let code = error["code"].as_str().unwrap_or_else(|| panic!("no code: {body}")).to_string();
+    let message = error["message"].as_str().unwrap_or_else(|| panic!("no message: {body}")).to_string();
+    (code, message, error["retryAfter"].as_u64())
+}
+
+#[tokio::test]
+async fn error_form() {
+    // The form of an error answer, with no `retryAfter`.
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let reply = auth.http().send("POST", ECHO, Some("text/plain"), b"{}".to_vec()).await;
+    assert_eq!(reply.status, 415);
+    let (code, message, retry) = error_of(&reply);
+    assert_eq!(code, "unsupported_media_type");
+    assert!(!message.is_empty());
+    assert_eq!(retry, None);
+    assert!(reply.json()["error"].get("retryAfter").is_none(), "{:?}", reply.json());
+    assert_eq!(reply.header("retry-after"), None);
+    // A success has the two headers too.
+    let ok = auth.http().post(ECHO, &echo_body()).await;
+    assert_eq!(ok.status, 200, "{ok:?}");
+    assert_eq!(ok.header("cache-control"), Some("no-store"));
+    assert_eq!(ok.header("x-content-type-options"), Some("nosniff"));
+    // An error with a wait: `retryAfter` and the header `Retry-After`.
+    let mut limited = AuthError::new("rate_limited", 429, "too many attempts; try again in 600 seconds");
+    limited.retry_after = Some(600);
+    let response = limited.into_response();
+    assert_eq!(response.status().as_u16(), 429);
+    assert_eq!(response.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("600"));
+    assert_eq!(response.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await.expect("body");
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        body,
+        json!({"error": {"code": "rate_limited", "message": "too many attempts; try again in 600 seconds", "retryAfter": 600}})
+    );
+}
+
+#[tokio::test]
+async fn unknown_api_path_is_json_404() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for path in ["/api/nothing", "/api/auth/nothing", "/api", "/api/", "/api/auth", "/api/auth/", "/api/x/y/z"] {
+        for method in ["GET", "POST"] {
+            let reply = auth.http().send(method, path, Some("application/json"), b"{}".to_vec()).await;
+            assert_eq!(reply.status, 404, "{method} {path}: {reply:?}");
+            assert_eq!(error_of(&reply).0, "not_found", "{method} {path}");
+        }
+    }
+    // The positive control: the test route is found.
+    assert_eq!(auth.http().post(ECHO, &echo_body()).await.status, 200);
+}
+
+#[tokio::test]
+async fn guards() {
+    let auth = TestAuth::start(SettingsPatch::default().set("http.publicUrl", "https://app.example.test")).await;
+    let body = serde_json::to_vec(&echo_body()).expect("json");
+    let refused = |reply: ferrobase_auth::test_support::Reply, status: u16, code: &str| {
+        assert_eq!(reply.status, status, "{reply:?}");
+        assert_eq!(error_of(&reply).0, code);
+    };
+    // 1. The content type.
+    for content_type in [Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("multipart/form-data; boundary=x"), None] {
+        refused(auth.http().send("POST", ECHO, content_type, body.clone()).await, 415, "unsupported_media_type");
+    }
+    // 2. A foreign origin, also one that only looks like the public URL.
+    for origin in ["https://evil.example", "https://app.example.test.evil.example", "http://app.example.test", "null"] {
+        refused(auth.http().with_origin(origin).post(ECHO, &echo_body()).await, 403, "origin_refused");
+    }
+    // 3. `Sec-Fetch-Site` of another site.
+    for site in ["cross-site", "same-site"] {
+        refused(auth.http().with_header("Sec-Fetch-Site", site.as_bytes()).post(ECHO, &echo_body()).await, 403, "origin_refused");
+    }
+    // The body limit: 65 KiB is too large, with a `Content-Length` and with chunks.
+    let large = serde_json::to_vec(&json!({"name": "a", "note": "x".repeat(65 * 1024)})).expect("json");
+    refused(auth.http().send("POST", ECHO, Some("application/json"), large.clone()).await, 413, "too_large");
+    refused(auth.http().send_chunked("POST", ECHO, Some("application/json"), large).await, 413, "too_large");
+    // The positive controls: no origin; the public URL's origin; a local origin; same-origin and none; a JSON content
+    // type with a charset; a body just below the limit.
+    assert_eq!(auth.http().post(ECHO, &echo_body()).await.status, 200);
+    assert_eq!(auth.http().with_origin("https://app.example.test").post(ECHO, &echo_body()).await.status, 200);
+    assert_eq!(auth.http().with_origin("http://localhost:5173").post(ECHO, &echo_body()).await.status, 200);
+    for site in ["same-origin", "none"] {
+        let reply = auth.http().with_header("Sec-Fetch-Site", site.as_bytes()).post(ECHO, &echo_body()).await;
+        assert_eq!(reply.status, 200, "{site}");
+    }
+    let reply = auth.http().send("POST", ECHO, Some("Application/JSON; charset=utf-8"), body).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let near = serde_json::to_vec(&json!({"name": "a", "note": "x".repeat(60 * 1024)})).expect("json");
+    assert_eq!(auth.http().send("POST", ECHO, Some("application/json"), near).await.status, 200);
+}
+
+fn net(text: &str) -> IpNet {
+    text.parse().expect("a range")
+}
+
+fn ip(text: &str) -> IpAddr {
+    text.parse().expect("an address")
+}
+
+/// One case: its name, the peer, the trusted ranges, `X-Forwarded-For`, and the expected client.
+type AddressCase<'a> = (&'a str, IpAddr, &'a [IpNet], Option<&'a str>, &'a str);
+
+#[test]
+fn client_address_cases() {
+    let trusted = [net("10.0.0.0/8"), net("fd00::/8")];
+    let proxy = ip("10.0.0.1");
+    let cases: &[AddressCase<'_>] = &[
+        ("no proxy: the header is not read", ip("203.0.113.9"), &[], Some("198.51.100.7"), "203.0.113.9"),
+        ("a peer that is not trusted", ip("203.0.113.9"), &trusted, Some("198.51.100.7"), "203.0.113.9"),
+        ("one trusted hop", proxy, &trusted, Some("198.51.100.7"), "198.51.100.7"),
+        ("two trusted hops", proxy, &trusted, Some("198.51.100.7, 10.0.0.2"), "198.51.100.7"),
+        ("a spoofed left entry", proxy, &trusted, Some("6.6.6.6, 198.51.100.7"), "198.51.100.7"),
+        ("a spoofed left entry, two hops", proxy, &trusted, Some("6.6.6.6,198.51.100.7,10.0.0.2"), "198.51.100.7"),
+        ("text that is no address", proxy, &trusted, Some("nonsense"), "10.0.0.1"),
+        ("text that is no address after a hop", proxy, &trusted, Some("nonsense, 10.0.0.2"), "10.0.0.2"),
+        ("an empty right entry", proxy, &trusted, Some("198.51.100.7, "), "10.0.0.1"),
+        ("no header from a trusted proxy", proxy, &trusted, None, "10.0.0.1"),
+        ("only trusted entries", proxy, &trusted, Some("10.0.0.3, 10.0.0.2"), "10.0.0.3"),
+        ("IPv6 with a zone", proxy, &trusted, Some("fe80::1%eth0"), "fe80::1"),
+        ("IPv6 in brackets with a port", proxy, &trusted, Some("[2001:db8::1]:443"), "2001:db8::1"),
+        ("IPv4 with a port", proxy, &trusted, Some("198.51.100.7:4711"), "198.51.100.7"),
+        ("an IPv6 proxy", ip("fd00::1"), &trusted, Some("198.51.100.7"), "198.51.100.7"),
+        ("an IPv4-mapped peer", ip("::ffff:10.0.0.1"), &trusted, Some("198.51.100.7"), "198.51.100.7"),
+        ("an IPv4-mapped peer with no proxy", ip("::ffff:203.0.113.9"), &[], None, "203.0.113.9"),
+    ];
+    assert!(cases.len() >= 6);
+    for (name, peer, trusted, header, expected) in cases {
+        assert_eq!(client_address(*peer, *header, trusted), ip(expected), "{name}");
+    }
+}
+
+#[test]
+fn limit_keys_and_stored_addresses() {
+    assert_eq!(limit_key(ip("203.0.113.9")), net("203.0.113.9/32"));
+    assert_eq!(limit_key(ip("2001:db8:1:2:3:4:5:6")), net("2001:db8:1:2::/64"));
+    assert_eq!(limit_key(ip("2001:db8:1:2:ffff::1")), limit_key(ip("2001:db8:1:2::9")), "one /64 is one key");
+    assert_eq!(stored(ip("203.0.113.9")), "203.0.113.0/24");
+    assert_eq!(stored(ip("2001:db8:1:2:3:4:5:6")), "2001:db8:1::/48");
+    assert_eq!(stored(IpAddr::V4(Ipv4Addr::LOCALHOST)), "127.0.0.0/24");
+    assert_eq!(stored(IpAddr::V6(Ipv6Addr::LOCALHOST)), "::/48");
+}
+
+#[tokio::test]
+async fn class_g() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for n in 1..=600 {
+        let reply = auth.http().post(ECHO, &echo_body()).await;
+        assert_eq!(reply.status, 200, "request {n}: {reply:?}");
+    }
+    let reply = auth.http().post(ECHO, &echo_body()).await;
+    assert_eq!(reply.status, 429, "{reply:?}");
+    let (code, _, retry) = error_of(&reply);
+    assert_eq!(code, "rate_limited");
+    let retry = retry.expect("retryAfter");
+    assert!((1..=300).contains(&retry), "{retry}");
+    assert_eq!(reply.header("retry-after"), Some(retry.to_string().as_str()));
+    // Another address is not counted with this one: the class counts by address. A refused request did not count.
+    auth.clock().advance(Duration::from_secs(5 * 60));
+    assert_eq!(auth.http().post(ECHO, &echo_body()).await.status, 200);
+}
+
+fn settings() -> AuthSettings {
+    let sources = Sources {
+        flags: vec![("http.publicUrl".into(), "https://app.example.test".into())],
+        env: ferrobase_auth::secrets::EnvValues::new(Default::default(), Default::default()),
+        package_json: Value::Null,
+    };
+    AuthSettings::load(&sources).expect("settings")
+}
+
+fn throttle(clock: &TestClock) -> Throttle {
+    Throttle::new(&settings(), Arc::new(clock.clone()))
+}
+
+fn name(n: u32) -> ThrottleKey {
+    let mut hash = [0_u8; 32];
+    hash[..4].copy_from_slice(&n.to_be_bytes());
+    ThrottleKey::Name(hash)
+}
+
+fn address(text: &str) -> ThrottleKey {
+    ThrottleKey::Address(limit_key(ip(text)))
+}
+
+fn limited(result: Result<(), AuthError>) -> u64 {
+    let error = result.expect_err("rate limited");
+    assert_eq!((error.code, error.status), ("rate_limited", 429), "{error}");
+    error.retry_after.expect("retry after")
+}
+
+#[test]
+fn throttle_windows() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let alice = name(1);
+    // Class A by account: a check alone does not count; failures do; the 11th try is refused.
+    for _ in 0..50 {
+        throttle.check(LimitClass::A, &alice).expect("checks do not count");
+    }
+    for _ in 0..10 {
+        throttle.check(LimitClass::A, &alice).expect("below the limit");
+        throttle.fail(LimitClass::A, &alice);
+    }
+    let retry = limited(throttle.check(LimitClass::A, &alice));
+    assert!((1..=15 * 60).contains(&retry), "{retry}");
+    assert!(throttle.check(LimitClass::A, &name(2)).is_ok(), "another account is not counted");
+    // `clear` (a correct sign-in) clears the account counter.
+    throttle.clear(LimitClass::A, &alice);
+    throttle.check(LimitClass::A, &alice).expect("cleared");
+    // The window slides: 5 failures, 10 minutes, 5 more; refused until the first 5 are 15 minutes old.
+    for _ in 0..5 {
+        throttle.fail(LimitClass::A, &alice);
+    }
+    clock.advance(Duration::from_secs(10 * 60));
+    for _ in 0..5 {
+        throttle.fail(LimitClass::A, &alice);
+    }
+    limited(throttle.check(LimitClass::A, &alice));
+    clock.advance(Duration::from_secs(4 * 60));
+    limited(throttle.check(LimitClass::A, &alice));
+    // A clock that goes back (Review Focus 4): no panic, and the window does not open early.
+    clock.set(clock_now(&clock) - 2 * 3_600_000);
+    limited(throttle.check(LimitClass::A, &alice));
+    throttle.fail(LimitClass::A, &alice);
+    clock.set(clock_now(&clock) + 2 * 3_600_000);
+    clock.advance(Duration::from_secs(60));
+    throttle.check(LimitClass::A, &alice).expect("the first 5 left the window");
+    for _ in 0..4 {
+        throttle.fail(LimitClass::A, &alice);
+    }
+    limited(throttle.check(LimitClass::A, &alice));
+    // Class A by address: 30.
+    let here = address("198.51.100.7");
+    for _ in 0..30 {
+        throttle.check(LimitClass::A, &here).expect("below the address limit");
+        throttle.fail(LimitClass::A, &here);
+    }
+    limited(throttle.check(LimitClass::A, &here));
+    // Class T by address: 30 failures in 15 minutes; a class counts apart from another.
+    let there = address("198.51.100.8");
+    for _ in 0..30 {
+        throttle.check(LimitClass::T, &there).expect("below the limit");
+        throttle.fail(LimitClass::T, &there);
+    }
+    limited(throttle.check(LimitClass::T, &there));
+    throttle.check(LimitClass::A, &there).expect("class A did not count the failures of class T");
+    clock.advance(Duration::from_secs(15 * 60));
+    throttle.check(LimitClass::T, &there).expect("the window passed");
+    // Class S: 5 wrong setup tokens lock the route for 10 minutes.
+    for _ in 0..5 {
+        throttle.fail(LimitClass::S, &ThrottleKey::Server);
+    }
+    let retry = limited(throttle.check(LimitClass::S, &ThrottleKey::Server));
+    assert_eq!(retry, 600);
+    clock.advance(Duration::from_secs(9 * 60));
+    limited(throttle.check(LimitClass::S, &ThrottleKey::Server));
+    clock.advance(Duration::from_secs(60));
+    throttle.check(LimitClass::S, &ThrottleKey::Server).expect("10 minutes passed");
+}
+
+fn clock_now(clock: &TestClock) -> i64 {
+    use ferrobase_data::Clock as _;
+    clock.now_ms()
+}
+
+#[test]
+fn throttle_map_bound() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    // The oldest key: refused.
+    let oldest = name(0);
+    for _ in 0..10 {
+        throttle.fail(LimitClass::A, &oldest);
+    }
+    limited(throttle.check(LimitClass::A, &oldest));
+    clock.advance(Duration::from_millis(1));
+    for n in 1..=u32::try_from(MAX_KEYS).expect("fits") {
+        throttle.fail(LimitClass::A, &name(n));
+    }
+    assert_eq!(MAX_KEYS, 100_000);
+    assert_eq!(throttle.len(LimitClass::A, &oldest), MAX_KEYS);
+    // The key with the oldest window left, and its counter with it.
+    throttle.check(LimitClass::A, &oldest).expect("the oldest key was dropped");
+    // The positive control: a new key that is full is refused, and the map stays at the bound.
+    let newest = name(u32::MAX);
+    for _ in 0..10 {
+        throttle.fail(LimitClass::A, &newest);
+    }
+    limited(throttle.check(LimitClass::A, &newest));
+    assert_eq!(throttle.len(LimitClass::A, &newest), MAX_KEYS);
+    // Another map is not filled by this one.
+    assert_eq!(throttle.len(LimitClass::A, &address("198.51.100.7")), 0);
+}
+
+/// Review Focus 3: odd input gets a code of spec 11.3, never a 500. Each later route task adds its rows.
+#[tokio::test]
+async fn odd_inputs_get_a_code() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    struct Row {
+        what: &'static str,
+        path: String,
+        body: Vec<u8>,
+        headers: Vec<(&'static str, Vec<u8>)>,
+        /// The status, and the code for an error.
+        expected: (u16, Option<&'static str>),
+    }
+    let row = |what, body: Value, headers: Vec<(&'static str, Vec<u8>)>, expected| Row {
+        what,
+        path: ECHO.to_string(),
+        body: json_body(body),
+        headers,
+        expected,
+    };
+    let rows = vec![
+        row("a password of 257 bytes", json!({"name": "a", "password": "p".repeat(257)}), vec![], (400, Some("invalid_request"))),
+        row("a name of 10 000 characters", json!({"name": "n".repeat(10_000)}), vec![], (400, Some("invalid_request"))),
+        row("a User-Agent of 10 KiB", json!({"name": "a"}), vec![("User-Agent", vec![b'u'; 10 * 1024])], (200, None)),
+        row(
+            "an Authorization header that is not UTF-8",
+            json!({"name": "a"}),
+            vec![("Authorization", b"Bearer \xff\xfe".to_vec())],
+            (401, Some("invalid_token")),
+        ),
+        row(
+            "an Authorization header with no Bearer",
+            json!({"name": "a"}),
+            vec![("Authorization", b"Basic YTpi".to_vec())],
+            (401, Some("invalid_token")),
+        ),
+        row("an empty bearer token", json!({"name": "a"}), vec![("Authorization", b"Bearer ".to_vec())], (401, Some("invalid_token"))),
+        row(
+            "X-Forwarded-For with text that is no address",
+            json!({"name": "a"}),
+            vec![("X-Forwarded-For", b"not an address".to_vec())],
+            (200, None),
+        ),
+        row("a body that is a JSON array", json!(["a", "b"]), vec![], (400, Some("invalid_request"))),
+        row("a body that is a JSON string", json!("a"), vec![], (400, Some("invalid_request"))),
+        row("a field of the wrong type", json!({"name": 5, "password": "hunter2-secret"}), vec![], (400, Some("invalid_request"))),
+        row("a missing field", json!({"password": "hunter2-secret"}), vec![], (400, Some("invalid_request"))),
+        Row {
+            what: "a route id that is not a ULID",
+            path: format!("{ECHO}/not-a-ulid"),
+            body: json_body(json!({"name": "a"})),
+            headers: vec![],
+            expected: (400, Some("invalid_request")),
+        },
+        Row {
+            what: "a route id with a percent sequence that is not UTF-8",
+            path: format!("{ECHO}/%ff%fe"),
+            body: json_body(json!({"name": "a"})),
+            headers: vec![],
+            expected: (400, Some("invalid_request")),
+        },
+        Row {
+            what: "a body that is not JSON",
+            path: ECHO.into(),
+            body: b"{name".to_vec(),
+            headers: vec![],
+            expected: (400, Some("invalid_request")),
+        },
+        Row {
+            what: "a body that is not UTF-8",
+            path: ECHO.into(),
+            body: b"{\"name\": \"\xff\"}".to_vec(),
+            headers: vec![],
+            expected: (400, Some("invalid_request")),
+        },
+        Row { what: "an empty body", path: ECHO.into(), body: Vec::new(), headers: vec![], expected: (400, Some("invalid_request")) },
+        row(
+            "an Origin that is not UTF-8",
+            json!({"name": "a"}),
+            vec![("Origin", b"https://\xff.example".to_vec())],
+            (403, Some("origin_refused")),
+        ),
+    ];
+    assert!(rows.len() >= 7);
+    for row in rows {
+        let mut client = auth.http();
+        for (name, value) in &row.headers {
+            client = client.with_header(name, value);
+        }
+        let reply = client.send("POST", &row.path, Some("application/json"), row.body.clone()).await;
+        assert!(reply.status < 500, "{}: {reply:?}", row.what);
+        assert_eq!(reply.status, row.expected.0, "{}: {reply:?}", row.what);
+        match row.expected.1 {
+            Some(expected) => {
+                let (code, message, _) = error_of(&reply);
+                assert!(CODES.contains(&code.as_str()), "{}: {code}", row.what);
+                assert_eq!(code, expected, "{}", row.what);
+                assert!(!message.contains("hunter2"), "{}: the message holds a value: {message}", row.what);
+            }
+            None => {
+                let body = reply.json();
+                let agent = body["userAgent"].as_str().expect("userAgent");
+                assert!(agent.chars().count() <= 256, "{}: {} characters", row.what, agent.chars().count());
+                assert_eq!(body["clientAddress"], "127.0.0.1", "{}", row.what);
+            }
+        }
+    }
+    // The positive control: the right input passes, with a ULID id and a bearer.
+    let id = ferrobase_data::test_id("alice");
+    let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let body = reply.json();
+    assert_eq!(body["id"], id.as_str());
+    assert_eq!(body["bearer"], true);
+    assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}

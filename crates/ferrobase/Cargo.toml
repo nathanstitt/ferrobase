@@ -21,6 +21,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 ferrobase-auth = { path = "../ferrobase-auth" }
 rusqlite.workspace = true
 sha2.workspace = true
+# The `'sha256-…'` sources of the page's policy (base64 of each inline script's SHA-256).
+data-encoding.workspace = true
 thiserror.workspace = true
 # `build-native` writes the embedded Hermes compiler to a temporary directory for the command.
 tempfile.workspace = true

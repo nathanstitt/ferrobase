@@ -31,8 +31,10 @@ use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_auth::{
+    http::HttpState,
     secrets::EnvValues,
     settings::{AuthSettings, Sources},
+    throttle::Throttle,
 };
 use ferrobase_build::{BuildOptions, SourceMaps};
 use ferrobase_data::{CollectionName, Database, Options, User, UserId};
@@ -41,6 +43,7 @@ use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig, Limits},
     server::Hub,
+    time::{SystemTimer, Timer},
 };
 pub use schema::load_schema;
 use static_files::StaticSite;
@@ -280,14 +283,18 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     text
 }
 
-/// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
+/// Verifies the web output in `dir` against its `build.json` and loads its files for serving, with the headers of
+/// the HTML answers (auth spec 11.2: the policy holds the hash of each inline script of the index). Returns the
 /// files and the build id.
-async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
+async fn load_web(dir: &Path, settings: &AuthSettings) -> anyhow::Result<(Arc<StaticSite>, String)> {
     let dir = dir.to_path_buf();
+    let settings = settings.clone();
     tokio::task::spawn_blocking(move || {
         let manifest =
             ferrobase_build::read_manifest(&dir).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
-        let site = StaticSite::load(&dir, &manifest).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
+        let mut site = StaticSite::load(&dir, &manifest).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
+        let headers = static_files::html_headers(&settings, site.script_hashes()).map_err(|error| anyhow::anyhow!(error.message))?;
+        site.set_html_headers(headers);
         Ok((Arc::new(site), manifest.build_id))
     })
     .await
@@ -370,7 +377,7 @@ pub async fn serve(
     tracing::info!(public_url = %public_origin, "start-time settings loaded");
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
     let prebuilt_web = match prebuilt {
-        Some(dir) => Some(load_web(dir).await?),
+        Some(dir) => Some(load_web(dir, &auth_settings).await?),
         None => None,
     };
     // The manager roles go into the core rules, so the schema version changes with them (spec 5.1).
@@ -385,7 +392,7 @@ pub async fn serve(
             let web = data.join("web");
             let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
             build_web(&app.dir, &web, false, maps, data.join("cache")).await?;
-            let (site, build_id) = load_web(&web).await?;
+            let (site, build_id) = load_web(&web, &auth_settings).await?;
             (site, build_id, "built now".to_string())
         }
     };
@@ -465,6 +472,13 @@ pub async fn serve(
     tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
     hub.attach(Arc::new(database), version);
+    let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
+    let auth_http = HttpState {
+        throttle: Arc::new(Throttle::new(&auth_settings, timer.clone())),
+        settings: Arc::new(auth_settings),
+        timer,
+        hub: hub.clone(),
+    };
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
@@ -473,7 +487,8 @@ pub async fn serve(
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
-    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
+    let app = http::app_router(hub, auth_http, site).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(ferrobase_sync::server::listener(listener), app).await?;
     Ok(())
 }
 

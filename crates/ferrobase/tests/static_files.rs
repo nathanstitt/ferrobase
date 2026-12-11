@@ -524,6 +524,151 @@ fn a_build_at_start_is_served_by_the_same_handler() {
     assert_eq!(get(&server, "/assets/nope.js").status, 404);
 }
 
+/// The texts of the inline scripts of `html` (a `<script>` with no `src`), read by the test on its own.
+fn inline_scripts(html: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<script") {
+        let after = &rest[start..];
+        let open_end = after.find('>').expect("the end of the tag");
+        let tag = &after[..open_end];
+        let body = &after[open_end + 1..];
+        let close = body.find("</script>").expect("a close tag");
+        if !tag.contains(" src=") {
+            found.push(body[..close].to_string());
+        }
+        rest = &body[close..];
+    }
+    found
+}
+
+fn csp_hash(script: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("'sha256-{}'", data_encoding::BASE64.encode(&Sha256::digest(script.as_bytes())))
+}
+
+/// The sources of `directive` in a policy.
+fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
+    policy
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix(directive).filter(|rest| rest.starts_with(' ')))
+        .unwrap_or_else(|| panic!("no {directive} in {policy}"))
+        .split_whitespace()
+        .collect()
+}
+
+fn start_prebuilt_args(dir: &Path, args: &[&str]) -> Started {
+    let data = tempfile::tempdir().unwrap();
+    let mut command = serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path());
+    command.args(args);
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| {
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        panic!("no ready line: {line:?}; stderr: {stderr}")
+    });
+    let url = ready["url"].as_str().unwrap().to_string();
+    Started { server: Server { child, url }, ready, _data: data }
+}
+
+/// Spec 11.2 and spec 28 `html_headers`: the policy, `X-Frame-Options` and `Referrer-Policy` on each HTML answer (the
+/// index and the page fallback), not on another file; `http.csp` adds a source; the policy holds the hash of each
+/// inline script of the built `index.html` (fact B9), and another script text gives another policy.
+#[test]
+fn html_headers() {
+    let index = std::fs::read_to_string(prebuilt().join("index.html")).unwrap();
+    let scripts = inline_scripts(&index);
+    assert_eq!(scripts.len(), 4, "fact B9: four inline scripts in {index}");
+    let started = start_prebuilt(prebuilt());
+    let mut policy = String::new();
+    for reply in [get(&started.server, "/"), get(&started.server, "/index.html"), navigate(&started.server, "/notes/some/page")] {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("x-frame-options"), Some("DENY"));
+        assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
+        policy = reply.header("content-security-policy").expect("a policy").to_string();
+    }
+    let script_src = directive(&policy, "script-src");
+    assert_eq!(script_src[0], "'self'");
+    for script in &scripts {
+        assert!(script_src.contains(&csp_hash(script).as_str()), "{script:?}: {policy}");
+    }
+    assert_eq!(script_src.len(), 5, "'self' and the four hashes: {policy}");
+    assert_eq!(directive(&policy, "default-src"), ["'self'"]);
+    assert_eq!(directive(&policy, "style-src"), ["'self'", "'unsafe-inline'"]);
+    assert_eq!(directive(&policy, "img-src"), ["'self'", "data:", "blob:"]);
+    assert_eq!(directive(&policy, "font-src"), ["'self'", "data:"]);
+    assert_eq!(directive(&policy, "connect-src"), ["'self'", "ws://localhost"], "the ws origin of the public URL");
+    assert_eq!(directive(&policy, "object-src"), ["'none'"]);
+    assert_eq!(directive(&policy, "base-uri"), ["'self'"]);
+    assert_eq!(directive(&policy, "form-action"), ["'self'"]);
+    assert_eq!(directive(&policy, "frame-ancestors"), ["'none'"]);
+    assert!(!policy.contains("'unsafe-eval'"), "{policy}");
+    // Not on another file: an asset, a public file, a 304 of an asset.
+    let asset = get(&started.server, &format!("/{}", hashed_script(prebuilt())));
+    for reply in [asset, get(&started.server, "/logo.png")] {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("content-security-policy"), None);
+        assert_eq!(reply.header("x-frame-options"), None);
+    }
+    drop(started);
+
+    // `http.csp` adds a source.
+    let added = start_prebuilt_args(prebuilt(), &["--set", r#"http.csp={"img-src":["https://images.example.com"]}"#]);
+    let policy = get(&added.server, "/").header("content-security-policy").unwrap().to_string();
+    assert_eq!(directive(&policy, "img-src"), ["'self'", "data:", "blob:", "https://images.example.com"]);
+    drop(added);
+
+    // `'unsafe-inline'` for `script-src` stops the start and names the key.
+    let data = tempfile::tempdir().unwrap();
+    let mut command = serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path());
+    command.args(["--set", r#"http.csp={"script-src":["'unsafe-inline'"]}"#]);
+    let output = exit_output(&mut command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("http.csp") && stderr.contains("script-src"), "{stderr}");
+
+    // Another script text gives another policy, with the hash of the new text.
+    let changed = prebuilt_copy();
+    let new_index = index.replacen("globalThis['__vxrnIsSPA'] = true", "globalThis['__vxrnIsSPA'] = !0", 1);
+    assert_ne!(new_index, index, "the test changes one script");
+    std::fs::write(changed.path().join("index.html"), &new_index).unwrap();
+    let sha256 = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(new_index.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    rewrite_manifest(changed.path(), |m| {
+        m["files"]["index.html"] = serde_json::json!({"bytes": new_index.len(), "sha256": sha256});
+    });
+    let started = start_prebuilt(changed.path());
+    let new_policy = get(&started.server, "/").header("content-security-policy").unwrap().to_string();
+    assert_ne!(new_policy, policy);
+    let new_scripts = inline_scripts(&new_index);
+    for script in &new_scripts {
+        assert!(directive(&new_policy, "script-src").contains(&csp_hash(script).as_str()), "{script:?}: {new_policy}");
+    }
+    assert!(!directive(&new_policy, "script-src").contains(&csp_hash(&scripts[1]).as_str()), "the old hash is gone");
+}
+
+/// Spec 11: each path below `/api/` that no route takes is 404 JSON, not the page fallback; `/api/auth` comes before
+/// the static site.
+#[test]
+fn api_paths_are_json_404() {
+    let started = start_prebuilt(prebuilt());
+    for path in ["/api/nothing", "/api/auth/nothing", "/api"] {
+        let reply = navigate(&started.server, path);
+        assert_eq!(reply.status, 404, "{path}");
+        assert!(reply.header("content-type").is_some_and(|v| v.starts_with("application/json")), "{path}");
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{path}");
+        assert_eq!(reply.header("content-security-policy"), None, "{path}");
+    }
+    // The positive control: a client route still gets the page.
+    assert_eq!(navigate(&started.server, "/apix").status, 200);
+}
+
 #[test]
 fn a_build_at_start_lists_no_source_map_and_serves_none_by_default() {
     let data = tempfile::tempdir().unwrap();

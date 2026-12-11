@@ -9,10 +9,14 @@ compile_error!(
 
 pub mod envfile;
 pub mod error;
+pub mod http;
 pub mod keys;
 pub mod random;
 pub mod schema;
 pub mod secrets;
 pub mod settings;
+#[cfg(feature = "test-support")]
+pub mod test_support;
+pub mod throttle;
 
 pub use error::{AuthError, AuthResult};

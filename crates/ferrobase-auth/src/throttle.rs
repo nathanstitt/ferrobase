@@ -1,0 +1,318 @@
+//! The limits of spec 14.2: counters in memory, in sliding windows on the clock of the [`Timer`]. A restart forgets
+//! them. There is no hard lock, except the lock of the setup route (class S).
+//!
+//! A window is [`BUCKETS`] buckets of equal length. A count stays in its window until the clock reaches the end of its
+//! bucket plus the window: a window can open up to one bucket (1/30 of the window) before its exact end, and never later
+//! than it. When the clock goes back, each counter keeps its newest bucket as "now", so a window never opens early and
+//! nothing panics (Review Focus 4).
+//!
+//! Each map holds at most [`MAX_KEYS`] keys. When a map is full, it drops the key that counted the longest time ago.
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use ferrobase_sync::time::Timer;
+use ipnet::IpNet;
+
+use crate::{AuthError, AuthResult, settings::AuthSettings};
+
+/// The most keys of one map (spec 14.2).
+pub const MAX_KEYS: usize = 100_000;
+
+/// The buckets of one window.
+pub const BUCKETS: usize = 30;
+
+/// [`BUCKETS`] as a bucket index.
+const BUCKETS_INDEX: i64 = 30;
+
+/// The classes of spec 14.2. Each route also has class G.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitClass {
+    /// Credentials (R2, R8, R23): failures, by account name and by client address.
+    A,
+    /// Mail (R13, R15, R17, R22, R40, R41, R45): each request, by target address and by client address.
+    M,
+    /// Opaque tokens (R3, R14, R16, R18, R19, R20, R34 to R37): failures, by client address.
+    T,
+    /// The second factor (R24, R25, R26): wrong codes of one pending step.
+    P,
+    /// Setup (R21): wrong tokens, for the server as a whole; then the route is locked for 10 minutes.
+    S,
+    /// Each route: each request, by client address.
+    G,
+}
+
+/// What a counter counts.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum ThrottleKey {
+    /// A client address, as [`crate::http::address::limit_key`] gives it (/32, or /64 for IPv6).
+    Address(IpNet),
+    /// The keyed hash of the normal form of a name or of a mail address (sub-key `ferrobase/1/mac/throttle`).
+    Name([u8; 32]),
+    /// The hash of a pending step.
+    Pending([u8; 32]),
+    /// The server as a whole (class S).
+    Server,
+}
+
+impl std::fmt::Debug for ThrottleKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A hash is not a secret, but it names a person: it is not printed.
+        match self {
+            ThrottleKey::Address(net) => write!(f, "Address({net})"),
+            ThrottleKey::Name(_) => f.write_str("Name(..)"),
+            ThrottleKey::Pending(_) => f.write_str("Pending(..)"),
+            ThrottleKey::Server => f.write_str("Server"),
+        }
+    }
+}
+
+/// The kind of a key: each (class, kind) has its own map and its own limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum KeyKind {
+    Address,
+    Name,
+    Pending,
+    Server,
+}
+
+impl ThrottleKey {
+    fn kind(&self) -> KeyKind {
+        match self {
+            ThrottleKey::Address(_) => KeyKind::Address,
+            ThrottleKey::Name(_) => KeyKind::Name,
+            ThrottleKey::Pending(_) => KeyKind::Pending,
+            ThrottleKey::Server => KeyKind::Server,
+        }
+    }
+}
+
+/// The limit of one (class, kind).
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    /// The count at which a check is refused.
+    limit: u32,
+    /// The length of the window.
+    window: Duration,
+    /// True when each request counts (`check` counts); false when only failures count (`fail` counts).
+    each_request: bool,
+    /// A lock that starts when the count reaches the limit (class S).
+    lock: Option<Duration>,
+}
+
+/// The counts of one key.
+struct Counter {
+    /// The count of each bucket; bucket `i` is at `i % BUCKETS`.
+    counts: [u32; BUCKETS],
+    /// The newest bucket index that this counter has seen.
+    newest: i64,
+    /// The end of a lock, in milliseconds (class S).
+    locked_until: Option<i64>,
+    /// The order of the last count, for the bound of the map.
+    touched: u64,
+}
+
+impl Counter {
+    /// Moves the counter to bucket `index` (never back) and clears the buckets that left the window. Returns the
+    /// index that the counter now treats as "now".
+    fn advance(&mut self, index: i64) -> i64 {
+        if index <= self.newest {
+            return self.newest;
+        }
+        let steps = index - self.newest;
+        if steps >= BUCKETS_INDEX {
+            self.counts = [0; BUCKETS];
+        } else {
+            for step in 1..=steps {
+                self.counts[slot(self.newest + step)] = 0;
+            }
+        }
+        self.newest = index;
+        index
+    }
+
+    fn total(&self) -> u64 {
+        self.counts.iter().map(|count| u64::from(*count)).sum()
+    }
+}
+
+fn slot(index: i64) -> usize {
+    // `rem_euclid` of a positive modulus is in 0..BUCKETS.
+    usize::try_from(index.rem_euclid(BUCKETS_INDEX)).unwrap_or(0)
+}
+
+/// One map of counters, bounded at [`MAX_KEYS`].
+#[derive(Default)]
+struct Map {
+    counters: HashMap<ThrottleKey, Counter>,
+    /// The keys by the order of their last count: the first is the one to drop.
+    order: BTreeMap<u64, ThrottleKey>,
+    next: u64,
+}
+
+impl Map {
+    fn touch(&mut self, key: &ThrottleKey, start_index: i64) -> &mut Counter {
+        let touched = self.next;
+        self.next += 1;
+        if let Some(counter) = self.counters.get(key) {
+            self.order.remove(&counter.touched);
+        } else {
+            while self.counters.len() >= MAX_KEYS {
+                let Some((_, oldest)) = self.order.pop_first() else { break };
+                self.counters.remove(&oldest);
+            }
+        }
+        self.order.insert(touched, key.clone());
+        let counter = self.counters.entry(key.clone()).or_insert_with(|| Counter {
+            counts: [0; BUCKETS],
+            newest: start_index,
+            locked_until: None,
+            touched,
+        });
+        counter.touched = touched;
+        counter
+    }
+
+    fn remove(&mut self, key: &ThrottleKey) {
+        if let Some(counter) = self.counters.remove(key) {
+            self.order.remove(&counter.touched);
+        }
+    }
+}
+
+/// The counters of the limits of spec 14.2.
+pub struct Throttle {
+    timer: Arc<dyn Timer>,
+    rules: HashMap<(LimitClass, KeyKind), Rule>,
+    maps: HashMap<(LimitClass, KeyKind), Mutex<Map>>,
+}
+
+impl Throttle {
+    /// The counters, with the limits of `settings` (spec 14.2, 24.3) and the clock of `timer`.
+    #[must_use]
+    pub fn new(settings: &AuthSettings, timer: Arc<dyn Timer>) -> Throttle {
+        let minutes = |m: u32| Duration::from_secs(u64::from(m) * 60);
+        let window = minutes(settings.throttle_window_minutes);
+        let failures = |limit, window| Rule { limit, window, each_request: false, lock: None };
+        let requests = |limit, window| Rule { limit, window, each_request: true, lock: None };
+        let rules: HashMap<(LimitClass, KeyKind), Rule> = [
+            ((LimitClass::A, KeyKind::Name), failures(settings.throttle_account_failures, window)),
+            ((LimitClass::A, KeyKind::Address), failures(settings.throttle_address_failures, window)),
+            ((LimitClass::M, KeyKind::Name), requests(settings.throttle_mails_per_hour, minutes(60))),
+            ((LimitClass::M, KeyKind::Address), requests(30, minutes(15))),
+            ((LimitClass::T, KeyKind::Address), failures(30, minutes(15))),
+            // The longest pending step lives 60 minutes (`auth.mfa.enrolMinutes`): its wrong codes stay counted.
+            ((LimitClass::P, KeyKind::Pending), failures(5, minutes(60))),
+            ((LimitClass::S, KeyKind::Server), Rule { limit: 5, window: minutes(10), each_request: false, lock: Some(minutes(10)) }),
+            ((LimitClass::G, KeyKind::Address), requests(600, minutes(5))),
+        ]
+        .into_iter()
+        .collect();
+        let maps = rules.keys().map(|key| (*key, Mutex::new(Map::default()))).collect();
+        Throttle { timer, rules, maps }
+    }
+
+    /// `Ok` when `key` is below the limit of `class`. For a class that counts each request (M, G), a request that
+    /// passes is counted. A key of a kind that the class does not count has no limit.
+    ///
+    /// # Errors
+    ///
+    /// `rate_limited` (429) with `retry_after`: the seconds until the count falls below the limit (or the lock ends).
+    pub fn check(&self, class: LimitClass, key: &ThrottleKey) -> AuthResult<()> {
+        let Some((rule, map)) = self.lookup(class, key) else { return Ok(()) };
+        let now = self.timer.now_ms();
+        let length = bucket_length(rule);
+        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(counter) = map.counters.get_mut(key) {
+            let current = counter.advance(now.div_euclid(length));
+            if let Some(until) = counter.locked_until {
+                if now < until {
+                    return Err(limited(until - now));
+                }
+                counter.locked_until = None;
+            }
+            if counter.total() >= u64::from(rule.limit) {
+                return Err(limited(until_below(counter, rule, current, length) - now));
+            }
+        }
+        if rule.each_request {
+            count(&mut map, key, now, length, rule);
+        }
+        Ok(())
+    }
+
+    /// Counts a failure of `key` in `class`. For class S the count that reaches the limit starts the lock.
+    pub fn fail(&self, class: LimitClass, key: &ThrottleKey) {
+        let Some((rule, map)) = self.lookup(class, key) else { return };
+        let now = self.timer.now_ms();
+        let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
+        count(&mut map, key, now, bucket_length(rule), rule);
+    }
+
+    /// Forgets the counter of `key` in `class` (a correct sign-in clears the account counter).
+    pub fn clear(&self, class: LimitClass, key: &ThrottleKey) {
+        if let Some((_, map)) = self.lookup(class, key) {
+            map.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+        }
+    }
+
+    /// The number of keys in the map that `key` of `class` goes to; 0 for a kind that the class does not count.
+    #[must_use]
+    pub fn len(&self, class: LimitClass, key: &ThrottleKey) -> usize {
+        self.lookup(class, key).map_or(0, |(_, map)| map.lock().unwrap_or_else(PoisonError::into_inner).counters.len())
+    }
+
+    /// True when no map holds a key.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.maps.values().all(|map| map.lock().unwrap_or_else(PoisonError::into_inner).counters.is_empty())
+    }
+
+    fn lookup(&self, class: LimitClass, key: &ThrottleKey) -> Option<(Rule, &Mutex<Map>)> {
+        let at = (class, key.kind());
+        Some((*self.rules.get(&at)?, self.maps.get(&at)?))
+    }
+}
+
+/// The length of one bucket in milliseconds, at least 1.
+fn bucket_length(rule: Rule) -> i64 {
+    i64::try_from(rule.window.as_millis() / BUCKETS as u128).unwrap_or(i64::MAX).max(1)
+}
+
+fn count(map: &mut Map, key: &ThrottleKey, now: i64, length: i64, rule: Rule) {
+    let index = now.div_euclid(length);
+    let counter = map.touch(key, index);
+    let current = counter.advance(index);
+    let at = slot(current);
+    counter.counts[at] = counter.counts[at].saturating_add(1);
+    if let Some(lock) = rule.lock
+        && counter.total() >= u64::from(rule.limit)
+    {
+        let lock = i64::try_from(lock.as_millis()).unwrap_or(i64::MAX);
+        counter.locked_until = Some(now.max(current.saturating_mul(length)).saturating_add(lock));
+    }
+}
+
+/// The time in milliseconds at which the count of `counter` falls below the limit: the end of the oldest bucket whose
+/// leaving does it.
+fn until_below(counter: &Counter, rule: Rule, current: i64, length: i64) -> i64 {
+    let buckets = BUCKETS_INDEX;
+    let mut left = counter.total();
+    for index in (current - buckets + 1)..=current {
+        left = left.saturating_sub(u64::from(counter.counts[slot(index)]));
+        if left < u64::from(rule.limit) {
+            return (index + buckets).saturating_mul(length);
+        }
+    }
+    (current + buckets).saturating_mul(length)
+}
+
+/// `rate_limited` with the seconds of `wait_ms`, rounded up, at least 1.
+fn limited(wait_ms: i64) -> AuthError {
+    let seconds = u64::try_from(wait_ms.max(1)).unwrap_or(1).div_ceil(1000).max(1);
+    let mut error = AuthError::new("rate_limited", 429, format!("too many attempts; try again in {seconds} seconds"));
+    error.retry_after = Some(seconds);
+    error
+}

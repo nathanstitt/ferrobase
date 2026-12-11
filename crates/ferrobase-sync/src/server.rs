@@ -811,12 +811,17 @@ pub fn router(hub: Arc<Hub>) -> Router {
 /// its own small write, often several in a row (an answer, then a commit). With Nagle's algorithm a small write waits
 /// until the peer acknowledges the one before it, and a peer that delays its acknowledgement (Linux: up to 40 ms)
 /// holds that frame for the whole delay: a client waits about 40 ms for a frame that was ready at once.
-pub fn listener(tcp: tokio::net::TcpListener) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
-    axum::serve::ListenerExt::tap_io(tcp, |socket| {
-        if let Err(error) = socket.set_nodelay(true) {
-            tracing::warn!(%error, "cannot set TCP_NODELAY on an accepted socket: its frames can wait for an acknowledgement");
-        }
-    })
+///
+/// The type is named (not `impl Listener`) so that axum's `ConnectInfo<SocketAddr>` works with it: the auth guard reads
+/// the peer address.
+pub fn listener(tcp: tokio::net::TcpListener) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
+    axum::serve::ListenerExt::tap_io(tcp, no_delay as fn(&mut tokio::net::TcpStream))
+}
+
+fn no_delay(socket: &mut tokio::net::TcpStream) {
+    if let Err(error) = socket.set_nodelay(true) {
+        tracing::warn!(%error, "cannot set TCP_NODELAY on an accepted socket: its frames can wait for an acknowledgement");
+    }
 }
 
 /// Browsers do not apply the same-origin policy to WebSockets, so without this check any web page
@@ -848,7 +853,7 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
         return StatusCode::BAD_REQUEST.into_response();
     };
     if let Some(origin) = headers.get(header::ORIGIN)
-        && !origin.to_str().is_ok_and(|origin| origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin)))
+        && !origin.to_str().is_ok_and(|origin| origin_is_allowed(&hub, origin))
     {
         tracing::debug!(code = "origin_refused", "an upgrade is refused");
         return StatusCode::FORBIDDEN.into_response();
@@ -908,6 +913,14 @@ fn is_websocket_request(headers: &HeaderMap) -> bool {
             .any(|value| value.to_str().is_ok_and(|value| value.split(',').any(|part| part.trim().eq_ignore_ascii_case(token))))
     };
     has_token(header::CONNECTION, "upgrade") && has_token(header::UPGRADE, "websocket")
+}
+
+/// True for an origin that may open a socket, and that may send a request with a method other than GET to
+/// `/api/auth` (auth spec 11.1): a local origin, the public URL's origin, or an `--allow-origin` value (the hub's
+/// allowed origins). One list for both, so the two checks cannot drift apart.
+#[must_use]
+pub fn origin_is_allowed(hub: &Hub, origin: &str) -> bool {
+    origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin))
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
