@@ -777,8 +777,8 @@ async fn built_for(h: &mut Harness, changed: &[&str]) -> (u64, Action) {
 }
 
 /// Item 1: lazy requests do not hold off the batches. Eight threads ask for a lazy route with no pause. A batch that
-/// waits runs at the latest in the turn after the turn that runs when it comes (the turn log of the loop, a test
-/// hook; no time).
+/// waits runs at the latest in the turn after the turn that runs when it comes. The loop's turn log (a test hook; no
+/// time) says when it came: each record says whether a batch waited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     let mut h = start().await;
@@ -805,7 +805,12 @@ async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     for _ in 0..16 {
         answers.recv().await.unwrap();
     }
-    let before = h.turns.lock().unwrap().len();
+    // A held step: more lazy turns end before the batch comes. A turn that ended before the drain can still give one
+    // message after it (one for each worker), so 16 messages are at least 8 turns that end after the drain.
+    while answers.try_recv().is_ok() {}
+    for _ in 0..16 {
+        answers.recv().await.unwrap();
+    }
     h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_FLOOD:")));
     built_for(&mut h, &["app/Counter.tsx"]).await;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -813,8 +818,11 @@ async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     for worker in workers {
         worker.join().unwrap();
     }
-    let at = turns[before..].iter().position(|turn| *turn == Turn::Batch).expect("the batch is in the turn log");
-    assert!(at <= 1, "the batch ran {at} turns after it came: {:?}", &turns[before..before + at + 1]);
+    // The batch came in the first turn whose record saw it wait (or between two turns: then it is the next turn).
+    let batch = turns.iter().position(|record| record.turn == Turn::Batch).expect("the batch is in the turn log");
+    let came = turns[..batch].iter().position(|record| record.batch_waits).unwrap_or(batch);
+    let at = batch - came;
+    assert!(at <= 1, "the batch ran {at} turns after it came: {:?}", &turns[came..=batch]);
 }
 
 /// Item 3 (probe p2): a new engine that does not start keeps the pages that are connected. Such a page whose socket

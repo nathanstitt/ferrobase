@@ -10,7 +10,7 @@ use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
-use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, KeptCounts, SessionOptions, Turn};
+use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, KeptCounts, SessionOptions, TurnRecord};
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ pub struct Harness {
     /// The sockets of the session (its test hooks).
     pub clients: Arc<Clients>,
     /// The turns of the loop, in order (a test hook of the session).
-    pub turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    pub turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
     /// The test hooks of the backend procedure.
     pub hooks: BackendHooks,
     /// The counts of what the session keeps for its pages.

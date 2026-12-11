@@ -384,6 +384,17 @@ pub enum Turn {
     LazyDropped,
 }
 
+/// One entry of the turn log (`DevSession::turns`, a test hook): the turn, and whether a batch of the change source
+/// waited when the loop recorded it. A turn records at its end, before the loop takes its next work: the entries from
+/// the first one that saw a batch wait are the turns that ended after the batch came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnRecord {
+    /// What the turn did.
+    pub turn: Turn,
+    /// A batch waited at the record.
+    pub batch_waits: bool,
+}
+
 /// The test hooks of the backend procedure (feature `test-support`): the running database, the limit of a stop, and
 /// the layout of the classes after each batch.
 #[cfg(feature = "test-support")]
@@ -707,7 +718,7 @@ pub struct DevSession {
     lazy_failed: BTreeMap<String, ErrorBody>,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
-    turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
     /// The count of `pages` after the last turn (a test hook).
     #[cfg(feature = "test-support")]
     kept_pages: Arc<std::sync::atomic::AtomicUsize>,
@@ -967,7 +978,7 @@ impl DevSession {
     /// The turns of the loop, in order. A test hook.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn turns(&self) -> Arc<std::sync::Mutex<Vec<Turn>>> {
+    pub fn turns(&self) -> Arc<std::sync::Mutex<Vec<TurnRecord>>> {
         self.turns.clone()
     }
 
@@ -1007,7 +1018,8 @@ impl DevSession {
         #[cfg(feature = "test-support")]
         {
             self.kept_pages.store(self.pages.len(), std::sync::atomic::Ordering::SeqCst);
-            self.turns.lock().unwrap_or_else(PoisonError::into_inner).push(turn);
+            let batch_waits = self.source.waiting();
+            self.turns.lock().unwrap_or_else(PoisonError::into_inner).push(TurnRecord { turn, batch_waits });
         }
         #[cfg(not(feature = "test-support"))]
         let _ = turn;
