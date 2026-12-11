@@ -339,7 +339,7 @@ connectUpdates(options: { server: string; channel?: string; allowPunycode?: bool
 confirmConnect(request: ConnectRequest): ConnectOptions   // after the user agreed to the server of a link
 checkUpdates(): Promise<UpdateState>
 applyUpdate(): Promise<void>          // reload onto a staged update
-disconnectUpdates(): Promise<void>    // deletes the URL file
+disconnectUpdates(): Promise<void>    // writes the URL file empty ("no URL") and clears the module's state file
 running: { updateId: string; embedded: boolean; fingerprint: string; bytecodeVersion: number }
 ```
 
@@ -347,7 +347,7 @@ running: { updateId: string; embedded: boolean; fingerprint: string; bytecodeVer
 
 The app shell calls `checkUpdates()` before it opens the app's screens:
 
-1. No URL file: `no-server`. The app shows its "connect to server" screen.
+1. No URL file, or an empty one (after `disconnectUpdates`): `no-server`. The app shows its "connect to server" screen.
 2. `check()` gives `none`: `current`. The module stores `{url, updateId}` as the last current pair.
 3. `check()` gives `available`: `fetch()`, then `reload()`. The new JavaScript context starts at step 1 and gets `none`.
 4. `E_UPDATES_REFUSED` with a refusal body of section 7: `refused`, with the reason from the status and the body (426 `update_app`, 404 `no_update`, 400 `server_error`). `E_UPDATES_REFUSED` with another answer (the body is no refusal of section 7: a 502 of a proxy, the page of a captive portal): `offline` with the code `E_UPDATES_REFUSED`, as step 6. That answer is not from the Ferrobase server, so it must not close an app that runs the right update.

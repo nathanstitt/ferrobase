@@ -322,6 +322,14 @@ const OTA_CODES: &[&str] = &[
     "E_UPDATES_NOT_APPLIED",
     "E_UPDATES_GATE",
     "E_UPDATES_NOT_CHECKED",
+    // Final review, S9: the codes of the client module, of each file error, and the reasons of the state `refused`
+    // that the README table did not have.
+    "E_UPDATES_UNKNOWN",
+    "invalid_server_url",
+    "invalid_channel",
+    "io_error",
+    "server_error",
+    "bad_update",
 ];
 
 /// Each OTA code has a row of its own in the table of the part "Error codes of updates": a line that starts with
@@ -349,6 +357,10 @@ fn the_readme_states_the_ota_rules() {
         "\n## Serve updates to native apps\n",
         "the path `/ota/v1` and each path below it are reserved",
         "a path below `/ota/v1` is the web app's",
+        // Final review, S9.
+        "for at most 256 pairs",
+        "An asset answer is 503 `ota_unavailable`",
+        "| `--configuration <release\\|debug>` |",
         "`generation`: one line, `<number> <nonce>`",
         "A new line of `ota publish` retires the other lines of its channel and platform",
         "`connectUpdates(confirmConnect(request))`",

@@ -391,7 +391,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
 
 Warning codes:
 
@@ -487,6 +487,7 @@ The same job also runs `cargo test --release -p ferrobase --test fixture_numbers
 |---|---|
 | `--app <dir>` | The app directory. |
 | `--platform <ios\|android>` | The platform. Another name is a usage error (exit `2`). |
+| `--configuration <release\|debug>` | The build configuration of the binary. Default `release`. A debug iOS binary links every One feature group, so it has another value than a release binary, and the command reads no `ios/one-link-set.json` for it. Give the value of the configuration that the binary is built with (`ota embed --debug` takes the debug value). |
 | `--json` | Print one JSON object: `fingerprint`, `platform`, `bytecodeVersion`, `inputs` (the input lines, sorted) and `packages` (`name`, `version`, `nativeFiles`). |
 
 Exit `0`: done. Exit `1`: failed, for example with the code `fingerprint`, `native_app_name` for a `ferrobase.nativeAppName` of a wrong form, or `file_refused` for a listed file that the read rule refuses. Exit `2`: a usage error.
@@ -594,7 +595,7 @@ Each command takes `--data <dir>` (except `patch` and `embed`, which take `--app
 | `ota rollback --platform <p> [--channel <name>] [--fingerprint <f>] [--to <update id>]` | A release rollback: the release before the current one, or the one of `--to`, becomes current. `--fingerprint` is necessary only when the platform has more than one active fingerprint. | `<channel> <platform> <fingerprint>: rolled back to <update id>` |
 | `ota retire --platform <p> --fingerprint <f> [--channel <name>]` | Sets the line inactive: its binaries get 426. | `<channel> <platform> <fingerprint>: inactive` |
 | `ota status` | Prints each line (channel, platform, fingerprint, `active` or `inactive`) and its releases, with `*` at the current one. A damaged release marks its line `damaged`, with a warning line. | `production ios <fingerprint> active`, then `  * <update id> <time> publish` |
-| `ota register --fingerprint <f> --record <file> [--replace]` | Keeps the link-set record of an iOS binary (the file of `ota embed --record-out`) under its fingerprint. Another record for a fingerprint that has one is refused; with `--replace` it replaces it, with a warning and a line in `<data>/ota/audit.log`. | `ios <fingerprint>: the record <record>` |
+| `ota register --fingerprint <f> --record <file> [--replace]` | Keeps the link-set record of an iOS binary (the file of `ota embed --record-out`) under its fingerprint. Another record for a fingerprint that has one is refused; with `--replace` it replaces it, with a warning and a line in `<data>/ota/audit.log`. The same record again is a change of the store (a new generation): run it again after a register that stopped. The record `"all"` (a debug binary) is one warning, with or without `--replace`. | `ios <fingerprint>: the record <record>` |
 | `ota patch --app <dir> [--check]` | Writes the launcher patch of One into `<app>/patches/` and prints the `patchedDependencies` lines. `--check` writes nothing. | `patchedDependencies:` and the line, then `add these lines to pnpm-workspace.yaml and run pnpm install`; with `--check`: `ok` |
 | `ota embed --app <dir> --bundle <dir> [--record-out <file>] [--debug]` | Prints the embedded manifest of the bundle for the binary build. An iOS bundle needs `--record-out`: the binary's link-set record (what the Release pod compiled; `"all"` with `--debug`). | `{"id","createdAt","runtimeVersion"}` and a line feed, with and without `--json` |
 
@@ -628,8 +629,9 @@ The app writes `<server>/ota/v1/<channel>/hbc-<n>` as its update URL. `<n>` is t
 | Request | Answer |
 |---|---|
 | `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/manifest.json` | 200 and the manifest, or a refusal |
-| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/assets/<hash>` | 200 and the bytes, or 404 |
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/assets/<hash>` | 200 and the bytes, 404, 503 or 500 |
 
+- An asset answer is 503 `ota_unavailable` when the store does not load, or when the file changed on the disk after its verification and its bytes no longer have their hash (the server checks the size, the modification time and the inode of the file before each answer, and hashes a changed file again). It is 500 when the file cannot be read, and 404 when the line does not list the hash or the file is gone.
 - `HEAD` works for both; another method is 405. A path part that does not match its pattern is 400 `invalid_request`. The server looks each part up in memory; it never joins a part to a directory.
 - The manifest is One.Updates' form. Its `id` is the update id: a hash of the runtime version and of each file's path and SHA-256. The launcher computes it again and refuses another id, so one id always names the same bytes. `runtimeVersion` is the fingerprint. `createdAt` is a constant. `metadata` has `bundleId`, `bytecodeVersion` and `format`.
 - The manifest has `Cache-Control: no-cache` and a strong `ETag`. An asset has `Cache-Control: public, max-age=31536000, immutable`. No auth: the launcher sends no header.
@@ -643,7 +645,7 @@ A refusal is a JSON object `{"error", "message"}` of at most 1024 bytes:
 | 400 | `invalid_request` | A path part does not match. | Shows the server error screen. |
 | 503 | `ota_unavailable` | The store does not load, or the current release of this line does not verify, is damaged, or does not fit the link-set record of its fingerprint. The server offers no update that it cannot prove. | Keeps its bundle: `offline`. |
 
-The server logs the first 426 of each platform and fingerprint at `warn`, and each request below `/ota/v1` at `debug` with the path, the status and the length (`RUST_LOG=info,ota=debug`).
+The server logs the first 426 of each platform and fingerprint at `warn`, for at most 256 pairs (`MAX_REFUSAL_LOG`) from its start; then one `warn` line says that no more are logged. It logs each request below `/ota/v1` at `debug` with the path, the status and the length (`RUST_LOG=info,ota=debug`).
 
 ### The binary
 
@@ -709,8 +711,8 @@ The manifest answer comes from memory: no build and no database read. Update fil
 | `invalid_request` | HTTP 400 body | A path part does not match its pattern. |
 | `ota_unavailable` | HTTP 503 body | The store does not load, or the current release of the line does not verify or does not fit its record. |
 | `ota_record_conflict` | `ota register`, `ota rollback` | A current release of an active iOS line (or the rollback target) uses a group or framework that the record does not hold. The message names each release. |
-| `ota_bundle_invalid` | `ota publish`, `serve --prebuilt-native` | The directory does not verify against its `native.json`. |
-| `ota_no_fingerprint` | import | The bundle was built without `--fingerprint`. |
+| `ota_bundle_invalid` | `ota publish`, `ota embed`, `serve --prebuilt-native` | The directory does not verify against its `native.json`. |
+| `ota_no_fingerprint` | import, `ota embed` | The bundle was built without `--fingerprint`. |
 | `plain_js_refused` | import | A plain JavaScript bundle. |
 | `ota_unknown_update` | `publish --id`, `rollback --to` | The store has no such update. |
 | `no_earlier_release` | `rollback` | The list has no release before the current one. |
@@ -718,20 +720,21 @@ The manifest answer comes from memory: no build and no database read. Update fil
 | `ota_unknown_line` | `retire`, `rollback --fingerprint` | No line of that channel, platform and fingerprint. |
 | `line_retired` | `rollback` | The line is retired: publish to it first. |
 | `ota_limit` | import, `publish` | A limit of "Limits". |
-| `ota_store_invalid` | each command; `error` lines of `serve` | `index.json` does not read, or an update does not verify. |
+| `ota_store_invalid` | each command; `error` lines of `serve` | `index.json` does not read, is missing in a store that had a change or holds updates, or an update does not verify. |
+| `io_error` | each `ota` command, `ota patch`, `ota embed` | A file operation failed. The message names the action and the path. |
 | `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the launcher patch. The message names the file and `ferrobase ota patch --app <dir>`. |
 | `unsupported_version` | `ota patch` | The installed One is not 2.24.0. |
 | `package_missing` | `ota patch` | The app has no installed One. |
 | `patch_conflict` | `ota patch` | The workspace has another patch for this One (`one` or a `one@<range>` key that includes it) in `pnpm-workspace.yaml` or `package.json`. Nothing is written. |
 | `workspace_invalid` | `ota patch` | `pnpm-workspace.yaml` or the root `package.json` does not read, or its `patchedDependencies` is not a map of texts. Nothing is written. |
 | `patch_outside_app` | `ota patch` | The app's `patches` is a link to a directory out of the app. Nothing is written. |
-| `ota_fingerprint_mismatch` | `ota embed` | The bundle's fingerprint is not the binary's (`fingerprint`, or `--configuration debug` with `--debug`). The message names both values. |
+| `ota_fingerprint_mismatch` | `ota embed` | The bundle's fingerprint is not the binary's (`fingerprint`, or `fingerprint --configuration debug` with `--debug`). The message names both values. |
 | `worklets_reload_crash` | `ota patch`, `ota embed` (a warning) | `react-native-worklets` below 0.14.0. The exit code does not change. |
 | `ios_group_not_linked` | `ota publish`, `serve --native`, `serve --prebuilt-native` | The update uses a One feature group or SDK framework that the record of its fingerprint does not hold. |
-| `ios_link_set_invalid` | `fingerprint`, `build-native`, the store | A link-set file or record does not read or has another form. |
+| `ios_link_set_invalid` | `fingerprint`, `build-native`, `ota embed`, `ota register`, the store | A link-set file or record does not read or has another form, or the store has another record for the fingerprint (`ota register` without `--replace`). |
 | `ios_link_set_missing` | `fingerprint`, `ota embed`, the store | No `ios/one-link-set.json`, no compiled `One.release.xcconfig` (run `pod install`), or no record for the fingerprint of an iOS update. |
 | `ios_link_set_mismatch` | `ota embed` | The set that the Release pod compiled is not the set of `ios/one-link-set.json`, or the bundle's set is not the compiled set. |
-| `fingerprint_mismatch` | `build-native --platform ios --fingerprint` | The value is not the fingerprint of the app with the bundle's link set. |
+| `fingerprint_mismatch` | `build-native --platform ios --fingerprint` | The value is not the fingerprint of the app with the bundle's link set: the bundle uses a group that the binary of that fingerprint does not link. |
 | `E_UPDATES_REFUSED` | launcher, to JavaScript | The manifest answer was not 2xx: `{"status", "body"}`. The module reads the refusal; another body (a proxy's 502) is `offline`. |
 | `E_UPDATES_BAD_UPDATE` | launcher, to JavaScript | The update failed before its first screen on this device, or its files on the device did not pass the launcher's checks at a start. No download for 24 hours. With the last `current` pair the state is `offline` with `usable: true` (the app opens on the update that runs); else `refused` with `bad_update`. |
 | `E_UPDATES_CHECK`, `E_UPDATES_FETCH` | launcher, to JavaScript | The check or the download failed, or the manifest is not usable (another id, another `runtimeVersion`, another bytecode version, the server changed during the download). State `offline`. |
@@ -739,7 +742,10 @@ The manifest answer comes from memory: no build and no database read. Update fil
 | `E_UPDATES_NOT_APPLIED` | client module | The launcher did not start the update of the last reload. State `offline`, `usable: false`. |
 | `E_UPDATES_GATE` | client module | The check did not end in `CHECK_GATE_MS`; the check goes on. |
 | `E_UPDATES_NOT_CHECKED` | client module | The state before the first check. |
+| `E_UPDATES_UNKNOWN` | client module | A rejection with no code (not One's native object). State `offline`, with the pair rule. |
 | `invalid_server_url`, `invalid_channel` | `connectUpdates` (`UpdatesError`) | The server URL or the channel is refused before a request. |
+| `server_error` | client module (a reason of `refused`) | The server answered 400 `invalid_request`: the app and the server do not agree on the form of a request. |
+| `bad_update` | client module (a reason of `refused`) | `E_UPDATES_BAD_UPDATE` when the running update is not the last pair that was `current`. |
 
 ## Change the schema
 
