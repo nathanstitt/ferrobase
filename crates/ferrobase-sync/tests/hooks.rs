@@ -12,7 +12,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use ferrobase_data::User;
 use ferrobase_js::{Pool, PoolCounts, PoolSettings};
-use ferrobase_sync::test_support::{Client, TestServer, fresh_key, start, start_with_pool, test_id};
+use ferrobase_sync::test_support::{Client, TestServer, fresh_key, start, start_with_bundle, start_with_pool, test_id};
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
@@ -166,6 +166,36 @@ hooks.before('notes/notes', 'create', ({ record }) => {
     assert_eq!(stored_with_code(&server, "rejected"), 4);
 }
 
+/// A held timer that only the test moves: no hook limit ends by real time.
+struct HeldTimer {
+    offset: std::sync::Mutex<Duration>,
+    base: std::time::Instant,
+}
+
+impl HeldTimer {
+    fn new() -> Arc<HeldTimer> {
+        Arc::new(HeldTimer { offset: std::sync::Mutex::default(), base: std::time::Instant::now() })
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+}
+
+impl ferrobase_data::HookTimer for HeldTimer {
+    fn now(&self) -> std::time::Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+
+    fn held(&self) -> bool {
+        true
+    }
+}
+
+/// The hook limits are held (a timer that the test moves): the loop of `loop-14` ends when the test moves the timer
+/// past the record limit (100 ms) after the hook marked its start, and never by real time. With real time, the repeat
+/// could find the time of its hook used up before the call (the runtime was made again after the first loop), and
+/// then its hook did not run (a failure on a loaded machine).
 #[tokio::test]
 async fn a_server_error_a_timeout_and_busy_are_not_stored() {
     events::start();
@@ -174,20 +204,30 @@ import { hooks, log } from 'ferrobase:server'
 hooks.before('notes/notes', 'create', ({ record }) => {
     log.info('ran', record.title)
     if (record.title === 'boom-14') throw new Error('boom')
-    if (record.title === 'loop-14') for (;;) {}
+    if (record.title === 'loop-14') { __test.mark('loop-14'); for (;;) {} }
 })
 ";
     let settings = PoolSettings { queue_limit: 0, ..settings(1) };
-    let (server, pool) = start_with_pool(SCHEMA, bundle, settings).await;
+    let timer = HeldTimer::new();
+    let bundle = ferrobase_js::Bundle { code: bundle.to_string(), map: None, build_id: "test-server".to_string() };
+    let (server, pool) = start_with_bundle(SCHEMA, bundle, settings, Arc::new(ferrobase_data::SystemClock), timer.clone()).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     for (title, code) in [("boom-14", "server_error"), ("loop-14", "hook_timeout")] {
         let key = fresh_key();
-        let first = alice.write_keyed("w1", &key, insert("n1", title, "alice")).await;
-        assert_eq!(first["error"]["code"], code, "{first}");
-        assert_eq!(ran(title), 1, "{title}");
-        let again = alice.write_keyed("w2", &key, insert("n1", title, "alice")).await;
-        assert_eq!(again["error"]["code"], code, "{again}");
-        assert_eq!(ran(title), 2, "the repeat of {title} ran the hook again: the refusal was not stored");
+        for (attempt, id) in [(1, "w1"), (2, "w2")] {
+            let write = alice.write_keyed(id, &key, insert("n1", title, "alice"));
+            let end_the_loop = async {
+                if title == "loop-14" {
+                    let waiter = pool.clone();
+                    tokio::task::spawn_blocking(move || waiter.wait_for_requests_for_tests("mark:loop-14", attempt)).await.unwrap();
+                    // Past the record limit, and below the grace of a thread (2 s), so that the interrupt ends the call.
+                    timer.advance(Duration::from_millis(200));
+                }
+            };
+            let (answer, ()) = tokio::join!(write, end_the_loop);
+            assert_eq!(answer["error"]["code"], code, "{answer}");
+            assert_eq!(ran(title), attempt, "{title}: the repeat ran the hook again only when the refusal was not stored");
+        }
     }
     let key = fresh_key();
     let held = pool.lease().unwrap();
