@@ -102,6 +102,19 @@ struct Inner {
     run_ends: watch::Sender<u64>,
     /// The subscriber of the log of the runner: the one of the caller of `start`.
     dispatch: tracing::Dispatch,
+    /// The hold of the runner after a claim, before it takes the generation of the run (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    claims: ClaimHold,
+}
+
+/// A hold of the runner after each claim (`Jobs::hold_claims_for_tests`): the claims that stopped there, and the
+/// releases that the test gave.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct ClaimHold {
+    on: std::sync::atomic::AtomicBool,
+    held: AtomicU64,
+    released: watch::Sender<u64>,
 }
 
 impl Jobs {
@@ -130,6 +143,8 @@ impl Jobs {
             state: watch::Sender::new(0),
             run_ends: watch::Sender::new(0),
             dispatch: tracing::dispatcher::get_default(Clone::clone),
+            #[cfg(feature = "test-support")]
+            claims: ClaimHold::default(),
         });
         let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
@@ -176,6 +191,25 @@ impl Jobs {
     #[cfg(feature = "test-support")]
     pub fn claims_failed_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
         self.counted_for_tests(count, |inner| &inner.claims_failed)
+    }
+
+    /// Makes the runner stop after each claim, before the run takes its place, until `release_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_claims_for_tests(&self) {
+        self.inner.claims.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` claims stopped at the hold of `hold_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_claims_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.claims.held)
+    }
+
+    /// Ends the hold of the claims: each held claim goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_claims_for_tests(&self) {
+        self.inner.claims.on.store(false, Ordering::SeqCst);
+        self.inner.claims.released.send_modify(|count| *count += 1);
     }
 
     #[cfg(feature = "test-support")]
@@ -244,6 +278,17 @@ async fn run_loop(inner: Arc<Inner>) {
             Ok(Some(job)) => {
                 backoff = None;
                 inner.bump_state();
+                #[cfg(feature = "test-support")]
+                inner.hold_claim().await;
+                // The job takes its generation after its claim (review 7 of 3a, item 2): a place that a swap made old
+                // while the claim ran is given back for a place of the current generation. A place held through the
+                // claim keeps the job within the job concurrency.
+                let mut place = place;
+                while place.generation().number != inner.pool.current_generation() {
+                    drop(place);
+                    let Some(next) = inner.pool.place(Class::Job).await else { return };
+                    place = next;
+                }
                 runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
                 continue;
             }
@@ -316,6 +361,20 @@ impl Drop for Claim {
 impl Inner {
     fn bump_state(&self) {
         self.state.send_modify(|value| *value += 1);
+    }
+
+    /// The hold of `Jobs::hold_claims_for_tests` after a claim.
+    #[cfg(feature = "test-support")]
+    async fn hold_claim(&self) {
+        let mut released = self.claims.released.subscribe();
+        released.borrow_and_update();
+        if !self.claims.on.load(Ordering::SeqCst) {
+            return;
+        }
+        self.claims.held.fetch_add(1, Ordering::SeqCst);
+        self.bump_state();
+        // An error is a sender that has gone: the runner ends anyway.
+        let _ = released.changed().await;
     }
 }
 

@@ -577,6 +577,11 @@ impl Pool {
         (live, self.shared.queue.slots_for_tests(), self.shared.threads.slots_for_tests())
     }
 
+    /// The number of the current generation.
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.shared.current().number
+    }
+
     /// The number of the current generation (0 at the start) and its build id.
     #[must_use]
     pub fn generation(&self) -> (u64, String) {

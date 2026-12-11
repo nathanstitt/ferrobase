@@ -375,6 +375,23 @@ jobs.define('b', async ({ job }) => { await db.create('notes/results', { name: '
     server.pool.wait_for_counts(|counts| counts.old_shared == 0);
 }
 
+/// Review 7 of 3a, item 2: a job takes its generation after its claim, from the generation that is current then. The
+/// runner holds after the claim; the test swaps, then lets it go on: the job runs the new code. Red before the fix (the
+/// runner took its place, and so its generation, before the claim): `a-one`. Mutation: the runner keeps the place of a
+/// generation that is no longer current → `a-one`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_starts_after_the_swap_runs_the_new_code() {
+    let server = Server::start("jobs.define('a', async () => { await db.create('notes/results', { name: 'a-one' }) })\n");
+    server.jobs.hold_claims_for_tests();
+    server.enqueue("a");
+    server.jobs.held_claims_for_tests(1).await;
+    server.swap("jobs.define('a', async () => { await db.create('notes/results', { name: 'a-two' }) })\n", "b2");
+    server.jobs.release_claims_for_tests();
+    server.idle().await;
+    assert_eq!(server.texts("notes/results", "name"), ["a-two"]);
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+}
+
 /// S7 (spec 7.6; spec 18.1, Q25): a write of a job of the old code runs the hooks of the current code. Mutation (run
 /// after review 6 of 3a): `Pool::server_session` reads the table of generation 0, not the current one → the old table
 /// has no hook on `notes/notes`, so the write takes no session: the title is `job`, not `two`.
