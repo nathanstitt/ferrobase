@@ -156,6 +156,26 @@ struct NoArgs {}
 struct MasterArgs {
     #[serde(default)]
     to_env: bool,
+    /// With `toEnv`, the new key (base64url of 32 bytes), which the CLI made and wrote to its `--key-out` file first
+    /// (review 12, item 1).
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// The new key of `key.rotate_master`: with `toEnv` it is required and is base64url of 32 bytes; without, there is none.
+fn master_key_of(to_env: bool, key: Option<Zeroizing<String>>) -> AuthResult<Option<Zeroizing<[u8; 32]>>> {
+    match (to_env, key) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(invalid("key.rotate_master takes a key only with toEnv")),
+        (true, None) => Err(invalid("key.rotate_master with toEnv needs the new key: the CLI makes it and writes it to --key-out first")),
+        (true, Some(text)) => {
+            let bytes = Zeroizing::new(
+                data_encoding::BASE64URL_NOPAD.decode(text.as_bytes()).map_err(|_| invalid("the key is not base64url with no padding"))?,
+            );
+            let key: [u8; 32] = bytes.as_slice().try_into().map_err(|_| invalid("the key must be 32 bytes"))?;
+            Ok(Some(Zeroizing::new(key)))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -250,14 +270,10 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             Ok(json!({"kid": kid}))
         }
         "key.rotate_master" => {
-            let MasterArgs { to_env } = args(&op, given)?;
-            let rotated = auth.blocking(move |auth| ops::key_rotate_master(auth, &actor, to_env)).await?;
-            let mut result = json!({"rewrapped": rotated.rewrapped});
-            if let Some(key) = &rotated.key {
-                // The answer holds the key one time; it is never logged (spec 10).
-                result["key"] = Value::from(key.as_str());
-            }
-            Ok(result)
+            let MasterArgs { to_env, key } = args(&op, given)?;
+            let key = master_key_of(to_env, key.map(Zeroizing::new))?;
+            let rotated = auth.blocking(move |auth| ops::key_rotate_master(auth, &actor, key)).await?;
+            Ok(json!({"rewrapped": rotated.rewrapped}))
         }
         "settings.get" => {
             let NoArgs {} = args(&op, given)?;

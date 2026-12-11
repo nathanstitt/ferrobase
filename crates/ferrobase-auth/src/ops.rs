@@ -9,7 +9,6 @@ use std::{
     sync::{Arc, PoisonError},
 };
 
-use data_encoding::BASE64URL_NOPAD;
 use ferrobase_data::{Clock, CollectionName, Database, Op, Row, Value as DataValue, WriteError};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
@@ -504,40 +503,37 @@ pub fn key_rotate(auth: &Auth, actor: &Actor) -> AuthResult<String> {
     Ok(kid)
 }
 
-/// The answer of `key.rotate_master`.
+/// The answer of `key.rotate_master`. It never holds a key (review 12, item 1).
+#[derive(Debug)]
 pub struct MasterRotated {
     /// The count of the wrapped values that were sealed again.
     pub rewrapped: usize,
-    /// The new key as the value of `FERROBASE_SECRET_KEY` (base64url), only with `toEnv`.
-    pub key: Option<Zeroizing<String>>,
 }
 
-impl fmt::Debug for MasterRotated {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MasterRotated").field("rewrapped", &self.rewrapped).field("key", &self.key.as_ref().map(|_| "..")).finish()
-    }
-}
-
-/// `key.rotate_master` (spec 10): a new master key, while the server runs. The order:
+/// `key.rotate_master` (spec 10): a new master key, while the server runs. With `env_key` (`--to-env`) the new key is
+/// the caller's: the CLI made it and wrote it to its `--key-out` file before it sent the op, so a lost answer loses no
+/// key (review 12, item 1); with `None` the server makes it. The order:
 ///
-/// 1. Without `to_env`, `<data>/secret.key` must hold the key of the server (else the next start would not read the
+/// 1. Without `env_key`, `<data>/secret.key` must hold the key of the server (else the next start would not read the
 ///    new key), and the new key goes to `<data>/secret.key.new` (mode 0600, synced).
 /// 2. One write transaction: each value of [`WRAPPED`](crate::secrets::WRAPPED) is opened with the old key and sealed
 ///    with the new one (the family keys of the sessions too, so reuse detection holds over the rotation); the grace pairs
 ///    of the sessions are erased (they are not sealed again); the check value becomes the one of the new key; the event
 ///    `key.master_rotated`. A value that does not open rolls it all back. At the end of the transaction, on the writer, the server takes the new key in memory: each write after
 ///    the commit seals with the new key, and each one before it sealed with the old key.
-/// 3. After the commit, the new file takes the name `secret.key`.
+/// 3. After the commit, the new file takes the name `secret.key`. With `env_key`, `secret.key` becomes a marker that
+///    names `FERROBASE_SECRET_KEY` (review 12, item 5): a start without the variable then says where the key is.
 ///
-/// With `to_env` no file is written: the answer holds the new key one time. Sessions, access tokens and the signing
-/// keys stay. On an error nothing changes: no row, no file, and the key in memory.
+/// With `env_key` no key file is written. Sessions, access tokens and the signing keys stay. On an error nothing
+/// changes: no row, no file, and the key in memory.
 ///
 /// # Errors
 ///
-/// `invalid_request` when the key file does not hold the key of the server and `to_env` is false; `storage` when a
+/// `invalid_request` when the key file does not hold the key of the server and `env_key` is `None`; `storage` when a
 /// value does not open or a file cannot be written.
-pub fn key_rotate_master(auth: &Auth, actor: &Actor, to_env: bool) -> AuthResult<MasterRotated> {
+pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[u8; 32]>>) -> AuthResult<MasterRotated> {
     let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    let to_env = env_key.is_some();
     let (data, before) = (auth.data_dir().to_path_buf(), auth.master());
     if !to_env && !crate::secrets::key_file_holds(&data, &before)? {
         return Err(invalid_request(
@@ -545,7 +541,10 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, to_env: bool) -> AuthResult
              FERROBASE_SECRET_KEY): rotate with --to-env",
         ));
     }
-    let bytes = Zeroizing::new(random::bytes::<32>()?);
+    let bytes = match env_key {
+        Some(key) => key,
+        None => Zeroizing::new(random::bytes::<32>()?),
+    };
     let new = Arc::new(MasterKey::from_bytes(&bytes)?);
     if !to_env {
         crate::secrets::write_new_key_file(&data, &bytes)?;
@@ -578,11 +577,13 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, to_env: bool) -> AuthResult
             return Err(storage(error));
         }
     };
-    if !to_env {
+    if to_env {
+        crate::secrets::write_env_marker(&data)?;
+    } else {
         crate::secrets::install_new_key_file(&data)?;
     }
     tracing::info!(rewrapped, to_env, "rotated the master key");
-    Ok(MasterRotated { rewrapped, key: to_env.then(|| Zeroizing::new(BASE64URL_NOPAD.encode(bytes.as_slice()))) })
+    Ok(MasterRotated { rewrapped })
 }
 
 /// `ferrobase auth reset-secrets` (spec 10), for a lost master key, with no server: the caller holds the lock of the

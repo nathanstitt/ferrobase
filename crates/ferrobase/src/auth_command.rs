@@ -189,9 +189,13 @@ pub enum AuthCommand {
         /// The data directory and the output.
         #[command(flatten)]
         common: Common,
-        /// Write no file: print the new value of FERROBASE_SECRET_KEY one time. Set it before the next start.
+        /// The new key goes to FERROBASE_SECRET_KEY, not to the key file: the command makes it and writes it to
+        /// --key-out first. Set FERROBASE_SECRET_KEY to it (or give that file as --env-file) before the next start.
         #[arg(long)]
         to_env: bool,
+        /// With --to-env: a new file (mode 0600) for the line FERROBASE_SECRET_KEY=<key>, written before the rotation.
+        #[arg(long)]
+        key_out: Option<PathBuf>,
     },
     /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code
     /// and provider secret is deleted, and each session ends.
@@ -316,6 +320,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
         AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),
         AuthCommand::RotateKey { .. } => Ok(("key.rotate".into(), json!({}))),
+        // With --to-env, `run` adds the key that it wrote to --key-out.
         AuthCommand::RotateMasterKey { to_env, .. } => Ok(("key.rotate_master".into(), json!({"toEnv": to_env}))),
         AuthCommand::ResetSecrets { .. } => Err(anyhow::anyhow!("reset-secrets is not an op of the control socket")),
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
@@ -362,7 +367,14 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         let answer = reset_secrets(&common, *yes).await;
         return Ok(outcome(&command, &answer, common.json));
     }
-    let (op, args) = request(&command)?;
+    let (op, mut args) = request(&command)?;
+    if let AuthCommand::RotateMasterKey { to_env, key_out, .. } = &command {
+        match new_env_key(*to_env, key_out.as_deref()) {
+            Ok(Some(key)) => args["key"] = Value::from(key.as_str()),
+            Ok(None) => {}
+            Err(answer) => return Ok(outcome(&command, &answer, common.json)),
+        }
+    }
     let line = json!({"v": control::VERSION, "op": op, "args": args});
     let answer = match control::reach(&common.data) {
         Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| failure(error.code, &error.message)),
@@ -376,6 +388,26 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         Err(error) => failure(error.code, &error.message),
     };
     Ok(outcome(&command, &answer, common.json))
+}
+
+/// The new key of `rotate-master-key --to-env` (review 12, item 1): the command makes it and writes it to `--key-out`
+/// before it sends the op, so the key is on disk before the server seals anything with it. `None` without `--to-env`.
+/// The error is the answer of the command: `invalid_request` for a missing `--key-out`, one without `--to-env`, or a
+/// file that exists.
+fn new_env_key(to_env: bool, key_out: Option<&Path>) -> Result<Option<Zeroizing<String>>, Value> {
+    match (to_env, key_out) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(failure("invalid_request", "--key-out goes with --to-env")),
+        (true, None) => Err(failure(
+            "invalid_request",
+            "--to-env needs --key-out <new file>: the command writes the new key there before the rotation, so that it cannot be lost",
+        )),
+        (true, Some(path)) => {
+            let key = Zeroizing::new(ferrobase_auth::random::bytes::<32>().map_err(|error| failure(error.code, &error.message))?);
+            let encoded = ferrobase_auth::secrets::write_key_out(path, &key).map_err(|error| failure(error.code, &error.message))?;
+            Ok(Some(encoded))
+        }
+    }
 }
 
 /// `reset-secrets --yes` (spec 10, 26.3): only with no server. It takes the lock of the data directory, opens the
@@ -438,9 +470,11 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
     }
     let result = &answer["result"];
     let stdout = match command {
-        AuthCommand::RotateMasterKey { to_env: true, .. } => {
-            format!("{}={}\n", ferrobase_auth::secrets::SECRET_KEY_ENV, result["key"].as_str().unwrap_or_default())
-        }
+        AuthCommand::RotateMasterKey { to_env: true, key_out: Some(path), .. } => format!(
+            "rotated: the new key is in {}; set {} to it (or give the file as --env-file) before the next start\n",
+            path.display(),
+            ferrobase_auth::secrets::SECRET_KEY_ENV
+        ),
         AuthCommand::Token { .. } => {
             let mut text = format!("{}\n", result["accessToken"].as_str().unwrap_or_default());
             if let Some(refresh) = result["refreshToken"].as_str() {

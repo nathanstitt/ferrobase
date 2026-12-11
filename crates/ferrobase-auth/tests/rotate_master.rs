@@ -188,8 +188,15 @@ async fn rotate_master_key_keeps_reuse_detection() {
     assert_eq!(code(&ended), "invalid_refresh", "the session ended: {ended:?}");
 }
 
-/// Spec 10 and plan Task 12, with `toEnv`: no file changes; the answer holds the new key one time; no event row and no
-/// log line holds it. The server uses it at once, and a start with it in the environment works.
+/// A new master key of the test, as base64url with no padding (the form of `FERROBASE_SECRET_KEY`).
+fn env_key(byte: u8) -> String {
+    data_encoding::BASE64URL_NOPAD.encode(&[byte; 32])
+}
+
+/// Spec 10 and plan Task 12, with `toEnv` (review 12, items 1 and 5): the caller gives the new key, and the answer
+/// never holds it; no event row and no log line holds it. The server uses it at once. `secret.key` becomes a marker
+/// that names `FERROBASE_SECRET_KEY`: a start without the variable names it (and not `reset-secrets`), and a start
+/// with it works.
 #[tokio::test]
 async fn rotate_master_key_to_env() {
     let lines = log_lines();
@@ -198,10 +205,14 @@ async fn rotate_master_key_to_env() {
     let signed = auth.sign_in(&user).await;
     let before = files(auth.data_dir());
     assert!(!before.is_empty());
-    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true}})).await;
-    let key = result(&rotated)["key"].as_str().expect("the key").to_string();
-    assert_eq!(key.len(), 43, "base64url of 32 bytes");
-    assert_eq!(files(auth.data_dir()), before, "no file changed");
+    let key = env_key(5);
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": key}})).await;
+    assert!(result(&rotated).get("key").is_none(), "the answer never holds a key: {rotated}");
+    assert!(!rotated.to_string().contains(&key));
+    let marker = String::from_utf8(std::fs::read(auth.data_dir().join("secret.key")).expect("the key file")).expect("text");
+    assert!(marker.contains("FERROBASE_SECRET_KEY"), "{marker}");
+    assert_eq!(std::fs::symlink_metadata(auth.data_dir().join("secret.key")).expect("meta").permissions().mode() & 0o777, 0o600);
+    assert!(!auth.data_dir().join("secret.key.new").exists());
     let events = auth.events();
     assert_eq!(events_named(&events, "key.master_rotated").len(), 1);
     assert_eq!(events_named(&events, "key.master_rotated")[0].detail["toEnv"], true);
@@ -213,14 +224,62 @@ async fn rotate_master_key_to_env() {
     refresh_works(&auth, &signed.refresh_token).await;
     let stopped = auth.stop().await;
     let stopped = match stopped.start().await {
-        Ok(_) => panic!("a start with the old key file must fail after a rotation to the environment"),
+        Ok(_) => panic!("a start with no FERROBASE_SECRET_KEY must fail after a rotation to the environment"),
         Err((message, stopped)) => {
-            assert!(message.contains("reset-secrets"), "{message}");
+            assert!(message.contains("FERROBASE_SECRET_KEY"), "{message}");
+            assert!(!message.contains("reset-secrets"), "a start never advises reset-secrets for a key in the environment: {message}");
             stopped
         }
     };
     let auth = stopped.with_env_key(&key).start().await.expect("a start with the new key in the environment");
     assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+}
+
+/// Review 12, item 1 (probe R2): with `toEnv` the caller holds the key before it sends the op, so an answer that is
+/// never read loses nothing: the rotation commits, the client goes away without a read, and a start with the key
+/// that the client sent opens the data.
+#[tokio::test]
+async fn rotate_master_key_to_env_answer_never_read() {
+    use tokio::io::AsyncWriteExt as _;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let gate = ferrobase_auth::test_support::ControlGate::passing();
+    auth.set_control_gate(Some(gate.clone()));
+    gate.stall_writes(true);
+    let key = env_key(6);
+    let line = format!("{}\n", json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": key}}));
+    let mut stream = tokio::net::UnixStream::connect(auth.data_dir().join("control.sock")).await.expect("a connection");
+    stream.write_all(line.as_bytes()).await.expect("the request");
+    // The answer is made (the rotation is done) and waits at the write gate; the client goes away unread.
+    gate.stalled(1).await;
+    drop(stream);
+    gate.stall_writes(false);
+    gate.open_writes(1);
+    assert_eq!(events_named(&auth.events(), "key.master_rotated").len(), 1);
+    let stopped = auth.stop().await;
+    let auth = stopped.with_env_key(&key).start().await.expect("the key of the client opens the data");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+}
+
+/// Review 12, item 1: `toEnv` needs the key, and a key needs `toEnv`; a key that is not base64url of 32 bytes is
+/// refused. Each refusal is `invalid_request` and changes nothing. The positive control is the right request.
+#[tokio::test]
+async fn rotate_master_key_to_env_needs_its_key() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let before = files(auth.data_dir());
+    for args in [
+        json!({"toEnv": true}),
+        json!({"key": env_key(7)}),
+        json!({"toEnv": true, "key": "short"}),
+        json!({"toEnv": true, "key": data_encoding::BASE64URL_NOPAD.encode(&[7_u8; 31])}),
+    ] {
+        let answer = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": args})).await;
+        assert_eq!(answer["error"]["code"], "invalid_request", "{args}: {answer}");
+    }
+    assert_eq!(files(auth.data_dir()), before, "nothing changed");
+    assert!(auth.events().iter().all(|event| event.event != "key.master_rotated"));
+    let answer = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(7)}})).await;
+    assert_eq!(answer["ok"], true, "{answer}");
 }
 
 /// Spec 10 and plan Task 12 `rotate_master_key_rolls_back`: one byte of a wrapped value is changed, so it does not

@@ -410,15 +410,45 @@ fn cli_rotate_master_key() {
     assert_ne!(key_file(data.path()), direct, "the server wrote a new key");
     let (status, me) = get_with(&format!("{}/api/auth/me", server.url), &access);
     assert_eq!(status, 200, "the access token of before: {me}");
+    // Review 12, item 1: --to-env needs --key-out, a file that does not exist yet. Each refusal changes nothing.
     let before = key_file(data.path());
-    let printed = auth(data.path(), &["rotate-master-key", "--to-env"], "");
-    assert_eq!(printed.status.code(), Some(0), "{printed:?}");
-    let text = String::from_utf8(printed.stdout).expect("text");
-    let value = text.trim().strip_prefix("FERROBASE_SECRET_KEY=").unwrap_or_else(|| panic!("the env line: {text:?}"));
+    let keys = tempfile::tempdir().expect("keys");
+    let path_of = |path: &Path| path.to_str().expect("a path").to_string();
+    assert_eq!(failed(&auth(data.path(), &["rotate-master-key", "--to-env", "--json"], "")), "invalid_request");
+    let taken = keys.path().join("taken.env");
+    std::fs::write(&taken, b"").expect("a file");
+    let refused = auth(data.path(), &["rotate-master-key", "--to-env", "--key-out", &path_of(&taken), "--json"], "");
+    assert_eq!(failed(&refused), "invalid_request");
+    assert_eq!(std::fs::read(&taken).expect("the file"), b"", "an existing file is not changed");
+    assert_eq!(key_file(data.path()), before, "nothing changed");
+    // The CLI makes the key and writes it (mode 0600) before it sends the op; the output holds no key.
+    let out = keys.path().join("server.env");
+    let rotated = auth(data.path(), &["rotate-master-key", "--to-env", "--key-out", &path_of(&out)], "");
+    assert_eq!(rotated.status.code(), Some(0), "{rotated:?}");
+    let line = String::from_utf8(std::fs::read(&out).expect("the key file")).expect("text");
+    let value = line.trim_end().strip_prefix("FERROBASE_SECRET_KEY=").unwrap_or_else(|| panic!("the env line: {line:?}"));
     assert_eq!(value.len(), 43, "{value}");
-    assert_eq!(key_file(data.path()), before, "--to-env changes no file");
+    assert!(!String::from_utf8_lossy(&rotated.stdout).contains(value), "the key is not printed");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::symlink_metadata(&out).expect("meta").permissions().mode() & 0o777, 0o600);
+    }
     let (status, _) = get_with(&format!("{}/api/auth/me", server.url), &access);
     assert_eq!(status, 200);
+    drop(server);
+    // Review 12, item 5: secret.key is the marker; with no variable the command names it, and the key file opens the
+    // data.
+    let refused = auth(data.path(), &["settings", "get", "--json"], "");
+    assert_eq!(failed(&refused), "storage");
+    let message = json_of(&refused)["error"]["message"].as_str().unwrap_or_default().to_string();
+    assert!(message.contains("FERROBASE_SECRET_KEY") && !message.contains("reset-secrets"), "{message}");
+    ok(&auth(data.path(), &["settings", "get", "--json", "--env-file", &path_of(&out)], ""));
+    // The direct path: the same order with no server.
+    let again = keys.path().join("direct.env");
+    let rotated =
+        auth(data.path(), &["rotate-master-key", "--to-env", "--key-out", &path_of(&again), "--env-file", &path_of(&out), "--json"], "");
+    assert!(ok(&rotated)["rewrapped"].as_u64().is_some_and(|count| count >= 1));
+    ok(&auth(data.path(), &["settings", "get", "--json", "--env-file", &path_of(&again)], ""));
 }
 
 /// Plan Task 12 `cli_reset_secrets_needs_a_stopped_server`: beside a server, `reset-secrets --yes` exits 1 with a

@@ -184,7 +184,8 @@ pub(crate) fn remove_new_key_file(data: &Path) {
     }
 }
 
-/// True when `<data>/secret.key` holds the key `master`. A missing file is false.
+/// True when `<data>/secret.key` holds the key `master`. A missing file and the marker of a key in the environment are
+/// false.
 ///
 /// # Errors
 ///
@@ -192,7 +193,10 @@ pub(crate) fn remove_new_key_file(data: &Path) {
 pub(crate) fn key_file_holds(data: &Path, master: &MasterKey) -> AuthResult<bool> {
     let path = data.join(SECRET_KEY_FILE);
     match std::fs::symlink_metadata(&path) {
-        Ok(_) => Ok(bool::from(MasterKey::from_bytes(&*read_key_file(&path)?)?.check.ct_eq(&master.check))),
+        Ok(_) => match read_key_or_marker(&path)? {
+            KeyFile::Key(key) => Ok(bool::from(MasterKey::from_bytes(&key)?.check.ct_eq(&master.check))),
+            KeyFile::EnvMarker => Ok(false),
+        },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(unreadable(&path, &error)),
     }
@@ -483,6 +487,79 @@ fn unreadable(path: &Path, error: &dyn fmt::Display) -> AuthError {
 /// then the checks on the open file: a regular file, mode 0600, owned by the effective user of the process, 32 bytes.
 #[cfg(unix)]
 fn read_key_file(path: &Path) -> AuthResult<Zeroizing<[u8; 32]>> {
+    match read_key_or_marker(path)? {
+        KeyFile::Key(key) => Ok(key),
+        KeyFile::EnvMarker => Err(AuthError::storage(format!(
+            "the master key of this data directory is in the variable {SECRET_KEY_ENV}: a master key rotation with --to-env \
+             moved it there, and {} holds no key. Set {SECRET_KEY_ENV} (in the environment or the .env file) to the value \
+             of the --key-out file of that rotation",
+            path.display()
+        ))),
+    }
+}
+
+/// Writes a new master key to `path` as the line `FERROBASE_SECRET_KEY=<base64url>` of a `.env` file, before a rotation
+/// with `--to-env` sends it (review 12, item 1): the file must not exist; it is made with mode 0600 (no link is
+/// followed), and the file and its directory are synced. So the key is on disk before any database row is sealed with
+/// it, and the file opens the data (`--env-file`). Returns the key as the op takes it (base64url).
+///
+/// # Errors
+///
+/// `invalid_request` when the file exists; `storage` when it cannot be written.
+#[cfg(unix)]
+pub fn write_key_out(path: &Path, key: &[u8; 32]) -> AuthResult<Zeroizing<String>> {
+    let encoded = Zeroizing::new(BASE64URL_NOPAD.encode(key));
+    let line = Zeroizing::new(format!("{SECRET_KEY_ENV}={}\n", encoded.as_str()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::AlreadyExists => AuthError::new(
+                "invalid_request",
+                400,
+                format!("{} exists: --key-out takes a new file, so that no key is lost", path.display()),
+            ),
+            _ => AuthError::storage(format!("the key file {} cannot be made: {error}", path.display())),
+        });
+    let written = file.and_then(|mut file| {
+        file.write_all(line.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|error| AuthError::storage(format!("the key file {} cannot be written: {error}", path.display())))
+    });
+    if let Err(error) = written {
+        if error.code != "invalid_request" {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::File::open(&dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| AuthError::storage(format!("the directory of the key file {} cannot be synced: {error}", path.display())))?;
+    Ok(encoded)
+}
+
+/// The text of `secret.key` after a master key rotation with `--to-env` (review 12, item 5): no key, but where it is.
+/// It is not 32 bytes long, so it is never read as a key.
+pub const ENV_MARKER: &[u8] = b"ferrobase: this file holds no key. The master key of this data directory is in the variable \
+FERROBASE_SECRET_KEY: a rotation with --to-env moved it there.\n";
+
+/// What a key file holds.
+enum KeyFile {
+    /// A key.
+    Key(Zeroizing<[u8; 32]>),
+    /// The marker [`ENV_MARKER`].
+    EnvMarker,
+}
+
+/// The key of a key file, or its marker. The checks of [`read_key_file`] apply to both.
+fn read_key_or_marker(path: &Path) -> AuthResult<KeyFile> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits())
@@ -504,14 +581,54 @@ fn read_key_file(path: &Path) -> AuthResult<Zeroizing<[u8; 32]>> {
             meta.uid()
         )));
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(33));
-    // One byte more than a key: a longer file is refused without reading all of it.
-    (&mut file).take(33).read_to_end(&mut bytes).map_err(|error| unreadable(path, &error))?;
+    let longest = ENV_MARKER.len().max(32) + 1;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(longest));
+    // One byte more than the longest content: a longer file is refused without reading all of it.
+    (&mut file).take(longest as u64).read_to_end(&mut bytes).map_err(|error| unreadable(path, &error))?;
+    if bytes.as_slice() == ENV_MARKER {
+        return Ok(KeyFile::EnvMarker);
+    }
     bytes
         .as_slice()
         .try_into()
-        .map(Zeroizing::new)
+        .map(|key| KeyFile::Key(Zeroizing::new(key)))
         .map_err(|_| AuthError::storage(format!("the master key file {} does not hold 32 bytes", path.display())))
+}
+
+/// Puts [`ENV_MARKER`] in place of `<data>/secret.key` after a rotation with `--to-env` (review 12, item 5): a
+/// temporary file (mode 0600, synced) takes the name, then the directory is synced. A crash leaves the old file or the
+/// marker, never a short file.
+///
+/// # Errors
+///
+/// `storage` when the file cannot be written.
+#[cfg(unix)]
+pub(crate) fn write_env_marker(data: &Path) -> AuthResult<()> {
+    let path = data.join(SECRET_KEY_FILE);
+    let failed = |error: &dyn fmt::Display| {
+        AuthError::storage(format!(
+            "the rotation committed and the key is in {SECRET_KEY_ENV}, but {} cannot be replaced by its marker: {error}; \
+             remove that file, and set {SECRET_KEY_ENV} before the next start",
+            path.display()
+        ))
+    };
+    let temporary = data.join(format!("{SECRET_KEY_FILE}.new-{}", HEXLOWER.encode(&random::bytes::<8>()?)));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(ENV_MARKER)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(failed(&error));
+    }
+    std::fs::File::open(data).and_then(|dir| dir.sync_all()).map_err(|error| failed(&error))
 }
 
 /// Makes the key file from a new key: a temporary file in the same directory (mode 0600, synced), linked to the final
