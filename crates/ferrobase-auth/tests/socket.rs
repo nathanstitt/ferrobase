@@ -108,6 +108,67 @@ async fn hello_for_an_ended_session() {
     assert_refused(client, &answer, "session_ended", 4003).await;
 }
 
+/// Sets `column` of the session row `session` to `value` (a system write, as the probe of review 13 did), so a session
+/// is at a limit with no move of the clock: the hourly trim does not run.
+fn set_session(auth: &TestAuth, session: &str, column: &str, value: i64) {
+    let sql = match column {
+        "expires_at" => "UPDATE _sessions SET expires_at = ?1 WHERE id = ?2",
+        "last_used_at" => "UPDATE _sessions SET last_used_at = ?1 WHERE id = ?2",
+        other => panic!("no column {other}"),
+    };
+    let session = session.to_string();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute(sql, rusqlite::params![value, session])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("a write of the session row");
+}
+
+/// Review 13, item 1 (spec 8): a session at its absolute limit is ended for `hello` and for the `token` frame, as for
+/// refresh: `session_ended` and close 4003, before the trim ends the row. The positive control is the same socket and
+/// session before the limit.
+#[tokio::test]
+async fn hello_and_token_frame_refuse_a_session_at_its_absolute_limit() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (mut client, answer) = auth.socket(&signed.access_token).await;
+    assert_ready(&answer, &user.id);
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    assert_eq!(client.next().await["t"], "token", "the positive control");
+    set_session(&auth, &signed.session, "expires_at", auth.clock().now_ms());
+    client.send(json!({"t": "token", "id": "t2"})).await;
+    let refused = client.next().await;
+    assert_eq!((refused["code"].as_str(), refused["id"].as_str()), (Some("session_ended"), Some("t2")), "{refused}");
+    assert_eq!(client.close_code().await, Some(4003));
+    let (client, answer) = auth.socket(&signed.access_token).await;
+    assert_refused(client, &answer, "session_ended", 4003).await;
+}
+
+/// Review 13, item 1 (spec 8): a session at its idle limit is ended for `hello` and for the `token` frame, as for
+/// refresh, and a refused frame does not count as a use: a later `hello` is refused too.
+#[tokio::test]
+async fn hello_and_token_frame_refuse_a_session_at_its_idle_limit() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (mut client, answer) = auth.socket(&signed.access_token).await;
+    assert_ready(&answer, &user.id);
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    assert_eq!(client.next().await["t"], "token", "the positive control");
+    // The uses that the timer has not written yet go to the row first, so the row's value is the last use.
+    auth.auth().flush_last_used().expect("a flush");
+    let idle_ms = i64::from(auth.auth().settings().session_idle_days) * 24 * 60 * 60 * 1000;
+    set_session(&auth, &signed.session, "last_used_at", auth.clock().now_ms() - idle_ms);
+    client.send(json!({"t": "token", "id": "t2"})).await;
+    let refused = client.next().await;
+    assert_eq!((refused["code"].as_str(), refused["id"].as_str()), (Some("session_ended"), Some("t2")), "{refused}");
+    assert_eq!(client.close_code().await, Some(4003));
+    let (client, answer) = auth.socket(&signed.access_token).await;
+    assert_refused(client, &answer, "session_ended", 4003).await;
+}
+
 /// Spec 9.3: the `hello` of a disabled user is `user_disabled`, and closes with 4003. The user is disabled by a
 /// system write with no auth function, so its session row stays live (Task 15 ends it at the commit): the `hello`
 /// reads the user row.

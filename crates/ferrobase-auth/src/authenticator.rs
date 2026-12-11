@@ -32,6 +32,7 @@ struct SessionRow {
     mfa: bool,
     ended: bool,
     expires_at: i64,
+    last_used_at: i64,
     /// The role and `disabled` of the user; `None` when the user is gone.
     account: Option<(String, bool)>,
 }
@@ -39,18 +40,19 @@ struct SessionRow {
 /// The session `id` and its user, with one read.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
     conn.query_row(
-        "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, u.role, u.disabled \
-         FROM _sessions s LEFT JOIN users u ON u.id = s.user WHERE s.id = ?1",
+        "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
+         u.disabled FROM _sessions s LEFT JOIN users u ON u.id = s.user WHERE s.id = ?1",
         [id],
         |row| {
-            let role: Option<String> = row.get(5)?;
-            let disabled: Option<bool> = row.get(6)?;
+            let role: Option<String> = row.get(6)?;
+            let disabled: Option<bool> = row.get(7)?;
             Ok(SessionRow {
                 user: row.get(0)?,
                 kind: row.get(1)?,
                 mfa: row.get(2)?,
                 ended: row.get(3)?,
                 expires_at: row.get(4)?,
+                last_used_at: row.get(5)?,
                 account: role.map(|role| (role, disabled.unwrap_or(true))),
             })
         },
@@ -58,9 +60,17 @@ fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Optio
     .optional()
 }
 
-/// The role of the user of a live session row, or the refusal: the session ended, the user is gone or disabled.
-fn check(row: &SessionRow) -> Result<String, AuthRefusal> {
+/// The role of the user of a live session row, or the refusal: the session ended or is at a limit, the user is gone or
+/// disabled. A session at its absolute limit or at its idle limit is ended for a socket, as it is for refresh (spec 8,
+/// review 13); the trim ends the row later. The last use is the later of the row and the use that the timer did not
+/// write yet.
+fn check(auth: &Auth, id: &str, row: &SessionRow, now: i64) -> Result<String, AuthRefusal> {
     if row.ended {
+        return Err(AuthRefusal::SessionEnded);
+    }
+    let idle_ms = i64::from(auth.settings().session_idle_days) * 24 * 60 * 60 * 1000;
+    let last_used_at = row.last_used_at.max(auth.pending_use_of(id).unwrap_or(i64::MIN));
+    if now >= row.expires_at || now.saturating_sub(last_used_at) >= idle_ms {
         return Err(AuthRefusal::SessionEnded);
     }
     match &row.account {
@@ -98,7 +108,7 @@ impl Authenticator for AuthAuthenticator {
         if row.user != claims.sub || row.kind != claims.knd {
             return Err(AuthRefusal::InvalidToken);
         }
-        let role = check(&row)?;
+        let role = check(auth, &claims.sid, &row, now)?;
         auth.note_use(&claims.sid, now);
         let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
         // An impersonation session has no refresh: its socket ends with the session (Task 15 closes it then).
@@ -128,7 +138,8 @@ impl Authenticator for AuthAuthenticator {
             .db
             .system_write(Vec::new(), move |tx| -> Result<Result<(String, i64), AuthRefusal>, WriteError> {
                 let Some(row) = read_session(tx, &id)? else { return Ok(Err(AuthRefusal::InvalidToken)) };
-                if let Err(refusal) = check(&row) {
+                // A refusal returns before `note_use`, so a session past its idle limit gets no new use.
+                if let Err(refusal) = check(&service, &id, &row, now) {
                     return Ok(Err(refusal));
                 }
                 if row.kind != SessionKind::User.as_str() {
