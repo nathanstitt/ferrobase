@@ -59,10 +59,13 @@ struct Version {
     pre: Vec<String>,
 }
 
-/// A number of a version: `0` or a digit 1 to 9 and more digits.
+/// npm's `MAX_SAFE_INTEGER`: a larger number of a version is not valid (review 19).
+const MAX_NUMBER: u64 = 9_007_199_254_740_991;
+
+/// A number of a version: `0` or a digit 1 to 9 and more digits, at most [`MAX_NUMBER`].
 fn number(text: &str) -> Option<u64> {
     let valid = text == "0" || (text.starts_with(|c: char| ('1'..='9').contains(&c)) && text.bytes().all(|b| b.is_ascii_digit()));
-    if valid { text.parse().ok() } else { None }
+    if valid { text.parse().ok().filter(|n| *n <= MAX_NUMBER) } else { None }
 }
 
 /// The pre-release parts of `1.2.3-<text>`: dot-separated, each not empty, of `[0-9A-Za-z-]`, a number with no leading zero.
@@ -138,11 +141,14 @@ struct Partial {
 
 impl Partial {
     fn parse(text: &str) -> Option<Partial> {
-        let text = text.strip_prefix(['v', '=']).unwrap_or(text);
+        // As npm (review 19): one `v` before the version (`=v1.2.3`; the `=` is the operator, so `==1.2.3` and
+        // `v=1.2.3` are no ranges); a build part after a partial version too (`2.24+build`); a pre-release only after
+        // three parts, and none of a wildcard (`2.24.x-rc` is `2.24.x`).
+        let text = text.strip_prefix('v').unwrap_or(text);
         let (text, build) = text.split_once('+').map_or((text, None), |(a, b)| (a, Some(b)));
         let (text, pre) = text.split_once('-').map_or((text, None), |(a, b)| (a, Some(b)));
         let parts: Vec<&str> = text.split('.').collect();
-        if parts.is_empty() || parts.len() > 3 || ((pre.is_some() || build.is_some()) && parts.len() != 3) {
+        if parts.is_empty() || parts.len() > 3 || (pre.is_some() && parts.len() != 3) {
             return None;
         }
         let mut numbers = [None; 3];
@@ -161,7 +167,11 @@ impl Partial {
         }
         let pre = match pre {
             Some(pre) if !wild => pre_release(pre)?,
-            Some(_) => return None,
+            // npm drops the pre-release of a wildcard (its text must still be a pre-release).
+            Some(pre) => {
+                pre_release(pre)?;
+                vec![]
+            }
             None => vec![],
         };
         Some(Partial { numbers, pre })
@@ -236,6 +246,10 @@ fn comparator_set(text: &str) -> Option<Vec<Comparator>> {
     let mut tokens: Vec<String> = vec![];
     let mut pending = String::new();
     for word in words {
+        // An operator is one word: `> = 1.2.3` is no range (review 19).
+        if !pending.is_empty() && word.starts_with(['<', '>', '=', '~', '^']) {
+            return None;
+        }
         pending.push_str(word);
         if !matches!(pending.as_str(), "<" | "<=" | ">" | ">=" | "=" | "~" | "~>" | "^") {
             tokens.push(std::mem::take(&mut pending));
@@ -362,6 +376,30 @@ mod tests {
             let version = Version::parse(version).unwrap();
             assert_eq!(range_includes(range, &version), expected, "{range}");
         }
+    }
+
+    /// The 92 cases of review 19, written by `tools/npm-range-vectors.cjs` with npm's `semver` 7.8.6: among them `==`
+    /// and an operator split by a space (refused), `2.24.x-rc` and `2.24+build` (accepted), and a number above
+    /// 2^53 - 1 (refused).
+    #[test]
+    fn ranges_agree_with_the_npm_vectors() {
+        let text = include_str!("npm-range-vectors.tsv");
+        let mut count = 0;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [version, range, expected] = fields.as_slice() else { panic!("bad vector line {line:?}") };
+            let range: String = serde_json::from_str(range).unwrap();
+            let expected = match *expected {
+                "true" => Some(true),
+                "false" => Some(false),
+                "invalid" => None,
+                other => panic!("bad result {other:?}"),
+            };
+            let version = Version::parse(version).unwrap();
+            assert_eq!(range_includes(&range, &version), expected, "{range:?} for {version:?}");
+            count += 1;
+        }
+        assert_eq!(count, 92);
     }
 
     #[test]
