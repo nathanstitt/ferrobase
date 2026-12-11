@@ -340,7 +340,6 @@ impl DevSession {
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
         let lock = lock_data_dir(&data)?;
         tracing::info!(data = %data.display(), "data directory locked");
-        tracing::warn!("ferrobase dev is a server for development only: it gives the source of the app to each local page");
         let inputs = Arc::new(BackendInputs::load(&app).await?);
         let backend = start_on_blocking_thread(inputs.clone(), &data, &dev_users, &settings).await?.map_err(StartFailure::into_error)?;
         let session = session_id()?;
@@ -696,7 +695,7 @@ impl DevSession {
     /// A failed batch (rule 1 of spec 10): the site keeps its files, each page gets the error, and the `failed` event.
     fn fail(&mut self, changed: Vec<String>, errors: Vec<Diagnostic>) {
         for error in &errors {
-            tracing::error!("error: {}", printable(&error.to_string()));
+            tracing::error!(code = %printable(&error.code), "error: {}", printable(&error.to_string()));
         }
         self.error = Some(errors.clone());
         self.publish();

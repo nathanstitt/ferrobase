@@ -1,6 +1,7 @@
 //! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
-//! builds, migrates and serves it; `migrate` writes, checks, lists and reverses migrations; `schema print`
+//! builds, migrates and serves it; `dev` (experimental) serves it for development and builds it again when a file
+//! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
 //! prints a compiled schema.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
@@ -204,6 +205,38 @@ enum Command {
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
     },
+    /// Experimental: serve the app for development, and build it again when a file changes.
+    ///
+    /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
+    /// output in memory (nothing goes into the app directory or into <data>/web), and tells each open page to load
+    /// the change. A change of server code or of a schema starts the backend again in the process. It is for
+    /// development only: it serves the source text of the app and accepts an unverified user id. Stdout has one JSON
+    /// line for each event (ready, built, failed, backend, applied); the log goes to stderr. A build error of the app
+    /// does not stop the server. Exit 1: a failure at start that is no build error of the app (a locked data
+    /// directory, a port in use). Exit 2: a usage error.
+    Dev {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The data directory: the database and the React Compiler cache.
+        #[arg(long)]
+        data: PathBuf,
+        /// The port on 127.0.0.1 (0 is a free port).
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Accept an unverified user id from each client (required).
+        #[arg(long)]
+        insecure_dev_auth: bool,
+        /// Add this user to `users` at start when it is missing, as for `serve`. Only with --insecure-dev-auth.
+        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
+        dev_user: Vec<DevUser>,
+        /// A JavaScript change gives a full reload of the page. A style change still gives a stylesheet update.
+        #[arg(long)]
+        no_fast_refresh: bool,
+        /// Read the file system at an interval, for a file system that gives no change events.
+        #[arg(long)]
+        watch_poll: bool,
+    },
     /// Write, check, list and reverse migrations.
     Migrate {
         #[command(subcommand)]
@@ -340,11 +373,21 @@ impl Command {
         }
     }
 
-    /// The default log filter: `serve` and `build` log their start-up at `info`; the other commands
+    /// The `--insecure-dev-auth` flag and the `--dev-user` values of `serve` and `dev`.
+    fn dev_auth(&self) -> Option<(bool, &[DevUser])> {
+        match self {
+            Command::Serve { insecure_dev_auth, dev_user, .. } | Command::Dev { insecure_dev_auth, dev_user, .. } => {
+                Some((*insecure_dev_auth, dev_user))
+            }
+            _ => None,
+        }
+    }
+
+    /// The default log filter: `serve`, `dev` and `build` log their start-up at `info`; the other commands
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
         match self {
-            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
+            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
             Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } => "warn",
         }
     }
@@ -364,6 +407,9 @@ fn init_tracing(default: &str) {
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .init();
 }
+
+/// Why `serve` and `dev` refuse to start with no `--insecure-dev-auth`.
+const NO_AUTHENTICATION: &str = "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development.";
 
 /// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
 const MIN_KEEPALIVE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -407,7 +453,7 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
+    if let Some((false, dev_user)) = cli.command.dev_auth()
         && !dev_user.is_empty()
     {
         // An argument error: clap prints it with the usage and exits with code 2.
@@ -418,7 +464,7 @@ fn main() -> ExitCode {
             )
             .exit();
     }
-    if let Command::Serve { dev_user, .. } = &cli.command
+    if let Some((_, dev_user)) = cli.command.dev_auth()
         && let Some(message) = conflicting_roles(dev_user)
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
@@ -518,9 +564,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             aggregate_interval_ms,
         } => {
             if !insecure_dev_auth {
-                bail!(
-                    "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
-                );
+                bail!(NO_AUTHENTICATION);
             }
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
@@ -539,6 +583,21 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             let settings = ferrobase::Settings { retention, sync };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
+        }
+        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
+            if !insecure_dev_auth {
+                bail!(NO_AUTHENTICATION);
+            }
+            let args = ferrobase::dev::DevArgs {
+                app,
+                data,
+                port,
+                dev_users: dev_user,
+                fast_refresh: !no_fast_refresh,
+                watch_poll,
+                settings: ferrobase::Settings::default(),
+            };
+            ferrobase::dev::dev(args).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

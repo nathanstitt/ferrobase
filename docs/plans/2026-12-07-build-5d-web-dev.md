@@ -1428,6 +1428,15 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<()>;
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase --test dev_command`. Expected: `9 passed`. (CI runs this file on macOS too, in the part `rest`; the local Mac run stays for `dev_watcher` only.)
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the command ferrobase dev (experimental)"`.
 
+**Corrections after Task 25 (as built; later tasks use these):**
+- The test of a broken app at start breaks `.env.development` (code `env_file_invalid`), not `app/index.tsx`: the routes are lazy (U3), so the first build reads no route, and a syntax error in a route (also in the root layout) gives `ready` with `state: "ok"` and shows only when a page opens the route.
+- The `error:` log line of a failed batch has the field `code=<code>`.
+- The warning at start is in `dev::dev`, with the text of this task; the session has no warning of its own.
+- `dev::dev` returns only with an error: a server that stops, or a loop that ends (the watcher stopped; the text tells the developer to start again), so the exit code is 1, never 0 (spec 5).
+- The harness is `tests/common/dev_server.rs` (included by path), not `tests/common/mod.rs`: the other tests of the binary include `mod.rs` and would have dead code. `DevServer` reads stdout on a thread into a channel, so that a wait fails at `HANG_GUARD`.
+- The test of the exit after a held stop is `a_stop_that_cannot_end_does_not_hold_the_exit`, with the test hook `FERROBASE_TEST_DEV_END_ON_STDIN` (a line on stdin: hold a write, fire the stop limit, end the change source). Mutation `drop(runtime)` in place of `shutdown_timeout`: the test fails at the hang guard.
+- `dev_command.rs` has 10 tests (the nine of this task and the exit test).
+
 **PR group 7: Tasks 20 to 25.** `serve` runs on the shared backend value. `ferrobase dev` exists and its help says "Experimental".
 
 ### Task 26: Browser tests of stage 1, CI and the README
