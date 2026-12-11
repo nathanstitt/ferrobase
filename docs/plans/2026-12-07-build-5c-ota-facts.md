@@ -5,7 +5,7 @@ fact, `true` or `false`, the evidence (file, command, output line), the date, an
 
 ## The device run (Tasks 3 to 6)
 
-Command (one run for both platforms), run on 2026-12-09 by the implementer agent of Tasks 3 to 6 with the owner's
+Command (one run for both platforms), run on 2026-12-09 by the implementer of Tasks 3 to 6 with the owner's
 permission; iOS simulator "iPhone 17 Pro Max" (iOS 26.5), Android emulator AVD `Medium_Phone`:
 
 ```
@@ -31,7 +31,7 @@ Earlier runs of the same day, and what they changed:
 | 3 | iOS 55 ok, 1 failed; Android 54 ok, 2 failed | long refusal on both: the device logs cut a line near 1 KB (os_log) and 4 KB (logcat) (fixed: the fixture writes a long message in parts). Android smoke: bash's job notice of the stopped log reader was the last line of the smoke log (fixed: the reader's end is waited for) |
 | 4 | 56 ok, 0 failed on each platform | |
 
-Runs of 2026-12-10 (the implementer agent, owner's permission for this lane):
+Runs of 2026-12-10 (the implementer, owner's permission for this lane):
 
 | Run | Result | Cause and fix |
 |---|---|---|
@@ -45,7 +45,7 @@ Runs of 2026-12-10 (the implementer agent, owner's permission for this lane):
 | Fact | A rejection `E_UPDATES_REFUSED: <JSON>` reaches JavaScript with the code and the whole JSON text |
 | Host | Task 1 Step 5: the vectors `refusal` (11) of `crates/ferrobase-build/tests/fixture-ota/ota-vectors.json`; `tools/ota-patch-check.sh` → `swift: 342 checks of 148 vectors ok`, `kotlin: 342 checks of 148 vectors ok`. `refusalMessage` of both files gives the message that JavaScript must get |
 | Device | Step `N1` (5 checks): `ios: N1 ok`, `android: N1 ok`. The app line (iOS): `[fixture-ota] error code=E_UPDATES_REFUSED message={"status":426,"body":"{\"error\": \"update-app\", \"bytecodeVersion\": \"99\", …}"}`; `refusal-json: status 426, body.error = "update-app"`; no `fetch` line; the server log has one `GET /hbc-99/ios/d96d929fe17c09bbca08/manifest.json 426` and no request below `/assets/` |
-| Date, who | 2026-12-09, the implementer agent (owner's permission) |
+| Date, who | 2026-12-09, the implementer (owner's permission) |
 
 ## N2: the server names the bundle in the binary — true (iOS and Android)
 
@@ -54,7 +54,7 @@ Runs of 2026-12-10 (the implementer agent, owner's permission for this lane):
 | Fact | A server can name the bundle in the binary; the launcher then selects it with no download |
 | Host | `python3 -I tools/ota-update-id.py <copy>` on two copies of one build output (`e2e-native/out/<platform>`): iOS `3ea717d4ce8d0ea8906162a82602dea8` twice, Android `fbc18d6b6120a5e7719a6f23db757bf5` twice (the embedded id is a function of the files) |
 | Device | Step `N2` (5 checks; first window: the app runs A): `ios: N2 ok`, `android: N2 ok`. After E is published and the app starts: the start lines are `label=A`, then `label=undefined`; the last start line is `updateId=<id of E> embedded=true` (iOS `3ea717d4…`, Android `fbc18d6b…`); `fetch fetched id=<id of E>`; the server log of the window has three `manifest.json 200` (check, fetch, and the check of E) and no request below `/assets/`. Android too downloads nothing (the "files once" fallback of section 5 is not needed) |
-| Date, who | 2026-12-09, the implementer agent (owner's permission) |
+| Date, who | 2026-12-09, the implementer (owner's permission) |
 
 ## N3: the fallback to `previous` and the refused list — true (iOS and Android)
 
@@ -66,7 +66,7 @@ Runs of 2026-12-10 (the implementer agent, owner's permission for this lane):
 | **The iOS crash after the rollback (run 2 of 3; root-caused 2026-12-10, fixed by react-native-worklets 0.14)** | Run 2: the launcher logged `[OneUpdates] update 5c7c4a4c… failed before first render, rolling back: …`, and 10 ms later `launchd_sim: … exited due to SIGSEGV \| sent by exc handler[12357], ran for 780ms`. The state was saved before the crash (`N3 again` of that run: A ran, T refused, no download). **Cause** (crash reports of a capture loop: 3 crashes in 20 runs with no debugger, 0 in 17 under lldb; the full run of 2026-12-10 crashed the same way in N2): `react-native-worklets` 0.13.x frees a JSI value from Hermes's finalizer thread while the old runtime is destroyed. `cleanupRuntimeAware` (`Common/cpp/worklets/SharedItems/Serializable/Serializable.h:43-45`) calls `jsi::Value::~Value` when `WorkletRuntimeRegistry` says the React Native runtime is alive; Hermes runs the `NativeState` destructor (`SerializableJSRef`) on its own thread, and the registry entry goes only when `Runtime::~Runtime` (`HadesGC::finalizeAll`) finalizes the collector on the JavaScript thread. That is a use after free (SIGSEGV at 0x0). Not in the launcher patch and not in One. **Any in-session reload can hit it** (One's `reload()` and the rollback). Fixed upstream in 0.14.x: `cleanupRuntimeAware` reads `RNRuntimeStatus`, which `WorkletsModule invalidate` sets dead before the runtime is destroyed. The fixture now has `react-native-worklets` ~0.14.1 and `react-native-reanimated` ~4.8.1 (4.7 accepts only 0.13): the same capture loop gave 0 crashes in 20 rollbacks and 20 reloads (E to A). See `task-5-report.md`, "iOS rollback crash" and "Worklets 0.14" |
 | A kill before the proof (`N3 killed`) | `ios: N3 killed ok`, `android: N3 killed ok` (runs 3 and 4): one `[fixture] hang` line (the runner ended the app on that line of a live reader of the device log); after the next start the last start line is `label=A` and the app has `E_UPDATES_BAD_UPDATE` `{"id":"<id of H>","reason":"the app stopped before the …`; one `200` for H's launch file; the process runs |
 | A native crash | Not run as a step; same code path as the kill (plan Decision 9: `launching` set, the process gone). Run 2 above is in fact such a crash (SIGSEGV before the proof), and the next start fell back and refused the update |
-| Date, who | 2026-12-09, the implementer agent (owner's permission) |
+| Date, who | 2026-12-09, the implementer (owner's permission) |
 
 ## N6: the launch proof on a device — true (iOS and Android)
 
@@ -75,7 +75,7 @@ Runs of 2026-12-10 (the implementer agent, owner's permission for this lane):
 | Fact | The bundle of `build-native` calls One's launch proof when updates are on |
 | Host | Section 21 (S0) again on the branch with the patched One: `target/debug/ferrobase build-native --app e2e-native/fixture --platform ios --out <dir> --plain-js --no-minify`, then `grep -c markLaunchSuccessful <dir>/bundle.js` → `4` on the Mac; the same command on Linux (`buri-run`, 2026-12-10) → `4` |
 | Device | Step `N6` (4 checks): `ios: N6 ok`, `android: N6 ok`. The step installs the copy clean, so A has no proven launch before it; the first window (a precondition) has `fetch fetched id=<id of A>`, `reload`, the start line of A and the mark line `[fixture] mark 1` (the root layout committed), and one `200` for A's launch file. After the runner ends the app and starts it: one start line, `updateId=<id of A> embedded=false … label=A`; `check none`; no `E_UPDATES_BAD_UPDATE`. The negative control is `N3 killed`: an update with no proof is refused at the next start |
-| Date, who | 2026-12-09, the implementer agent (owner's permission) |
+| Date, who | 2026-12-09, the implementer (owner's permission) |
 
 ## Extra device proofs of the launcher patch (Task 1, fix rounds 1 and 2) — true (iOS and Android)
 
@@ -100,7 +100,7 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 | Result | Mac (arm64) and Linux (x86_64), debug and release: `fixtureFingerprint ios a988eb0980a2b7239a94`, `fixtureFingerprint android a9633b163ea6e658e581`; the 35 `fixtureInput` lines are equal |
 | Three CI targets | After the push: the job `fixture-id-agree` compares the `fixtureFingerprint` lines of macOS arm64, Linux x86_64 and Linux arm64 and fails when they differ |
 | Effect | The fingerprints of the fixture changed (iOS `d9ce1cfe…` → `a988eb09…`, Android `1698b50a…` → `a9633b16…`): the device binaries in `e2e-native/bin` are stale; `e2e-native/build-binaries.sh ios` and `android` build them again |
-| Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
+| Date, who | 2026-12-10, the implementer of Tasks 7 and 8 |
 | Then: the input set (commit "Fingerprint: …") | The fingerprint now hashes every native source directory (`apple/`, `shared/`, and React Native's `React/`, `ReactApple/`, `Libraries/`, `ReactAndroid/`, `ReactCommon/` were missing) and build files at any depth, and each fixed name is looked up with the case of the name on the disk. New values, equal on the Mac and on Linux: `fixtureFingerprint ios 3f75717d26e6df1e0704`, `fixtureFingerprint android 43d9302f58e056521720` (the example app too: iOS `e7758605a488e0482ac7`, Android `59785abfbbcdddd7d1f3`). The device binaries were built again with these values (`e2e-native/build-binaries.sh ios` and `android`); then `e2e-native/ota-spike.sh ios android` ended with `ios: ota-spike 56 checks ok, 0 failed` and `android: ota-spike 56 checks ok, 0 failed` |
 | Then: codegen and `build/` (commit d81d867) | The codegen specs (`codegenConfig.jsSrcsDir`) are inputs; `build/` is skipped only at the package root or in a native directory. Mac = Linux: iOS `3cc2bb6928b2ce2837e5`, Android `8353807edc920bd3e6bf`; binaries built again; `ota-spike.sh`: 56 ok on each platform |
 | Then: the review round (commit "Fingerprint review: …") | Each native source and build file of a package is an input wherever it is (by extension), with the JSON and properties files beside them, the `codegenConfig` object, links followed; editor files skipped; the app's `react-native.config.*` is an input. The first run of this change gave other values on Linux than on the Mac: the files were hashed in the order of the directory read (APFS sorts, ext4 and tmpfs do not); they are now sorted (test `the_order_of_a_directory_read_does_not_change_it`, RED on Linux without the sort). Mac = Linux: `fixtureFingerprint ios d5be003ab42da842367c`, `fixtureFingerprint android bd842f7260697498e51d` (example: iOS `0fd9673bdcdb19e9d3be`, Android `53b8910e83bb3a46909d`). Binaries built again (iOS `updateId=9224f3b76acc26c2bd3f10603451ef4b`, Android `updateId=3426a1743ed6b32b4ba739e98403532e`); `ota-spike.sh ios android`: `ios: ota-spike 56 checks ok, 0 failed`, `android: ota-spike 56 checks ok, 0 failed` (after `build-binaries.sh` got `--no-daemon`: a Gradle daemon kept from earlier builds ran out of heap) |
@@ -121,12 +121,12 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 | macOS (arm64) | The same six values, in both runs. The comparison printed `the fixture bytecode is byte-equal on the three targets` (for the two hosts) |
 | Three CI targets | After the push: the job `fixture-id-agree` fails when a `fixtureBundleId` differs, and prints whether the `fixtureHbcSha256` lines are equal. The owner adds the line of the first CI run here |
 | If CI shows other bytecode | Each phone then downloads the bundle one time after an install (spec section 5). No design change; the owner accepts that or asks for the cause |
-| Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
+| Date, who | 2026-12-10, the implementer of Tasks 7 and 8 |
 | The source hash in the header (review of Task 11) | A Hermes bytecode file of version 99 (`hermes-v260318099.0.4`) holds at bytes 12 to 31 the SHA-1 of the JavaScript that `hermesc` compiled. A build uses a known bytecode file (Task 10, `KnownBytecode`) only when those bytes are the SHA-1 of its own plain JavaScript, so the file of another bundle is never used under a wrong bundle id. Proof: `crates/ferrobase-build/tests/fingerprint_review11.rs`, `the_bytecode_header_holds_the_sha1_of_its_javascript` (a real `hermesc` build and a plain JavaScript build of one app: the bytes equal the SHA-1 of `bundle.js`), on Linux x86_64 |
 
 ## Task 20: the flow `ota` and the launcher with no URL (2026-12-11)
 
-Run on 2026-12-11 by the implementer agent of Task 20 with the owner's permission, under the device lock; iOS simulator
+Run on 2026-12-11 by the implementer of Task 20 with the owner's permission, under the device lock; iOS simulator
 "iPhone 17 Pro Max" (iOS 26.5), Android emulator AVD `Medium_Phone`.
 
 | Item | Evidence |
@@ -136,6 +136,21 @@ Run on 2026-12-11 by the implementer agent of Task 20 with the owner's permissio
 | `ota embed` after the binary build gave another fingerprint (One's prebuild patches React Native's `RCTTurboModule.mm` in node_modules) | Fixed: a patched file counts with its `.vxrn.original` bytes (commit "fingerprint: …"; test `a_prebuild_patch_of_a_native_file_does_not_change_it`). The value of a clean install did not change |
 | `run.sh <platform> ota`, three runs each | `ios: 145 checks ok, 0 failed` (3 times), `android: 145 checks ok, 0 failed` (3 times); each `a whole ota run: 18 steps and 144 checks` |
 | Step `ota-damaged`: the fallback after a damaged launch file is `previous` (C), not the embedded bundle | Spec section 10, change 7; the device runs show `order C, A` on both platforms |
+
+## Task 21: after the merge of main and the fixes of review 20 (2026-12-11)
+
+Run on 2026-12-11 by the implementer of Task 21, under the device lock; iOS simulator "iPhone 17 Pro Max"
+(iOS 26.5), Android emulator AVD `Medium_Phone`.
+
+| Item | Evidence |
+|---|---|
+| The merge of main adds op-sqlite to the fixture, and the patch changes (`keepsFetch`): new fingerprints | Lock: Swift `1251a204…`, Kotlin `8dfab240…`; `tools/ota-patch-check.sh`: `swift: 361 checks of 155 vectors ok`, `kotlin: 361 checks of 155 vectors ok`. `build-binaries.sh ios`: `runtimeVersion=a1e119fb5694060911f7 bundleId=00137a895646aa7f9eee updateId=6452f66ec5981d01462db6a818bb167e`; `build-binaries.sh android`: `runtimeVersion=667b3845b8e22e075931 bundleId=aa577c77cc90d583a0f1 updateId=50d2f1333cbd7f931719fab727605d30` |
+| The table of prebuild originals (`one-dep-patches-published.lock`) is right for One 2.24.0 | `ota embed` in `build-binaries.sh ios` ran after `one prebuild` patched `RCTTurboModule.mm`, and gave the binary's own fingerprint: the original is the published file (`88665e99…`, also the file of the npm tarball `react-native-0.88.0.tgz`, whose sha512 is the integrity of the lockfile) and the patched file is vxrn's patch (`9a6f11dc…`) |
+| `run.sh ios` | `ios: 247 checks ok, 0 failed` (`a whole run: 28 steps and 246 checks`) |
+| `run.sh ios ota` | `ios: 156 checks ok, 0 failed` (`a whole ota run: 19 steps and 155 checks`); `ota-reconnect`: `order E, A`, `fetch fetched id=<A>`, one `200` for A's launch file; `ota-disconnect` and `ota-reset`: one `404` of the probe path and no request with the fingerprint |
+| `run.sh android` | `android: 247 checks ok, 0 failed` (`a whole run: 28 steps and 246 checks`) |
+| `run.sh android ota` | `android: 156 checks ok, 0 failed` (`a whole ota run: 19 steps and 155 checks`); `ota-reconnect`: `order E, A`, the fetch of A, one `200` for A's launch file |
+| Not run | The mutation "delete `state.selected = kept.selected`" of the launch glue on a device (a mutated binary of each platform); a host run of the glue (it calls Nitro, the state file and Android's `Context`, which the host harness only type-checks) |
 
 ## Concerns
 

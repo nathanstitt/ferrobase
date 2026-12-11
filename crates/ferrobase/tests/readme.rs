@@ -280,6 +280,86 @@ fn each_rewritten_rule_of_the_null_table_is_read_by_the_server() {
     }
 }
 
+/// The heading of the README part with the table of the codes of OTA updates.
+const OTA_CODES_PART: &str = "\n### Error codes of updates\n";
+
+/// Each code of the OTA design (`docs/specs/2026-12-07-build-5c-ota-design.md`, section 16) and each state code of
+/// the client module: the server's refusals, the commands, the launcher and the module.
+const OTA_CODES: &[&str] = &[
+    "update_app",
+    "no_update",
+    "invalid_request",
+    "ota_unavailable",
+    "ota_record_conflict",
+    "ota_bundle_invalid",
+    "ota_no_fingerprint",
+    "plain_js_refused",
+    "ota_unknown_update",
+    "no_earlier_release",
+    "ota_ambiguous_fingerprint",
+    "ota_unknown_line",
+    "line_retired",
+    "ota_limit",
+    "ota_store_invalid",
+    "ota_patch_missing",
+    "unsupported_version",
+    "package_missing",
+    "patch_conflict",
+    "workspace_invalid",
+    "patch_outside_app",
+    "ota_fingerprint_mismatch",
+    "worklets_reload_crash",
+    "ios_group_not_linked",
+    "ios_link_set_invalid",
+    "ios_link_set_missing",
+    "ios_link_set_mismatch",
+    "fingerprint_mismatch",
+    "E_UPDATES_REFUSED",
+    "E_UPDATES_BAD_UPDATE",
+    "E_UPDATES_CHECK",
+    "E_UPDATES_FETCH",
+    "E_UPDATES_DISABLED",
+    "E_UPDATES_NOT_APPLIED",
+    "E_UPDATES_GATE",
+    "E_UPDATES_NOT_CHECKED",
+];
+
+/// Each OTA code has a row of its own in the table of the part "Error codes of updates": a line that starts with
+/// `` | `code` ``, alone or with other codes in the same cell.
+#[test]
+fn the_readme_has_a_row_for_each_ota_code() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, after) = readme.split_once(OTA_CODES_PART).unwrap_or_else(|| panic!("the README has no part{OTA_CODES_PART}"));
+    let part = after.split("\n#").next().unwrap_or_default();
+    let rows: Vec<&str> = part.lines().filter(|line| line.starts_with("| `")).collect();
+    for code in OTA_CODES {
+        let cell = format!("`{code}`");
+        assert!(
+            rows.iter().any(|row| row.split('|').nth(1).is_some_and(|first| first.split(", ").any(|c| c.trim() == cell))),
+            "the table of OTA codes has no row for {code}"
+        );
+    }
+}
+
+/// The README states the rules of OTA updates that an operator or an app developer must know.
+#[test]
+fn the_readme_states_the_ota_rules() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    for text in [
+        "\n## Serve updates to native apps\n",
+        "The path `/ota/v1` and each path below it are reserved",
+        "`generation`: one line, `<number> <nonce>`",
+        "A new line of `ota publish` retires the other lines of its channel and platform",
+        "`connectUpdates(confirmConnect(request))`",
+        "`confirmConnect` is a rule for the app's own code, not a security boundary",
+        "Open the app's screens only for `current`, and for `offline` with `usable: true`.",
+        "A release rollback moves only the client bundle",
+        "`react-native-worklets` 0.14 or later",
+    ] {
+        assert!(readme.contains(text), "the README does not say: {text:?}");
+    }
+}
+
 #[test]
 fn no_list_of_in_or_nin_in_the_readme_holds_null() {
     let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
