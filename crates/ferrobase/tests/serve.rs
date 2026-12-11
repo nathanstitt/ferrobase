@@ -1368,6 +1368,30 @@ async fn the_example_guard_refuses_another_users_author() {
     assert!(own["error"].is_null(), "{own}");
 }
 
+/// Review 8 of 3a, item 2: the owner of a note cannot move it to the author row of another user with an update; the
+/// guard of the example refuses it as for a create. The twin: an update of the title alone passes. Red before the fix:
+/// the update committed (`left: Null right: "rejected"`).
+#[tokio::test]
+async fn the_example_guard_refuses_an_update_to_another_users_author() {
+    let (server, _data) = start();
+    let port = server.port();
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let mut bob = Client::connect(port, &test_id("bob")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    assert!(bob.write("b1", author_insert("bob", "Bob")).await["error"].is_null());
+    let note = json!([{ "op": "insert", "collection": "notes/notes", "row": {
+        "id": test_id("mine"), "title": "a note", "private": false, "owner": test_id("alice"), "author": test_id("alice")
+    } }]);
+    assert!(alice.write("a2", note).await["error"].is_null());
+    let update = |set: serde_json::Value| json!([{ "op": "update", "collection": "notes/notes", "id": test_id("mine"), "set": set }]);
+    let refused = alice.write("a3", update(json!({ "author": test_id("bob") }))).await;
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["reason"], "not_your_author", "{refused}");
+    assert_eq!(refused["error"]["field"], "author", "{refused}");
+    let title = alice.write("a4", update(json!({ "title": "a new title" }))).await;
+    assert!(title["error"].is_null(), "{title}");
+}
+
 /// Spec 16.3: the job of the example runs. A new author row enqueues `note-digest` with a delay of 1 s of real time;
 /// the test waits for the log event of the job on stderr, not for a time. `HANG_GUARD` is a failure path only. The
 /// stderr of the server is kept to its end, and a stop that fails prints it.

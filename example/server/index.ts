@@ -5,8 +5,15 @@ import { fields } from './ferrobase-fields'
 const author = fields['notes/authors']
 const note = fields['notes/notes']
 
-// A guard: a note's author must be the author row of the caller.
+// A guard: a note's author must be the author row of the caller, when a note is created and when an update sets its
+// author.
 hooks.guard('notes/notes', 'create', async ({ user, values, db }) => {
+    if (values.author == null) return
+    const mine = await db.find('notes/authors', { where: and(eq(author.id, values.author), eq(author.user, user.id)) })
+    if (mine.length === 0) throw reject('not_your_author', 'Choose your own author name', { field: 'author' })
+})
+
+hooks.guard('notes/notes', 'update', async ({ user, values, db }) => {
     if (values.author == null) return
     const mine = await db.find('notes/authors', { where: and(eq(author.id, values.author), eq(author.user, user.id)) })
     if (mine.length === 0) throw reject('not_your_author', 'Choose your own author name', { field: 'author' })
