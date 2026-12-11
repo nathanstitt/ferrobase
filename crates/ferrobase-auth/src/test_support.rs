@@ -62,6 +62,68 @@ impl SettingsPatch {
 
 pub use crate::control::ControlGate;
 
+/// A home directory of the tests (the ruling after Task 20): no test binds a socket in the real home. Each test that
+/// starts a server or a CLI sets `HOME`, and `XDG_RUNTIME_DIR` (read on Linux), to such a directory
+/// ([`TestHome::apply`]), and an in-process server takes its short directories ([`TestHome::short_dirs`]). It is in
+/// `/tmp`, so that the socket of a long data path fits below it, and it is removed with the value.
+#[derive(Debug)]
+pub struct TestHome {
+    dir: tempfile::TempDir,
+}
+
+impl TestHome {
+    /// A new home directory, with the runtime directory in it (mode 0700).
+    ///
+    /// # Panics
+    ///
+    /// When the directory cannot be made.
+    #[must_use]
+    pub fn new() -> TestHome {
+        let dir = tempfile::Builder::new().prefix("fbhome").tempdir_in("/tmp").expect("a home directory of the test in /tmp");
+        let home = TestHome { dir };
+        std::fs::create_dir(home.runtime_dir()).expect("the runtime directory of the test");
+        std::fs::set_permissions(home.runtime_dir(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).expect("chmod");
+        home
+    }
+
+    /// The value of `HOME`.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The value of `XDG_RUNTIME_DIR`.
+    #[must_use]
+    pub fn runtime_dir(&self) -> std::path::PathBuf {
+        self.dir.path().join("run")
+    }
+
+    /// The short directories of a server or a CLI with this home ([`crate::control::short_dirs_in`]).
+    #[must_use]
+    pub fn short_dirs(&self) -> Vec<std::path::PathBuf> {
+        crate::control::short_dirs_in(Some(self.path()), Some(&self.runtime_dir()))
+    }
+
+    /// Sets `HOME` and `XDG_RUNTIME_DIR` of `command` to this home.
+    pub fn apply<'c>(&self, command: &'c mut std::process::Command) -> &'c mut std::process::Command {
+        command.env("HOME", self.path()).env("XDG_RUNTIME_DIR", self.runtime_dir())
+    }
+}
+
+impl Default for TestHome {
+    fn default() -> TestHome {
+        TestHome::new()
+    }
+}
+
+/// The home of the processes that the tests of this process start ([`TestHome`]): one for the process, so that a CLI
+/// finds the socket of a server that another command of the same test started. It stays until the process ends.
+#[must_use]
+pub fn process_home() -> &'static TestHome {
+    static HOME: std::sync::OnceLock<TestHome> = std::sync::OnceLock::new();
+    HOME.get_or_init(TestHome::new)
+}
+
 /// The running server of a [`TestAuth`]: its task and the signal that stops it, and the same for its control socket.
 struct Running {
     task: tokio::task::JoinHandle<()>,
@@ -87,6 +149,8 @@ pub struct TestAuth {
     dir: Option<tempfile::TempDir>,
     /// The master key as the value of `FERROBASE_SECRET_KEY`, when a test gave one.
     env_key: Option<String>,
+    /// The home of the control socket: its short directories are below it, never in the real home.
+    home: TestHome,
 }
 
 /// A stopped [`TestAuth`] (plan Task 12): its directory, clock and settings. [`StoppedAuth::start`] starts it again,
@@ -330,10 +394,11 @@ impl TestAuth {
         let (stop_control, control_stopped) = tokio::sync::oneshot::channel::<()>();
         // The socket exists when `start` returns: `serve` binds before its first await.
         let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+        let home = TestHome::new();
         let control = tokio::spawn({
-            let (auth, data) = (auth.clone(), dir.path().to_path_buf());
+            let (auth, data, dirs) = (auth.clone(), dir.path().to_path_buf(), home.short_dirs());
             async move {
-                let served = crate::control::serve(auth, &data, async move {
+                let served = crate::control::serve_with(auth, &data, &dirs, async move {
                     let _ = bound.send(());
                     let _ = control_stopped.await;
                 });
@@ -358,6 +423,7 @@ impl TestAuth {
             server: Some(Running { task, stop, control, stop_control }),
             dir: Some(dir),
             env_key,
+            home,
         })
     }
 
@@ -621,6 +687,12 @@ impl TestAuth {
         self.dir.as_ref().map(tempfile::TempDir::path).expect("the directory")
     }
 
+    /// The home of the control socket of this server ([`TestHome`]).
+    #[must_use]
+    pub fn home(&self) -> &TestHome {
+        &self.home
+    }
+
     /// One request of `request` (one JSON line) on the control socket, and the answer.
     ///
     /// # Panics
@@ -638,7 +710,8 @@ impl TestAuth {
     ///
     /// As [`TestAuth::control`].
     pub async fn control_bytes(&self, bytes: &[u8]) -> Value {
-        let path = crate::control::socket_path(self.data_dir()).expect("the socket path").expect("a control socket");
+        let path =
+            crate::control::socket_path_with(self.data_dir(), &self.home.short_dirs()).expect("the socket path").expect("a control socket");
         let mut stream = tokio::net::UnixStream::connect(&path).await.expect("a connection to the control socket");
         // The server may answer before it read each byte (a line that is too long); the answer is read all the same.
         let _ = stream.write_all(bytes).await;

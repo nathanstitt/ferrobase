@@ -7,6 +7,7 @@ import { type Browser, expect, type Page, test, type WebSocket } from '@playwrig
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { createUsers, signIn, tokenFor, type UserName } from './sign-in'
+import { testHome } from './test-home'
 import { testId } from './test-id'
 
 // Reconnect in the browser (design 2a, section 15, "Browser"). Alice's page loads through a TCP proxy
@@ -312,7 +313,7 @@ test.describe('a sync problem after the first load', () => {
         work = mkdtempSync(join(tmpdir(), 'ferrobase-reconnect-'))
         const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
         const root = join(import.meta.dirname, '..')
-        const env = { HOME: process.env.HOME, PATH: emptyPath }
+        const env = { ...testHome(), PATH: emptyPath }
         createUsers(binary, join(work, 'data'), env, ['alice', 'bob'])
         // `serve` needs the dev flag until plan Task 19; the pages and Bob's socket sign in with tokens.
         const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--public-url', `http://localhost:${ownPort}`]

@@ -29,6 +29,13 @@ export default function setup(): () => void {
             )
         }
     }
+    // The ruling after Task 20: no server and no CLI of a test uses the real home. Each test file runs in a process
+    // that inherits this environment, and each server and CLI that it starts inherits it from there. In /tmp: a short
+    // path, so that the control socket of a long data path fits below it.
+    const home = mkdtempSync('/tmp/fbhome')
+    mkdirSync(join(home, 'run'), { mode: 0o700 })
+    process.env.HOME = home
+    process.env.XDG_RUNTIME_DIR = join(home, 'run')
     const copyRoot = mkdtempSync(join(tmpdir(), 'ferrobase-example-'))
     const app = join(copyRoot, 'example')
     cpSync(example, app, { recursive: true, filter: (source) => !LEFT_OUT.has(relative(example, source)) })
@@ -40,5 +47,8 @@ export default function setup(): () => void {
         execFileSync(binary, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
     process.env.FERROBASE_TEST_APP = app
-    return () => rmSync(copyRoot, { recursive: true, force: true })
+    return () => {
+        rmSync(copyRoot, { recursive: true, force: true })
+        rmSync(home, { recursive: true, force: true })
+    }
 }

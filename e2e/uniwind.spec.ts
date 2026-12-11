@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
+import { testHome } from './test-home'
 
 // Tailwind v4 with uniwind in the production web build (docs/specs/2026-12-01-build-5a-web-build-design.md,
 // section 5 step 5): `ferrobase serve` (the release binary) builds a copy of
@@ -38,7 +39,7 @@ test.beforeAll(async () => {
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
     const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]
     server = spawn(join(root, 'target/release/ferrobase'), args, {
-        env: { HOME: process.env.HOME, PATH: emptyPath },
+        env: { ...testHome(), PATH: emptyPath },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     let log = ''

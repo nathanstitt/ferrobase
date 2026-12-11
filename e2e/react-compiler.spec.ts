@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
+import { testHome } from './test-home'
 
 // React Compiler in the production web build (docs/plans/2026-12-06-build-react-compiler.md, D14): the lab page
 // app/memo.tsx of crates/ferrobase-build/tests/fixture-react-compiler. Each child counts one commit for each render
@@ -35,7 +36,7 @@ async function start(port: number, edit: (app: string) => void): Promise<Server>
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
     const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]
     const server = spawn(join(root, 'target/release/ferrobase'), args, {
-        env: { HOME: process.env.HOME, PATH: emptyPath },
+        env: { ...testHome(), PATH: emptyPath },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     // The log goes to the error message if the server stops before it listens.

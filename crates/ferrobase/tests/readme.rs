@@ -14,6 +14,11 @@ use serde_json::json;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
+/// `command` with the test home of this process as `HOME` and `XDG_RUNTIME_DIR` (the ruling after Task 20).
+fn home(command: &mut Command) -> &mut Command {
+    ferrobase_auth::test_support::process_home().apply(command)
+}
+
 /// The marker on the line before the fenced code block of the quick start.
 const MARKER: &str = "<!-- test: quick-start-serve -->";
 
@@ -108,7 +113,7 @@ async fn the_quick_start_of_the_readme_signs_in_its_first_user() {
     assert_eq!(ids, example_user_ids(), "the quick start creates the fixed users of the example");
     for user in &users {
         let args = with_test_data_and_port(&user.args, data.path());
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrobase"))
+        let mut child = home(&mut Command::new(env!("CARGO_BIN_EXE_ferrobase")))
             .args(["auth", "create-user"])
             .args(&args)
             .current_dir(ROOT)
@@ -125,7 +130,13 @@ async fn the_quick_start_of_the_readme_signs_in_its_first_user() {
     assert!(args.iter().any(|a| a == "--data") && args.iter().any(|a| a == "--port"), "{args:?}");
     let args = with_test_data_and_port(&args, data.path());
     let mut server = Running(
-        Command::new(env!("CARGO_BIN_EXE_ferrobase")).arg("serve").args(&args).current_dir(ROOT).stdout(Stdio::piped()).spawn().unwrap(),
+        home(&mut Command::new(env!("CARGO_BIN_EXE_ferrobase")))
+            .arg("serve")
+            .args(&args)
+            .current_dir(ROOT)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
     );
     let mut line = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();

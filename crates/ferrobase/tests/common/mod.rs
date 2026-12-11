@@ -39,10 +39,13 @@ fn empty_path_dir() -> &'static Path {
     dir.path()
 }
 
-/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool.
+/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool. Its
+/// `HOME` and `XDG_RUNTIME_DIR` are the test home of this process (the ruling after Task 20): a server and a CLI of a
+/// test never use the real home, and they find each other's socket.
 pub fn ferrobase(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
     command.args(args).env_clear().env("PATH", empty_path_dir());
+    ferrobase_auth::test_support::process_home().apply(&mut command);
     command
 }
 

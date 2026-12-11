@@ -74,13 +74,21 @@ const MAX_POINTER: u64 = 4096;
 /// macOS), then `/tmp/ferrobase-<uid>`. A directory whose socket path is too long is skipped when the socket is bound.
 #[must_use]
 pub fn short_dirs() -> Vec<PathBuf> {
-    let absolute = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    short_dirs_in(var("HOME").as_deref(), var("XDG_RUNTIME_DIR").as_deref())
+}
+
+/// [`short_dirs`] for the home directory `home` and the runtime directory `runtime` in place of `$HOME` and
+/// `$XDG_RUNTIME_DIR`: the test helpers give a home of the test (the ruling after Task 20). A path that is not absolute
+/// is skipped.
+#[must_use]
+pub fn short_dirs_in(home: Option<&Path>, runtime: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if cfg!(target_os = "macos") {
-        if let Some(home) = absolute("HOME") {
+        if let Some(home) = home.filter(|path| path.is_absolute()) {
             dirs.push(home.join("Library/Caches/ferrobase/s"));
         }
-    } else if let Some(runtime) = absolute("XDG_RUNTIME_DIR") {
+    } else if let Some(runtime) = runtime.filter(|path| path.is_absolute()) {
         dirs.push(runtime.join("ferrobase"));
     }
     dirs.push(Path::new(SHORT_BASE).join(format!("ferrobase-{}", own_uid())));

@@ -9,7 +9,7 @@ use std::{
 
 use ferrobase_auth::{
     control::{self, CONTROL_SOCKET, OPS},
-    test_support::{ControlGate, SettingsPatch, TestAuth, TestEvent},
+    test_support::{ControlGate, SettingsPatch, TestAuth, TestEvent, TestHome},
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -70,10 +70,11 @@ async fn control_socket_file() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     // `serve` polls its stop signal first after the bind: the test waits for that poll.
     let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+    let home = TestHome::new();
     let server = tokio::spawn({
-        let (auth, data) = (auth.auth().clone(), dir.path().to_path_buf());
+        let (auth, data, dirs) = (auth.auth().clone(), dir.path().to_path_buf(), home.short_dirs());
         async move {
-            control::serve(auth, &data, async move {
+            control::serve_with(auth, &data, &dirs, async move {
                 let _ = bound.send(());
                 let _ = stopped.await;
             })
@@ -102,18 +103,20 @@ fn long_data_dir(base: &std::path::Path) -> std::path::PathBuf {
 /// than the platform's limit, the server binds in the first short private directory of [`control::short_dirs`] (mode
 /// 0700) under a name made from a hash of the data directory's canonical path, and writes the pointer file
 /// `control.sock.path` in the data directory. The CLI's `reach` reads the pointer and gets the socket; a clean exit
-/// removes the socket and the pointer.
+/// removes the socket and the pointer. The ruling after Task 20: the home is the test's own ([`TestHome`]), never the
+/// real home.
 #[tokio::test]
 async fn a_long_data_path_binds_in_a_short_private_directory() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let base = tempfile::tempdir().expect("dir");
     let data = long_data_dir(base.path());
+    let home = TestHome::new();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn({
-        let (auth, data) = (auth.auth().clone(), data.clone());
+        let (auth, data, dirs) = (auth.auth().clone(), data.clone(), home.short_dirs());
         async move {
-            control::serve(auth, &data, async move {
+            control::serve_with(auth, &data, &dirs, async move {
                 let _ = bound.send(());
                 let _ = stopped.await;
             })
@@ -123,15 +126,18 @@ async fn a_long_data_path_binds_in_a_short_private_directory() {
     assert!(is_bound.await.is_ok(), "the server did not bind its socket for a long data path: {:?}", server.await);
     let pointer = data.join(control::CONTROL_POINTER);
     let named = std::path::PathBuf::from(std::fs::read_to_string(&pointer).expect("the pointer file"));
-    let short = control::short_dirs().into_iter().next().expect("a short directory");
-    assert_eq!(named.parent(), Some(short.as_path()), "{}", named.display());
+    let short = home.short_dirs().into_iter().next().expect("a short directory");
+    assert!(short.starts_with(home.path()), "{}", short.display());
+    assert_eq!(named.parent(), Some(short.as_path()), "the socket is in the home of the test: {}", named.display());
     assert!(named.as_os_str().len() <= control::MAX_SOCKET_PATH, "{}", named.display());
     let canonical = data.canonicalize().expect("canonical");
     assert_eq!(named, control::short_socket_path(&short, &canonical), "the name is the hash of the canonical path");
     let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).expect("a file").permissions().mode() & 0o777;
     assert_eq!((mode(&short), mode(&named), mode(&pointer)), (0o700, 0o600, 0o600));
     assert!(!data.join(CONTROL_SOCKET).exists() && !data.join("control.sock.d").exists(), "nothing is bound in the data directory");
-    let control::Reach::Socket(stream) = control::reach(&data).expect("reach") else { panic!("the CLI does not reach the server") };
+    let control::Reach::Socket(stream) = control::reach_with(&data, &home.short_dirs()).expect("reach") else {
+        panic!("the CLI does not reach the server")
+    };
     let answer = control::call(stream, &json!({"v": 1, "op": "ping"})).await.expect("an answer");
     assert_eq!(result(&answer)["pid"], std::process::id());
     stop.send(()).expect("the server runs");

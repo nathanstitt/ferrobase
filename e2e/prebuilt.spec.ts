@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test } from '@playwright/test'
 import { createUsers, signInOnForm } from './sign-in'
+import { testHome } from './test-home'
 
 // `ferrobase build --out <dir>` and then `ferrobase serve --prebuilt <dir>`: the page loads with no console
 // error, a hashed asset is immutable and the document is no-cache. (`serve` still reads --app for the schema
@@ -23,7 +24,7 @@ test.beforeAll(async () => {
     work = mkdtempSync(join(tmpdir(), 'ferrobase-prebuilt-'))
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the build or the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const env = { HOME: process.env.HOME, PATH: emptyPath }
+    const env = { ...testHome(), PATH: emptyPath }
     const example = join(root, 'example')
     const web = join(work, 'web')
     execFileSync(binary, ['build', '--app', example, '--out', web], { env, stdio: 'pipe' })

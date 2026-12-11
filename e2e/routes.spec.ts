@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
+import { testHome } from './test-home'
 
 // One's file routes in the production web build (docs/specs/2026-12-01-build-5a-web-build-design.md,
 // sections 5 and 11): each route file is a lazy chunk, and every route kind opens by a link and by a
@@ -32,7 +33,7 @@ test.beforeAll(async () => {
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
     const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]
     server = spawn(join(root, 'target/release/ferrobase'), args, {
-        env: { HOME: process.env.HOME, PATH: emptyPath },
+        env: { ...testHome(), PATH: emptyPath },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     // The log goes to the error message if the server stops before it listens.

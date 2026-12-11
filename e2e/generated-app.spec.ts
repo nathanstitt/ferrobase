@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type Page } from '@playwright/test'
+import { testHome } from './test-home'
 
 // The proof app (docs/specs/2026-12-01-build-5a-web-build-design.md, section 9): a generated One app of
 // 12 routes (crates/ferrobase-build/tests/support/generate_app.rs), built with the release binary
@@ -41,11 +42,11 @@ test.beforeAll(async () => {
     })
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the build or the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const buildEnv = { HOME: process.env.HOME, PATH: emptyPath, FERROBASE_PUBLIC_BUILD_TAG: TAG, BUILD_SECRET }
+    const buildEnv = { ...testHome(), PATH: emptyPath, FERROBASE_PUBLIC_BUILD_TAG: TAG, BUILD_SECRET }
     execFileSync(binary, ['build', '--app', app, '--out', web], { env: buildEnv, stdio: 'pipe' })
     manifest = JSON.parse(readFileSync(join(web, 'build.json'), 'utf8'))
     const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--prebuilt', web]
-    server = spawn(binary, args, { env: { HOME: process.env.HOME, PATH: emptyPath, SERVER_SECRET }, stdio: ['ignore', 'pipe', 'pipe'] })
+    server = spawn(binary, args, { env: { ...testHome(), PATH: emptyPath, SERVER_SECRET }, stdio: ['ignore', 'pipe', 'pipe'] })
     let log = ''
     server.stderr!.on('data', (chunk) => (log += chunk))
     await new Promise<void>((resolve, reject) => {

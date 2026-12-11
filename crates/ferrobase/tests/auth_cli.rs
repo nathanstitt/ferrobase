@@ -531,7 +531,7 @@ fn a_stale_control_path_is_no_server_and_a_link_is_refused() {
 /// The ruling after Task 18 (plan Task 19): `serve` on a data directory whose control-socket path is longer than the
 /// platform's `sun_path` (104 bytes on macOS) starts; `auth create-user` beside it goes through the socket (the lock is
 /// held, so the direct path cannot write), and so does `auth token`, whose token opens a socket; SIGTERM removes the
-/// socket and the pointer file.
+/// socket and the pointer file. The socket is in the first short directory of the test's home.
 #[tokio::test]
 async fn serve_on_a_long_data_path_starts_and_the_cli_reaches_it() {
     let base = tempfile::tempdir().expect("dir");
@@ -561,6 +561,9 @@ async fn serve_on_a_long_data_path_starts_and_the_cli_reaches_it() {
     let pointer = data.join("control.sock.path");
     let socket = std::path::PathBuf::from(std::fs::read_to_string(&pointer).expect("the pointer file"));
     assert!(socket.exists(), "{}", socket.display());
+    // The ruling after Task 20: each command of the test has the test's own home, never the real home.
+    let home = ferrobase_auth::test_support::process_home();
+    assert_eq!(socket.parent(), home.short_dirs().first().map(std::path::PathBuf::as_path), "the socket is in the test home");
     let stopped = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
     assert!(stopped.success());
     assert!(child.wait().expect("the exit").success());

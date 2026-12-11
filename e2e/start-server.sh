@@ -12,10 +12,14 @@ if [ -n "$(ls -A "$EMPTY")" ]; then
     exit 1
 fi
 DATA="$(mktemp -d)"
+# The ruling after Task 20: the server and the CLI of the tests never use the real home. HOME and XDG_RUNTIME_DIR are
+# a directory of this run in /tmp (a short path, so that a control socket fits below it).
+TEST_HOME="$(mktemp -d /tmp/fbhome.XXXXXX)"
+mkdir -m 700 "$TEST_HOME/run"
 # Makes one user with `ferrobase auth create-user` while no server runs (the direct path): the id, the email, the role,
 # the name, and the password (on stdin).
 make_user() {
-    printf '%s\n' "$5" | env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" auth create-user --data "$DATA" \
+    printf '%s\n' "$5" | env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" auth create-user --data "$DATA" \
         --app "$ROOT/example" --public-url "http://127.0.0.1:$PORT" --id "$1" --email "$2" --role "$3" --name "$4" --password-stdin >/dev/null
 }
 # The users alice, bob and carol (an admin) of example/lib/users.ts, with the same ids, emails, roles, names and
@@ -26,12 +30,13 @@ make_user 06361726F6C000000000000000 carol@example.test admin Carol 'carol examp
 # FERROBASE_E2E_PREBUILT=1: build into a directory first and serve it with --prebuilt (playwright.prebuilt.config.ts).
 if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
     WEB="$(mktemp -d)/web"
-    env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
+    env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
     set -- --prebuilt "$WEB"
 fi
 # Not `exec`: when the server stops, its exit status goes to stderr, which Playwright prints. A server that the kernel
 # kills at its start (a damaged binary) writes nothing itself, and "exited early" alone does not tell why.
 status=0
-env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" "$@" || status=$?
+env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" "$@" || status=$?
+rm -rf "$TEST_HOME"
 echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
 exit "$status"

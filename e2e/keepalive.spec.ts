@@ -7,6 +7,7 @@ import { expect, test, type WebSocket } from '@playwright/test'
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { createUsers, signIn } from './sign-in'
+import { testHome } from './test-home'
 
 // The keepalive of the sync socket (design 2a, section 10). A server with a short idle time and a short
 // ping interval, set by the test settings `--idle-timeout-ms` and `--ping-interval-ms`: a connection
@@ -39,7 +40,7 @@ test.beforeAll(async () => {
     test.setTimeout(300_000)
     work = mkdtempSync(join(tmpdir(), 'ferrobase-keepalive-'))
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const env = { HOME: process.env.HOME, PATH: emptyPath }
+    const env = { ...testHome(), PATH: emptyPath }
     const binary = join(root, 'target/release/ferrobase')
     createUsers(binary, join(work, 'data'), env, ['alice', 'bob'])
     // `serve` needs the dev flag until plan Task 19; the pages sign in.

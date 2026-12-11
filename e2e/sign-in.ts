@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { expect, type Page } from '@playwright/test'
 import { USERS } from '../example/lib/users.ts'
+import { testHome } from './test-home'
 
 /** The lower-case name of a user of the example: `alice`, `bob` or `carol`. */
 export type UserName = Lowercase<(typeof USERS)[number]['name']>
@@ -37,7 +38,7 @@ export async function signInOnForm(page: Page, name: UserName): Promise<void> {
  * `data`), for a socket that a spec opens itself.
  */
 export function tokenFor(binary: string, data: string, name: UserName): string {
-    const answer = JSON.parse(execFileSync(binary, ['auth', 'token', '--user', userNamed(name).id, '--data', data, '--json'], { encoding: 'utf8' })) as {
+    const answer = JSON.parse(execFileSync(binary, ['auth', 'token', '--user', userNamed(name).id, '--data', data, '--json'], { encoding: 'utf8', env: { ...process.env, ...testHome() } })) as {
         ok: boolean
         result?: { accessToken?: string }
     }
