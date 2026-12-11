@@ -631,6 +631,31 @@ async fn two_hundred_loads_with_no_edit_share_one_chunk_and_the_site_stays_bound
     assert_eq!((h.kept.lazy_chunks(), h.kept.pages()), (1, 1));
 }
 
+/// Re-review item 3: a page that left (1001) is no page that is away. When its id connects again, after a build, the
+/// engine registers it with an empty record (it opens its route again), and it gets no reload.
+#[tokio::test]
+async fn a_page_that_left_and_connects_again_after_a_build_gets_no_reload() {
+    let mut h = start().await;
+    let left = page_on_home(&mut h).await;
+    let client = left.client.clone();
+    left.leave().await;
+    h.clients.until_sockets(0).await;
+    // Another page: its `applied` comes after the `Gone` of the page that left in the queue of the loop.
+    let mut other = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_LEFT:")));
+    built(h.event().await);
+    other.next_of("update").await;
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    // The `Joined` of the page goes before its lazy request in the loop: a page that must reload gets no chunk.
+    h.visit(&mut again, "app/index.tsx").await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BACK:")));
+    built(h.event().await);
+    let (frame, before) = again.next_of("update").await;
+    assert!(before.iter().all(|frame| frame["t"] != "reload"), "{before:?}");
+    assert!(frame["js"].is_object(), "{frame}");
+}
+
 /// The answer of the lazy path for a route that did not compile (Task 26): 200 with a module that waits for ever and
 /// registers nothing. A failed status, or a module that throws, is a console error of the page (the browser's failed
 /// load and the router's "Error loading route"), and a build error is not a console error; the `error` frame gives the
