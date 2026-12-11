@@ -34,6 +34,15 @@ pub(crate) const WEB_MAIN_FIELDS: &[&str] = &["browser", "module", "main"];
 const NATIVE_SUFFIXES: &[&str] = &["native", "ios", "android"];
 const SOURCE_EXTENSIONS: &[&str] = &["tsx", "ts", "jsx", "js", "mjs"];
 
+/// Whether `path` is a source file of a native platform: `<name>.native.<ext>`, `<name>.ios.<ext>` or
+/// `<name>.android.<ext>` with a source extension. The web build resolves no such file for an import with no suffix.
+pub(crate) fn is_native_source(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false };
+    let mut parts = name.rsplit('.');
+    let (Some(ext), Some(suffix), Some(_)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    SOURCE_EXTENSIONS.contains(&ext) && NATIVE_SUFFIXES.contains(&suffix)
+}
+
 /// The resolve options of the web build: One's extensions, conditions and main fields, the
 /// `react-native` alias, and the `browser` field of packages.
 pub(crate) fn web_resolve_options() -> ResolveOptions {
