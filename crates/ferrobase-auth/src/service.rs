@@ -277,6 +277,25 @@ pub struct Auth {
     /// The gate of the tests inside `control::dispatch`.
     #[cfg(feature = "test-support")]
     control_gate: Mutex<Option<crate::control::ControlGate>>,
+    /// The held step of the tests in `flush_last_used`: between the read of the uses and the write.
+    #[cfg(feature = "test-support")]
+    flush_hold: Mutex<Option<HeldStep>>,
+}
+
+/// A step that a test holds: the code says that it reached the step, then waits for the release.
+#[cfg(feature = "test-support")]
+pub(crate) struct HeldStep {
+    reached: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl HeldStep {
+    /// Says that the step is reached, and waits for the release (or for the test to drop it).
+    pub(crate) fn wait(self) {
+        let _ = self.reached.send(());
+        let _ = self.release.recv();
+    }
 }
 
 impl fmt::Debug for Auth {
@@ -325,6 +344,8 @@ impl Auth {
             data,
             #[cfg(feature = "test-support")]
             control_gate: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            flush_hold: Mutex::default(),
         });
         auth.fill_ended_set()?;
         auth.start_timers()?;
@@ -458,6 +479,22 @@ impl Auth {
     #[cfg(feature = "test-support")]
     pub fn set_control_gate(&self, gate: Option<crate::control::ControlGate>) {
         *self.control_gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
+    }
+
+    /// Holds the next `flush_last_used` between its read of the uses and its write. The first value says that the
+    /// flush reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_flush(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.flush_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The held step of `flush_last_used`, once.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_flush_hold(&self) -> Option<HeldStep> {
+        self.flush_hold.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     /// The longest life of a token that this server gives, in seconds: that of a session's access token, or that of an

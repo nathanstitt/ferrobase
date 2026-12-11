@@ -55,6 +55,37 @@ fn count(auth: &TestAuth, sql: &'static str, value: &str) -> i64 {
     auth.database().auth_read(move |conn| conn.query_row(sql, [value], |row| row.get(0))).expect("the count")
 }
 
+/// Review 14, item 4: while the write of `last_used_at` waits (a held step between the read of the uses and the
+/// commit), a use that is only in memory still counts: a `hello` of a session whose row alone is at the idle limit gets
+/// `ready`. After the write, the row has the use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_use_stays_visible_while_its_write_waits() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    auth.auth().flush_last_used().expect("a flush");
+    let now = auth.clock().now_ms();
+    let idle_ms = i64::from(auth.auth().settings().session_idle_days) * DAY_MS;
+    let id = signed.session.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET last_used_at = ?1 WHERE id = ?2", rusqlite::params![now - idle_ms, id])?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the row at the idle limit");
+    // The use of now is in memory only.
+    assert_eq!(auth.http().with_bearer(&signed.access_token).get("/api/auth/me").await.status, 200);
+    let (reached, release) = auth.auth().hold_flush();
+    let service = auth.auth().clone();
+    let flush = tokio::task::spawn_blocking(move || service.flush_last_used());
+    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the flush reached its step");
+    let (_client, answer) = auth.socket(&signed.access_token).await;
+    assert_eq!(answer["t"], "ready", "the use in memory counts while its write waits: {answer}");
+    release.send(()).expect("the release");
+    assert_eq!(flush.await.expect("the flush ends").expect("the flush"), 1);
+    assert_eq!(count(&auth, "SELECT last_used_at FROM _sessions WHERE id = ?1", &signed.session), now);
+}
+
 /// The trim runs each hour on its own task; the test does not call it.
 #[tokio::test]
 async fn trim_runs_each_hour() {

@@ -91,18 +91,24 @@ impl Auth {
     }
 
     /// Writes the uses of access tokens that are kept in memory to `last_used_at`, with one statement, and returns
-    /// the count of sessions (spec 8, D8). `last_used_at` never goes back. On an error the uses stay in memory.
+    /// the count of sessions (spec 8, D8). `last_used_at` never goes back. Each use stays in memory until its write has
+    /// committed, so a check of a session always sees it in the row or in memory (review 14, item 4); after the commit a
+    /// use leaves memory unless a later use of the session came meanwhile. On an error the uses stay in memory.
     ///
     /// # Errors
     ///
     /// `storage`.
     pub fn flush_last_used(&self) -> AuthResult<usize> {
-        let taken: HashMap<String, i64> = std::mem::take(&mut *self.pending_use.lock().unwrap_or_else(PoisonError::into_inner));
+        let taken: HashMap<String, i64> = self.pending_use.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if taken.is_empty() {
             return Ok(0);
         }
         let rows: Vec<(&String, &i64)> = taken.iter().collect();
         let text = serde_json::to_string(&rows).map_err(|error| AuthError::storage(format!("the uses do not serialize: {error}")))?;
+        #[cfg(feature = "test-support")]
+        if let Some(step) = self.take_flush_hold() {
+            step.wait();
+        }
         let written = self.db.system_write(Vec::new(), move |tx| {
             Ok(tx.execute(
                 "UPDATE _sessions SET last_used_at = max(_sessions.last_used_at, u.at) \
@@ -112,17 +118,17 @@ impl Auth {
         });
         match written {
             Ok(_) => {
+                let mut pending = self.pending_use.lock().unwrap_or_else(PoisonError::into_inner);
+                for (session, at) in &taken {
+                    if pending.get(session).is_some_and(|kept| kept <= at) {
+                        pending.remove(session);
+                    }
+                }
+                drop(pending);
                 self.last_used_statements.fetch_add(1, Ordering::SeqCst);
                 Ok(taken.len())
             }
-            Err(error) => {
-                let mut pending = self.pending_use.lock().unwrap_or_else(PoisonError::into_inner);
-                for (session, at) in taken {
-                    let kept = pending.entry(session).or_insert(at);
-                    *kept = (*kept).max(at);
-                }
-                Err(storage(error))
-            }
+            Err(error) => Err(storage(error)),
         }
     }
 
