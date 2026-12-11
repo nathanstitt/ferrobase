@@ -173,39 +173,66 @@ impl Auth {
         let user = UserId::from(change.user.clone());
         match change.kind.as_str() {
             "deleted" | "disabled" => {
-                // The row says it already: the sockets close first (review 15, item 2).
-                self.sockets.end_user(&user);
+                // A disable that is applied after a re-enable (its first effect failed) must not end the sessions
+                // that the user made after the re-enable (review 16, item 6): with the user enabled now, it ends only
+                // the sessions that existed at the disable (`upto`), and their sockets only.
+                let stale = change.kind == "disabled" && self.user_enabled_now(&user)?;
+                if !stale {
+                    // The row says it already: the sockets close first (review 15, item 2).
+                    self.sockets.end_user(&user);
+                }
                 #[cfg(feature = "test-support")]
                 if let Some(step) = self.take_user_change_hold() {
                     step.wait();
                 }
                 let reason = if change.kind == "deleted" { "deleted" } else { "disabled" };
-                self.end_with_row(change, move |auth, tx, now| {
+                self.end_with_row(change, move |auth, tx, now, upto| {
+                    let enabled: Option<bool> = tx
+                        .query_row("SELECT \"disabled\" = 0 FROM \"users\" WHERE \"id\" = ?1", [user.as_str()], |row| row.get(0))
+                        .optional()?;
+                    if reason == "disabled"
+                        && enabled == Some(true)
+                        && let Some(upto) = upto
+                    {
+                        return auth.end_older_in(tx, &user, upto, reason, now);
+                    }
                     let mut ended = auth.end_all_in(tx, &user, reason, now)?;
                     ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&user), reason, now)?);
                     Ok(ended)
                 })
             }
-            "superuser_removed" => self.end_with_row(change, move |auth, tx, now| {
+            "superuser_removed" => self.end_with_row(change, move |auth, tx, now, _| {
                 Ok(auth.ended_in(tx, Which::ImpersonationBy(&user), "superuser_removed", now)?)
             }),
             "role" => {
                 self.sockets.refresh_user(&user);
-                self.end_with_row(change, |_, _, _| Ok(Vec::new()))
+                self.end_with_row(change, |_, _, _, _| Ok(Vec::new()))
             }
             other => {
                 tracing::error!(kind = other, "a user change of an unknown kind; its row goes");
-                self.end_with_row(change, |_, _, _| Ok(Vec::new()))
+                self.end_with_row(change, |_, _, _, _| Ok(Vec::new()))
             }
         }
     }
 
-    /// One system write: the delete of the row of `change`, and the ends of `end`; then the ended-session set and the
-    /// sockets.
+    /// True when the users row of `user` exists and is not disabled.
+    fn user_enabled_now(&self, user: &UserId) -> AuthResult<bool> {
+        let id = user.as_str().to_string();
+        let enabled: Option<bool> = self
+            .db
+            .auth_read(move |conn| {
+                conn.query_row("SELECT \"disabled\" = 0 FROM \"users\" WHERE \"id\" = ?1", [id], |row| row.get(0)).optional()
+            })
+            .map_err(storage)?;
+        Ok(enabled == Some(true))
+    }
+
+    /// One system write: the delete of the row of `change`, and the ends of `end` (which gets the row's `upto`: the
+    /// largest session row number at a disable); then the ended-session set and the sockets.
     fn end_with_row(
         &self,
         change: &UserChange,
-        end: impl FnOnce(&Auth, &rusqlite::Transaction<'_>, i64) -> Result<Ended, WriteError> + Send + 'static,
+        end: impl FnOnce(&Auth, &rusqlite::Transaction<'_>, i64, Option<i64>) -> Result<Ended, WriteError> + Send + 'static,
     ) -> AuthResult<()> {
         #[cfg(feature = "test-support")]
         if self.take_user_change_failure() {
@@ -217,12 +244,17 @@ impl Auth {
         let (_, ended) = self
             .db
             .system_write(Vec::new(), move |tx| -> Result<Ended, WriteError> {
-                let deleted = tx.execute("DELETE FROM _auth_changes WHERE n = ?1 AND user = ?2 AND kind = ?3", params![n, user, kind])?;
+                let upto: Option<Option<i64>> = tx
+                    .query_row("SELECT upto FROM _auth_changes WHERE n = ?1 AND user = ?2 AND kind = ?3", params![n, user, kind], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
                 // Gone: another delivery of the same row did it.
-                if deleted == 0 {
+                let Some(upto) = upto else {
                     return Ok(Vec::new());
-                }
-                end(&auth, tx, now)
+                };
+                tx.execute("DELETE FROM _auth_changes WHERE n = ?1 AND user = ?2 AND kind = ?3", params![n, user, kind])?;
+                end(&auth, tx, now, upto)
             })
             .map_err(storage)?;
         self.after_end(ended);

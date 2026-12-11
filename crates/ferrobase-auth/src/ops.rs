@@ -211,6 +211,36 @@ impl Auth {
         Ok(ended)
     }
 
+    /// Ends, in `tx`, the sessions of `user` and the impersonation sessions that `user` started whose row number is at
+    /// most `upto`, and each session that one of them started: the sessions that existed at a disable that is applied
+    /// after a re-enable (review 16, item 6). A later session of the user stays.
+    pub(crate) fn end_older_in(
+        &self,
+        tx: &Transaction<'_>,
+        user: &ferrobase_data::UserId,
+        upto: i64,
+        reason: &str,
+        now: i64,
+    ) -> Result<Ended, WriteError> {
+        let older: Vec<String> = tx
+            .prepare(
+                "SELECT id FROM _sessions WHERE (user = ?1 OR (actor = ?1 AND kind = 'impersonation')) AND rowid <= ?2 \
+                 AND ended_at IS NULL",
+            )?
+            .query_map(rusqlite::params![user.as_str(), upto], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut ended = Vec::new();
+        for id in older {
+            let now_ended = self.ended_in(tx, Which::One(&id), reason, now)?;
+            let started: Vec<String> = now_ended.iter().map(|session| session.id.clone()).collect();
+            ended.extend(now_ended);
+            for started_id in started {
+                ended.extend(self.ended_in(tx, Which::StartedBy(&started_id), reason, now)?);
+            }
+        }
+        Ok(ended)
+    }
+
     /// One change of `field` of `users` to `value`, with its event (`old` and `new` in the detail), and the end of the
     /// sessions when `end` is a reason. Returns the view and the count of the sessions that ended.
     fn change_user(

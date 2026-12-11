@@ -116,7 +116,7 @@ CREATE INDEX IF NOT EXISTS "_impersonation_commits_session" ON "_impersonation_c
 CREATE TABLE IF NOT EXISTS "_settings" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT
 ) STRICT;
-CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "upto" INTEGER) STRICT;
 "#;
 
 /// Each trigger on `users`: its name and the text that SQLite keeps for it (the text of `CREATE TRIGGER` with no
@@ -150,7 +150,7 @@ BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); EN
     (
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
-BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'disabled'); END"#,
+BEGIN INSERT INTO "_auth_changes" ("user", "kind", "upto") VALUES (OLD."id", 'disabled', (SELECT coalesce(max(rowid), 0) FROM "_sessions")); END"#,
     ),
     (
         "users_auth_change_superuser",
