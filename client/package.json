@@ -11,6 +11,12 @@
         "./schema": "./src/schema.ts",
         "./sqlite-queue": "./src/sqlite-queue.ts"
     },
+    "imports": {
+        "#dev-server": {
+            "react-native": "./src/dev-server.native.ts",
+            "default": "./src/dev-server.ts"
+        }
+    },
     "scripts": {
         "test": "vitest run",
         "typecheck": "tsc --noEmit",

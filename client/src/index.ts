@@ -31,9 +31,9 @@ export { memoryQueue } from './memory-queue.ts'
 export { EXPIRY_MARGIN_MS, MAX_QUEUE_BYTES, MAX_QUEUE_ENTRIES, MAX_REFUSED, QUEUE_FORMAT, RATE_RETRY_MAX_MS, STALLED_AFTER, TRANSIENT_RETRY_DELAYS_MS } from './queue.ts'
 export type { QueueStatus, WriteQueue } from './queue.ts'
 export type { NewEntry, QueueNotice, QueueScope, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits, StoredMutation } from './queue-storage.ts'
-// Without the extension: a native build picks `dev-server.native.ts` (the platform extensions), the web and Node `dev-server.ts`.
-export { devServerUrl, fromBundleOrigin } from './dev-server'
-export type { DevServerUrl } from './dev-server'
+// A package import: a native build picks `dev-server.native.ts` (the `react-native` condition), the web and Node `dev-server.ts`.
+export { devServerUrl, fromBundleOrigin } from '#dev-server'
+export type { DevServerUrl } from '#dev-server'
 export { FerrobaseError } from './protocol.ts'
 export { newId } from './id.ts'
 export { compileFilter } from './schema.ts'
