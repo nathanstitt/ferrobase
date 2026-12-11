@@ -80,7 +80,7 @@ impl Auth {
         let timers = [
             timer(self, "auth.trim", TRIM_PERIOD, |auth| auth.trim().map(TimerReport::Trim)),
             timer(self, "auth.last_used", LAST_USED_PERIOD, |auth| auth.flush_last_used().map(TimerReport::LastUsed)),
-            timer(self, "auth.keys", KEYS_PERIOD, |auth| auth.keys.reload(&auth.db, &auth.master).map(|()| TimerReport::KeysReloaded)),
+            timer(self, "auth.keys", KEYS_PERIOD, |auth| auth.reload_keys().map(|()| TimerReport::KeysReloaded)),
         ];
         let mut started = Vec::with_capacity(timers.len());
         for timer in timers {

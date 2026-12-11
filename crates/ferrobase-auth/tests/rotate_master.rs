@@ -1,0 +1,362 @@
+//! The master key rotation and `reset-secrets` (spec 10, 26.2, 28; plan Task 12): the op `key.rotate_master` beside a
+//! running server, its roll back, the crash window of the key file, the list of wrapped values, and the offline reset.
+//! No test waits on real time.
+use std::{
+    io::Write as _,
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use ferrobase_auth::{
+    ops,
+    schema::PRIVATE_TABLES,
+    secrets::WRAPPED,
+    test_support::{Reply, SettingsPatch, TestAuth, TestEvent},
+};
+use ferrobase_data::WriteError;
+use hmac::{Hmac, Mac as _};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+const WHOAMI: &str = "/api/auth/_test/whoami";
+const REFRESH: &str = "/api/auth/refresh";
+
+/// The log lines of the process, for the check that no line holds a key.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn log_lines() -> &'static Lines {
+    static LINES: OnceLock<Lines> = OnceLock::new();
+    LINES.get_or_init(|| {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber =
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
+        lines
+    })
+}
+
+fn result(answer: &Value) -> &Value {
+    assert_eq!(answer["ok"], true, "{answer}");
+    &answer["result"]
+}
+
+fn code(reply: &Reply) -> String {
+    reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
+}
+
+async fn whoami(auth: &TestAuth, access: &str) -> Reply {
+    auth.http().with_bearer(access).post(WHOAMI, &json!({})).await
+}
+
+/// R3 with a body token: the new access token after a check that it works.
+async fn refresh_works(auth: &TestAuth, token: &str) -> String {
+    let reply = auth.http().post(REFRESH, &json!({"refreshToken": token})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let access = reply.json()["accessToken"].as_str().expect("accessToken").to_string();
+    assert_eq!(whoami(auth, &access).await.status, 200, "the new access token works");
+    reply.json()["refreshToken"].as_str().expect("refreshToken").to_string()
+}
+
+/// The keyed hash that `_meta('auth_key_check')` holds for `key` (spec 10).
+fn check_of(key: &[u8]) -> Vec<u8> {
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key).expect("a key");
+    mac.update(b"ferrobase/1/key-check");
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn stored_check(auth: &TestAuth) -> Vec<u8> {
+    auth.database()
+        .auth_read(|conn| conn.query_row("SELECT value FROM _meta WHERE key = 'auth_key_check'", [], |row| row.get(0)))
+        .expect("the check value")
+}
+
+/// Each regular file of `dir` (not below it) with its bytes.
+fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .expect("the directory")
+        .filter_map(|entry| {
+            let entry = entry.expect("an entry");
+            let meta = std::fs::symlink_metadata(entry.path()).expect("metadata");
+            meta.is_file().then(|| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).expect("the file")))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Writes `bytes` to `path` with mode 0600, in place of what is there.
+fn write_key(path: &Path, bytes: &[u8]) {
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).expect("the key file");
+    file.write_all(bytes).expect("the key");
+}
+
+fn events_named<'a>(events: &'a [TestEvent], name: &str) -> Vec<&'a TestEvent> {
+    events.iter().filter(|event| event.event == name).collect()
+}
+
+/// Spec 10 and plan Task 12 `rotate_master_key_signing_keys`: the op beside a server with a signed-in user. On the
+/// same process, the old access token, a refresh and a new access token work. `secret.key` holds a new key,
+/// `secret.key.new` is gone, and the check value fits the new key. A restart works; a start with the old key fails.
+#[tokio::test]
+async fn rotate_master_key_signing_keys() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let key_file = auth.data_dir().join("secret.key");
+    let old_key = std::fs::read(&key_file).expect("the key file");
+    assert_eq!(stored_check(&auth), check_of(&old_key), "the positive control of the check");
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    let rotated = result(&rotated);
+    assert!(rotated["rewrapped"].as_u64().is_some_and(|count| count >= 1), "{rotated}");
+    assert!(rotated.get("key").is_none(), "no key in the answer without toEnv: {rotated}");
+    assert_eq!(whoami(&auth, &signed.access_token).await.status, 200, "the old access token");
+    let family_keys = |auth: &TestAuth| -> i64 {
+        auth.database()
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM _sessions WHERE family_key IS NOT NULL", [], |row| row.get(0)))
+            .expect("a count")
+    };
+    assert_eq!(family_keys(&auth), 0, "the rotation erased the family keys (plan Correction 21)");
+    refresh_works(&auth, &signed.refresh_token).await;
+    assert_eq!(family_keys(&auth), 1, "the refresh gave the session a new family key");
+    let new_key = std::fs::read(&key_file).expect("the key file");
+    assert_eq!(new_key.len(), 32);
+    assert_ne!(new_key, old_key, "a new key");
+    assert_eq!(std::fs::symlink_metadata(&key_file).expect("the key file").permissions().mode() & 0o777, 0o600);
+    assert!(!auth.data_dir().join("secret.key.new").exists(), "one key file");
+    assert_eq!(stored_check(&auth), check_of(&new_key), "the check value fits the new key");
+    let events = auth.events();
+    let done = events_named(&events, "key.master_rotated");
+    assert_eq!(done.len(), 1, "{events:?}");
+    assert_eq!(done[0].actor.as_deref(), Some("cli"));
+    assert_eq!(done[0].detail["rewrapped"], rotated["rewrapped"]);
+    // A new session signs with the same signing key, now wrapped with the new key.
+    let again = auth.sign_in(&user).await;
+    assert_eq!(whoami(&auth, &again.access_token).await.status, 200);
+    let auth = auth.restart().await;
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200, "a restart with the new key");
+    let stopped = auth.stop().await;
+    write_key(&stopped.data_dir().join("secret.key"), &old_key);
+    let (refused, _) = stopped.start().await.err().expect("a start with the old key fails");
+    assert!(refused.contains("reset-secrets"), "{refused}");
+}
+
+/// Spec 10 and plan Task 12, with `toEnv`: no file changes; the answer holds the new key one time; no event row and no
+/// log line holds it. The server uses it at once, and a start with it in the environment works.
+#[tokio::test]
+async fn rotate_master_key_to_env() {
+    let lines = log_lines();
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let before = files(auth.data_dir());
+    assert!(!before.is_empty());
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true}})).await;
+    let key = result(&rotated)["key"].as_str().expect("the key").to_string();
+    assert_eq!(key.len(), 43, "base64url of 32 bytes");
+    assert_eq!(files(auth.data_dir()), before, "no file changed");
+    let events = auth.events();
+    assert_eq!(events_named(&events, "key.master_rotated").len(), 1);
+    assert_eq!(events_named(&events, "key.master_rotated")[0].detail["toEnv"], true);
+    assert!(!format!("{events:?}").contains(&key), "an event holds the key");
+    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    assert!(logged.contains("key.rotate_master"), "the op is logged");
+    assert!(!logged.contains(&key), "a log line holds the key");
+    assert_eq!(whoami(&auth, &signed.access_token).await.status, 200);
+    refresh_works(&auth, &signed.refresh_token).await;
+    let stopped = auth.stop().await;
+    let stopped = match stopped.start().await {
+        Ok(_) => panic!("a start with the old key file must fail after a rotation to the environment"),
+        Err((message, stopped)) => {
+            assert!(message.contains("reset-secrets"), "{message}");
+            stopped
+        }
+    };
+    let auth = stopped.with_env_key(&key).start().await.expect("a start with the new key in the environment");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+}
+
+/// Spec 10 and plan Task 12 `rotate_master_key_rolls_back`: one byte of a wrapped value is changed, so it does not
+/// open: the op answers an error, no row and no file changes, and the server still signs and verifies.
+#[tokio::test]
+async fn rotate_master_key_rolls_back() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    auth.database()
+        .system_write(Vec::new(), |tx| {
+            let (kid, mut secret): (String, Vec<u8>) =
+                tx.query_row("SELECT kid, secret FROM _signing_keys WHERE secret IS NOT NULL", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            secret[30] ^= 1;
+            tx.execute("UPDATE _signing_keys SET secret = ?1 WHERE kid = ?2", rusqlite::params![secret, kid])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("one changed byte");
+    let rows = |auth: &TestAuth| -> String {
+        auth.database()
+            .auth_read(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT group_concat(kid || ':' || hex(secret), ',') FROM _signing_keys) || '|' || \
+                     (SELECT hex(value) FROM _meta WHERE key = 'auth_key_check') || '|' || \
+                     (SELECT group_concat(id || ':' || ifnull(hex(family_key), '') || ':' || ifnull(hex(grace_pair), ''), ',') FROM _sessions)",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .expect("the rows")
+    };
+    let (before_rows, before_files) = (rows(&auth), files(auth.data_dir()));
+    let answer = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["error"]["code"], "storage", "{answer}");
+    assert_eq!(rows(&auth), before_rows, "no row changed");
+    assert_eq!(files(auth.data_dir()), before_files, "no file changed");
+    assert!(!auth.data_dir().join("secret.key.new").exists());
+    assert!(auth.events().iter().all(|event| event.event != "key.master_rotated"));
+    assert_eq!(whoami(&auth, &signed.access_token).await.status, 200, "the server verifies");
+    let again = auth.sign_in(&user).await;
+    assert_eq!(whoami(&auth, &again.access_token).await.status, 200, "the server signs");
+    refresh_works(&auth, &again.refresh_token).await;
+}
+
+/// Spec 10 and plan Task 12 `rotate_master_key_crash_window`: a start that finds `secret.key.new` beside `secret.key`
+/// keeps the key that fits the check value, and leaves one file: before the commit, the old key; after it, the new.
+#[tokio::test]
+async fn rotate_master_key_crash_window() {
+    // Before the commit: the new file is there, and the database still has the old check value.
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let old_key = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+    let stopped = auth.stop().await;
+    write_key(&stopped.data_dir().join("secret.key.new"), &[7_u8; 32]);
+    let auth = stopped.start().await.expect("a start before the commit");
+    assert_eq!(std::fs::read(auth.data_dir().join("secret.key")).expect("the key file"), old_key, "the old key stays");
+    assert!(!auth.data_dir().join("secret.key.new").exists(), "one file");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+    // After the commit: the database has the new check value, and the rename did not happen.
+    let result = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    assert_eq!(result["ok"], true, "{result}");
+    let new_key = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+    let stopped = auth.stop().await;
+    std::fs::rename(stopped.data_dir().join("secret.key"), stopped.data_dir().join("secret.key.new")).expect("the new file");
+    write_key(&stopped.data_dir().join("secret.key"), &old_key);
+    let auth = stopped.start().await.expect("a start after the commit");
+    assert_eq!(std::fs::read(auth.data_dir().join("secret.key")).expect("the key file"), new_key, "the new key is the key");
+    assert!(!auth.data_dir().join("secret.key.new").exists(), "one file");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+}
+
+/// Plan Task 12 `wrapped_list`: the list of wrapped values is not empty, and each row names a private table and two of
+/// its columns.
+#[tokio::test]
+async fn wrapped_list() {
+    assert!(!WRAPPED.is_empty());
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for wrapped in WRAPPED {
+        assert!(PRIVATE_TABLES.contains(&wrapped.table), "{} is not a private table", wrapped.table);
+        let table = wrapped.table.to_string();
+        let columns: Vec<String> = auth
+            .database()
+            .auth_read(move |conn| conn.prepare("SELECT name FROM pragma_table_info(?1)")?.query_map([table], |row| row.get(0))?.collect())
+            .expect("the columns");
+        for column in [wrapped.key_column, wrapped.value_column] {
+            assert!(columns.iter().any(|name| name == column), "{}.{column} does not exist: {columns:?}", wrapped.table);
+        }
+    }
+}
+
+/// Spec 10 and plan Task 12 `reset_secrets_offline`: with no server, a new master key and a new signing key; the rows
+/// of the other keyed tables are gone; each session ends; the event `secrets.reset`; a password sign-in works after a
+/// start, and an old access token does not.
+#[tokio::test]
+async fn reset_secrets_offline() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let other = auth.sign_in(&user).await;
+    let user_id = user.id.clone();
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, x'01', NULL, 1)", [&user_id])?;
+            tx.execute(
+                "INSERT INTO _oauth_providers (id, kind, name, issuer, client_id, client_secret, apple, scopes, enabled, updated_at) \
+                 VALUES ('google', 'oidc', 'Google', 'https://accounts.google.com', 'id', x'01', NULL, 'openid', 1, 1)",
+                [],
+            )?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("keyed rows");
+    let old_key = std::fs::read(auth.data_dir().join("secret.key")).expect("the key file");
+    let old_kid = auth.auth().keys().signer_kid();
+    let stopped = auth.stop().await;
+    {
+        let (db, clock) = stopped.open_database();
+        ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+        let count = |sql: &'static str| -> i64 { db.auth_read(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("a count") };
+        assert_eq!(count("SELECT count(*) FROM _totp"), 0);
+        assert_eq!(count("SELECT count(*) FROM _oauth_providers"), 0);
+        assert_eq!(count("SELECT count(*) FROM _signing_keys"), 1, "one new signing key");
+        assert_eq!(count("SELECT count(*) FROM _sessions WHERE ended_at IS NULL"), 0, "each session ended");
+        assert_eq!(count("SELECT count(*) FROM _sessions WHERE ended_reason = 'secrets_reset'"), 2);
+        assert_eq!(count("SELECT count(*) FROM _sessions WHERE family_key IS NOT NULL OR grace_pair IS NOT NULL"), 0);
+        assert_eq!(count("SELECT count(*) FROM _auth_events WHERE event = 'secrets.reset' AND actor = 'cli'"), 1);
+        assert_eq!(count("SELECT count(*) FROM users"), 1, "the users stay");
+    }
+    let new_key = std::fs::read(stopped.data_dir().join("secret.key")).expect("the key file");
+    assert_ne!(new_key, old_key, "a new master key");
+    assert!(!stopped.data_dir().join("secret.key.new").exists());
+    let auth = stopped.start().await.expect("a start after the reset");
+    assert_ne!(auth.auth().keys().signer_kid(), old_kid, "a new signing key");
+    for access in [&signed.access_token, &other.access_token] {
+        let reply = whoami(&auth, access).await;
+        assert_eq!(reply.status, 401, "{reply:?}");
+    }
+    let refused = auth.http().post(REFRESH, &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(code(&refused), "invalid_refresh");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200, "a password sign-in");
+}
+
+/// Plan Correction 9: a database with the check value of another key and no keyed row. `reset-secrets` replaces the
+/// check value, and the next start with the key of the directory works.
+#[tokio::test]
+async fn reset_secrets_over_another_check_value() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let stopped = auth.stop().await;
+    {
+        let (db, _) = stopped.open_database();
+        db.system_write(Vec::new(), |tx| {
+            tx.execute("DELETE FROM _signing_keys", [])?;
+            tx.execute("UPDATE _meta SET value = x'0102' WHERE key = 'auth_key_check'", [])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("another check value");
+    }
+    let stopped = match stopped.start().await {
+        Ok(_) => panic!("the first keyed write over another check value fails"),
+        Err((message, stopped)) => {
+            assert!(message.contains("reset-secrets"), "{message}");
+            stopped
+        }
+    };
+    {
+        let (db, clock) = stopped.open_database();
+        ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
+    }
+    let auth = stopped.start().await.expect("a start after the reset");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+}

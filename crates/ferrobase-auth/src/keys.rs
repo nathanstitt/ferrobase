@@ -101,6 +101,18 @@ fn insert(conn: &rusqlite::Connection, row: &Row) -> rusqlite::Result<usize> {
     )
 }
 
+/// Writes a new signing key, wrapped with `master`, in the transaction `tx`, and returns its `kid` (the reset of spec
+/// 10). The caller deletes the other keys.
+///
+/// # Errors
+///
+/// `storage` when the key cannot be made or written.
+pub(crate) fn insert_new(tx: &rusqlite::Transaction<'_>, master: &MasterKey, now: i64) -> AuthResult<String> {
+    let row = new_row(master, now)?;
+    insert(tx, &row).map_err(|error| storage("written", error))?;
+    Ok(row.kid)
+}
+
 /// The key set of the rows: the newest row that is not retired signs.
 fn key_set(rows: &[Row], master: &MasterKey) -> AuthResult<KeySet> {
     let mut verifiers = BTreeMap::new();

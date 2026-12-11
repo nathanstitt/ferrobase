@@ -83,6 +83,71 @@ pub struct TestAuth {
     users_made: AtomicUsize,
     server: Option<Running>,
     dir: Option<tempfile::TempDir>,
+    /// The master key as the value of `FERROBASE_SECRET_KEY`, when a test gave one.
+    env_key: Option<String>,
+}
+
+/// A stopped [`TestAuth`] (plan Task 12): its directory, clock and settings. [`StoppedAuth::start`] starts it again,
+/// and gives back the reason when the start fails, so that a test can prove that a start fails.
+pub struct StoppedAuth {
+    dir: tempfile::TempDir,
+    clock: TestClock,
+    patch: SettingsPatch,
+    with_test_routes: bool,
+    users_made: usize,
+    env_key: Option<String>,
+}
+
+impl std::fmt::Debug for StoppedAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoppedAuth").field("dir", &self.dir.path()).finish_non_exhaustive()
+    }
+}
+
+impl StoppedAuth {
+    /// The data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The next start reads the master key from `FERROBASE_SECRET_KEY` with this value.
+    #[must_use]
+    pub fn with_env_key(mut self, key: &str) -> StoppedAuth {
+        self.env_key = Some(key.to_string());
+        self
+    }
+
+    /// The database of the directory with the core `users`, the auth tables and the guard, as the direct path of the
+    /// CLI opens it, and the clock of the server.
+    ///
+    /// # Panics
+    ///
+    /// When the database does not open.
+    #[must_use]
+    pub fn open_database(&self) -> (Arc<Database>, TestClock) {
+        (Arc::new(open_database(self.dir.path(), &self.clock, Arc::default())), self.clock.clone())
+    }
+
+    /// Starts the server again on the directory.
+    ///
+    /// # Errors
+    ///
+    /// The message of a start that fails (the key source, the key check, the signing keys), with this value back.
+    ///
+    /// # Panics
+    ///
+    /// When another part does not start: this is a test helper.
+    pub async fn start(self) -> Result<TestAuth, (String, StoppedAuth)> {
+        let StoppedAuth { dir, clock, patch, with_test_routes, users_made, env_key } = self;
+        match TestAuth::start_in(dir, clock.clone(), patch.clone(), with_test_routes, env_key.clone()).await {
+            Ok(started) => {
+                started.users_made.store(users_made, Ordering::SeqCst);
+                Ok(started)
+            }
+            Err((message, dir)) => Err((message, StoppedAuth { dir, clock, patch, with_test_routes, users_made, env_key })),
+        }
+    }
 }
 
 /// A user that [`TestAuth::make_user_with`] makes. `None` takes the default.
@@ -180,7 +245,9 @@ impl TestAuth {
     /// When a part does not start: this is a test helper.
     pub async fn start(patch: SettingsPatch) -> TestAuth {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true).await
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, true, None)
+            .await
+            .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
     }
 
     /// As [`TestAuth::start`], with the router of [`api`](crate::http::api) alone, as the binary serves it: never the test route.
@@ -190,19 +257,37 @@ impl TestAuth {
     /// As [`TestAuth::start`].
     pub async fn start_without_test_routes(patch: SettingsPatch) -> TestAuth {
         let dir = tempfile::tempdir().expect("a temporary directory");
-        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false).await
+        TestAuth::start_in(dir, TestClock::at(1_700_000_000_000), patch, false, None)
+            .await
+            .unwrap_or_else(|(message, _)| panic!("the test server does not start: {message}"))
     }
 
-    async fn start_in(dir: tempfile::TempDir, clock: TestClock, patch: SettingsPatch, with_test_routes: bool) -> TestAuth {
+    async fn start_in(
+        dir: tempfile::TempDir,
+        clock: TestClock,
+        patch: SettingsPatch,
+        with_test_routes: bool,
+        env_key: Option<String>,
+    ) -> Result<TestAuth, (String, tempfile::TempDir)> {
         let settings = patch.settings();
         let user_changes: Arc<Mutex<Vec<UserChange>>> = Arc::default();
         let database = Arc::new(open_database(dir.path(), &clock, user_changes.clone()));
         let origin = AllowedOrigin::parse(&settings.public_origin()).expect("the public origin");
         let hub = Hub::with_config(HubConfig { allowed_origins: vec![origin], ..HubConfig::default() });
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(clock.clone());
-        let (master, _) = MasterKey::load(dir.path(), &EnvValues::default()).expect("the master key");
+        let process = env_key.iter().map(|key| (crate::secrets::SECRET_KEY_ENV.to_string(), key.clone())).collect();
+        let env = EnvValues::new(process, Default::default());
+        // As `serve`: the key source, then the crash window of a master key rotation (spec 10), then `Auth::open`.
+        let master = MasterKey::load(dir.path(), &env).and_then(|(master, source)| master.settle(dir.path(), &database, &source));
+        let master = match master {
+            Ok(master) => master,
+            Err(error) => {
+                drop(database);
+                return Err((error.message, dir));
+            }
+        };
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
-        let auth = Auth::open(AuthParts {
+        let opened = Auth::open(AuthParts {
             db: database.clone(),
             data: dir.path().to_path_buf(),
             settings,
@@ -210,8 +295,14 @@ impl TestAuth {
             timer,
             mailer: mailer.clone(),
             sockets: Arc::new(NoSockets),
-        })
-        .unwrap_or_else(|error| panic!("auth does not open: {error}"));
+        });
+        let auth = match opened {
+            Ok(auth) => auth,
+            Err(error) => {
+                drop(database);
+                return Err((error.message, dir));
+            }
+        };
         let state = HttpState::new(auth.clone(), hub);
         let extra = if with_test_routes { test_routes() } else { axum::Router::new() };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
@@ -241,7 +332,7 @@ impl TestAuth {
             }
         });
         let _ = is_bound.await;
-        TestAuth {
+        Ok(TestAuth {
             address,
             clock,
             patch,
@@ -253,7 +344,8 @@ impl TestAuth {
             users_made: AtomicUsize::new(0),
             server: Some(Running { task, stop, control, stop_control }),
             dir: Some(dir),
-        }
+            env_key,
+        })
     }
 
     /// Stops the server, closes the database, and starts again on the same directory with the same clock and
@@ -263,7 +355,16 @@ impl TestAuth {
     /// # Panics
     ///
     /// As [`TestAuth::start`].
-    pub async fn restart(mut self) -> TestAuth {
+    pub async fn restart(self) -> TestAuth {
+        self.stop().await.start().await.unwrap_or_else(|(message, _)| panic!("the test server does not start again: {message}"))
+    }
+
+    /// Stops the server and closes the database; the directory stays for [`StoppedAuth::start`].
+    ///
+    /// # Panics
+    ///
+    /// When the directory is gone: this is a test helper.
+    pub async fn stop(mut self) -> StoppedAuth {
         if let Some(Running { task, stop, control, stop_control }) = self.server.take() {
             let _ = stop.send(());
             let _ = task.await;
@@ -271,13 +372,12 @@ impl TestAuth {
             let _ = control.await;
         }
         let dir = self.dir.take().expect("the directory");
-        let (clock, patch, with_test_routes) = (self.clock.clone(), self.patch.clone(), self.with_test_routes);
+        let (clock, patch, with_test_routes, env_key) =
+            (self.clock.clone(), self.patch.clone(), self.with_test_routes, self.env_key.clone());
         let users_made = self.users_made.load(Ordering::SeqCst);
         // The database closes when its last holder goes: this value and the auth service.
         drop(self);
-        let restarted = TestAuth::start_in(dir, clock, patch, with_test_routes).await;
-        restarted.users_made.store(users_made, Ordering::SeqCst);
-        restarted
+        StoppedAuth { dir, clock, patch, with_test_routes, users_made, env_key }
     }
 
     /// The auth service.

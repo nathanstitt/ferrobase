@@ -54,8 +54,145 @@ const KEY_CHECK: &str = "auth_key_check";
 const KEY_CHECK_TEXT: &[u8] = b"ferrobase/1/key-check";
 
 /// The tables whose rows hold a value that the master key wraps or keys. A database with a row in one of them is
-/// bound to its key. A table that does not exist yet counts as empty.
-const KEYED_TABLES: [&str; 6] = ["_signing_keys", "_totp", "_oauth_providers", "_oauth_flows", "_pending", "_otp"];
+/// bound to its key. A table that does not exist yet counts as empty. `reset-secrets` deletes their rows.
+pub(crate) const KEYED_TABLES: [&str; 6] = ["_signing_keys", "_totp", "_oauth_providers", "_oauth_flows", "_pending", "_otp"];
+
+/// The file of a new master key while a rotation runs (spec 10). A start that finds it beside [`SECRET_KEY_FILE`] keeps
+/// the key that fits the check value ([`MasterKey::settle`]).
+pub const NEW_KEY_FILE: &str = "secret.key.new";
+
+/// One column of a private table that holds values wrapped with the master key (decision P7).
+#[derive(Debug, Clone, Copy)]
+pub struct Wrapped {
+    /// The table.
+    pub table: &'static str,
+    /// The key of a row: the associated data of each value, with the table name.
+    pub key_column: &'static str,
+    /// The column of the wrapped values; a null value is skipped.
+    pub value_column: &'static str,
+    /// The sub-key of the values.
+    pub label: WrapLabel,
+}
+
+/// Each wrapped value that a master key rotation opens with the old key and seals with the new one (spec 10). Tasks 24,
+/// 32 and 33 add theirs. The sealed grace pairs and family keys of `_sessions` are not here: a rotation erases them.
+pub static WRAPPED: &[Wrapped] =
+    &[Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey }];
+
+/// The bytes of a row key as associated data: the text or the blob as it is.
+fn key_bytes(value: &rusqlite::types::Value) -> AuthResult<Vec<u8>> {
+    match value {
+        rusqlite::types::Value::Text(text) => Ok(text.as_bytes().to_vec()),
+        rusqlite::types::Value::Blob(bytes) => Ok(bytes.clone()),
+        _ => Err(AuthError::storage("the key of a row with a wrapped value is not text or a blob")),
+    }
+}
+
+/// Opens each value of [`WRAPPED`] with `old` and seals it with `new`, in the transaction `tx`, and returns the count.
+/// Each statement text is built from the constants of [`WRAPPED`] only.
+///
+/// # Errors
+///
+/// `storage` when a value does not open (it was changed, or another key sealed it), or on a database error. The
+/// caller then rolls the transaction back.
+pub fn rewrap_all(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterKey) -> AuthResult<usize> {
+    let failed = |error: rusqlite::Error| AuthError::storage(format!("the wrapped values cannot be read or written: {error}"));
+    let mut count = 0;
+    for wrapped in WRAPPED {
+        let Wrapped { table, key_column, value_column, label } = *wrapped;
+        let select = format!("SELECT \"{key_column}\", \"{value_column}\" FROM \"{table}\" WHERE \"{value_column}\" IS NOT NULL");
+        let rows: Vec<(rusqlite::types::Value, Vec<u8>)> = tx
+            .prepare(&select)
+            .and_then(|mut statement| statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect())
+            .map_err(failed)?;
+        let update = format!("UPDATE \"{table}\" SET \"{value_column}\" = ?1 WHERE \"{key_column}\" = ?2");
+        for (key, sealed) in rows {
+            let row = key_bytes(&key)?;
+            let plain = old.wrap_key(label).open(table, &row, &sealed)?;
+            let resealed = new.wrap_key(label).seal(table, &row, &plain)?;
+            tx.execute(&update, rusqlite::params![resealed, key]).map_err(failed)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Binds the database of `tx` to `new` in place of `old`: the stored check value must be of `old` (or missing), and
+/// becomes the one of `new`.
+pub(crate) fn rebind(tx: &rusqlite::Transaction<'_>, old: &MasterKey, new: &MasterKey) -> Result<(), BindError> {
+    old.binding().write(tx)?;
+    tx.execute("UPDATE _meta SET value = ?1 WHERE key = ?2", rusqlite::params![new.check.as_slice(), KEY_CHECK])?;
+    Ok(())
+}
+
+/// Writes `key` to `<data>/secret.key.new` with mode 0600 and syncs it and the directory: the first step of a rotation
+/// (spec 10). A file of an earlier try that has the name goes first.
+///
+/// # Errors
+///
+/// `storage` when the file cannot be written.
+#[cfg(unix)]
+pub(crate) fn write_new_key_file(data: &Path, key: &[u8; 32]) -> AuthResult<()> {
+    let path = data.join(NEW_KEY_FILE);
+    let failed =
+        |error: &dyn fmt::Display| AuthError::storage(format!("the new master key file {} cannot be written: {error}", path.display()));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(&error)),
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&path)
+        .and_then(|mut file| {
+            file.write_all(key)?;
+            file.sync_all()
+        })
+        .map_err(|error| failed(&error))?;
+    std::fs::File::open(data).and_then(|dir| dir.sync_all()).map_err(|error| failed(&error))
+}
+
+/// Renames `<data>/secret.key.new` over `<data>/secret.key` and syncs the directory: the step after the commit.
+///
+/// # Errors
+///
+/// `storage` when the rename fails; the next start then takes the new file ([`MasterKey::settle`]).
+pub(crate) fn install_new_key_file(data: &Path) -> AuthResult<()> {
+    let failed = |error: &dyn fmt::Display| {
+        AuthError::storage(format!(
+            "the new master key is in {}, but it cannot take the name {SECRET_KEY_FILE}: {error}; the next start takes it",
+            data.join(NEW_KEY_FILE).display()
+        ))
+    };
+    std::fs::rename(data.join(NEW_KEY_FILE), data.join(SECRET_KEY_FILE)).map_err(|error| failed(&error))?;
+    std::fs::File::open(data).and_then(|dir| dir.sync_all()).map_err(|error| failed(&error))
+}
+
+/// Removes `<data>/secret.key.new` after a rotation that did not commit. A file that is not there is no error.
+pub(crate) fn remove_new_key_file(data: &Path) {
+    if let Err(error) = std::fs::remove_file(data.join(NEW_KEY_FILE))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "the new master key file of a rotation that did not commit cannot be removed; the next start removes it");
+    }
+}
+
+/// True when `<data>/secret.key` holds the key `master`. A missing file is false.
+///
+/// # Errors
+///
+/// `storage` when the file exists and cannot be read.
+pub(crate) fn key_file_holds(data: &Path, master: &MasterKey) -> AuthResult<bool> {
+    let path = data.join(SECRET_KEY_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(bool::from(MasterKey::from_bytes(&*read_key_file(&path)?)?.check.ct_eq(&master.check))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(unreadable(&path, &error)),
+    }
+}
 
 /// The length of the nonce of a wrapped value.
 const NONCE_BYTES: usize = 24;
@@ -571,6 +708,40 @@ impl MasterKey {
                  to start again with a new key (it deletes the wrapped secrets and ends each session)"
             ))
         })
+    }
+
+    /// For a start after a crash inside a master key rotation (spec 10): when `<data>/secret.key.new` is beside the key
+    /// file, keeps the key that fits the check value of `db`, and leaves one file. Before the commit, that is the key of
+    /// `self` (the new file goes); after the commit, the new key (the new file takes the name `secret.key`). A key of
+    /// the environment is never changed here.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when a file cannot be read, renamed or removed, or the check value cannot be read.
+    pub fn settle(self, data: &Path, db: &Database, source: &KeySource) -> AuthResult<MasterKey> {
+        if !matches!(source, KeySource::File(_)) {
+            return Ok(self);
+        }
+        let path = data.join(NEW_KEY_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(self),
+            Err(error) => return Err(unreadable(&path, &error)),
+        }
+        let new = MasterKey::from_bytes(&*read_key_file(&path)?)?;
+        let stored: Option<Vec<u8>> = db
+            .auth_read(|conn| conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional())
+            .map_err(|error| AuthError::storage(format!("the key check cannot be read: {error}")))?;
+        if stored.is_some_and(|stored| bool::from(stored.ct_eq(&new.check))) {
+            install_new_key_file(data)?;
+            tracing::info!(path = %path.display(), "a master key rotation committed before a stop: its new key file is the key file now");
+            return Ok(new);
+        }
+        std::fs::remove_file(&path)
+            .and_then(|()| std::fs::File::open(data).and_then(|dir| dir.sync_all()))
+            .map_err(|error| AuthError::storage(format!("the new master key file {} cannot be removed: {error}", path.display())))?;
+        tracing::info!(path = %path.display(), "removed the new key file of a master key rotation that did not commit");
+        Ok(self)
     }
 
     /// The binding of this key to a database: its check value, which each keyed write writes in its own transaction,

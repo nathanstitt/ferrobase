@@ -515,7 +515,7 @@ async fn unknown_kid_reloads_keys() {
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
     let clock: Arc<dyn ferrobase_data::Clock> = Arc::new(auth.clock().clone());
-    let other = SigningKeys::load(auth.database(), auth.auth().master(), clock).expect("the keys");
+    let other = SigningKeys::load(auth.database(), &auth.auth().master(), clock).expect("the keys");
     let now = auth.clock().now_ms() / 1000;
     let database_id = auth.database().database_id().expect("the id").to_string();
     let claims = AccessClaims {
@@ -527,7 +527,7 @@ async fn unknown_kid_reloads_keys() {
         iat: now,
         exp: now + 600,
     };
-    let second = other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    let second = other.rotate(auth.database(), &auth.auth().master()).expect("a key");
     assert!(auth.auth().keys().public_key(&second).is_none(), "not loaded yet");
     let token = sign_access(&other, &claims);
     assert_eq!(whoami(&auth, &token).await.status, 200, "the unknown kid loads the keys");
@@ -539,12 +539,12 @@ async fn unknown_kid_reloads_keys() {
         signed_token(&auth, &json!({"alg": "EdDSA", "typ": "at+jwt", "kid": "BOGUSKID"}), &serde_json::to_value(&claims).expect("json"));
     assert_eq!(code(&whoami(&auth, &bogus).await), "invalid_token");
     auth.clock().advance(Duration::from_secs(1));
-    let third_kid = other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    let third_kid = other.rotate(auth.database(), &auth.auth().master()).expect("a key");
     let third = sign_access(&other, &claims);
     assert_eq!(whoami(&auth, &third).await.status, 200, "another kid loads, also inside the 10 s of the bogus kid");
     assert!(auth.auth().keys().public_key(&third_kid).is_some());
     // At most one load in 1 s in all: a fourth key in the same second waits for the next second.
-    let fourth_kid = other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    let fourth_kid = other.rotate(auth.database(), &auth.auth().master()).expect("a key");
     let fourth = sign_access(&other, &claims);
     let refused = whoami(&auth, &fourth).await;
     assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_token"), "at most one load in 1 s");

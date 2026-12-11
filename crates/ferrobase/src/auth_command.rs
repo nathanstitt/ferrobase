@@ -20,7 +20,8 @@ use ferrobase_auth::{
     Actor, Auth, AuthParts,
     control::{self, ControlRequest, Reach},
     mail::CaptureMailer,
-    secrets::MasterKey,
+    secrets::{EnvValues, MasterKey},
+    settings::AuthSettings,
 };
 use ferrobase_data::{Database, Options, PackageName, Schema};
 use ferrobase_sync::{auth::NoSockets, time::SystemTimer};
@@ -183,6 +184,25 @@ pub enum AuthCommand {
         #[command(flatten)]
         common: Common,
     },
+    /// Make a new master key: each wrapped value is sealed again, and the key file is written (spec 10).
+    RotateMasterKey {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// Write no file: print the new value of FERROBASE_SECRET_KEY one time. Set it before the next start.
+        #[arg(long)]
+        to_env: bool,
+    },
+    /// For a lost master key, with no server: a new master key and signing key; each TOTP enrolment, recovery code
+    /// and provider secret is deleted, and each session ends.
+    ResetSecrets {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// Confirm the deletes.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Read or change the org settings.
     Settings {
         /// Get or set.
@@ -249,6 +269,8 @@ impl AuthCommand {
             | AuthCommand::EndSessions { common, .. }
             | AuthCommand::Token { common, .. }
             | AuthCommand::RotateKey { common }
+            | AuthCommand::RotateMasterKey { common, .. }
+            | AuthCommand::ResetSecrets { common, .. }
             | AuthCommand::Events { common, .. }
             | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } } => common,
         }
@@ -294,6 +316,8 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
         AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),
         AuthCommand::RotateKey { .. } => Ok(("key.rotate".into(), json!({}))),
+        AuthCommand::RotateMasterKey { to_env, .. } => Ok(("key.rotate_master".into(), json!({"toEnv": to_env}))),
+        AuthCommand::ResetSecrets { .. } => Err(anyhow::anyhow!("reset-secrets is not an op of the control socket")),
         AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
         AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
             let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
@@ -329,13 +353,17 @@ fn failure(code: &str, message: &str) -> Value {
 ///
 /// A secret that cannot be read from stdin. Each other failure is an answer of the socket's form, with exit code 1.
 pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
-    let (op, args) = request(&command)?;
     let common = command.common().clone();
-    let line = json!({"v": control::VERSION, "op": op, "args": args});
     // Before the lock file or the database can be made (review 11, item 2).
     if let Err(error) = crate::secure_data_dir(&common.data) {
         return Ok(outcome(&command, &failure("storage", &format!("{error:#}")), common.json));
     }
+    if let AuthCommand::ResetSecrets { yes, .. } = &command {
+        let answer = reset_secrets(&common, *yes).await;
+        return Ok(outcome(&command, &answer, common.json));
+    }
+    let (op, args) = request(&command)?;
+    let line = json!({"v": control::VERSION, "op": op, "args": args});
     let answer = match control::reach(&common.data) {
         Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| failure(error.code, &error.message)),
         Ok(Reach::Direct(lock)) => match direct(&common, &line, lock).await {
@@ -350,6 +378,54 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
     Ok(outcome(&command, &answer, common.json))
 }
 
+/// `reset-secrets --yes` (spec 10, 26.3): only with no server. It takes the lock of the data directory, opens the
+/// database as the direct path does, and calls `ops::reset_secrets`. It never writes beside a server.
+async fn reset_secrets(common: &Common, yes: bool) -> Value {
+    if !yes {
+        return failure(
+            "invalid_request",
+            "reset-secrets deletes each TOTP enrolment, recovery code and provider secret, and ends each session: give --yes",
+        );
+    }
+    let lock = match control::reach(&common.data) {
+        Ok(Reach::Direct(lock)) => lock,
+        Ok(Reach::Socket(_) | Reach::Unreachable) => {
+            return failure(
+                "server_running",
+                "a server holds this data directory: stop the server first; reset-secrets runs only with no server",
+            );
+        }
+        Err(error) => return failure(error.code, &error.message),
+    };
+    match reset_directly(common).await {
+        Ok(answer) => {
+            drop(lock);
+            answer
+        }
+        Err(error) => failure("storage", &format!("{error:#}")),
+    }
+}
+
+/// The work of `reset-secrets` under the lock.
+async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
+    let data = common.data.as_path();
+    let (settings, env) = match direct_settings(common)? {
+        Ok(loaded) => loaded,
+        Err(answer) => return Ok(answer),
+    };
+    if env.get(ferrobase_auth::secrets::SECRET_KEY_ENV).is_some() {
+        return Ok(failure(
+            "invalid_request",
+            "FERROBASE_SECRET_KEY is set: reset-secrets writes a new key file, which that value would hide; unset it first",
+        ));
+    }
+    drop(env);
+    ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    let database = open_database(data, &settings.manager_roles)?;
+    ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer).map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(json!({"ok": true, "result": {}}))
+}
+
 /// The exit code and the output of an answer.
 fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
     let ok = answer["ok"] == true;
@@ -362,6 +438,9 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
     }
     let result = &answer["result"];
     let stdout = match command {
+        AuthCommand::RotateMasterKey { to_env: true, .. } => {
+            format!("{}={}\n", ferrobase_auth::secrets::SECRET_KEY_ENV, result["key"].as_str().unwrap_or_default())
+        }
         AuthCommand::Token { .. } => {
             let mut text = format!("{}\n", result["accessToken"].as_str().unwrap_or_default());
             if let Some(refresh) = result["refreshToken"].as_str() {
@@ -378,27 +457,39 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
 /// The direct path (spec 26.1): under the lock, the settings, the master key, the database with the core schema, the
 /// pending core migrations (the check of `serve`: a changed migration stops it), the auth tables and the guard, then
 /// `Auth` with no sockets, and the same `dispatch` as the socket with the actor `cli`. The next start reads the result.
-async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
-    let data = common.data.as_path();
+/// The settings of the direct path: the flags of `common`, the environment, the `.env` file and `--app`. A settings
+/// error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
+fn direct_settings(common: &Common) -> anyhow::Result<Result<(AuthSettings, EnvValues), Value>> {
     let start = AuthStart {
         flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
         env_file: common.env_file.clone(),
     };
-    let (settings, env) = match crate::load_auth_settings_of(common.app.as_deref(), data, None, &start) {
-        Ok(loaded) => loaded,
-        // A settings error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
+    match crate::load_auth_settings_of(common.app.as_deref(), &common.data, None, &start) {
+        Ok(loaded) => {
+            if common.app.is_none() {
+                tracing::warn!("no --app: this command uses the default password rules and roles, not those of the app's package.json");
+            }
+            Ok(Ok(loaded))
+        }
         Err(error) => match error.downcast_ref::<ferrobase_auth::AuthError>() {
-            Some(refused) => return Ok(failure(refused.code, &refused.message)),
-            None => return Err(error),
+            Some(refused) => Ok(Err(failure(refused.code, &refused.message))),
+            None => Err(error),
         },
-    };
-    if common.app.is_none() {
-        tracing::warn!("no --app: this command uses the default password rules and roles, not those of the app's package.json");
     }
+}
+
+async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+    let data = common.data.as_path();
+    let (settings, env) = match direct_settings(common)? {
+        Ok(loaded) => loaded,
+        Err(answer) => return Ok(answer),
+    };
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
-    let (master, _) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
     drop(env);
     let database = open_database(data, &settings.manager_roles)?;
+    // A master key rotation that a stop cut (spec 10), as at the start of `serve`.
+    let master = master.settle(data, &database, &source).map_err(|error| anyhow::anyhow!(error.message))?;
     let auth = Auth::open(AuthParts {
         db: Arc::new(database),
         data: data.to_path_buf(),

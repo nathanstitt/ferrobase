@@ -2,9 +2,15 @@
 //! the control socket and the CLI call with the actor `cli` (and the admin routes of later tasks with a user). Each
 //! write of `users` is a system write on the writer, with its event in the same transaction; an abort of the
 //! last-superuser trigger is the code `last_superuser` ([`map_guard`]).
-use std::{fmt, net::Ipv4Addr};
+use std::{
+    fmt,
+    net::Ipv4Addr,
+    path::Path,
+    sync::{Arc, PoisonError},
+};
 
-use ferrobase_data::{CollectionName, Op, Row, Value as DataValue, WriteError};
+use data_encoding::BASE64URL_NOPAD;
+use ferrobase_data::{Clock, CollectionName, Database, Op, Row, Value as DataValue, WriteError};
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -18,6 +24,7 @@ use crate::{
     names,
     password::UserNames,
     random,
+    secrets::MasterKey,
     service::{Actor, Auth, Request, SessionAnswer, UserView},
     sessions::{Ended, Grant, NewSession, Which, storage, user_row},
     settings::OrgSettings,
@@ -489,10 +496,131 @@ pub fn session_token(auth: &Auth, actor: &Actor, user: &str, refresh: bool) -> A
 ///
 /// `storage`.
 pub fn key_rotate(auth: &Auth, actor: &Actor) -> AuthResult<String> {
-    let kid = auth.keys.rotate(&auth.db, &auth.master)?;
+    // One key op at a time: a master key rotation must not run between the seal of the new key and its commit.
+    let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    let kid = auth.keys.rotate(&auth.db, &auth.master())?;
     let (now, actor, detail) = (auth.timer.now_ms(), actor.clone(), json!({"kid": kid}));
     auth.db.system_write(Vec::new(), move |tx| note(tx, "key.rotated", None, &actor, now, detail)).map_err(storage)?;
     Ok(kid)
+}
+
+/// The answer of `key.rotate_master`.
+pub struct MasterRotated {
+    /// The count of the wrapped values that were sealed again.
+    pub rewrapped: usize,
+    /// The new key as the value of `FERROBASE_SECRET_KEY` (base64url), only with `toEnv`.
+    pub key: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for MasterRotated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MasterRotated").field("rewrapped", &self.rewrapped).field("key", &self.key.as_ref().map(|_| "..")).finish()
+    }
+}
+
+/// `key.rotate_master` (spec 10): a new master key, while the server runs. The order:
+///
+/// 1. Without `to_env`, `<data>/secret.key` must hold the key of the server (else the next start would not read the
+///    new key), and the new key goes to `<data>/secret.key.new` (mode 0600, synced).
+/// 2. One write transaction: each value of [`WRAPPED`](crate::secrets::WRAPPED) is opened with the old key and sealed
+///    with the new one; the grace pairs and the family keys of the sessions are erased (they are not sealed again); the
+///    check value becomes the one of the new key; the event `key.master_rotated`. A value that does not open rolls it
+///    all back. At the end of the transaction, on the writer, the server takes the new key in memory: each write after
+///    the commit seals with the new key, and each one before it sealed with the old key.
+/// 3. After the commit, the new file takes the name `secret.key`.
+///
+/// With `to_env` no file is written: the answer holds the new key one time. Sessions, access tokens and the signing
+/// keys stay. On an error nothing changes: no row, no file, and the key in memory.
+///
+/// # Errors
+///
+/// `invalid_request` when the key file does not hold the key of the server and `to_env` is false; `storage` when a
+/// value does not open or a file cannot be written.
+pub fn key_rotate_master(auth: &Auth, actor: &Actor, to_env: bool) -> AuthResult<MasterRotated> {
+    let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    let (data, before) = (auth.data_dir().to_path_buf(), auth.master());
+    if !to_env && !crate::secrets::key_file_holds(&data, &before)? {
+        return Err(invalid_request(
+            "the key file of the data directory does not hold the key of this server (its key comes from \
+             FERROBASE_SECRET_KEY): rotate with --to-env",
+        ));
+    }
+    let bytes = Zeroizing::new(random::bytes::<32>()?);
+    let new = Arc::new(MasterKey::from_bytes(&bytes)?);
+    if !to_env {
+        crate::secrets::write_new_key_file(&data, &bytes)?;
+    }
+    let (service, now, actor) = (auth.arc()?, auth.timer.now_ms(), actor.clone());
+    let (old, sealed_by) = (before.clone(), new.clone());
+    let committed = auth.db.system_write(Vec::new(), move |tx| {
+        let failed = |error: AuthError| WriteError::Storage(error.message);
+        if !Arc::ptr_eq(&service.master(), &old) {
+            return Err(WriteError::Storage("the master key changed during the rotation".into()));
+        }
+        let rewrapped = crate::secrets::rewrap_all(tx, &old, &sealed_by).map_err(failed)?;
+        tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
+        crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
+        note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
+        // The last step on the writer: a write after the commit seals with the new key.
+        service.replace_master(sealed_by);
+        Ok(rewrapped)
+    });
+    let rewrapped = match committed {
+        Ok((_, rewrapped)) => rewrapped,
+        Err(error) => {
+            // A commit that failed after the swap: the old key comes back.
+            if Arc::ptr_eq(&auth.master(), &new) {
+                auth.replace_master(before);
+            }
+            if !to_env {
+                crate::secrets::remove_new_key_file(&data);
+            }
+            return Err(storage(error));
+        }
+    };
+    if !to_env {
+        crate::secrets::install_new_key_file(&data)?;
+    }
+    tracing::info!(rewrapped, to_env, "rotated the master key");
+    Ok(MasterRotated { rewrapped, key: to_env.then(|| Zeroizing::new(BASE64URL_NOPAD.encode(bytes.as_slice()))) })
+}
+
+/// `ferrobase auth reset-secrets` (spec 10), for a lost master key, with no server: the caller holds the lock of the
+/// data directory and opened `db` with `install`. A new master key and a new signing key; the rows of each keyed table
+/// (TOTP enrolments, provider secrets, open provider flows, pending steps, OTP codes) and each recovery code are
+/// deleted; each live session ends (`secrets_reset`), and the secrets of each session row are erased; the event
+/// `secrets.reset`. The key file is written with the order of a rotation: `secret.key.new`, the commit, the rename.
+///
+/// # Errors
+///
+/// `storage` when the database or a file cannot be written; nothing changes then.
+pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<()> {
+    let bytes = Zeroizing::new(random::bytes::<32>()?);
+    let new = Arc::new(MasterKey::from_bytes(&bytes)?);
+    crate::secrets::write_new_key_file(data, &bytes)?;
+    let (now, sealed_by) = (clock.now_ms(), new.clone());
+    let actor = Actor::Cli { uid: crate::control::own_uid() };
+    let committed = db.system_write(Vec::new(), move |tx| {
+        let failed = |error: AuthError| WriteError::Storage(error.message);
+        for table in crate::secrets::KEYED_TABLES {
+            // The table name is a constant of the secrets module.
+            tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
+        }
+        tx.execute("DELETE FROM _recovery_codes", [])?;
+        let kid = crate::keys::insert_new(tx, &sealed_by, now).map_err(failed)?;
+        let ended = tx.execute("UPDATE _sessions SET ended_at = ?1, ended_reason = 'secrets_reset' WHERE ended_at IS NULL", [now])?;
+        tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
+        tx.execute("DELETE FROM _meta WHERE key = 'auth_key_check'", [])?;
+        sealed_by.binding().write(tx).map_err(|error| WriteError::Storage(error.to_string()))?;
+        note(tx, "secrets.reset", None, &actor, now, json!({"kid": kid, "sessionsEnded": ended}))
+    });
+    if let Err(error) = committed {
+        crate::secrets::remove_new_key_file(data);
+        return Err(storage(error));
+    }
+    crate::secrets::install_new_key_file(data)?;
+    tracing::info!("reset the secrets: a new master key and a new signing key");
+    Ok(())
 }
 
 /// `events.list`: the rows of `_auth_events` that the filter takes, newest first.

@@ -226,8 +226,8 @@ async fn keys_reload_each_minute() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let old = auth.auth().keys().signer_kid();
     let clock: Arc<dyn Clock> = Arc::new(auth.clock().clone());
-    let other = SigningKeys::load(auth.database(), auth.auth().master(), clock).expect("the keys");
-    let new = other.rotate(auth.database(), auth.auth().master()).expect("a new key");
+    let other = SigningKeys::load(auth.database(), &auth.auth().master(), clock).expect("the keys");
+    let new = other.rotate(auth.database(), &auth.auth().master()).expect("a new key");
     assert_ne!(old, new);
     assert_eq!(auth.auth().keys().signer_kid(), old, "not loaded yet");
     let mut reports = auth.auth().timer_reports();

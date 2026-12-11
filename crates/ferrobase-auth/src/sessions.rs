@@ -436,7 +436,7 @@ impl Auth {
         }
         let loaded = self
             .blocking(move |auth| {
-                auth.keys.reload(&auth.db, &auth.master)?;
+                auth.reload_keys()?;
                 Ok(auth.keys.public_key(&kid).is_some())
             })
             .await;
@@ -479,7 +479,8 @@ impl Auth {
             Grant::FirstFactorDone => json!({"method": new.method, "mfa": new.mfa}),
             Grant::Cli => json!({"session": id}),
         };
-        let (family, sealed_family) = new_family_key(self.master.wrap_key(WrapLabel::RefreshFamily), &id)?;
+        let service = self.arc()?;
+        let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
         let (refresh, hash) = new_refresh(family.as_slice(), &id, 0)?;
         let (access_token, expires_at) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
         let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
@@ -502,6 +503,13 @@ impl Auth {
                 if disabled {
                     return Ok(Some(Err(())));
                 }
+                // Sealed on the writer: a master key rotation swaps the key there, so the sealed key always fits the
+                // committed check value (spec 10).
+                let sealed_family = service
+                    .master()
+                    .wrap_key(WrapLabel::RefreshFamily)
+                    .seal(SESSIONS, id.as_bytes(), family.as_slice())
+                    .map_err(|error| WriteError::Storage(error.message))?;
                 tx.execute(
                     "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
                      expires_at, user_agent, ip, tokens_until, family_key) \
@@ -578,6 +586,8 @@ impl Auth {
             .system_write(Vec::new(), move |tx| -> Result<Refreshed, WriteError> {
                 let refused = |error| Ok(Refreshed::Refused { error, ended: Vec::new() });
                 let sealing = |error: AuthError| WriteError::Storage(error.message);
+                // Read on the writer, where a master key rotation swaps it (spec 10).
+                let master = auth.master();
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
                 type Row =
@@ -636,9 +646,7 @@ impl Auth {
                 // not verify is unknown, with no other effect: the session id and the generation are public, the
                 // secret is not.
                 let family = match &family_key {
-                    Some(sealed) => {
-                        Some(auth.master.wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), sealed).map_err(sealing)?)
-                    }
+                    Some(sealed) => Some(master.wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), sealed).map_err(sealing)?),
                     None => None,
                 };
                 let verified = current
@@ -694,7 +702,7 @@ impl Auth {
                 }
                 let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
                 let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
-                let wrap = auth.master.wrap_key(WrapLabel::RefreshGrace);
+                let wrap = master.wrap_key(WrapLabel::RefreshGrace);
                 if !current {
                     // A replay of the grace time: the pair that was made for this token. The count is kept, so one more
                     // replay than the channel allows is reuse.
@@ -720,7 +728,7 @@ impl Auth {
                 let (family, family_key) = match family {
                     Some(family) => (family, family_key),
                     None => {
-                        let (family, sealed) = new_family_key(auth.master.wrap_key(WrapLabel::RefreshFamily), &id).map_err(sealing)?;
+                        let (family, sealed) = new_family_key(master.wrap_key(WrapLabel::RefreshFamily), &id).map_err(sealing)?;
                         (Zeroizing::new(family.to_vec()), Some(sealed))
                     }
                 };
@@ -859,7 +867,7 @@ impl Auth {
             SignInWith::Username => names::username(name).ok(),
         };
         let key_text = form.clone().unwrap_or_else(|| names::normal(name));
-        let name_hash = self.master.mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
+        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
         let by_email = self.settings.sign_in_with == SignInWith::Email;
         let found = match form {
             Some(form) => {
@@ -899,7 +907,7 @@ impl Auth {
                 // Spec 23: an unknown name is a log line only, with the keyed hash of the name.
                 None => {
                     // Its own label: a log line never holds a key of the throttle maps (review 10, item 8).
-                    let logged = self.master.mac_key(MacLabel::LogName).mac(&[b"name", key_text.as_bytes()]);
+                    let logged = self.master().mac_key(MacLabel::LogName).mac(&[b"name", key_text.as_bytes()]);
                     tracing::info!(name = %HEXLOWER.encode(&logged), "a failed sign-in for an unknown name");
                 }
             }

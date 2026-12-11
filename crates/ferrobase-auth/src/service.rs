@@ -8,7 +8,7 @@ use std::{
     net::IpAddr,
     path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, Mutex, PoisonError, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -246,7 +246,12 @@ pub struct Auth {
     pub(crate) this: Weak<Auth>,
     pub(crate) db: Arc<Database>,
     pub(crate) settings: Arc<AuthSettings>,
-    pub(crate) master: MasterKey,
+    /// The master key and its sub-keys behind one lock (spec 10): the rotation swaps them at once. Read it with
+    /// [`Auth::master`], which holds the lock only for the copy of the `Arc`, so no caller waits on the writer while
+    /// it holds the lock.
+    master: RwLock<Arc<MasterKey>>,
+    /// The key operations (`key.rotate`, `key.rotate_master`) run one at a time.
+    pub(crate) key_ops: Mutex<()>,
     pub(crate) timer: Arc<dyn Timer>,
     pub(crate) mailer: Arc<dyn Mailer>,
     pub(crate) sockets: Arc<dyn Sockets>,
@@ -301,7 +306,8 @@ impl Auth {
             this: this.clone(),
             db,
             settings: Arc::new(settings),
-            master,
+            master: RwLock::new(Arc::new(master)),
+            key_ops: Mutex::default(),
             timer,
             mailer,
             sockets,
@@ -399,10 +405,35 @@ impl Auth {
         &self.db
     }
 
-    /// The master key.
+    /// The master key that is current now. Code that seals a value and writes it reads the key inside its writer
+    /// closure: the rotation swaps the key on the writer, so a value sealed there always fits the committed check value.
     #[must_use]
-    pub fn master(&self) -> &MasterKey {
-        &self.master
+    pub fn master(&self) -> Arc<MasterKey> {
+        self.master.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Puts `new` in place of the master key and its sub-keys, in one step (spec 10).
+    pub fn swap_master_key(&self, new: MasterKey) {
+        self.replace_master(Arc::new(new));
+    }
+
+    /// Loads the signing keys again with the current master key. A master key rotation between the read of the key
+    /// and the read of the rows makes the first try fail; the load then runs one more time with the new key.
+    ///
+    /// # Errors
+    ///
+    /// As [`SigningKeys::reload`].
+    pub(crate) fn reload_keys(&self) -> AuthResult<()> {
+        let master = self.master();
+        match self.keys.reload(&self.db, &master) {
+            Err(_) if !Arc::ptr_eq(&master, &self.master()) => self.keys.reload(&self.db, &self.master()),
+            done => done,
+        }
+    }
+
+    /// Puts `new` in place of the master key, and gives back the key that was there.
+    pub(crate) fn replace_master(&self, new: Arc<MasterKey>) -> Arc<MasterKey> {
+        std::mem::replace(&mut *self.master.write().unwrap_or_else(PoisonError::into_inner), new)
     }
 
     /// The mailer.

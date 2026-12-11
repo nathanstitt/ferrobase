@@ -357,3 +357,93 @@ fn the_direct_path_names_its_missing_settings() {
     assert_eq!(failed(&output), "invalid_request");
     assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("--public-url"), "{output:?}");
 }
+
+/// Plan Task 12 `cli_last_superuser_without_server`: with no server, `set-superuser --off`, `disable` and
+/// `delete-user` of the one superuser exit 1 with `last_superuser`. The positive control: with a second superuser,
+/// `disable` works.
+#[test]
+fn cli_last_superuser_without_server() {
+    let data = tempfile::tempdir().expect("data");
+    let made = |email: &str| {
+        ok(&auth(
+            data.path(),
+            &["create-user", "--email", email, "--role", "admin", "--superuser", "--password-stdin", "--json"],
+            &format!("{PASSWORD}\n"),
+        ))
+    };
+    made("root@example.test");
+    for args in [
+        &["set-superuser", "--user", "root@example.test", "--off", "--json"][..],
+        &["disable", "--user", "root@example.test", "--json"][..],
+        &["delete-user", "--user", "root@example.test", "--json"][..],
+    ] {
+        assert_eq!(failed(&auth(data.path(), args, "")), "last_superuser", "{args:?}");
+    }
+    made("second@example.test");
+    ok(&auth(data.path(), &["disable", "--user", "root@example.test", "--json"], ""));
+}
+
+/// The bytes of the master key file of `data`.
+fn key_file(data: &Path) -> Vec<u8> {
+    std::fs::read(data.join("secret.key")).expect("the key file")
+}
+
+/// Plan Task 12 `cli_rotate_master_key`, both paths. With no server: a new key file, and a server that starts then
+/// signs in the user. Beside a server (through the socket): a new key file, and the access token of before still
+/// works. With `--to-env` the command prints the new value and changes no file.
+#[test]
+fn cli_rotate_master_key() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    let old = key_file(data.path());
+    let rotated = ok(&auth(data.path(), &["rotate-master-key", "--json"], ""));
+    assert!(rotated["rewrapped"].as_u64().is_some_and(|count| count >= 1), "{rotated}");
+    let direct = key_file(data.path());
+    assert_ne!(direct, old, "the direct path wrote a new key");
+    assert!(!data.path().join("secret.key.new").exists());
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    assert_eq!(status, 200, "{body}");
+    let access = body["accessToken"].as_str().expect("accessToken").to_string();
+    let rotated = ok(&auth(data.path(), &["rotate-master-key", "--json"], ""));
+    assert!(rotated.get("key").is_none(), "{rotated}");
+    assert_ne!(key_file(data.path()), direct, "the server wrote a new key");
+    let (status, me) = get_with(&format!("{}/api/auth/me", server.url), &access);
+    assert_eq!(status, 200, "the access token of before: {me}");
+    let before = key_file(data.path());
+    let printed = auth(data.path(), &["rotate-master-key", "--to-env"], "");
+    assert_eq!(printed.status.code(), Some(0), "{printed:?}");
+    let text = String::from_utf8(printed.stdout).expect("text");
+    let value = text.trim().strip_prefix("FERROBASE_SECRET_KEY=").unwrap_or_else(|| panic!("the env line: {text:?}"));
+    assert_eq!(value.len(), 43, "{value}");
+    assert_eq!(key_file(data.path()), before, "--to-env changes no file");
+    let (status, _) = get_with(&format!("{}/api/auth/me", server.url), &access);
+    assert_eq!(status, 200);
+}
+
+/// Plan Task 12 `cli_reset_secrets_needs_a_stopped_server`: beside a server, `reset-secrets --yes` exits 1 with a
+/// message that names the running server; with no server and no `--yes` it exits 1 and changes nothing; with no
+/// server and `--yes` it makes a new key, and a server that starts then signs the user in with the password.
+#[test]
+fn cli_reset_secrets_needs_a_stopped_server() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    let old = key_file(data.path());
+    {
+        let _server = start_app(Path::new(EXAMPLE), data.path());
+        let output = auth(data.path(), &["reset-secrets", "--yes", "--json"], "");
+        assert_eq!(failed(&output), "server_running");
+        assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("stop the server"), "{output:?}");
+        assert_eq!(key_file(data.path()), old);
+    }
+    let before = database_bytes(data.path());
+    let output = auth(data.path(), &["reset-secrets", "--json"], "");
+    assert_eq!(failed(&output), "invalid_request");
+    assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("--yes"), "{output:?}");
+    assert_eq!((key_file(data.path()), database_bytes(data.path())), (old.clone(), before), "nothing changed");
+    ok(&auth(data.path(), &["reset-secrets", "--yes", "--json"], ""));
+    assert_ne!(key_file(data.path()), old, "a new master key");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    assert_eq!(status, 200, "{body}");
+}

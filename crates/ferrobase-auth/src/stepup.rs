@@ -75,7 +75,7 @@ impl Auth {
         let (name, phc) = found.unwrap_or((None, None));
         // The account counter of class A is the one of the sign-in name, so that R2 and R8 share it.
         let key_text = name.unwrap_or_else(|| user.clone());
-        let name_hash = self.master.mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
+        let name_hash = self.master().mac_key(MacLabel::Throttle).mac(&[b"name", key_text.as_bytes()]);
         let address = limit_key(request.ip);
         let (address_key, name_key) = (ThrottleKey::Address(address), ThrottleKey::Name(name_hash));
         self.throttle.check(LimitClass::A, &address_key)?;

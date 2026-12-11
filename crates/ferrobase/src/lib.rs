@@ -528,6 +528,8 @@ pub async fn serve(
     // The private tables and the triggers of auth, made again when a rebuild of `users` dropped them (spec 5.2), and
     // the guard of the writer and the readers (spec 5.5): before the shape check, which skips exactly these triggers.
     ferrobase_auth::schema::install(&database).map_err(|error| anyhow::anyhow!(error.message))?;
+    // A master key rotation that a stop cut (spec 10): keep the key that fits the check value, and one key file.
+    let master = master.settle(data, &database, &key_source).map_err(|error| anyhow::anyhow!(error.message))?;
     let schema = app.schema.clone();
     let private = ferrobase_auth::schema::PRIVATE_OBJECTS;
     match database.with_writer(move |conn| check_shape(conn, &schema, private)).context("the tables were not checked")? {

@@ -523,3 +523,81 @@ fn install_finds_listed_names_in_any_letter_case() {
     let expected = ferrobase_auth::schema::TRIGGERS.iter().find(|(name, _)| *name == "users_auth_change_role").expect("listed").1;
     assert_eq!(sql, expected);
 }
+
+/// What a superuser op could change: the flags and the version of each `users` row, and the count of events.
+fn superusers_snapshot(auth: &ferrobase_auth::test_support::TestAuth) -> String {
+    auth.database()
+        .auth_read(|conn| {
+            conn.query_row(
+                "SELECT (SELECT json_group_array(json_array(id, superuser, disabled, _version)) FROM users) || '|' || \
+                 (SELECT count(*) FROM _auth_events)",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .expect("the snapshot")
+}
+
+fn control_code(answer: &serde_json::Value) -> Option<String> {
+    answer["error"]["code"].as_str().map(str::to_string)
+}
+
+/// Spec 6 and plan Task 12 `last_superuser_guard` (the control socket part; the routes come in Task 20): with one
+/// enabled superuser, `user.set_superuser {on: false}`, `user.disable` and `user.delete` are each `last_superuser` and
+/// change nothing. A disabled second superuser does not count. Two requests at once that each remove one of two
+/// superusers: exactly one is `ok`. The positive control is the same op with two enabled superusers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_superuser_guard() {
+    use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth};
+    use serde_json::json;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let disabled = auth.make_user_with(NewTestUser { superuser: true, disabled: true, ..NewTestUser::default() }).await;
+    let ops = |user: &str| {
+        [
+            json!({"v": 1, "op": "user.set_superuser", "args": {"user": user, "on": false}}),
+            json!({"v": 1, "op": "user.disable", "args": {"user": user}}),
+            json!({"v": 1, "op": "user.delete", "args": {"user": user}}),
+        ]
+    };
+    let before = superusers_snapshot(&auth);
+    for request in ops(&root.id) {
+        let answer = auth.control(&request).await;
+        assert_eq!(control_code(&answer).as_deref(), Some("last_superuser"), "{request}: {answer}");
+        assert_eq!(superusers_snapshot(&auth), before, "{request} changed nothing");
+    }
+    // The positive control: with the second superuser enabled, each op on the first passes.
+    let enabled = auth.control(&json!({"v": 1, "op": "user.enable", "args": {"user": disabled.id}})).await;
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    for request in ops(&root.id) {
+        let answer = auth.control(&request).await;
+        assert_eq!(answer["ok"], true, "{request}: {answer}");
+        if request["op"] == "user.set_superuser" {
+            let back = auth.control(&json!({"v": 1, "op": "user.set_superuser", "args": {"user": root.id, "on": true}})).await;
+            assert_eq!(back["ok"], true, "{back}");
+        }
+        if request["op"] == "user.disable" {
+            let back = auth.control(&json!({"v": 1, "op": "user.enable", "args": {"user": root.id}})).await;
+            assert_eq!(back["ok"], true, "{back}");
+        }
+    }
+    // Two enabled superusers, each pair on a new server; two requests at once, each takes one of them away.
+    let request = |op: &str, user: &str| match op {
+        "user.set_superuser" => json!({"v": 1, "op": op, "args": {"user": user, "on": false}}),
+        _ => json!({"v": 1, "op": op, "args": {"user": user}}),
+    };
+    for (op_a, op_b) in [("user.disable", "user.disable"), ("user.delete", "user.set_superuser"), ("user.set_superuser", "user.delete")] {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let (first, second) = (auth.make_superuser().await, auth.make_superuser().await);
+        let (request_a, request_b) = (request(op_a, &first.id), request(op_b, &second.id));
+        let (a, b) = tokio::join!(auth.control(&request_a), auth.control(&request_b));
+        let passed = [&a, &b].iter().filter(|answer| answer["ok"] == true).count();
+        let refused: Vec<String> = [&a, &b].iter().filter_map(|answer| control_code(answer)).collect();
+        assert_eq!((passed, refused), (1, vec!["last_superuser".to_string()]), "{op_a} and {op_b}: {a} {b}");
+        let enabled: i64 = auth
+            .database()
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND disabled = 0", [], |row| row.get(0)))
+            .expect("a count");
+        assert_eq!(enabled, 1, "one enabled superuser is left");
+    }
+}

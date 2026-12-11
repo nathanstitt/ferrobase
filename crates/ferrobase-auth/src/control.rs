@@ -63,6 +63,7 @@ pub const OPS: &[&str] = &[
     "user.end_sessions",
     "session.token",
     "key.rotate",
+    "key.rotate_master",
     "settings.get",
     "settings.set",
     "events.list",
@@ -149,6 +150,13 @@ struct TokenArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct MasterArgs {
+    #[serde(default)]
+    to_env: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +248,16 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
             let NoArgs {} = args(&op, given)?;
             let kid = auth.blocking(move |auth| ops::key_rotate(auth, &actor)).await?;
             Ok(json!({"kid": kid}))
+        }
+        "key.rotate_master" => {
+            let MasterArgs { to_env } = args(&op, given)?;
+            let rotated = auth.blocking(move |auth| ops::key_rotate_master(auth, &actor, to_env)).await?;
+            let mut result = json!({"rewrapped": rotated.rewrapped});
+            if let Some(key) = &rotated.key {
+                // The answer holds the key one time; it is never logged (spec 10).
+                result["key"] = Value::from(key.as_str());
+            }
+            Ok(result)
         }
         "settings.get" => {
             let NoArgs {} = args(&op, given)?;

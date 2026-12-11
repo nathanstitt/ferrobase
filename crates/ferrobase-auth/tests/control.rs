@@ -319,6 +319,7 @@ async fn control_ops_list() {
         "user.end_sessions",
         "session.token",
         "key.rotate",
+        "key.rotate_master",
         "settings.get",
         "settings.set",
         "events.list",
