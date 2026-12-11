@@ -31,6 +31,20 @@ globalThis.fetch = function (url, init) {
 globalThis.reloads = [];
 globalThis.exceptions = [];
 globalThis.cleared = 0;
+// LogBox's entries (`LogBoxData`): a set of logs and its observers. With `deferAdd`, an exception becomes an entry only
+// when the test runs `pendingAdds` (React Native adds it in `setImmediate`).
+globalThis.logs = new Set();
+globalThis.observers = [];
+globalThis.notify = function () { for (const observer of observers.slice()) { observer({ logs }); } };
+globalThis.pendingAdds = [];
+// A URL with the origin rule of the WHATWG parser for the URLs of the tests: the scheme and the host, after a user part.
+globalThis.URL = class URL {
+    constructor(text) {
+        const parts = /^([a-z][a-z0-9+.-]*:)\/\/([^\/?#]*)/i.exec(text);
+        if (!parts) { throw new TypeError('Invalid URL: ' + text); }
+        this.origin = parts[1].toLowerCase() + '//' + parts[2].slice(parts[2].lastIndexOf('@') + 1).toLowerCase();
+    }
+};
 globalThis.printed = [];
 globalThis.console = {};
 for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
@@ -41,7 +55,18 @@ for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
 /// React Native's modules that phase 2 imports, as stand-ins.
 const REACT_NATIVE: &str = r"
 export const DevSettings = { reload(reason) { reloads.push(reason === undefined ? null : reason); } };
-export const LogBox = { addException(error) { exceptions.push(error); }, clearAllLogs() { cleared += 1; } };
+export const LogBox = {
+    addException(error) {
+        exceptions.push(error);
+        const add = () => { logs.add({ message: error.message, extraData: error.extraData }); notify(); };
+        if (globalThis.deferAdd) { pendingAdds.push(add); } else { add(); }
+    },
+    clearAllLogs() { cleared += 1; logs.clear(); notify(); },
+};
+";
+const LOGBOX_DATA: &str = r"
+export function observe(observer) { observers.push(observer); observer({ logs }); return { unsubscribe() {} }; }
+export function dismiss(log) { if (logs.has(log)) { logs.delete(log); notify(); } }
 ";
 const GET_DEV_SERVER: &str =
     "export default function getDevServer() { return { url: 'http://127.0.0.1:8081/', bundleLoadedFromServer: true }; }\n";
@@ -79,6 +104,7 @@ impl Phone {
             let declared = [
                 Module::declare(ctx.clone(), "react-native", REACT_NATIVE).catch(&ctx).unwrap(),
                 Module::declare(ctx.clone(), "react-native/Libraries/Core/Devtools/getDevServer", GET_DEV_SERVER).catch(&ctx).unwrap(),
+                Module::declare(ctx.clone(), "react-native/Libraries/LogBox/Data/LogBoxData", LOGBOX_DATA).catch(&ctx).unwrap(),
                 Module::declare(ctx.clone(), "one", ONE).catch(&ctx).unwrap(),
             ];
             let promise = Module::evaluate(ctx.clone(), "virtual:ferrobase-dev-native-shell", SHELL).catch(&ctx).unwrap();
@@ -335,4 +361,80 @@ fn show_error_of_the_kind_update_is_a_logbox_exception_that_is_not_fatal() {
     let message = phone.json("exceptions[0].message");
     assert!(message.as_str().unwrap().contains("first"), "{message}");
     assert_eq!(phone.json("reloads.length"), 0);
+}
+
+/// Review 11, item 3: `load` fetches only from the origin of the bundle, and sends the secret nowhere else.
+#[test]
+fn load_fetches_only_from_the_origin_of_the_bundle() {
+    let phone = Phone::started();
+    phone.open(0);
+    let refused = [
+        "@evil.example/p.js",
+        "//evil.example/p.js",
+        "http://evil.example/p.js",
+        "https://127.0.0.1:8081/p.js",
+        "evil.example/p.js",
+        ".evil.example/p.js",
+        "\\\\evil.example/p.js",
+    ];
+    for url in refused {
+        phone.run(&format!(
+            "globalThis.results = []; __ferrobase_dev__.load({}).then(() => results.push('ok'), (e) => results.push('rejected ' + e.message));",
+            serde_json::Value::from(url)
+        ));
+        let results = phone.json("results");
+        let text = results[0].as_str().unwrap_or_default();
+        assert!(text.starts_with("rejected ") && text.contains("origin"), "{url}: {results}");
+        assert_eq!(phone.json("fetches.length"), 0, "{url}: a request left the origin");
+    }
+    // A path of the origin is fetched.
+    phone.run("__ferrobase_dev__.load('/__ferrobase/dev/payload/1/p.js').catch(() => {});");
+    assert_eq!(phone.json("fetches.map((f) => f.url)"), serde_json::json!(["http://127.0.0.1:8081/__ferrobase/dev/payload/1/p.js"]));
+}
+
+/// Review 11, item 4: a close with 4001 (the client fell behind the frames of the server) reloads, as the 5d shell
+/// does, and plans no new socket.
+#[test]
+fn a_close_with_4001_reloads() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("sockets[0].onclose({ code: 4001 })");
+    assert_eq!(phone.json("reloads"), serde_json::json!(["behind"]));
+    assert_eq!(phone.json("timers.length"), 0, "a new socket was planned");
+}
+
+/// Review 11, item 6: `clear` removes only the LogBox entries that the shell added, of its kind, also one that LogBox
+/// adds after the `clear`; the app's own entries stay.
+#[test]
+fn clear_removes_only_the_entries_of_the_shell_of_that_kind() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("logs.add({ message: 'of the app' }); notify();");
+    let error =
+        |kind: &str, message: &str| serde_json::json!({ "t": "error", "kind": kind, "errors": [{ "code": "x", "message": message }] });
+    phone.frame(0, &error("build", "build one"));
+    phone.frame(0, &error("update", "update one"));
+    // An entry that LogBox adds after the clear of its kind.
+    phone.run("globalThis.deferAdd = true;");
+    phone.frame(0, &error("build", "build late"));
+    phone.frame(0, &serde_json::json!({ "t": "clear", "kind": "build" }));
+    phone.run("globalThis.deferAdd = false; for (const add of pendingAdds.splice(0)) { add(); }");
+    assert_eq!(phone.json("Array.from(logs).map((log) => log.message)"), serde_json::json!(["of the app", "update one"]));
+    assert_eq!(phone.json("cleared"), 0, "the shell cleared each entry of LogBox");
+    // A later entry of the kind stays until the next clear.
+    phone.frame(0, &error("build", "build two"));
+    assert_eq!(phone.json("Array.from(logs).map((log) => log.message)"), serde_json::json!(["of the app", "update one", "build two"]));
+}
+
+/// Review 11, item 7: a frame that is not JSON is logged and dropped; the socket goes on.
+#[test]
+fn a_frame_that_is_not_json_is_dropped() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.run("globalThis.threw = null; try { sockets[0].onmessage({ data: 'not json' }); } catch (e) { threw = String(e); }");
+    assert_eq!(phone.json("threw"), serde_json::Value::Null, "a bad frame threw out of the handler");
+    let printed = phone.json("printed");
+    assert!(printed.as_array().unwrap().iter().any(|line| line[0] == "warn" && line.to_string().contains("not json")), "{printed}");
+    phone.frame(0, &serde_json::json!({ "t": "reload", "build": 9, "reason": "r" }));
+    assert_eq!(phone.json("reloads.length"), 1, "the socket did not go on after the bad frame");
 }

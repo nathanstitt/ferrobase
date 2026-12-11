@@ -206,3 +206,40 @@ async fn n5_two_native_engines_and_the_web_engine() {
     print("three_engines_resident_after_first_builds", first, "MiB");
     print("three_engines_resident_after_50_changes", after, "MiB");
 }
+
+/// The cost of the end of a native dev build (the ruling after Review 9, for the report of Task 12): for one change of
+/// the shared component, the time of the task, of the checks of the text for Hermes on its chunk, of a new style
+/// module (Tailwind and uniwind's build code), and of the check that keeps a style module (Review 11). The median of
+/// 10 changes, with no client. Run it in release mode (`--release`, feature `test-support`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+async fn n5_the_end_of_a_build_the_style_module_and_the_hermes_check() {
+    const CHANGES: usize = 10;
+    let (_dir, root) = app();
+    let entry = root.join("global.css");
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start(&root, options(platform)).await.unwrap();
+        chunk(platform, &task);
+        let file = root.join(SHARED);
+        let original = std::fs::read_to_string(&file).unwrap();
+        let (mut change, mut check, mut made, mut kept) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for n in 0..CHANGES {
+            std::fs::write(&file, changed(&original, &format!("N5_END_{platform}_{n}"))).unwrap();
+            let started = Instant::now();
+            let task = dev.change(&[FileChange { path: file.clone(), kind: ChangeKind::Update }]).await;
+            change.push(ms(started));
+            let code = chunk(platform, &task);
+            let started = Instant::now();
+            ferrobase_build::hermes_dev_check_for_tests(&code).unwrap();
+            check.push(ms(started));
+            let (module, current) = ferrobase_build::native_dev_style_costs_for_tests(&root, &entry, platform).await.unwrap();
+            made.push(u64::try_from(module.as_millis()).unwrap());
+            kept.push(u64::try_from(current.as_millis()).unwrap());
+        }
+        print(&format!("{platform}_end_change_time"), change, "ms");
+        print(&format!("{platform}_end_hermes_check_time"), check, "ms");
+        print(&format!("{platform}_end_style_module_time"), made, "ms");
+        print(&format!("{platform}_end_style_keep_check_time"), kept, "ms");
+        dev.close().await.unwrap();
+    }
+}

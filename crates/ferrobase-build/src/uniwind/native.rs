@@ -31,6 +31,22 @@ pub(crate) struct NativeStyles {
     /// What the module was made from: the CSS entry, each file that Tailwind read for it, and each directory of its
     /// class scan. A dev build names each as a watch path of the module.
     pub inputs: Vec<PathBuf>,
+    /// The class candidates of the scan, sorted, each once.
+    pub candidates: Vec<String>,
+    /// The scan sources of the class scan: a dev build scans them again to see if the candidates changed.
+    pub sources: Vec<tailwindcss_oxide::PublicSourceEntry>,
+    /// Each stylesheet that Tailwind read from disk for the module (the CSS entry too), with its bytes as read. Not
+    /// uniwind's artifact, which the run makes in memory from the settings of the app.
+    pub read: Vec<(PathBuf, Vec<u8>)>,
+}
+
+impl NativeStyles {
+    /// Whether a module made now would be this one (dev mode, Review 11 item 2): each stylesheet that it read has the
+    /// same bytes on disk, and a scan of its sources gives the same candidates. Then Tailwind and uniwind need not run.
+    pub(crate) fn still_current(&self) -> bool {
+        self.read.iter().all(|(path, bytes)| std::fs::read(path).is_ok_and(|now| now == *bytes))
+            && crate::tailwind::candidates_of(&self.sources) == self.candidates
+    }
 }
 
 impl Uniwind {
@@ -63,6 +79,15 @@ impl Uniwind {
         inputs.extend(scan.scan_dirs.iter().cloned());
         inputs.insert(entry.to_path_buf());
         let requires = if dev { self.stylesheet_requires(entry, &scan.inputs) } else { String::new() };
+        let artifact = self.package.join("uniwind.css");
+        let artifact = artifact.canonicalize().unwrap_or(artifact);
+        let read = scan
+            .inputs
+            .iter()
+            .filter(|(path, (canonical, _))| **path != artifact && *canonical != artifact)
+            .map(|(path, (_, bytes))| (path.clone(), bytes.clone()))
+            .collect();
+        let (candidates, sources) = (scan.candidates.clone(), scan.sources.clone());
         let css = scan.build();
         let code = run.call("uniwind's native styles", "__uniwindNative", css)?;
         let themes = self.stringified_themes();
@@ -74,7 +99,7 @@ impl Uniwind {
         let fingerprint: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         let module =
             format!("{requires}const {{ Uniwind }} = require('uniwind');Uniwind.__reinit(rt => {code}, {themes}, '{fingerprint}');");
-        Ok(NativeStyles { module, warnings: run.warnings(), inputs: inputs.into_iter().collect() })
+        Ok(NativeStyles { module, warnings: run.warnings(), inputs: inputs.into_iter().collect(), candidates, sources, read })
     }
 
     /// The first lines of the module in Metro's dev mode (`transformer.ts`): a `require` of each stylesheet that the

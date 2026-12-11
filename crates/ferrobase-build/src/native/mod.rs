@@ -21,13 +21,13 @@ use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, DevModeOptions, Either, ExperimentalOptions, InputItem, JsxOptions, ModuleType,
     OutputFormat, RawMinifyOptions, SourceMapType,
     plugin::{
-        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookRenderChunkArgs, HookRenderChunkOutput,
         HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
         HookTransformOutputMap, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions,
         SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, ResolvedId, TsConfig};
+use rolldown_common::{EcmaModuleAstUsage, ModuleInfo, NormalModule, Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::extension;
@@ -224,6 +224,9 @@ struct Findings {
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// In dev mode, what each import resolved to: the importer search of a missing export reads it (`dev::exports`).
     resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the id of each module whose last parse had a top-level `await` (Rolldown's flag of the module). The
+    /// production IIFE refuses such a module, so the dev engine refuses a build whose graph reaches one (Review 11).
+    top_level_await: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Findings {
@@ -275,6 +278,8 @@ struct NativePlugin {
     assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
     /// In dev mode, what each import resolved to ([`Findings::resolved`]).
     resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the modules with a top-level `await` ([`Findings::top_level_await`]).
+    top_level_await: Arc<Mutex<BTreeSet<String>>>,
     /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
     package_roots: BTreeSet<PathBuf>,
     /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
@@ -682,8 +687,22 @@ impl Plugin for NativePlugin {
         }
     }
 
+    /// In dev mode: the module's top-level `await`, by Rolldown's own flag of the parse (not by the shape of the dev
+    /// text, which gives such a module an `async` initializer). Each parse sets or clears the mark of its module.
+    async fn module_parsed(&self, _ctx: &PluginContext, info: Arc<ModuleInfo>, module: &NormalModule) -> HookNoopReturn {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            let mut marked = self.top_level_await.lock().unwrap_or_else(PoisonError::into_inner);
+            if module.ecma_view.ast_usage.contains(EcmaModuleAstUsage::TopLevelAwait) {
+                marked.insert(info.id.to_string());
+            } else {
+                marked.remove(info.id.as_str());
+            }
+        }
+        Ok(())
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk | HookUsage::ModuleParsed
     }
 }
 
@@ -764,6 +783,7 @@ fn plugin(inputs: &NativeInputs<'_>, step: Option<Arc<Step>>, findings: &Finding
         loaded: findings.loaded.clone(),
         assets: findings.assets.clone(),
         resolved: findings.resolved.clone(),
+        top_level_await: findings.top_level_await.clone(),
         package_roots: crate::server_bundle::package_roots(app)?,
         entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),

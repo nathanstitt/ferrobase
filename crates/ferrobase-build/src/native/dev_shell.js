@@ -6,10 +6,13 @@
 // `DevSettings.reload()`. `start` takes React Native's parts as one argument, so a test gives stand-ins.
 import { DevSettings, LogBox } from 'react-native';
 import getDevServer from 'react-native/Libraries/Core/Devtools/getDevServer';
+import * as LogBoxData from 'react-native/Libraries/LogBox/Data/LogBoxData';
 import * as One from 'one';
 
 /** The one delay before a new socket after a lost one (the 5d shell has the same one). */
 const RECONNECT_MS = 1000;
+/** The close code of a socket whose client fell behind the frames of the server (`CLOSE_BEHIND`): the app reloads. */
+const CLOSE_BEHIND = 4001;
 /** The close code of a `hello` whose secret is not the server's: the dev server started again. */
 const CLOSE_SECRET = 4003;
 /** The most characters of the message of a `log` frame. */
@@ -52,6 +55,37 @@ function text(value) {
         }
     }
     return String(value);
+}
+
+/**
+ * The origin of the URL `url`, or `null` when it does not parse.
+ * @param {FerrobaseNativeParts} parts
+ * @param {string} url
+ * @returns {string | null}
+ */
+function originOf(parts, url) {
+    try {
+        return new parts.URL(url).origin;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * The tag that the shell gave a LogBox entry (`extraData.ferrobaseDev`), or `null` for an entry of the app.
+ * @param {FerrobaseLogBoxEntry} entry
+ * @returns {{ kind: string, clears: number } | null}
+ */
+function shellTag(entry) {
+    const data = entry.extraData;
+    if (data === null || typeof data !== 'object' || !('ferrobaseDev' in data)) {
+        return null;
+    }
+    const tag = data.ferrobaseDev;
+    if (tag === null || typeof tag !== 'object' || !('kind' in tag) || !('clears' in tag)) {
+        return null;
+    }
+    return typeof tag.kind === 'string' && typeof tag.clears === 'number' ? { kind: tag.kind, clears: tag.clears } : null;
 }
 
 /**
@@ -99,6 +133,35 @@ function start(parts) {
     let sending = false;
     /** @type {Set<number>} The builds for which the shell reloaded. */
     const reloaded = new Set();
+    /** The origin of the bundle: `load` fetches from it only, so the secret goes nowhere else. */
+    const ownOrigin = originOf(parts, origin + '/');
+    /** The console's own `warn`, before the shell wraps it: a line of the shell is no `log` frame. */
+    const warn = parts.console.warn;
+    /**
+     * The clears of each kind of error, by kind. Each LogBox entry that the shell adds carries its kind and the count of
+     * clears of that kind at its time, so a `clear` finds the shell's own entries, also one that LogBox adds later.
+     * @type {Map<string, number>}
+     */
+    const clears = new Map();
+    /** @type {Iterable<FerrobaseLogBoxEntry>} The entries of LogBox now. */
+    let entries = [];
+
+    /**
+     * Dismisses each entry of the shell whose kind was cleared after it was added. The app's own entries stay.
+     */
+    function dismissCleared() {
+        for (const entry of Array.from(entries)) {
+            const tag = shellTag(entry);
+            if (tag && tag.clears < (clears.get(tag.kind) ?? 0)) {
+                parts.LogBoxData.dismiss(entry);
+            }
+        }
+    }
+
+    parts.LogBoxData.observe((state) => {
+        entries = state.logs;
+        dismissCleared();
+    });
 
     /**
      * Reloads the app one time for the build `build`.
@@ -143,12 +206,28 @@ function start(parts) {
             id: 0,
             isFatal: false,
             isComponentError: false,
+            extraData: { ferrobaseDev: { kind, clears: clears.get(kind) ?? 0 } },
         });
+    }
+
+    /**
+     * Removes the LogBox entries of the kind `kind` that the shell added.
+     * @param {string} kind
+     */
+    function clear(kind) {
+        clears.set(kind, (clears.get(kind) ?? 0) + 1);
+        dismissCleared();
     }
 
     /** @param {string} url */
     function load(url) {
+        // Review 11, item 3: only a path of the bundle's origin. `origin + url` with a user part (`@host`), a second
+        // slash, a back slash or a whole URL could name another host, which would get the secret.
         const full = origin + url;
+        const own = url.startsWith('/') && !url.startsWith('//') && !url.includes('\\') && originOf(parts, full) === ownOrigin;
+        if (!own || ownOrigin === null) {
+            return Promise.reject(new Error('load refused: ' + url + ' is not a path of the origin of the bundle'));
+        }
         return parts
             .fetch(full, { headers: { 'X-Ferrobase-Dev-Secret': head.secret } })
             .then((answer) => {
@@ -189,7 +268,7 @@ function start(parts) {
                 showError(frame.kind, frame.errors);
                 return;
             case 'clear':
-                parts.LogBox.clearAllLogs();
+                clear(frame.kind);
                 return;
         }
     }
@@ -222,7 +301,14 @@ function start(parts) {
         };
         opened.onmessage = (event) => {
             /** @type {FerrobaseNativeServerFrame} */
-            const frame = JSON.parse(String(event.data));
+            let frame;
+            try {
+                frame = JSON.parse(String(event.data));
+            } catch (error) {
+                // A frame that is not JSON is dropped; the socket goes on.
+                warn.call(parts.console, '[ferrobase dev] a frame of the server is not JSON:', String(event.data).slice(0, 200), String(error));
+                return;
+            }
             run(frame);
         };
         opened.onclose = (event) => {
@@ -235,6 +321,12 @@ function start(parts) {
                 // The bundle is of an earlier start of the dev server: the new bundle has the new secret.
                 stopped = true;
                 shell.reload('secret');
+                return;
+            }
+            if (event.code === CLOSE_BEHIND) {
+                // The client fell behind the frames of the server and cannot know what it missed (as the 5d shell).
+                stopped = true;
+                parts.DevSettings.reload('behind');
                 return;
             }
             // The same client id (5d ruling D34).
@@ -266,6 +358,8 @@ globalThis.__ferrobase_dev__.connect = start;
 start({
     DevSettings,
     LogBox,
+    LogBoxData,
+    URL: /** @type {FerrobaseNativeParts['URL']} */ (/** @type {unknown} */ (globalThis.URL)),
     WebSocket: /** @type {FerrobaseNativeParts['WebSocket']} */ (/** @type {unknown} */ (globalThis.WebSocket)),
     fetch: /** @type {FerrobaseNativeParts['fetch']} */ (/** @type {unknown} */ (globalThis.fetch)),
     setTimeout: (run, ms) => globalThis.setTimeout(run, ms),

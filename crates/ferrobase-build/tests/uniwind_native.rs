@@ -118,7 +118,7 @@ async fn native_module_is_byte_equal_to_metros_for_each_platform() {
 
 /// Spec 10 of part 5e: the style module of the native dev engine is the module of uniwind's transformer in Metro's dev
 /// mode (`generate.cjs --dev`). The fixture imports no stylesheet of the app, so the two references are equal to the
-/// production ones; the `require` lines of dev mode are checked in `uniwind::native` (a unit test).
+/// production ones; the `require` lines of dev mode are checked against a Metro dev run in the next test.
 #[tokio::test]
 async fn the_dev_style_module_is_the_reference_of_uniwinds_metro_dev_mode() {
     let (_work, app) = fixture_app();
@@ -130,6 +130,34 @@ async fn the_dev_style_module_is_the_reference_of_uniwinds_metro_dev_mode() {
         assert!(
             module == reference,
             "{name} differs: diff target/tmp/uniwind-native-dev.{name}.js crates/ferrobase-build/tests/fixture-uniwind-expected/native-dev.{name}.js"
+        );
+    }
+}
+
+/// The lines that the sheet copy puts after `@import 'uniwind';` (`generate.cjs --dev --sheet` has the same).
+const SHEET_IMPORTS: &str = "@import './styles/a.css';\n@import './sheet-b.css';\n";
+
+/// Review 11, item 8: the `require` lines of Metro's dev mode, checked against a real Metro dev run
+/// (`generate.cjs --dev --sheet`) of a copy of the fixture whose CSS entry imports two stylesheets of the app
+/// (`tests/fixture-uniwind-sheet`; the shared fixture does not change). Metro sorts them by the absolute path, not by
+/// the order of the imports.
+#[tokio::test]
+async fn the_dev_style_module_requires_the_app_stylesheets_as_metros_dev_mode() {
+    let (_work, app) = fixture_app();
+    copy_sources(&manifest_dir().join("tests/fixture-uniwind-sheet"), &app);
+    let entry = app.join("global.css");
+    let css = std::fs::read_to_string(&entry).unwrap();
+    assert!(css.contains("@import 'uniwind';\n"), "the fixture's global.css changed");
+    std::fs::write(&entry, css.replacen("@import 'uniwind';\n", &format!("@import 'uniwind';\n{SHEET_IMPORTS}"), 1)).unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let module = ferrobase_build::uniwind_native_dev_module_for_tests(&app, platform).await.unwrap();
+        let reference = expected(&format!("native-dev-sheet.{name}.js"));
+        assert!(reference.starts_with("require(\"./sheet-b.css\");require(\"./styles/a.css\");"), "{name}: the reference changed");
+        std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("uniwind-native-dev-sheet.{name}.js")), &module).unwrap();
+        assert!(
+            module == reference,
+            "{name} differs: diff target/tmp/uniwind-native-dev-sheet.{name}.js crates/ferrobase-build/tests/fixture-uniwind-expected/native-dev-sheet.{name}.js"
         );
     }
 }

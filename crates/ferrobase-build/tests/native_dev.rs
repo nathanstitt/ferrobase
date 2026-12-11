@@ -582,6 +582,42 @@ async fn a_change_with_no_new_class_does_not_change_the_style_module() {
     dev.close().await.unwrap();
 }
 
+/// Review 11, item 2: Tailwind and uniwind run again only when a changed path can change the style module: a file whose
+/// class candidates differ from the last scan, the CSS entry, or a stylesheet that it imports. The test counts the runs.
+#[tokio::test]
+async fn the_style_module_is_made_again_only_when_its_inputs_or_its_classes_change() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    assert_eq!(dev.style_runs(), 1, "the first build");
+    let first = dev.style_module_for_tests().unwrap();
+    // The same candidates: one more line end in a screen with classes, and in a file of the app with no class.
+    let styled_text = app.read("app/styled.tsx");
+    let styled = app.write("app/styled.tsx", format!("{styled_text}\n"));
+    output(Platform::Ios, &dev.change(&[update(styled.clone())]).await);
+    let platform_text = app.read("lib/platform.native.ts");
+    let platform = app.write("lib/platform.native.ts", format!("{platform_text}\n"));
+    output(Platform::Ios, &dev.change(&[update(platform)]).await);
+    assert_eq!(dev.style_runs(), 1, "a change with the same candidates made the style module again");
+    assert_eq!(dev.style_module_for_tests().unwrap(), first, "the kept style module changed");
+    assert!(!first.contains("7319"), "the fixture has pt-[7319px] already");
+    // A new class.
+    app.write("app/styled.tsx", styled_text.replace("h-24 w-24", "h-24 w-24 pt-[7319px]"));
+    output(Platform::Ios, &dev.change(&[update(styled)]).await);
+    assert_eq!(dev.style_runs(), 2, "a new class");
+    assert!(dev.style_module_for_tests().unwrap().contains("7319"), "the style module has no pt-[7319px]");
+    // The CSS entry, then a stylesheet that it imports.
+    let css_text = app.read("global.css");
+    assert!(css_text.contains("@import 'uniwind';\n"), "the fixture's CSS entry changed");
+    app.write("theme.css", ".theme-probe {\n    color: red;\n}\n");
+    let css = app.write("global.css", css_text.replacen("@import 'uniwind';\n", "@import 'uniwind';\n@import './theme.css';\n", 1));
+    output(Platform::Ios, &dev.change(&[update(css)]).await);
+    assert_eq!(dev.style_runs(), 3, "the CSS entry");
+    let theme = app.write("theme.css", ".theme-probe {\n    color: blue;\n}\n");
+    output(Platform::Ios, &dev.change(&[update(theme)]).await);
+    assert_eq!(dev.style_runs(), 4, "an imported stylesheet");
+    dev.close().await.unwrap();
+}
+
 /// A change of the CSS entry: the next bundle has the new theme value.
 #[tokio::test]
 async fn a_css_entry_change_makes_the_style_module_again() {
@@ -614,12 +650,30 @@ async fn a_style_error_is_a_build_error() {
     dev.close().await.unwrap();
 }
 
+/// Review 11, item 5: a syntax error of the CSS entry is `css_error` with its line and column in the production native
+/// build too (Task 10 changed it from `tailwind_error` with no place); the README's table and spec 16 say so.
+#[tokio::test]
+async fn a_syntax_error_of_the_css_entry_has_its_place_in_the_production_build() {
+    let app = App::new();
+    let broken = format!("{}\n.broken {{\n    color: red;\n", app.read("global.css"));
+    let line = broken.lines().position(|l| l == ".broken {").unwrap() + 1;
+    app.write("global.css", &broken);
+    let work = tempfile::tempdir().unwrap();
+    let found = build_native(&app.root, &work.path().join("native"), &production_options(Platform::Ios)).await.unwrap_err().diagnostics();
+    assert!(
+        found
+            .iter()
+            .any(|d| d.code == "css_error" && d.file.as_deref() == Some("global.css") && d.line == Some(line) && d.column.is_some()),
+        "line {line}: {found:#?}"
+    );
+}
+
 /// Review 9, item 1: the checks of the text for Hermes run when the build ends. A top-level `await` with no client is a
 /// failed build; the last good bundle stays, and no request lowers the failed build.
 #[tokio::test]
 async fn a_top_level_await_with_no_client_fails_the_build_and_keeps_the_last_good_bundle() {
-    // A plain entry (the reviewer's probe): in the One app, Rolldown gives a route module with top-level `await` an
-    // `async` initializer, which the step accepts; the entry keeps its `await` at the top level of the chunk.
+    // A plain entry (the reviewer's probe): the entry keeps its `await` at the top level of the chunk. A route module
+    // of the One app gets an `async` initializer: the next test.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let index = root.join("index.js");
@@ -636,6 +690,63 @@ async fn a_top_level_await_with_no_client_fails_the_build_and_keeps_the_last_goo
     }
     assert_eq!(dev.lowerings(), 1, "a request lowered the failed build");
     dev.close().await.unwrap();
+}
+
+/// Whether `found` has the error of production for a top-level `await` in `file`.
+fn is_tla_error(found: &[Diagnostic], file: &str) -> bool {
+    found.iter().any(|d| d.code == "invalid_tla_format" && d.file.as_deref() == Some(file))
+}
+
+/// The ruling after Review 9, and Review 11 item 1: top-level `await` in app code is treated in dev as production
+/// treats it. The production native build (Rolldown's IIFE) refuses a route with a top-level `await`
+/// (`invalid_tla_format`), so it has no bytes to run on Hermes. The dev chunk gives the route an `async` initializer,
+/// which the text step accepts; the dev build refuses the module by Rolldown's own flag of the module when the build
+/// ends, at the start and after a change, with or without a client, and the last good bundle stays.
+#[tokio::test]
+async fn a_top_level_await_in_a_route_is_refused_as_production_refuses_it() {
+    // The reviewer's input (`app/index.tsx`) and a second route.
+    for (file, tla) in [
+        ("app/index.tsx", "\nexport const MARKER_TLA = await Promise.resolve(1)\n"),
+        ("app/second.tsx", "\nexport const tlaValue = await Promise.resolve('TLA_DONE');\nglobalThis.tlaSeen = tlaValue;\n"),
+    ] {
+        let app = App::new();
+        let good = app.read(file);
+        let with_await = format!("{good}{tla}");
+        let path = app.write(file, &with_await);
+        let work = tempfile::tempdir().unwrap();
+        for platform in PLATFORMS {
+            let production = build_native(&app.root, &work.path().join(platform.as_str()), &production_options(platform))
+                .await
+                .unwrap_err()
+                .diagnostics();
+            assert!(is_tla_error(&production, file), "{file} {platform}: {production:#?}");
+            let (dev, task) = DevNative::start(&app.root, options(platform)).await.unwrap();
+            let found = errors(&task);
+            assert!(is_tla_error(found, file), "{file} {platform}: {found:#?}");
+            dev.close().await.unwrap();
+        }
+
+        // After a change, with no client and then with a client: the good build stays.
+        for client in [None, Some("c")] {
+            app.write(file, &good);
+            let (dev, task) = start(&app).await;
+            output(Platform::Ios, &task);
+            let first = match client {
+                Some(client) => dev.bundle_for(client).await.unwrap(),
+                None => dev.bundle().await.unwrap(),
+            };
+            app.write(file, &with_await);
+            let task = dev.change(&[update(path.clone())]).await;
+            let found = errors(&task);
+            assert!(is_tla_error(found, file), "{file} {client:?}: {found:#?}");
+            assert!(Arc::ptr_eq(&dev.bundle().await.unwrap(), &first), "{file} {client:?}: the bundle is not the last good build");
+            // The fix builds again.
+            app.write(file, &good);
+            let task = dev.change(&[update(path.clone())]).await;
+            output(Platform::Ios, &task);
+            dev.close().await.unwrap();
+        }
+    }
 }
 
 /// Review 9, item 2: a request that took build N and lowers it after a request of build N+1 does not replace the kept

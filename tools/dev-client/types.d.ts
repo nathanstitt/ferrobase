@@ -134,12 +134,26 @@ interface FerrobaseLogBoxException {
     id: number
     isFatal: boolean
     isComponentError: boolean
+    /** The shell's tag: the kind of the error and the count of clears of that kind when it was added. */
+    extraData?: { ferrobaseDev: { kind: string; clears: number } }
+}
+
+/** An entry of LogBox (React Native's `LogBoxLog`), as the native shell reads it. */
+interface FerrobaseLogBoxEntry {
+    extraData?: unknown
 }
 
 /** The parts of React Native that the native shell's `start` takes (stand-ins in a test). */
 interface FerrobaseNativeParts {
     DevSettings: { reload(reason?: string): void }
     LogBox: { addException(error: FerrobaseLogBoxException): void; clearAllLogs(): void }
+    /** LogBox's entries (`LogBoxData`): the shell dismisses only its own. */
+    LogBoxData: {
+        observe(observer: (state: { logs: Iterable<FerrobaseLogBoxEntry> }) => void): { unsubscribe(): void }
+        dismiss(entry: FerrobaseLogBoxEntry): void
+    }
+    /** React Native's `URL`, for the origin of a payload URL. */
+    URL: new (url: string) => { origin: string }
     WebSocket: new (url: string) => FerrobaseNativeSocket
     fetch: (url: string, init: { headers: Record<string, string> }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
     setTimeout: (run: () => void, ms: number) => unknown
@@ -178,6 +192,11 @@ declare var globalEvalWithSourceUrl: ((code: string, url: string) => unknown) | 
 declare module 'react-native' {
     export const DevSettings: FerrobaseNativeParts['DevSettings']
     export const LogBox: FerrobaseNativeParts['LogBox']
+}
+
+declare module 'react-native/Libraries/LogBox/Data/LogBoxData' {
+    export const observe: FerrobaseNativeParts['LogBoxData']['observe']
+    export const dismiss: FerrobaseNativeParts['LogBoxData']['dismiss']
 }
 
 declare module 'react-native/Libraries/Core/Devtools/getDevServer' {

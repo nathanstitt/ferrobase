@@ -1,0 +1,7 @@
+/* A stylesheet of the app that the CSS entry imports (Review 11, item 8). The copy of fixture-uniwind gets these
+   files, and its global.css gets `@import './styles/a.css';` and then `@import './sheet-b.css';` after
+   `@import 'uniwind';`:
+   tools/uniwind-metro-reference/generate.cjs --dev --sheet and tests/uniwind_native.rs make the same copy. */
+.sheet-b-probe {
+    color: #a1b2c3;
+}

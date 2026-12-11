@@ -113,6 +113,43 @@ pub async fn uniwind_native_dev_module_for_tests(app: &std::path::Path, platform
     module.ok_or_else(|| BuildError::Uniwind { reason: "the first build of the dev engine made no uniwind style module".into() })
 }
 
+/// The checks of the text for Hermes that the native dev engine runs on the chunk of each good build (Review 9), for
+/// the measurement of the cost of the end of a build.
+///
+/// # Errors
+///
+/// The error of the step for `chunk`.
+#[doc(hidden)]
+pub fn hermes_dev_check_for_tests(chunk: &str) -> Result<(), BuildError> {
+    native::swc::hermes_dev_check(chunk, native::swc::HermesText::Chunk)
+}
+
+/// The two style steps of the end of a native dev build, for a measurement: the time to make uniwind's native style
+/// module of the CSS entry `entry` (Tailwind and uniwind's build code), and the time of the check that the start of a
+/// task runs to keep a module (a class scan and a read of each stylesheet, Review 11).
+///
+/// # Errors
+///
+/// `BuildError::Uniwind` when the app has no uniwind, and the errors of the module.
+#[doc(hidden)]
+pub async fn native_dev_style_costs_for_tests(
+    app: &std::path::Path,
+    entry: &std::path::Path,
+    platform: Platform,
+) -> Result<(std::time::Duration, std::time::Duration), BuildError> {
+    let uniwind = uniwind::Uniwind::detect(app)?.ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind".into() })?;
+    let started = std::time::Instant::now();
+    let styles = uniwind.native_module(app, entry, platform, true).await?;
+    let made = started.elapsed();
+    let started = std::time::Instant::now();
+    let current = styles.still_current();
+    let checked = started.elapsed();
+    if !current {
+        return Err(BuildError::Uniwind { reason: "the module is not current right after it was made".into() });
+    }
+    Ok((made, checked))
+}
+
 pub use uniwind::native_resolve::UniwindResolutions;
 
 /// uniwind's `SUPPORTED_COMPONENTS`, as the native build's resolver rules hold it, for the tests of the crate.

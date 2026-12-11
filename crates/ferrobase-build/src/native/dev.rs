@@ -162,8 +162,8 @@ struct Core {
     /// The source of the native entry, shared with the plugin: `full_build` writes it again from the routes.
     entry: Arc<Mutex<String>>,
     findings: Findings,
-    /// uniwind's native style module of each CSS entry, shared with the plugin. The start of each task empties it, so
-    /// that a task makes each style module again from its inputs, once.
+    /// uniwind's native style module of each CSS entry, shared with the plugin. The start of each task keeps only the
+    /// modules that are still current, so that a task makes each other style module again from its inputs, once.
     styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
@@ -185,6 +185,10 @@ struct Core {
     lowered: tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>,
     /// How many times the lowering step ran for a whole chunk.
     lowerings: AtomicUsize,
+    /// The CSS entries whose style module the start of the task kept (Review 11, item 2).
+    styles_kept: Mutex<BTreeSet<PathBuf>>,
+    /// How many times a task made a style module (ran Tailwind and uniwind's build code).
+    style_runs: AtomicUsize,
     /// The hold of the next bundle request ([`DevNative::hold_next_bundle`]).
     #[cfg(feature = "test-support")]
     hold: Mutex<Option<BundleHold>>,
@@ -362,6 +366,20 @@ impl DevNative {
         self.core.lowerings.load(Ordering::SeqCst)
     }
 
+    /// The style module that the last task used (for a test).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn style_module_for_tests(&self) -> Option<String> {
+        self.style_module()
+    }
+
+    /// How many times a task made a style module: ran Tailwind and uniwind's build code (for a test).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn style_runs(&self) -> usize {
+        self.core.style_runs.load(Ordering::SeqCst)
+    }
+
     /// Registers the client `client`: the HMR stage of each later task gives it one update. [`OBSERVER`] is always
     /// registered; a call with it does nothing.
     pub async fn register_client(&self, client: &str) {
@@ -529,6 +547,8 @@ impl Core {
             builds: Mutex::default(),
             lowered: tokio::sync::Mutex::default(),
             lowerings: AtomicUsize::new(0),
+            styles_kept: Mutex::default(),
+            style_runs: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             hold: Mutex::default(),
         };
@@ -593,8 +613,12 @@ impl Core {
         let _ = self.engine.wait_for_ongoing_bundle().await;
         let _ = self.collect();
         self.settle().await;
-        // The style module of the last task was made from the inputs of then; a load in this task makes it again.
-        lock(&self.styles).clear();
+        // Review 11, item 2: a style module stays only while a module made now would be the same (its stylesheets have
+        // the same bytes, and a class scan gives the same candidates); a load in this task makes each other one again.
+        // The scan is cheap; Tailwind's build and uniwind's build code are not.
+        let mut styles = lock(&self.styles);
+        styles.retain(|_, styles| styles.still_current());
+        *lock(&self.styles_kept) = styles.keys().cloned().collect();
     }
 
     /// The body of [`DevNative::full_build`].
@@ -690,6 +714,13 @@ impl Core {
     /// changed then, so each registered client with no update gets a reload (as `DevWeb`, 5d review of Task 12).
     async fn take_task(&self) -> NativeTask {
         let (mut task, observer) = self.collect();
+        {
+            let mut kept = lock(&self.styles_kept);
+            let styles = lock(&self.styles);
+            let made = styles.keys().filter(|entry| !kept.contains(*entry)).count();
+            self.style_runs.fetch_add(made, Ordering::SeqCst);
+            *kept = styles.keys().cloned().collect();
+        }
         // Review 9: a build is good only when the text for Hermes can be made from its chunk (no top-level `await`, no
         // other refusal of the step). The check runs here, with or without a client, and one time for the build; a
         // request never lowers a build that the step refuses, and the last good build stays.
@@ -698,6 +729,21 @@ impl Core {
             if let Err(error) = joined(tokio::task::spawn_blocking(move || swc::hermes_dev_check(&chunk, swc::HermesText::Chunk))).await {
                 task.build = Err(error.diagnostics());
             }
+        }
+        // Review 11, item 1: a module with a top-level `await` that the graph reaches is the error of the production
+        // build (`invalid_tla_format`). The chunk gives such a route an `async` initializer, which the text step accepts,
+        // so the check reads Rolldown's own flag of each module (`NativePlugin::module_parsed`).
+        // With a client, the patch of such a module has an `async` factory, which the text step refuses first: the
+        // error of production takes the place of that one.
+        let awaits = self.top_level_await_errors();
+        if !awaits.is_empty() {
+            let others = match std::mem::replace(&mut task.build, Err(Vec::new())) {
+                Ok(_) => Vec::new(),
+                Err(errors) => {
+                    errors.into_iter().filter(|e| !(e.code == "native_transform" && e.message.contains("top-level await"))).collect()
+                }
+            };
+            task.build = Err(awaits.into_iter().chain(others).collect());
         }
         let full_build = observer.is_empty() && task.build.is_ok();
         if full_build {
@@ -875,6 +921,32 @@ impl Core {
         let mut record = lock(&self.assets);
         record.kept.retain(|module, _| reachable.contains(module));
         record.kept.values().flatten().cloned().collect()
+    }
+
+    /// The error of production for each module with a top-level `await` that an entry of the graph reaches, by its
+    /// path relative to the app. A marked module that left the graph gives none, and its mark goes.
+    fn top_level_await_errors(&self) -> Vec<Diagnostic> {
+        let marked = lock(&self.findings.top_level_await).clone();
+        if marked.is_empty() {
+            return Vec::new();
+        }
+        let reachable = self.reachable();
+        lock(&self.findings.top_level_await).retain(|id| reachable.contains(id));
+        marked
+            .iter()
+            .filter(|id| reachable.contains(*id))
+            .map(|id| {
+                let path = id.split('?').next().unwrap_or(id);
+                let file = crate::sources::display(&self.app, Path::new(path));
+                Diagnostic::new(
+                    "invalid_tla_format",
+                    format!(
+                        "{file}: top-level await; the native bundle (also of `ferrobase build-native`) is a script and cannot wait at the top level of a module: move the await into an async function"
+                    ),
+                )
+                .in_file(file)
+            })
+            .collect()
     }
 
     /// The id of each module that an entry of the graph reaches by its static and dynamic imports.
