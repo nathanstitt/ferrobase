@@ -223,6 +223,7 @@ impl Slots {
         self.map.get_mut(&number)
     }
 
+    #[cfg(feature = "test-support")]
     fn len(&self) -> usize {
         self.map.len()
     }
