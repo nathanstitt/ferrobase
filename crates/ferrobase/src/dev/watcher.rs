@@ -318,6 +318,14 @@ impl Handler {
                 batch.extend(self.differences(std::slice::from_ref(&event.path), || {}));
                 continue;
             }
+            // FSEvents can give the events of writes that ended before the stream started (Task 26): a known file whose
+            // stamp did not change is no change.
+            if matches!(event.kind, WatcherChangeKind::Create | WatcherChangeKind::Update)
+                && let Some(known) = self.files.get(&event.path)
+                && !changed(&event.path, known.as_ref(), stamp(&event.path).as_ref())
+            {
+                continue;
+            }
             batch.push(FileChange { kind: self.kind(&event), path: event.path });
         }
         if !batch.is_empty() {
@@ -638,12 +646,15 @@ mod tests {
         let new = root.join("new.ts");
         std::fs::write(&new, "1").unwrap();
         let a = root.join("a.ts");
+        std::fs::write(&a, "2").unwrap();
         handler
             .handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update), FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
         assert_eq!(
             batches.try_recv().ok(),
             Some(vec![FileChange { path: new.clone(), kind: ChangeKind::Create }, FileChange { path: a, kind: ChangeKind::Update }])
         );
+        // A write of the known file (an event of a known file that did not change is no change).
+        std::fs::write(&new, "22").unwrap();
         handler.handle_events(vec![FsEvent::new(new.clone(), WatcherChangeKind::Update)]);
         assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: new, kind: ChangeKind::Update }]));
     }
@@ -698,6 +709,22 @@ mod tests {
         for file in [&a, &b, &new] {
             assert!(merged.iter().any(|change| change.path == *file && change.kind != ChangeKind::Delete), "{file:?}: {merged:#?}");
         }
+    }
+
+    /// FSEvents can give, after the stream started, the events of writes that ended before it started (seen in the
+    /// browser tests of Task 26: a copy of the app, then `ferrobase dev`, then a batch of `tsconfig.json`, `lib/db.ts`
+    /// and the file that the test edited before the start: a new engine and a reload of a page that had just opened).
+    /// The walk at the start has the stamps of those files: an event of a known file whose stamp did not change is no
+    /// change. A real write after it is one.
+    #[test]
+    fn an_event_of_a_known_file_that_did_not_change_is_no_change() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        handler.handle_events(vec![FsEvent::new(a.clone(), WatcherChangeKind::Create), FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(batches.try_recv().ok(), None);
+        std::fs::write(&a, "2").unwrap();
+        handler.handle_events(vec![FsEvent::new(a.clone(), WatcherChangeKind::Update)]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
     }
 
     /// Review of Task 25 (probe `probe25_link_test`): a link of a directory made again (`ln -sfn`, pnpm) gives a
