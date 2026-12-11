@@ -47,6 +47,8 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # `Pool::run_for_tests`: the proofs of `tests/authority_property.rs`, `server_sql.rs` and `server_filters.rs` run the
 # jobs of their fixture.
 ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
+# The capture of the log events of `tests/stack_traces.rs`, with their fields.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # The hidden test flags of `serve` for `tests/serve.rs`.
 ferrobase = { path = ".", features = ["test-support"] }
 proptest.workspace = true

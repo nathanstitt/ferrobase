@@ -1855,12 +1855,17 @@ fn call_hook(
     let outcome = match result {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(error)) => {
+            let thrown = error.thrown();
             let error = write_error(error, deadline.limit, &collection);
-            match &error {
-                WriteError::HookTimeout { limit } => {
+            match (&error, thrown) {
+                (WriteError::HookTimeout { limit }, _) => {
                     tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
                 }
-                WriteError::ServerError(detail) => {
+                // A throw with a stack: the stack is the field `stack` of the event (spec 12.3).
+                (WriteError::ServerError(_), Some((message, stack))) => {
+                    tracing::error!(event = "hook_failed", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), detail = %message, stack = %stack, "a hook failed; its batch fails");
+                }
+                (WriteError::ServerError(detail), None) => {
                     tracing::error!(event = "hook_failed", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), detail = %detail, "a hook failed; its batch fails");
                 }
                 _ => {}

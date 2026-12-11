@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 
 use ferrobase_data::{CollectionName, HookTable, Operation, Schema};
 
-use crate::LoadError;
 use crate::error::escape_control;
+use crate::{LoadError, StackMap};
 
 /// The largest number of attempts that `jobs.define` accepts.
 pub const MAX_JOB_ATTEMPTS: u32 = 100;
@@ -129,7 +129,8 @@ pub struct Registration {
     pub attempts: Option<u32>,
     /// The index of the function in the runtime: the order of the call in the load.
     pub index: usize,
-    /// "server/index.js:12:7", as QuickJS gives it; plan 2 maps it.
+    /// "server/index.js:12:7", as QuickJS gives it; in the table of a pool, mapped through the source map of the
+    /// bundle ("server/index.ts:5:1") when the map has the position.
     pub position: String,
 }
 
@@ -156,6 +157,21 @@ impl Registrations {
     /// twice, or `attempts` that is not a whole number from 1 to [`MAX_JOB_ATTEMPTS`]. Each text of server code in a
     /// message has its control characters escaped.
     pub fn check(raw: Vec<RawRegistration>, schema: &Schema) -> Result<Registrations, LoadError> {
+        Registrations::check_mapped(raw, schema, None)
+    }
+
+    /// As `check`, with each position mapped through `map` (`StackMap::map_position`), in the table and in an error.
+    ///
+    /// # Errors
+    ///
+    /// As for `check`.
+    pub fn check_mapped(raw: Vec<RawRegistration>, schema: &Schema, map: Option<&StackMap>) -> Result<Registrations, LoadError> {
+        let raw = raw.into_iter().map(|registration| match map {
+            Some(map) => {
+                RawRegistration { position: escape_control(&map.map_position(&registration.position), MAX_POSITION_BYTES), ..registration }
+            }
+            None => registration,
+        });
         let mut table = Registrations { all: Vec::with_capacity(raw.len()), hooks: HookTable::default(), jobs: BTreeMap::new() };
         for (index, registration) in raw.into_iter().enumerate() {
             let checked = check_one(registration, index, schema)?;

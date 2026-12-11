@@ -16,7 +16,7 @@ pub enum LoadError {
     #[error("the QuickJS engine failed")]
     Engine(#[from] rquickjs::Error),
     /// The script threw, or did not parse. The message is the thrown value's text; for a server bundle it also has
-    /// the stack, with the positions in the bundle as QuickJS gives them.
+    /// the stack. A pool maps the stack through the source map of the bundle (spec 12.3).
     #[error("the script failed: {}", escaped(.0))]
     Bundle(String),
     /// The script ran past its time limit, which is given.
@@ -57,7 +57,8 @@ pub enum LoadError {
     Registration {
         /// What is wrong, with the collection or the job.
         message: String,
-        /// The position of the registration call in the bundle, as QuickJS gives it: `server/index.js:12:7`.
+        /// The position of the registration call: `server/index.js:12:7` as QuickJS gives it, which a pool maps
+        /// through the source map of the bundle (`server/index.ts:5:1`).
         position: String,
     },
     /// Two runtimes of one bundle gave different registration tables (spec 7.2): the load used a random value or
@@ -67,6 +68,9 @@ pub enum LoadError {
     /// The runtime thread could not start, or it ended before its load ended.
     #[error("the runtime thread failed: {0}")]
     Thread(String),
+    /// The source map of the server bundle does not parse (`StackMap::parse`).
+    #[error("the source map of the server bundle does not parse: {}", escaped(.0))]
+    SourceMap(String),
 }
 
 impl LoadError {
@@ -85,6 +89,7 @@ impl LoadError {
             LoadError::Registration { .. } => "registration",
             LoadError::RegistrationDiffers => "registration_differs",
             LoadError::Thread(_) => "thread",
+            LoadError::SourceMap(_) => "source_map",
         }
     }
 }

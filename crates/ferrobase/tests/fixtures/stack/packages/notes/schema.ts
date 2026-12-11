@@ -1,0 +1,16 @@
+// The schema of the stack trace tests: one open collection.
+import { and, collection, defineSchema, text } from '@ferrobase/client/schema'
+
+export default defineSchema({
+    notes: collection({
+        fields: {
+            title: text(),
+        },
+        rules: {
+            read: () => and(),
+            create: () => and(),
+            update: () => and(),
+            delete: () => and(),
+        },
+    }),
+})

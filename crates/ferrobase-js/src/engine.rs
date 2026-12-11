@@ -30,7 +30,7 @@ use crate::table::MAX_REGISTRATIONS;
 use crate::{LoadError, RawRegistration, RegistrationKind, TraceContext};
 
 /// The name of the entry module in each message and stack frame. It is never a path of the host.
-const ENTRY: &str = "server/index.js";
+pub(crate) const ENTRY: &str = "server/index.js";
 
 /// The name of the module that Rust declares.
 const MODULE: &str = "ferrobase:server";

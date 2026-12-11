@@ -111,16 +111,17 @@ impl CallError {
     }
 }
 
-/// The result of a call from its end.
-fn result_of(end: CallEnd) -> Result<String, CallError> {
+/// The result of a call from its end. A stack (of a throw, or in the text of a failed load) is mapped through the
+/// source map of the bundle (spec 12.3).
+fn result_of(end: CallEnd, shared: &Shared) -> Result<String, CallError> {
     match end {
         CallEnd::Done { result, .. } => Ok(result),
-        CallEnd::Floating(inner) => result_of(*inner),
-        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack }),
+        CallEnd::Floating(inner) => result_of(*inner, shared),
+        CallEnd::Thrown { code, message, stack, .. } => Err(CallError::Thrown { code, message, stack: shared.map_stack(&stack) }),
         CallEnd::OutOfMemory => Err(CallError::OutOfMemory),
         CallEnd::Timeout(of) => Err(CallError::Timeout(of)),
         CallEnd::NeverEnds => Err(CallError::NeverEnds),
-        CallEnd::LoadFailed(reason) => Err(CallError::LoadFailed(reason)),
+        CallEnd::LoadFailed(reason) => Err(CallError::LoadFailed(shared.map_stack(&reason))),
         CallEnd::Recreated(reason) => Err(CallError::Recreated(reason)),
     }
 }
@@ -898,7 +899,7 @@ impl Place {
                         if let CallEnd::Recreated(reason) = end {
                             thread_ended(shared, self.slot, &self.thread, reason);
                         }
-                        return Attempt::Ended(result_of(end));
+                        return Attempt::Ended(result_of(end, shared));
                     }
                     None => {
                         guard.armed = false;

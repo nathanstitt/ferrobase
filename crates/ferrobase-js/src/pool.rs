@@ -20,7 +20,7 @@ use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
 use crate::shared::{CallError, SharedTestCounts, TopCall};
 use crate::watchdog;
-use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread};
+use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
 use crate::{Class, Place};
 
 /// One MiB.
@@ -212,9 +212,24 @@ pub(crate) struct Shared {
     pub(crate) pool: OnceLock<Weak<Pool>>,
     /// The `after` runs that wait or run.
     pub(crate) after: Backlog,
+    /// The source map of the bundle, read one time; `None` for a bundle with no map.
+    pub(crate) stacks: Option<StackMap>,
+}
+
+/// A failed load with the stack of its throw mapped through `map`.
+fn mapped_load_error(error: LoadError, map: Option<&StackMap>) -> LoadError {
+    match error {
+        LoadError::Bundle(text) => LoadError::Bundle(crate::stack::map_stack(map, &text)),
+        other => other,
+    }
 }
 
 impl Shared {
+    /// `stack` mapped through the source map of the bundle (spec 12.3).
+    pub(crate) fn map_stack(&self, stack: &str) -> String {
+        crate::stack::map_stack(self.stacks.as_ref(), stack)
+    }
+
     /// A new call id.
     pub(crate) fn call_id(&self) -> u64 {
         self.next_call.fetch_add(1, Ordering::Relaxed)
@@ -274,6 +289,8 @@ impl Pool {
             return Err(PoolError::Settings(refusal));
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        // The map is read one time for the generation; a bundle with no map (a test) maps nothing.
+        let stacks = bundle.map.as_deref().map(StackMap::parse).transpose()?;
         // The first load of a shared thread runs under the limit of a call.
         let shared_start = ThreadStart {
             settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
@@ -307,7 +324,7 @@ impl Pool {
         let mut threads = Vec::with_capacity(started.len());
         let mut tables = Vec::with_capacity(started.len());
         for result in started {
-            let (thread, raw) = result?;
+            let (thread, raw) = result.map_err(|error| mapped_load_error(error, stacks.as_ref()))?;
             thread.on_turn(watch.clone());
             threads.push(thread);
             tables.push(raw);
@@ -318,7 +335,7 @@ impl Pool {
         if tables.iter().any(|raw| !same_table(raw, &table)) {
             return Err(LoadError::RegistrationDiffers.into());
         }
-        let registrations = Arc::new(Registrations::check(table.clone(), &schema)?);
+        let registrations = Arc::new(Registrations::check_mapped(table.clone(), &schema, stacks.as_ref())?);
         let shared_threads = threads.split_off(settings.write_runtimes);
         let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {
@@ -337,6 +354,7 @@ impl Pool {
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
+            stacks,
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
@@ -947,12 +965,16 @@ impl Pool {
                         )));
                     }
                     Err(error) => {
+                        let thrown = error.thrown();
                         let error = write_error(error, limit, collection);
-                        match &error {
-                            WriteError::HookTimeout { limit } => {
+                        match (&error, thrown) {
+                            (WriteError::HookTimeout { limit }, _) => {
                                 tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");
                             }
-                            WriteError::ServerError(detail) => {
+                            (WriteError::ServerError(_), Some((message, stack))) => {
+                                tracing::error!(event = "hook_failed", collection = %collection, kind = "guard", detail = %message, stack = %stack, "a guard failed; the batch fails");
+                            }
+                            (WriteError::ServerError(detail), None) => {
                                 tracing::error!(event = "hook_failed", collection = %collection, kind = "guard", detail = %detail, "a guard failed; the batch fails");
                             }
                             _ => {}

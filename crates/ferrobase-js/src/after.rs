@@ -401,20 +401,29 @@ fn report(run: &AfterRun, result: &Result<String, CallError>) {
                 outcome = error.outcome(),
                 reason = error.reason().unwrap_or_default(),
                 detail = %detail(error),
+                stack = stack_of(error),
                 "after_hook_failed: an after hook failed; it is not run again and the write stays"
             );
         }
     }
 }
 
-/// The text of a failure for the log: the message and the stack of a thrown value, the reason of a failed load.
+/// The text of a failure for the log: the message of a thrown value (its stack is the field `stack`), the reason of a
+/// failed load.
 fn detail(error: &CallError) -> String {
     match error {
-        CallError::Thrown { message, stack, .. } if stack.is_empty() => message.clone(),
-        CallError::Thrown { message, stack, .. } => format!("{message}\n{stack}"),
+        CallError::Thrown { message, .. } => message.clone(),
         CallError::NeverEnds => "the call awaits a promise that nothing resolves".to_string(),
         CallError::LoadFailed(reason) => format!("the load of the runtime failed: {reason}"),
         CallError::Timeout(_) | CallError::OutOfMemory | CallError::Recreated(_) | CallError::Abandoned => String::new(),
+    }
+}
+
+/// The mapped stack of a thrown value; empty for each other failure.
+fn stack_of(error: &CallError) -> &str {
+    match error {
+        CallError::Thrown { stack, .. } => stack,
+        _ => "",
     }
 }
 

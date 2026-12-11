@@ -10,8 +10,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, Op, Options, OrderTerm, PackageName, QueryError, Scalar,
-    Schema, ServerCode, SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, HookTimer, Op, Options, OrderTerm, PackageName, QueryError,
+    Scalar, Schema, ServerCode, SystemClock, User, WriteError, condition_from_str,
 };
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
@@ -742,7 +742,33 @@ pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSett
     };
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
     let server =
-        start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, Some(&pool)).await;
+        start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, Some((&pool, None))).await;
+    pool.attach(server.database.clone());
+    server.hub.attach_server_code(pool.clone());
+    (server.with_code(pool.clone()), pool)
+}
+
+/// Like `start_with_pool`, with a whole `bundle` (a built module and its source map), the writer's clock `clock`
+/// (also the clock of a job runner), and `timer`, the clock of the limits of the hooks and of the calls of the pool.
+///
+/// # Panics
+///
+/// When the pool does not start.
+pub async fn start_with_bundle(
+    schema_json: &str,
+    bundle: Bundle,
+    settings: PoolSettings,
+    clock: Arc<dyn Clock>,
+    timer: Arc<dyn HookTimer>,
+) -> (TestServer, Arc<Pool>) {
+    let schema = Arc::new(test_schema(schema_json));
+    let pool_timer = timer.clone();
+    let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    let server = start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, clock, None, Some((&pool, Some(timer)))).await;
     pool.attach(server.database.clone());
     server.hub.attach_server_code(pool.clone());
     (server.with_code(pool.clone()), pool)
@@ -840,6 +866,9 @@ fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + S
     }
 }
 
+/// The server code of a test server: its pool, and the clock of the hook limits when the test gives one.
+type Code<'a> = (&'a Arc<Pool>, Option<Arc<dyn HookTimer>>);
+
 async fn start_with_options(
     schema_json: &str,
     hub: Arc<Hub>,
@@ -847,10 +876,11 @@ async fn start_with_options(
     write_key_retention: Duration,
     clock: Arc<dyn Clock>,
     tombstone_retention: Option<Duration>,
-    pool: Option<&Arc<Pool>>,
+    code: Option<Code<'_>>,
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
+    let (pool, hook_timer) = code.map_or((None, None), |(pool, timer)| (Some(pool), timer));
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
@@ -860,6 +890,10 @@ async fn start_with_options(
         clock: clock.clone(),
         durability: ferrobase_data::Durability::Off,
         ..Options::default()
+    };
+    let options = match hook_timer {
+        Some(hook_timer) => Options { hook_timer, ..options },
+        None => options,
     };
     let schema = test_schema(schema_json);
     let mut statements = Vec::new();

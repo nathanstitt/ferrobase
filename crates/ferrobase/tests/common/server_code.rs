@@ -1,0 +1,79 @@
+//! A test server for the server code of a fixture app, built in process: the server module of the app (with its source
+//! map), the compiled schema of its package `notes`, a pool on held limits, its `after` listener and its job runner.
+use std::{path::Path, sync::Arc};
+
+use ferrobase_data::{FrozenTimer, TestClock};
+use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, PoolSettings};
+use ferrobase_sync::test_support::{TestServer, start_with_bundle};
+
+/// The time of the job clock at the start: 2026-01-01, in ms.
+pub const START_MS: i64 = 1_767_225_600_000;
+
+/// A server of a built fixture app.
+pub struct Built {
+    pub server: TestServer,
+    pub pool: Arc<Pool>,
+    pub jobs: Arc<Jobs>,
+    /// The clock of the writer and of the jobs; only the test moves it.
+    pub clock: Arc<TestClock>,
+    /// The copy of the fixture that was built (with a link to the example's `node_modules`).
+    pub app: tempfile::TempDir,
+}
+
+/// The directory of the fixture `name` (`tests/fixtures/<name>`).
+pub fn fixture_dir(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+/// A copy of the fixture `fixture` with a link to the example's `node_modules` (the schema imports
+/// `@ferrobase/client/schema`).
+pub fn fixture_copy(fixture: &str) -> tempfile::TempDir {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(&fixture_dir(fixture), app.path());
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
+    std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
+    app
+}
+
+pub fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The server module of `app` as the pool loads it: the code and its source map.
+pub async fn built_bundle(app: &Path) -> Bundle {
+    let module = ferrobase_build::build_server_module(app).await.unwrap_or_else(|error| panic!("{error}"));
+    Bundle { code: module.code, map: Some(module.map), build_id: "built".to_string() }
+}
+
+/// The compiled schema of the package `notes` of `app`, as JSON text.
+pub async fn compiled_schema(app: &Path) -> String {
+    let script = ferrobase_build::build_schema_bundle(app, "notes").await.unwrap_or_else(|error| panic!("{error}"));
+    tokio::task::spawn_blocking(move || ferrobase_js::evaluate_pure(&script, ferrobase_js::LOAD_LIMIT))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("the schema does not evaluate: {error}"))
+}
+
+/// Builds the fixture app in process (`build_server_module`, the schema of the app) and starts a `TestServer` with its
+/// pool, its `after` listener and its job runner. The limits of the pool and of the hooks are held (a frozen timer
+/// and `hold_limits_for_tests`): no limit comes by real time.
+pub async fn start_built(fixture: &str, pool: PoolSettings, jobs: JobSettings) -> Built {
+    let app = fixture_copy(fixture);
+    let bundle = built_bundle(app.path()).await;
+    let schema_json = compiled_schema(app.path()).await;
+    let clock = Arc::new(TestClock::at(START_MS));
+    let timer = Arc::new(FrozenTimer::new());
+    let (server, pool) = start_with_bundle(&schema_json, bundle, pool, clock.clone(), timer).await;
+    pool.hold_limits_for_tests();
+    let jobs = Jobs::start(pool.clone(), server.database.clone(), jobs).unwrap_or_else(|error| panic!("{error}"));
+    Built { server, pool, jobs, clock, app }
+}

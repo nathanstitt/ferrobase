@@ -35,6 +35,7 @@ mod pure;
 mod queue;
 mod runtime;
 mod shared;
+mod stack;
 mod table;
 mod trace;
 mod watchdog;
@@ -52,6 +53,7 @@ pub use runtime::{
 #[cfg(feature = "test-support")]
 pub use shared::SharedTestCounts;
 pub use shared::{CallError, Class, Place, TopCall};
+pub use stack::StackMap;
 pub use table::{
     Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
     RawRegistration, Registration, RegistrationKind, Registrations,

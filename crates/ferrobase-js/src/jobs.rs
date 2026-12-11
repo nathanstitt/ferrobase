@@ -401,15 +401,17 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
 /// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,
 /// `failed` and the `error` event `job_failed`.
 fn failed_attempt(inner: &Inner, job: &ClaimedJob, failure: &CallError) -> JobEnd {
-    let error = stored_error(failure);
+    // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
+    let (text, stack) = (error_text(failure), stack_of(failure));
+    let error = if stack.is_empty() { text.clone() } else { format!("{text}\n{stack}") };
     let (outcome, attempt) = (failure.outcome(), job.attempts);
     match failure.reason() {
         Some(reason) => tracing::warn!(
-            name = %job.name, job_id = %job.id, attempt, outcome, reason, error = %error,
+            name = %job.name, job_id = %job.id, attempt, outcome, reason, error = %text, stack,
             "job_attempt_failed: a run of a job failed"
         ),
         None => {
-            tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %error, "job_attempt_failed: a run of a job failed");
+            tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %text, stack, "job_attempt_failed: a run of a job failed");
         }
     }
     let limit = attempts_limit(&inner.registrations, &inner.settings, &job.name);
@@ -417,16 +419,23 @@ fn failed_attempt(inner: &Inner, job: &ClaimedJob, failure: &CallError) -> JobEn
         let delay = i64::try_from(inner.settings.retry_delay(attempt).as_millis()).unwrap_or(i64::MAX);
         return JobEnd::Retry { run_at_ms: inner.clock.now_ms().saturating_add(delay), error };
     }
-    tracing::error!(name = %job.name, job_id = %job.id, attempts = attempt, error = %error, "job_failed: a job failed at each of its attempts");
+    tracing::error!(name = %job.name, job_id = %job.id, attempts = attempt, error = %text, stack, "job_failed: a job failed at each of its attempts");
     JobEnd::Failed { error }
 }
 
-/// The stored error of a failed attempt (spec 11.4): the message and the stack of a throw; `out_of_memory`;
-/// `runtime_recreated: <reason>`; `runtime_thread_abandoned`; else the outcome and the reason.
-fn stored_error(failure: &CallError) -> String {
+/// The mapped stack of a throw; empty for each other failure.
+fn stack_of(failure: &CallError) -> &str {
     match failure {
-        CallError::Thrown { message, stack, .. } if stack.is_empty() => message.clone(),
-        CallError::Thrown { message, stack, .. } => format!("{message}\n{stack}"),
+        CallError::Thrown { stack, .. } => stack,
+        _ => "",
+    }
+}
+
+/// The stored error of a failed attempt (spec 11.4) without the stack: the message of a throw; `out_of_memory`;
+/// `runtime_recreated: <reason>`; `runtime_thread_abandoned`; else the outcome and the reason.
+fn error_text(failure: &CallError) -> String {
+    match failure {
+        CallError::Thrown { message, .. } => message.clone(),
         CallError::OutOfMemory => "out_of_memory".to_string(),
         CallError::Recreated(reason) => format!("runtime_recreated: {reason}"),
         CallError::Abandoned => "runtime_thread_abandoned".to_string(),

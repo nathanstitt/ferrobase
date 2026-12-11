@@ -220,7 +220,7 @@ impl Lease {
             (Err(HookError::Denied | HookError::InvalidRow { .. }), None) => Outcome::REJECTED,
             (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
             (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
-            (Err(HookError::Failed(_)), None) => Outcome::ERROR,
+            (Err(HookError::Failed(_) | HookError::Threw { .. }), None) => Outcome::ERROR,
         };
         (result, outcome)
     }
@@ -282,7 +282,7 @@ impl Lease {
                     CallEnd::Timeout(of) => Some(Outcome { outcome: "timeout", reason: Some(timeout_reason(*of)) }),
                     _ => None,
                 };
-                (result_of(call.kind, call.operation, end), outcome)
+                (result_of(call.kind, call.operation, end, &self.shared), outcome)
             }
             Waited::Deadline => {
                 let _ = self.on_thread(|thread| thread.cut(id));
@@ -341,8 +341,9 @@ impl HookSession for NoRuntime {
     }
 }
 
-/// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2).
-fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd) -> Result<HookReply, HookError> {
+/// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
+/// the source map of `shared`'s bundle (spec 12.3).
+fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, shared: &Shared) -> Result<HookReply, HookError> {
     match end {
         CallEnd::Done { result, record } => match kind {
             HookKind::Guard if result != "null" => Err(HookError::Failed("a guard returned a value; it can only reject".to_string())),
@@ -360,12 +361,12 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd) -> Resu
             (Some("rule_denied"), _) => Err(HookError::Denied),
             (Some("invalid_row"), _) => Err(HookError::InvalidRow { field, message }),
             _ if stack.is_empty() => Err(HookError::Failed(message)),
-            _ => Err(HookError::Failed(format!("{message}\n{stack}"))),
+            _ => Err(HookError::Threw { message, stack: shared.map_stack(&stack) }),
         },
         CallEnd::OutOfMemory => Err(HookError::OutOfMemory),
         CallEnd::Timeout(_) => Err(HookError::Timeout),
         CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
-        CallEnd::Floating(inner) => result_of(kind, operation, *inner),
+        CallEnd::Floating(inner) => result_of(kind, operation, *inner, shared),
         CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
         CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
     }

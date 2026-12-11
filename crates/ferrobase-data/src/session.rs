@@ -221,12 +221,31 @@ pub enum HookError {
         /// The message.
         message: String,
     },
-    /// Any other throw, or a wrong return value. The text is for the log only.
+    /// Any other throw with no stack, or a wrong return value. The text is for the log only.
     Failed(String),
+    /// Any other throw of a value with a stack. The texts are for the log only: the log event of the failure has the
+    /// stack in its field `stack` (spec 12.3).
+    Threw {
+        /// The message of the thrown value.
+        message: String,
+        /// Its stack, mapped to the source of the server code.
+        stack: String,
+    },
     /// The runtime reached its memory limit.
     OutOfMemory,
     /// The deadline of the call passed.
     Timeout,
+}
+
+impl HookError {
+    /// The message and the stack of a `Threw`, for the log event of the failure.
+    #[must_use]
+    pub fn thrown(&self) -> Option<(String, String)> {
+        match self {
+            HookError::Threw { message, stack } => Some((message.clone(), stack.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// The time limits of hooks and the hook depth (spec section 13).
@@ -497,6 +516,7 @@ pub fn write_error(error: HookError, limit: Limit, collection: &CollectionName) 
         },
         HookError::Denied => WriteError::Forbidden,
         HookError::Failed(text) => WriteError::ServerError(text),
+        HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
         HookError::Timeout => WriteError::HookTimeout { limit },
     }

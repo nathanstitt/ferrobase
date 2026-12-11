@@ -19,6 +19,8 @@ ferrobase-data = { path = "../ferrobase-data" }
 tokio.workspace = true
 # `crypto.getRandomValues` and `crypto.randomUUID` of server code. Cargo.lock pins the version.
 getrandom = { version = "0.3.4", features = ["std"] }
+# The source map of the server bundle, for the stack traces of server code (spec 12.3). The build already brings it.
+oxc_sourcemap.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
