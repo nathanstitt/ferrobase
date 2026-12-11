@@ -255,6 +255,21 @@ fn an_offline_load_makes_no_key_file_while_the_directory_is_held() {
     assert_eq!(source, KeySource::NewFile(dir.path().join("secret.key")));
 }
 
+/// Task 5 review 4: the offline load takes the lock of the data directory while it makes the key file, so that a server
+/// that starts then cannot remove its temporary file as a stale one; it gives the lock back after.
+#[test]
+fn an_offline_load_holds_the_directory_lock_while_it_makes_the_key_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let (_key, source) = MasterKey::load_offline(&data, &no_env()).expect("a new key file");
+    assert_eq!(source, KeySource::NewFile(data.join("secret.key")));
+    // The load made the lock file to take the lock; a server takes it after.
+    let lock = std::fs::OpenOptions::new().write(true).open(data.join("lock")).expect("the lock file of the load");
+    lock.try_lock().expect("the lock is free again");
+    // With the key file there, a second offline load takes no lock: it only reads the file.
+    MasterKey::load_offline(&data, &no_env()).expect("the file is read while a server holds the lock");
+}
+
 #[test]
 fn env_wins_over_envfile_over_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -535,6 +550,24 @@ fn a_keyed_write_does_not_replace_the_check_of_another_key() {
     set_key_check(&database, own_check.clone());
     keys.rotate(&database, &first).expect("a rotation with the own check");
     assert_eq!((key_check(&database), signing_key_count(&database)), (Some(own_check), 2));
+}
+
+/// Task 5 review 5: a database whose check value is of another key and that has no keyed rows yet passes the start
+/// check; its first keyed write fails, and the message names `ferrobase auth reset-secrets`, the way out.
+#[test]
+fn the_first_keyed_write_over_another_check_names_reset_secrets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    let (first, _) = MasterKey::load(dir.path(), &process_env(&key_text(1))).expect("key 1");
+    let (second, _) = MasterKey::load(dir.path(), &process_env(&key_text(2))).expect("key 2");
+    set_key_check(&database, bound_check(&second));
+    first.check(&database).expect("no keyed rows: the start check takes the key");
+    let Err(error) = SigningKeys::load(&database, &first, clock_at(START).1) else {
+        panic!("a keyed write over the check of another key");
+    };
+    assert!(error.message.contains("ferrobase auth reset-secrets"), "{}", error.message);
+    // The positive control: the key of the check writes.
+    SigningKeys::load(&database, &second, clock_at(START).1).expect("the key of the check");
 }
 
 /// Settings review 7: the start removes the temporary key files that a crash left (`secret.key.new-*`), and no other

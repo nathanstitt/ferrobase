@@ -24,7 +24,7 @@ cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-da
 
 Run these commands in the root of the repository.
 
-`serve` needs the public URL: the origin that users type, with no path (`--public-url`, or the variable `FERROBASE_HTTP_PUBLIC_URL`). A start without it stops. A browser or a React Native app at that origin may open a socket. Other start-time settings come from a flag (`--set <key>=<value>`), the process environment, the file `<data>/.env` (or `--env-file <path>`; mode 0600, outside the app directory), and the key `"ferrobase"` of the app's `package.json`, in that order.
+`serve` needs the public URL: the origin that users type, with no path (`--public-url`, or the variable `FERROBASE_HTTP_PUBLIC_URL`). A start without it stops. A browser or a React Native app at that origin may open a socket. Other start-time settings come from a flag (`--set <key>=<value>`), the process environment, the file `<data>/.env` (or `--env-file <path>`; mode 0600 or 0400, owned by the user of the server, one name only, outside the app directory), and the key `"ferrobase"` of the app's `package.json`, in that order. A secret that a container platform mounts as a file (a Kubernetes or Docker secret, a systemd credential) goes in through an environment variable, not through `.env`: such a mount is often a link or has another owner or mode.
 
 The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
 

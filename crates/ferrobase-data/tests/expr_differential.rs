@@ -144,10 +144,18 @@ fn comparison(op: u8, a: Expr, b: Expr) -> Expr {
     }
 }
 
-/// `in` on a column of `fields` (not empty) with 0 to 5 literals of mixed kinds, nulls among them.
-fn in_list(fields: &[&'static str]) -> impl Strategy<Value = Expr> + use<> {
-    (proptest::sample::select(fields.to_vec()), proptest::collection::vec(scalar(), 0..=5))
-        .prop_map(|(column, literals)| Expr::In(Box::new(Expr::Field(column.to_string())), literals))
+/// `in` on a column of `fields` (not empty), or with `allow_user` (a rule) on a user value (`user.role` in the core's
+/// manager roles, part 1c), with 0 to 5 literals of mixed kinds, nulls among them.
+fn in_list(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
+    let column = proptest::sample::select(fields.to_vec()).prop_map(|column| Expr::Field(column.to_string()));
+    if !allow_user {
+        // A filter: the same strategy as before the user value, so the vectors file of filters stays as it is.
+        return (column, proptest::collection::vec(scalar(), 0..=5))
+            .prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals))
+            .boxed();
+    }
+    let first = prop_oneof![3 => column, 1 => Just(Expr::User("id".to_string())), 1 => Just(Expr::User("role".to_string()))];
+    (first, proptest::collection::vec(scalar(), 0..=5)).prop_map(|(operand, literals)| Expr::In(Box::new(operand), literals)).boxed()
 }
 
 /// `IsNull` of a column of `fields`, or with `allow_user` of a user value.
@@ -177,7 +185,7 @@ fn tree_over(fields: &[&'static str], allow_user: bool) -> impl Strategy<Value =
     let leaf = if fields.is_empty() {
         comparisons.boxed()
     } else {
-        prop_oneof![6 => comparisons, 2 => in_list(fields), 1 => is_null(fields, allow_user)].boxed()
+        prop_oneof![6 => comparisons, 2 => in_list(fields, allow_user), 1 => is_null(fields, allow_user)].boxed()
     };
     leaf.prop_recursive(3, 16, 3, |inner| {
         prop_oneof![

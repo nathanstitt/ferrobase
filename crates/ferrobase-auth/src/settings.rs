@@ -844,7 +844,8 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
             let Some(item) = item.as_str() else {
                 return Err(problem(key, source, format!("the sources of {directive} must be a list of texts")));
             };
-            if item.is_empty() || item.chars().any(|c| c.is_control() || matches!(c, ';' | ',' | '"' | ' ')) {
+            // Printable ASCII only (a CSP source has no other character), and no separator of the header.
+            if item.is_empty() || item.chars().any(|c| !c.is_ascii_graphic() || matches!(c, ';' | ',' | '"')) {
                 return Err(problem(key, source, format!("{item:?} is not one source of {directive}")));
             }
             if directive == "script-src" && !script_source_ok(item) {

@@ -4,7 +4,7 @@
 //! Only names that start with `FERROBASE_` are kept, and none goes into the process env. The file must be outside the
 //! app directory and the prebuilt directory (the build reads those, and a file there can get into a bundle), and
 //! no other user may read it. The file is opened one time, as the master key file is, and the checks read the open
-//! file: not a link, a regular file, mode 0600, the user of the process as its owner, and one name only (a second
+//! file: not a link, a regular file, mode 0600 or 0400, the user of the process as its owner, and one name only (a second
 //! name, a hard link, can be a file of the app). An error names the file and the line, never a value.
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -32,8 +32,9 @@ fn read_checked(path: &Path) -> AuthResult<String> {
         return Err(AuthError::storage(format!("the .env file {shown} is not a file")));
     }
     let mode = meta.mode() & 0o777;
-    if mode != 0o600 {
-        return Err(AuthError::storage(format!("the .env file {shown} has mode {mode:03o}; set its mode to 0600")));
+    // Ruling of the Task 5 review: a read-only file of the owner (0400) is as safe as 0600.
+    if mode != 0o600 && mode != 0o400 {
+        return Err(AuthError::storage(format!("the .env file {shown} has mode {mode:03o}; set its mode to 0600 or 0400")));
     }
     let owner = nix::unistd::geteuid().as_raw();
     if meta.uid() != owner {

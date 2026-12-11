@@ -443,6 +443,23 @@ fn csp_sources_with_control_characters_or_separators_are_refused() {
     }
 }
 
+/// Task 5 review 1: a CSP source is printable ASCII only. A line separator or a no-break space is not stored.
+#[test]
+fn csp_sources_are_printable_ascii_only() {
+    for item in
+        ["https://cdn.example.test/\u{2028}", "https://cdn.example.test/\u{a0}", "'self'\u{a0}", "https://a\u{a0}b", "data:\u{2028}"]
+    {
+        for directive in ["img-src", "script-src"] {
+            let package = json!({ "ferrobase": { "http": { "csp": { directive: [item] } } } });
+            let message = refused(&sources(&[], &[], &[], package));
+            assert!(message.contains("http.csp"), "{directive} {item:?}: {message}");
+        }
+    }
+    // The positive control: a printable ASCII source.
+    let package = json!({ "ferrobase": { "http": { "csp": { "img-src": ["https://cdn.example.test/"] } } } });
+    assert_eq!(load(&sources(&[], &[], &[], package)).csp["img-src"], ["https://cdn.example.test/"]);
+}
+
 /// Settings review 4: each template and URL is stored as the URL parser gives it, and refuses user info, control
 /// characters and backslashes.
 #[test]
@@ -525,11 +542,17 @@ fn env_file_is_checked_on_the_open_file() {
     std::os::unix::fs::symlink(&good, &link).expect("symlink");
     let error = envfile::read(&link, &app, None).expect_err("a link was taken");
     assert!(error.message.contains(&link.display().to_string()), "{}", error.message);
-    // Mode 0400: no other user reads it, but the mode is not 0600.
+    // Task 5 review 2 (ruling): mode 0400 is taken too; a mode with a bit for the group or others, or with an execute
+    // bit, is not.
     let read_only = data.join("read-only.env");
     write(&read_only, text, 0o400);
-    let error = envfile::read(&read_only, &app, None).expect_err("a file of mode 0400 was taken");
-    assert!(error.message.contains("0600"), "{}", error.message);
+    envfile::read(&read_only, &app, None).expect("a file of mode 0400 is taken");
+    for mode in [0o640, 0o604, 0o700, 0o644] {
+        let other = data.join(format!("mode-{mode:o}.env"));
+        write(&other, text, mode);
+        let error = envfile::read(&other, &app, None).expect_err("a wider mode was taken");
+        assert!(error.message.contains("0600") && error.message.contains("0400"), "{mode:o}: {}", error.message);
+    }
     // A FIFO: refused at once, with no wait for a writer.
     let fifo = data.join("fifo.env");
     nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("mkfifo");
