@@ -124,6 +124,19 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 | Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
 | The source hash in the header (review of Task 11) | A Hermes bytecode file of version 99 (`hermes-v260318099.0.4`) holds at bytes 12 to 31 the SHA-1 of the JavaScript that `hermesc` compiled. A build uses a known bytecode file (Task 10, `KnownBytecode`) only when those bytes are the SHA-1 of its own plain JavaScript, so the file of another bundle is never used under a wrong bundle id. Proof: `crates/ferrobase-build/tests/fingerprint_review11.rs`, `the_bytecode_header_holds_the_sha1_of_its_javascript` (a real `hermesc` build and a plain JavaScript build of one app: the bytes equal the SHA-1 of `bundle.js`), on Linux x86_64 |
 
+## Task 20: the flow `ota` and the launcher with no URL (2026-12-11)
+
+Run on 2026-12-11 by the implementer agent of Task 20 with the owner's permission, under the device lock; iOS simulator
+"iPhone 17 Pro Max" (iOS 26.5), Android emulator AVD `Medium_Phone`.
+
+| Item | Evidence |
+|---|---|
+| The launcher with no URL starts the embedded bundle and clears its selection (ruling after Task 19; commit "Task 19 follow-up: …") | Lock: Swift `a9e67a00…`, Kotlin `29204c65…`; `tools/ota-patch-check.sh`: `swift: 357 checks of 151 vectors ok`, `kotlin: 357 checks of 151 vectors ok`. Device: steps `ota-disconnect` and `ota-reset` of `run.sh <platform> ota` (B runs, `disconnectUpdates`, a restart starts E with `embedded=true`) |
+| New fixture fingerprints (the patch is an input) | `ios 900e7f37c6313bb2a86a`, `android 536fe16c3549611346dc` (Mac). `build-binaries.sh`: iOS `bundleId=005e6be47325522d2ff6 updateId=fb7052451c8c044d3922dd2067242c3c`; Android `bundleId=e65784255707be863ab6 updateId=7e7ef577f43d733d0d2508e70abab888` |
+| `ota embed` after the binary build gave another fingerprint (One's prebuild patches React Native's `RCTTurboModule.mm` in node_modules) | Fixed: a patched file counts with its `.vxrn.original` bytes (commit "fingerprint: …"; test `a_prebuild_patch_of_a_native_file_does_not_change_it`). The value of a clean install did not change |
+| `run.sh <platform> ota`, three runs each | `ios: 145 checks ok, 0 failed` (3 times), `android: 145 checks ok, 0 failed` (3 times); each `a whole ota run: 18 steps and 144 checks` |
+| Step `ota-damaged`: the fallback after a damaged launch file is `previous` (C), not the embedded bundle | Spec section 10, change 7; the device runs show `order C, A` on both platforms |
+
 ## Concerns
 
 - iOS: an in-session reload with `react-native-worklets` 0.13.x can crash the app (N3). Fixed in the fixture by 0.14.1; an app with OTA updates needs 0.14 or later (plan Task 16 warning `worklets_reload_crash`, Task 21 README).

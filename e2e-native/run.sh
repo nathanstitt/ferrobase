@@ -6,8 +6,11 @@
 #   JAVA_HOME=<JDK 17> e2e-native/run.sh ios
 #   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
+#   e2e-native/run.sh ios ota                  the OTA updates against `ferrobase serve` (lib/ota.sh; alone)
 # Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 (q6 = the 13 uniwind
-# steps; memo = the React Compiler lab page with the compiler on, then with the compiler off).
+# steps; memo = the React Compiler lab page with the compiler on, then with the compiler off). The flow ota must be
+# the only flow of its run: it has its own bundles, servers and checks (the header of lib/ota.sh); the steps below
+# from 2 on are those of the other flows.
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example app's node_modules (the default
 # update server is `ferrobase serve --app example`), and the release binary of e2e-native/build-binaries.sh
@@ -123,6 +126,60 @@ record() { # record <ok|FAIL> <text>
     echo "$line" | tee -a "$RESULT"
 }
 
+# read_window <step>: writes the step's end marker, reads the log store and writes the step's messages to
+# steps/<step>.log. A missing marker, or a mark line that is not in the window, is a failed check; when the app's
+# process has ended, that is said.
+read_window() {
+    local name="$1" status=0 pid
+    pid=$(app_pid || true)
+    if ! runner_log "end $name $NONCE" > /dev/null; then
+        record FAIL "$name: cannot write the runner's end marker to the device log; the run stops"
+        STOPPED=1
+        return 1
+    fi
+    log_dump "$RUN/dump-$name.txt" "$PREV_TIME" "e2e-runner end $name $NONCE" || { record FAIL "$name: the read of the device log failed"; STOPPED=1; return 1; }
+    "${ASSERT[@]}" window "$RUN/dump-$name.txt" "$PREV_MARKER" "e2e-runner end $name $NONCE" "$RUN/steps/$name.log" \
+        > "$RUN/window.out" 2>&1 || status=$?
+    case "$status" in
+        0) ;;
+        6) record FAIL "$name: the device log no longer has the previous marker '$PREV_MARKER' (lines were lost); the run stops"
+           STOPPED=1; return 1 ;;
+        7) record FAIL "$name: the device log does not have the end marker; the run stops"; STOPPED=1; return 1 ;;
+        *) record FAIL "$name: the window read failed (exit $status): $(tail -1 "$RUN/window.out")"; STOPPED=1; return 1 ;;
+    esac
+    STEP_LOGS+=("$RUN/steps/$name.log")
+    PREV_MARKER="e2e-runner end $name $NONCE"
+    PREV_TIME=$(marker_time "$RUN/dump-$name.txt" "$PREV_MARKER")
+    if ! grep -q "^\\[fixture\\] mark $MARK\$" "$RUN/steps/$name.log"; then
+        if [ -n "$pid" ] && [ -z "$(app_pid || true)" ]; then
+            record FAIL "$name: the app's process (pid $pid) ended before the mark line $MARK"
+        elif [ -n "$APP_END_PATTERN" ] && grep -qE "$APP_END_PATTERN" "$RUN/steps/$name.log"; then
+            record FAIL "$name: the app's process ended before the mark line $MARK: $(grep -m1 -E "$APP_END_PATTERN" "$RUN/steps/$name.log" | cut -c1-160)"
+        fi
+        echo "  no mark line $MARK before the end marker; last lines of the step:"
+        tail -15 "$RUN/steps/$name.log" | cut -c1-200 | sed 's/^/    /'
+    fi
+}
+
+# check_lines <name> <messages file> <check ...>: runs the checker; an exit other than "all evaluated" (0: all pass,
+# 3: one failed) is a failed check.
+check_lines() {
+    local status=0
+    "${ASSERT[@]}" check "$@" > "$RUN/check.out" 2> "$RUN/check.err" || status=$?
+    tee -a "$RESULT" < "$RUN/check.out"
+    case "$status" in
+        0 | 3) ;;
+        *) record FAIL "$1: the log checker exited $status, so its checks were not all evaluated: $(tail -1 "$RUN/check.err")" ;;
+    esac
+}
+
+FLOWS=("$@")
+for flow in "${FLOWS[@]+"${FLOWS[@]}"}"; do
+    if [ "$flow" = ota ] && [ ${#FLOWS[@]} != 1 ]; then
+        fail_setup "the flow ota must be the only flow of the run (got: ${FLOWS[*]})"
+    fi
+done
+
 echo "== tools"
 [ "$(uname -s)" = Darwin ] || fail_setup "run.sh runs on macOS only"
 MAESTRO=$(command -v maestro || true)
@@ -159,6 +216,14 @@ echo "== fingerprint and build-native (PATH=/usr/bin:/bin, no Node)"
 NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 [ ${#NONCE} = 16 ] || fail_setup "no nonce from /dev/urandom"
 BUILD_ENV=(env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" FERROBASE_PUBLIC_E2E_NONCE="$NONCE")
+if [ "${FLOWS[*]+"${FLOWS[*]}"}" = ota ]; then
+    # The flow ota has its own bundles, servers, steps and checks (lib/ota.sh).
+    # shellcheck source=lib/ota.sh
+    source "$HERE/lib/ota.sh"
+    # Not in a `||` list: `set -e` must act inside the function. Its last command fails when a check failed.
+    ota_main
+    exit 0
+fi
 # The installed One has the launcher patch: else the binary's launcher would not read the app's URL file.
 if "${BUILD_ENV[@]}" "$FB" ota patch --app "$FIXTURE" --check > "$RUN/ota-patch-check.out" 2>&1; then
     record ok "ota patch --check: $(tail -1 "$RUN/ota-patch-check.out")"
@@ -361,41 +426,6 @@ STEPS_RUN=0
 STOPPED=
 STEP_LOGS=()
 
-# read_window <step>: writes the step's end marker, reads the log store and writes the step's messages to
-# steps/<step>.log. A missing marker, or a mark line that is not in the window, is a failed check; when the app's
-# process has ended, that is said.
-read_window() {
-    local name="$1" status=0 pid
-    pid=$(app_pid || true)
-    if ! runner_log "end $name $NONCE" > /dev/null; then
-        record FAIL "$name: cannot write the runner's end marker to the device log; the run stops"
-        STOPPED=1
-        return 1
-    fi
-    log_dump "$RUN/dump-$name.txt" "$PREV_TIME" "e2e-runner end $name $NONCE" || { record FAIL "$name: the read of the device log failed"; STOPPED=1; return 1; }
-    "${ASSERT[@]}" window "$RUN/dump-$name.txt" "$PREV_MARKER" "e2e-runner end $name $NONCE" "$RUN/steps/$name.log" \
-        > "$RUN/window.out" 2>&1 || status=$?
-    case "$status" in
-        0) ;;
-        6) record FAIL "$name: the device log no longer has the previous marker '$PREV_MARKER' (lines were lost); the run stops"
-           STOPPED=1; return 1 ;;
-        7) record FAIL "$name: the device log does not have the end marker; the run stops"; STOPPED=1; return 1 ;;
-        *) record FAIL "$name: the window read failed (exit $status): $(tail -1 "$RUN/window.out")"; STOPPED=1; return 1 ;;
-    esac
-    STEP_LOGS+=("$RUN/steps/$name.log")
-    PREV_MARKER="e2e-runner end $name $NONCE"
-    PREV_TIME=$(marker_time "$RUN/dump-$name.txt" "$PREV_MARKER")
-    if ! grep -q "^\\[fixture\\] mark $MARK\$" "$RUN/steps/$name.log"; then
-        if [ -n "$pid" ] && [ -z "$(app_pid || true)" ]; then
-            record FAIL "$name: the app's process (pid $pid) ended before the mark line $MARK"
-        elif [ -n "$APP_END_PATTERN" ] && grep -qE "$APP_END_PATTERN" "$RUN/steps/$name.log"; then
-            record FAIL "$name: the app's process ended before the mark line $MARK: $(grep -m1 -E "$APP_END_PATTERN" "$RUN/steps/$name.log" | cut -c1-160)"
-        fi
-        echo "  no mark line $MARK before the end marker; last lines of the step:"
-        tail -15 "$RUN/steps/$name.log" | cut -c1-200 | sed 's/^/    /'
-    fi
-}
-
 # step <name> <flow> <launches: 0|1> [NAME=value ...] -- <check ...>
 # Each flow gets QUERY, the query of the start link (maestro/open.yaml); QUERY=<text> sets it for the step only.
 # SCHEME=<light|dark> also sets the device's appearance at the start of the step (after the previous end marker):
@@ -445,18 +475,6 @@ step() {
     got=$(grep -c '^  \(ok\|FAIL\)' "$RUN/check.out" || true)
     want=$(expected_checks "$name")
     [ "$got" = "$want" ] || record FAIL "$name: the checker evaluated $got log checks, want $want"
-}
-
-# check_lines <name> <messages file> <check ...>: runs the checker; an exit other than "all evaluated" (0: all pass,
-# 3: one failed) is a failed check.
-check_lines() {
-    local status=0
-    "${ASSERT[@]}" check "$@" > "$RUN/check.out" 2> "$RUN/check.err" || status=$?
-    tee -a "$RESULT" < "$RUN/check.out"
-    case "$status" in
-        0 | 3) ;;
-        *) record FAIL "$1: the log checker exited $status, so its checks were not all evaluated: $(tail -1 "$RUN/check.err")" ;;
-    esac
 }
 
 q6_steps() {
@@ -556,11 +574,10 @@ run_flow() {
         location) step "location-$PLATFORM" "location-$PLATFORM" 1 -- ;;
         deep-link) step deep-link deep-link 1 -- 'noline:^\[fixture-gesture\] err' ;;
         q6) q6_steps ;;
-        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix memo worklet location deep-link q6)" ;;
+        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix memo worklet location deep-link q6; ota alone)" ;;
     esac
 }
 
-FLOWS=("$@")
 [ ${#FLOWS[@]} -gt 0 ] || FLOWS=("${ALL_FLOWS[@]}")
 for flow in "${FLOWS[@]}"; do
     run_flow "$flow"

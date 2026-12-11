@@ -1,0 +1,23 @@
+# A step of the flow `ota` of e2e-native/run.sh: stop the app and start it with the link ferrobasefixture:///${QUERY}
+# (`?server=<url>` and `&channel=<name>` connect the app to a server, fixture/lib/ota.ts; `?disconnect=1` is a test
+# hook, fixture/lib/ota-test-hooks.ts), wait until the text of `ota-state` is ${STATE}, and tap the mark (${MARK}).
+appId: ${APP_ID}
+---
+- stopApp
+- openLink: "ferrobasefixture:///${QUERY}"
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly. Wait until one of the two is on
+# the screen (a `when` is tested one time), then tap "Open" when it is the question.
+- extendedWaitUntil:
+    visible: "Open|ota:.*"
+    timeout: 15000
+- runFlow:
+    when:
+        visible: "Open"
+    commands:
+        - tapOn: "Open"
+- extendedWaitUntil:
+    visible:
+        id: "ota-state"
+        text: "${STATE}"
+    timeout: 15000
+- runFlow: mark.yaml
