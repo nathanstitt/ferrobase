@@ -283,6 +283,25 @@ async fn a_log_frame_over_16_kib_is_dropped_and_one_over_64_kib_closes_the_socke
     h.stop().await;
 }
 
+/// Review 15, item 1: a full build of a native engine that fails before it builds (two route files of one route) keeps
+/// its errors: a phone that connects after it gets them in `ready`, as a web page does.
+#[tokio::test]
+async fn a_failed_full_build_gives_its_errors_to_a_phone_that_connects() {
+    let mut h = ios().await;
+    h.send_one(h.write("app/second/index.tsx", "export default function S() { return null }\n"));
+    let errors = next_event(&mut h, |event| match event {
+        Event::Failed { platform: ClientPlatform::Ios, errors, .. } => Some(errors),
+        _ => None,
+    })
+    .await;
+    assert_eq!(errors[0].code, "route_conflict", "{errors:?}");
+    let (_phone, _, ready) = h.phone("ios").await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(ready["error"]["kind"], "build", "{ready}");
+    assert_eq!(ready["error"]["errors"][0]["code"], "route_conflict", "the phone got no error of the failed full build: {ready}");
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_web_page_is_not_changed_by_a_native_engine() {
     let mut h = ios().await;

@@ -464,7 +464,7 @@ impl DevSession {
                 record.first = BuildState::Failed;
             }
             self.natives.insert(*client, record);
-            self.after_native_task(*client, &mut state, Some(&task));
+            self.after_native_task(*client, &mut state, Ok(&task));
         }
         Ok(())
     }
@@ -496,11 +496,11 @@ impl DevSession {
     /// The record of a task of the engine of `platform`, while the loop holds the lock of the engine: the count of
     /// good builds, the errors, the assets, the module files, and the state that a `hello` of the platform is checked
     /// against. So a bundle request after the lock has the build of this task, and its `hello` gets `ready`.
-    fn after_native_task(&mut self, platform: ClientPlatform, state: &mut GateState, task: Option<&NativeTask>) {
+    fn after_native_task(&mut self, platform: ClientPlatform, state: &mut GateState, task: Result<&NativeTask, &[Diagnostic]>) {
         let Some(engine) = self.natives.get_mut(&platform) else { return };
         engine.first_good = false;
         match task.map(|task| &task.build) {
-            Some(Ok(output)) => {
+            Ok(Ok(output)) => {
                 // The engine's own number: a task that changes nothing that a phone runs keeps it (ruling 2 of Task 16).
                 let good = state.engine.as_ref().map_or(engine.good + 1, DevNative::build);
                 engine.first_good = !engine.ever_good;
@@ -509,8 +509,10 @@ impl DevSession {
                 engine.errors = None;
                 state.assets.clone_from(&output.assets);
             }
-            Some(Err(errors)) => engine.errors = Some(errors.clone()),
-            None => engine.errors = Some(state.start_errors.clone()),
+            // Review 15, item 1: a task that failed before it built (a full build whose route scan failed, a new engine
+            // whose setup failed) keeps its own errors.
+            Ok(Err(errors)) => engine.errors = Some(errors.clone()),
+            Err(errors) => engine.errors = Some(errors.to_vec()),
         }
         state.offset = engine.offset;
         if let Some(dev) = &state.engine {
@@ -565,8 +567,8 @@ impl DevSession {
                 }
             };
             match &work {
-                NativeWork::Task(task) => self.after_native_task(platform, &mut state, Some(task)),
-                NativeWork::Failed(_) => self.after_native_task(platform, &mut state, None),
+                NativeWork::Task(task) => self.after_native_task(platform, &mut state, Ok(task)),
+                NativeWork::Failed(errors) => self.after_native_task(platform, &mut state, Err(errors)),
                 NativeWork::Nothing => {}
             }
             #[cfg(feature = "test-support")]
