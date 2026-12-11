@@ -14,7 +14,7 @@ use ferrobase::dev::classify::classify;
 use ferrobase::dev::events::{BackendState, Event};
 use ferrobase::dev_users::DevUser;
 use ferrobase_data::test_id;
-use ferrobase_sync::test_support::Client;
+use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
 
 const SERVER: &str = "packages/notes/server.ts";
@@ -426,6 +426,39 @@ async fn a_start_that_panics_opens_nothing_again() {
     let (state, _, again) = backend(&mut h).await;
     assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
     assert_eq!(ws_refusal(&h).await, Some(503));
+}
+
+/// Review 27: the first signal during a restart cancels the turn, but not the start on its thread. The loop keeps the
+/// lock of the data directory and waits for that start before it ends: its migration commits, and its database stops,
+/// before the caller can exit. The test holds the start (a test hook) before its migration, not a timed signal.
+#[tokio::test]
+async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
+    let mut h = start().await;
+    let (entered, release) = h.hooks.hold_start();
+    let migration = "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_notes\" SET \"title\" = \"title\";\n-- down\nSELECT 1;\n";
+    h.send_one(h.write("packages/notes/migrations/0005_probe.sql", migration));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
+    let mut run = h.signal();
+    h.until_listener_closed().await;
+    let hooks = h.hooks.clone();
+    let waits = async {
+        tokio::select! {
+            biased;
+            ended = &mut run => panic!("the loop ended while the cancelled start still ran: {ended:?}"),
+            () = hooks.until_cancelled_start_awaited() => {}
+        }
+    };
+    tokio::time::timeout(HANG_GUARD, waits).await.expect("the loop did not wait for the cancelled start");
+    let lock = std::fs::OpenOptions::new().write(true).open(h.data.join("lock")).unwrap();
+    assert!(matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the lock of the data directory is free");
+    drop(release);
+    tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
+    // The start ran to its end: its migration is committed, and its database stopped (the lock is free).
+    lock.try_lock().expect("the lock of the data directory is free after the loop");
+    let db =
+        ferrobase_data::connection::open_with_flags(h.data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name LIKE '0005_probe%'", [], |row| row.get(0)).unwrap();
+    assert_eq!(applied, 1, "the migration of the cancelled start is committed");
 }
 
 /// Review of Task 24, item 4: the check of the tables (step 3) waits for the writer, and it does not hold the loop: while

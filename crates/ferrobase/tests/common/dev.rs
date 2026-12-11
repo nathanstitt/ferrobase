@@ -14,7 +14,7 @@ use ferrobase::dev::session::{BackendHooks, DevSession, SessionOptions, Turn};
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{net::TcpStream, sync::broadcast, sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::{net::TcpStream, sync::broadcast, sync::mpsc::UnboundedSender, sync::oneshot, task::JoinHandle};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 /// The repository root.
@@ -44,6 +44,10 @@ pub struct Harness {
     sender: Option<UnboundedSender<Waiting>>,
     events: broadcast::Receiver<Event>,
     run: Option<JoinHandle<anyhow::Result<()>>>,
+    /// The stop of the loop, as the first signal of `ferrobase dev` gives it (`DevSession::run_until`).
+    signal: Option<oneshot::Sender<()>>,
+    /// Ends when the loop asks the caller to close its listener (after the stop).
+    listener_closed: Option<oneshot::Receiver<()>>,
     server: JoinHandle<()>,
     sockets: std::sync::atomic::AtomicU64,
 }
@@ -125,7 +129,17 @@ impl Harness {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        let run = tokio::spawn(session.run());
+        let (signal, on_signal) = oneshot::channel::<()>();
+        let (close, listener_closed) = oneshot::channel();
+        let run = tokio::spawn(session.run_until(
+            async {
+                // A harness that drops the sender stops the loop too.
+                let _ = on_signal.await;
+            },
+            async move {
+                let _ = close.send(());
+            },
+        ));
         Harness {
             app,
             data: data.to_path_buf(),
@@ -139,6 +153,8 @@ impl Harness {
             sender: Some(sender),
             events,
             run: Some(run),
+            signal: Some(signal),
+            listener_closed: Some(listener_closed),
             server,
             sockets: std::sync::atomic::AtomicU64::new(0),
         }
@@ -151,6 +167,18 @@ impl Harness {
         tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
         self.server.abort();
         std::mem::take(&mut self.dirs)
+    }
+
+    /// Stops the loop as the first signal does (the running turn is cancelled), and gives the task of the loop.
+    pub fn signal(&mut self) -> JoinHandle<anyhow::Result<()>> {
+        let _ = self.signal.take().unwrap().send(());
+        self.run.take().unwrap()
+    }
+
+    /// Ends when the loop, after a stop, asks the caller to close its listener.
+    pub async fn until_listener_closed(&mut self) {
+        let closed = self.listener_closed.take().unwrap();
+        tokio::time::timeout(HANG_GUARD, closed).await.expect("the listener was not closed within the hang guard").unwrap();
     }
 
     /// The absolute path of `relative`.

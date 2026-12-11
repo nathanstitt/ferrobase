@@ -160,9 +160,11 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// server and the loop of the session run.
 ///
 /// The first signal starts the stop in order at once (review 26): during the start, the start is cancelled (what it
-/// opened closes as it is dropped); later, the listener closes, the running turn of the loop is cancelled, and the loop
-/// closes the dev sockets and the engine and stops the backend (the sync sockets close with 1001 and the database
-/// stops). A second signal exits at once, after a last close of the database.
+/// opened closes as it is dropped; the first start of the backend is not waited for: the process exits about 200 ms
+/// later, and SQLite rolls back a migration that the exit cut); later, the listener closes, the running turn of the
+/// loop is cancelled, and the loop closes the dev sockets and the engine, stops the backend (the sync sockets close
+/// with 1001 and the database stops), and waits for a restart of the backend that the stop cancelled, with the lock
+/// of the data directory held (review 27). A second signal exits at once, after a last close of the database.
 ///
 /// # Errors
 ///
