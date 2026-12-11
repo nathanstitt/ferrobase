@@ -28,12 +28,34 @@ export type DevServer = {
  * changed the copy. Resolves at the `ready` line. */
 export async function startDev(port: number, flags: string[], edit?: (app: string) => void): Promise<DevServer> {
     const work = mkdtempSync(join(tmpdir(), 'ferrobase-dev-'))
+    // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
+    const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
+    const remove = () => {
+        rmSync(work, { recursive: true, force: true })
+        rmSync(emptyPath, { recursive: true, force: true })
+    }
+    try {
+        return await startIn(work, emptyPath, port, flags, remove, edit)
+    } catch (error) {
+        // A start that failed leaves no copy of the fixture behind (review 26).
+        remove()
+        throw error
+    }
+}
+
+/** The body of `startDev` in its two directories; `remove` deletes them. A failure stops the server first. */
+async function startIn(
+    work: string,
+    emptyPath: string,
+    port: number,
+    flags: string[],
+    remove: () => void,
+    edit?: (app: string) => void
+): Promise<DevServer> {
     const app = join(work, 'app')
     cpSync(fixture, app, { recursive: true })
     symlinkSync(join(root, 'example/node_modules'), join(app, 'node_modules'))
     edit?.(app)
-    // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
-    const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
     const args = ['dev', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth', '--dev-user', testId('alice'), ...flags]
     const child = spawn(join(root, 'target/release/ferrobase'), args, {
         env: { HOME: process.env.HOME, PATH: emptyPath },
@@ -60,7 +82,16 @@ export async function startDev(port: number, flags: string[], edit?: (app: strin
             }
         })
     })
-    const url = String((await ready).url)
+    let url: string
+    try {
+        url = String((await ready).url)
+    } catch (error) {
+        if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGTERM')
+            await exited
+        }
+        throw error
+    }
     return {
         app,
         url,
@@ -72,8 +103,7 @@ export async function startDev(port: number, flags: string[], edit?: (app: strin
                 child.kill('SIGTERM')
                 await exited
             }
-            rmSync(work, { recursive: true, force: true })
-            rmSync(emptyPath, { recursive: true, force: true })
+            remove()
         },
     }
 }
