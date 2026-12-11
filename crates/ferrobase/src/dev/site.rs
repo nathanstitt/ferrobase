@@ -210,7 +210,9 @@ impl DevSite {
         if let Some(found) = self.files.get(&key).or_else(|| self.style.get(&key)).or_else(|| self.public.get(&key)) {
             return send(found, head);
         }
-        if let Some(stub) = one_artifact_stub(path) {
+        // The dev build defines `NODE_ENV` as `development`, and One's client then asks for each loader under
+        // `/_one/assets/` (`getLoaderPath` of One's `utils/cleanUrl`), not under `/assets/` as in production.
+        if let Some(stub) = one_artifact_stub(path.strip_prefix("/_one").filter(|rest| rest.starts_with("/assets/")).unwrap_or(path)) {
             return stub_response(stub, head);
         }
         let dev_path = key == DEV_PATHS || key.starts_with(&format!("{DEV_PATHS}/"));
@@ -404,6 +406,11 @@ mod tests {
             assert_eq!(content_type(&stub), "text/javascript; charset=utf-8", "{path}");
             assert_eq!(text(stub).await, ferrobase_build::one_artifact_stub(path).unwrap(), "{path}");
         }
+        // One's client asks for a loader under `/_one/assets/` when `NODE_ENV` is `development` (`getLoaderPath` of
+        // `one/dist/esm/utils/cleanUrl.mjs`), which the dev build defines (Task 26: each client navigation gave a 404).
+        let loader = get(&site, "/_one/assets/about_2363962_vxrn_loader.js");
+        assert_eq!(content_type(&loader), "text/javascript; charset=utf-8");
+        assert_eq!(text(loader).await, ferrobase_build::one_artifact_stub("/assets/about_2363962_vxrn_loader.js").unwrap());
     }
 
     #[tokio::test]
