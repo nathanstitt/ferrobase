@@ -154,6 +154,42 @@ async fn user_id_needs_dev_auth() {
     assert_eq!(ready["t"], "ready");
 }
 
+/// Review 14, item 6: the dev path (`userId`, until Task 19 removes it) checks the format first, and its messages hold
+/// none of the sent text: an id that is no ULID is `invalid_message` with a fixed message and closes with 4002; an
+/// unknown ULID is `unknown_user` with a short message and no control character. The positive control is a known user.
+#[tokio::test]
+async fn the_dev_path_checks_the_ulid_and_escapes_its_message() {
+    let dev = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
+    let hello = |id: &str| json!({"t": "hello", "protocol": 6, "userId": id});
+    let long = format!("x\n\u{1b}[31m{}", "y".repeat(500));
+    let lower = test_id("alice").to_lowercase();
+    for id in
+        ["alice", lower.as_str(), long.as_str(), "01ARYZ6S41TSV4RRFFQ69G5FA", "01ARYZ6S41TSV4RRFFQ69G5FAI", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ"]
+    {
+        let mut client = Client::connect_raw(dev.port).await;
+        client.send(hello(id)).await;
+        let error = client.next().await;
+        assert_eq!(
+            (error["code"].as_str(), error["message"].as_str()),
+            (Some("invalid_message"), Some("the user id must be a ULID")),
+            "{error}"
+        );
+        assert!(!error.to_string().contains(id), "the error holds the value: {error}");
+        assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4002));
+    }
+    let nobody = test_id("nobody");
+    let mut client = Client::connect_raw(dev.port).await;
+    client.send(hello(&nobody)).await;
+    let error = client.next().await;
+    assert_eq!(error["code"], "unknown_user", "{error}");
+    let message = error["message"].as_str().expect("a message");
+    assert!(!message.chars().any(char::is_control) && message.chars().count() < 120, "{message:?}");
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4002));
+    let mut client = Client::connect_raw(dev.port).await;
+    client.send(hello(&test_id("alice"))).await;
+    assert_eq!(client.next().await["t"], "ready");
+}
+
 /// Spec 9.2: the fingerprint has the tag `ferrobase-session-2` and the kind and the MFA state after the role. A
 /// reconnect with another MFA state or another kind is not resumed; the same values are (the positive control).
 #[tokio::test]
