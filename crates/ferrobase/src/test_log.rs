@@ -24,9 +24,15 @@ thread_local! {
 
 /// The capture of the lines that this thread logs while it is live; dropping it stops the capture (an outer capture of
 /// the thread, if any, is live again).
+///
+/// It captures the lines of the thread that started it only: a line that another thread logs (a thread that the code
+/// under test spawns, a task of a multi-thread runtime) goes to that thread's capture, or nowhere. A test of such a
+/// line starts a capture on that thread. A capture must be dropped on the thread that started it: its drop on another
+/// thread panics.
 pub struct Capture {
     buffer: Buffer,
     outer: Option<Buffer>,
+    thread: std::thread::ThreadId,
 }
 
 impl Capture {
@@ -46,7 +52,7 @@ impl Capture {
         tracing::callsite::rebuild_interest_cache();
         let buffer = Buffer::default();
         let outer = CURRENT.with(|current| current.replace(Some(Arc::clone(&buffer))));
-        Self { buffer, outer }
+        Self { buffer, outer, thread: std::thread::current().id() }
     }
 
     /// The text that this capture holds now.
@@ -58,6 +64,11 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        // On another thread the capture would put that thread's capture back and leave its own thread's live.
+        assert!(
+            std::thread::current().id() == self.thread || std::thread::panicking(),
+            "a test log capture must be dropped on the thread that started it"
+        );
         let outer = self.outer.take();
         CURRENT.with(|current| *current.borrow_mut() = outer);
     }
@@ -94,5 +105,33 @@ impl Write for ThreadLines {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capture_has_the_lines_of_its_thread_only() {
+        let capture = Capture::start();
+        tracing::info!("the test thread");
+        std::thread::spawn(|| tracing::info!("another thread")).join().unwrap();
+        let text = capture.text();
+        assert!(text.contains("the test thread"), "{text}");
+        assert!(!text.contains("another thread"), "{text}");
+    }
+
+    /// Review 17, item 8: a capture that is dropped on another thread would put that thread's capture back, and leave
+    /// its own thread's capture live: it panics.
+    #[test]
+    fn a_capture_dropped_on_another_thread_panics() {
+        let capture = Capture::start();
+        let error = std::thread::spawn(move || drop(capture)).join().expect_err("the drop on another thread panics");
+        let message =
+            error.downcast_ref::<String>().cloned().or_else(|| error.downcast_ref::<&str>().map(ToString::to_string)).unwrap_or_default();
+        assert!(message.contains("must be dropped on the thread that started it"), "{message}");
+        // This thread's capture is still the one that it started; end it here.
+        CURRENT.with(|current| *current.borrow_mut() = None);
     }
 }

@@ -1069,6 +1069,15 @@ fn warnings<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
     (result, text.lines().filter(|line| line.contains("WARN")).map(String::from).collect())
 }
 
+/// The lines of the store that a publish retired lines: an `INFO` line (review 17, item 8: `ota publish` writes the
+/// warning on stderr, so the log line is info), and no `WARN` line for them.
+fn retire_lines<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let (result, text) = ferrobase::test_log::capture(call);
+    let lines: Vec<String> = text.lines().filter(|line| line.contains("set these lines inactive")).map(String::from).collect();
+    assert!(lines.iter().all(|line| line.contains("INFO")), "{lines:?}");
+    (result, lines)
+}
+
 /// A warning line of the test's own thread, from a callsite that another thread with no capture hit first.
 fn probe_warning() {
     tracing::warn!("probe: the callsite of this line is first hit by a thread with no capture");
@@ -1195,8 +1204,8 @@ fn each_commit_writes_a_new_nonce_into_the_index_and_the_generation_file() {
 }
 
 /// Review of Task 15, item 2: a `serve` release never sets another line inactive (it activates only its own line). A
-/// `publish` that makes a new line sets each other line of the channel and platform inactive, with one warning line
-/// that names each of them. Other tests of this file make new lines with no capture on their thread, so the callsite
+/// `publish` that makes a new line sets each other line of the channel and platform inactive, with one log line (info:
+/// the command writes the warning) that names each of them. Other tests of this file make new lines with no capture on their thread, so the callsite
 /// of that warning is often first hit by them.
 #[test]
 fn only_a_new_line_of_publish_retires_the_other_lines() {
@@ -1210,7 +1219,7 @@ fn only_a_new_line_of_publish_retires_the_other_lines() {
     import_and_release(&store, work.path(), &"staging".parse().unwrap(), "ios", FINGERPRINT, "staging", Source::Serve);
 
     let third = import(&store, work.path(), "ios", THIRD_FINGERPRINT, "c");
-    let (_, warned) = warnings(|| store.release(&production(), &third, Source::Publish, NOW).unwrap());
+    let (_, warned) = retire_lines(|| store.release(&production(), &third, Source::Publish, NOW).unwrap());
     assert_eq!(warned.len(), 1, "{warned:?}");
     for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT] {
         assert!(warned[0].contains(&format!("production ios {fingerprint}")), "{warned:?}");
@@ -1237,13 +1246,13 @@ fn a_publish_names_what_it_retired_and_warns_only_after_its_commit() {
     // The index cannot be written: the store directory is read-only (its lock file exists).
     let root = store.root().to_path_buf();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let (result, warned) = warnings(|| store.release(&production(), &other, Source::Publish, NOW));
+    let (result, warned) = retire_lines(|| store.release(&production(), &other, Source::Publish, NOW));
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(result.unwrap_err().code(), "io_error");
     assert!(warned.is_empty(), "a failed publish warned: {warned:?}");
     assert!(store.read_index().unwrap().channels["production"]["ios"][FINGERPRINT].active);
 
-    let (released, warned) = warnings(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());
+    let (released, warned) = retire_lines(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());
     assert_eq!(released.retired, [FINGERPRINT.to_string()]);
     assert_eq!(warned.len(), 1, "{warned:?}");
     let (released, _) = warnings(|| store.release(&production(), &other, Source::Publish, NOW).unwrap());

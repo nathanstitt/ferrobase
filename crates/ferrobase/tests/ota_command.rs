@@ -371,17 +371,22 @@ fn a_publish_of_a_new_line_names_each_line_that_it_retires() {
     };
     assert!(stderr(&quiet(&bundle(work.path(), "a", "android", Some(FINGERPRINT)))).is_empty());
     // OTHER is a new line: FINGERPRINT is set inactive, with a warning.
+    // Review 17, item 8: one `warning:` line for each retired line, and no log line of it at the default level.
     let output = quiet(&bundle(work.path(), "b", "android", Some(OTHER_FINGERPRINT)));
-    let warned: Vec<String> = stderr(&output).lines().filter(|line| line.contains("WARN")).map(String::from).collect();
+    let warned: Vec<String> = stderr(&output).lines().map(String::from).collect();
     assert_eq!(warned.len(), 1, "{}", stderr(&output));
-    assert!(warned[0].contains(&format!("production android {FINGERPRINT}")), "{warned:?}");
+    assert!(
+        warned[0].starts_with("warning: ") && warned[0].contains(&format!("set production android {FINGERPRINT} inactive")),
+        "{warned:?}"
+    );
     // A publish to FINGERPRINT again: an existing line, set active, no warning; then THIRD retires both others.
     assert!(stderr(&quiet(&bundle(work.path(), "c", "android", Some(FINGERPRINT)))).is_empty());
     let output = quiet(&bundle(work.path(), "d", "android", Some(THIRD)));
-    let warned: Vec<String> = stderr(&output).lines().filter(|line| line.contains("WARN")).map(String::from).collect();
-    assert_eq!(warned.len(), 1, "{}", stderr(&output));
+    let warned: Vec<String> = stderr(&output).lines().map(String::from).collect();
+    assert_eq!(warned.len(), 2, "{}", stderr(&output));
     for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT] {
-        assert!(warned[0].contains(&format!("production android {fingerprint}")), "{warned:?}");
+        let named = format!("set production android {fingerprint} inactive");
+        assert_eq!(warned.iter().filter(|line| line.starts_with("warning: ") && line.contains(&named)).count(), 1, "{warned:?}");
     }
     let line = |fingerprint: &str| status(&data).channels["production"]["android"][fingerprint].active;
     assert!(!line(FINGERPRINT) && !line(OTHER_FINGERPRINT) && line(THIRD));
@@ -412,6 +417,19 @@ fn the_result_of_a_publish_names_the_lines_that_it_retired() {
     assert_eq!(lines.len(), 1, "{err}");
     assert!(lines[0].contains(&format!("production android {OTHER_FINGERPRINT}")) && lines[0].contains("inactive"), "{err}");
     assert!(stdout(&output).contains(THIRD), "{}", stdout(&output));
+
+    // Review 17, item 8: at the default log level the retired line is said once (the warning line, not the log too).
+    const FOURTH: &str = "0123401234012340abcd";
+    let dir = bundle(work.path(), "d", "android", Some(FOURTH));
+    let output = ferrobase(&["ota", "publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"])
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let err = stderr(&output);
+    let named: Vec<&str> = err.lines().filter(|line| line.contains(&format!("production android {THIRD}"))).collect();
+    assert_eq!(named.len(), 1, "{err}");
+    assert!(named[0].starts_with("warning: "), "{err}");
 }
 
 /// Review of Task 15, item 3: `register --replace` with the record `"all"` writes a warning line: only a debug binary

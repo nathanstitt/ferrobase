@@ -1216,7 +1216,9 @@ impl Store {
                 tracing::warn!("ota: serve set the line {} {platform} {fingerprint} active again", channel.as_str());
             }
             if !retired.is_empty() {
-                tracing::warn!("{}", retired_text(channel.as_str(), platform, &fingerprint, &retired));
+                // Info, not a warning: `ota publish` says it on stderr (and in `retired` of `--json`), so at the
+                // default level of the command the line is written once (review 17, item 8).
+                tracing::info!("{}", retired_text(channel.as_str(), platform, &fingerprint, &retired));
             }
             self.sweep(&index);
         } else {

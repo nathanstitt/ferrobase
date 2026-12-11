@@ -846,6 +846,24 @@ class BinaryRecord(unittest.TestCase):
         self.assertIn('has no iosLinkSet', result.stderr)
         self.assertNotIn('ios-link-set', result.stdout)
 
+    def test_non_ascii_is_written_as_the_old_tool_wrote_it(self):
+        """Review 17, item 8 (P15): each character after U+007F as a \\u escape (UTF-16), sorted by code point."""
+        groups = ['é', 'e', '😀', 'ｚ', 'a\u007fb']
+        result = self.record({'iosLinkSet': {'groups': groups, 'frameworks': []}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected = json.dumps({'groups': sorted(set(groups)), 'frameworks': []}, separators=(',', ':'))
+        self.assertEqual(result.stdout, f'fingerprint 0123456789abcdef0123\nios-link-set {expected}\n')
+        self.assertIn('\\u00e9', result.stdout)
+
+    def test_a_link_set_that_is_not_two_lists_of_texts_fails(self):
+        """Review 17, item 8 (P15): a number in a list, a text in place of a list, or a missing list."""
+        for links in [{'groups': [1, 'a'], 'frameworks': []}, {'groups': 'all', 'frameworks': 'all'}, {'groups': ['a']},
+                      {'groups': ['a'], 'frameworks': [None]}]:
+            result = self.record({'iosLinkSet': links})
+            self.assertNotEqual(result.returncode, 0, f'{links}: {result.stdout}')
+            self.assertIn('iosLinkSet must have the lists groups and frameworks of texts', result.stderr, links)
+            self.assertNotIn('ios-link-set', result.stdout)
+
 
 # ---------------------------------------------------------------------------------------------------------------
 # The dry run of ota-spike.sh.

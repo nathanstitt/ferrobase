@@ -15,10 +15,14 @@ binary_record() {
     local platform="$1" fingerprint="$2" out="$3" set
     echo "fingerprint $fingerprint"
     if [ "$platform" = ios ]; then
-        # jq, not Python (review of Task 16, item 6): `unique` sorts by code point, as the old tool did.
-        set=$(jq -c --arg file "$out/native.json" '
-            if has("iosLinkSet") then {groups: (.iosLinkSet.groups | unique), frameworks: (.iosLinkSet.frameworks | unique)}
-            else error($file + " has no iosLinkSet (not an iOS build)") end' "$out/native.json") || return 1
+        # jq, not Python (review of Task 16, item 6): `unique` sorts by code point, and `-a` writes each character after
+        # U+007F as a \u escape (UTF-16), as the old tool did (review 17, item 8).
+        set=$(jq -a -c --arg file "$out/native.json" '
+            def texts: type == "array" and all(.[]; type == "string");
+            if has("iosLinkSet") | not then error($file + " has no iosLinkSet (not an iOS build)")
+            elif (.iosLinkSet.groups | texts) and (.iosLinkSet.frameworks | texts) | not
+            then error($file + ": iosLinkSet must have the lists groups and frameworks of texts")
+            else {groups: (.iosLinkSet.groups | unique), frameworks: (.iosLinkSet.frameworks | unique)} end' "$out/native.json") || return 1
         echo "ios-link-set $set"
         return 0
     fi
