@@ -213,7 +213,7 @@ pub(crate) struct Shared {
     /// The `after` runs that wait or run.
     pub(crate) after: Backlog,
     /// The source map of the bundle, read one time; `None` for a bundle with no map.
-    pub(crate) stacks: Option<StackMap>,
+    pub(crate) stacks: Option<Arc<StackMap>>,
 }
 
 /// A failed load with the stack of its throw mapped through `map`.
@@ -227,7 +227,7 @@ fn mapped_load_error(error: LoadError, map: Option<&StackMap>) -> LoadError {
 impl Shared {
     /// `stack` mapped through the source map of the bundle (spec 12.3).
     pub(crate) fn map_stack(&self, stack: &str) -> String {
-        crate::stack::map_stack(self.stacks.as_ref(), stack)
+        crate::stack::map_stack(self.stacks.as_deref(), stack)
     }
 
     /// A new call id.
@@ -238,7 +238,7 @@ impl Shared {
     /// Starts a new write thread for a dead slot. Its table must be the table of the pool.
     fn restart(&self) -> Result<RuntimeThread, LoadError> {
         let (thread, raw) = tracing::dispatcher::with_default(&self.dispatch, || {
-            RuntimeThread::start_kind(&self.bundle, &self.runtime, RuntimeKind::Write, self.timer.clone())
+            RuntimeThread::start_mapped(&self.bundle, &self.runtime, RuntimeKind::Write, self.timer.clone(), self.stacks.clone())
         })?;
         if !same_table(&raw, &self.table) {
             return Err(LoadError::RegistrationDiffers);
@@ -290,7 +290,7 @@ impl Pool {
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         // The map is read one time for the generation; a bundle with no map (a test) maps nothing.
-        let stacks = bundle.map.as_deref().map(|map| StackMap::for_bundle(&bundle.code, map)).transpose()?;
+        let stacks = bundle.map.as_deref().map(|map| StackMap::for_bundle(&bundle.code, map)).transpose()?.map(Arc::new);
         // The first load of a shared thread runs under the limit of a call.
         let shared_start = ThreadStart {
             settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
@@ -309,9 +309,9 @@ impl Pool {
             let loads: Vec<_> = kinds
                 .iter()
                 .map(|(runtime, kind)| {
-                    let (bundle, timer, dispatch, kind) = (&bundle, timer.clone(), &dispatch, *kind);
+                    let (bundle, timer, dispatch, kind, stacks) = (&bundle, timer.clone(), &dispatch, *kind, stacks.clone());
                     scope.spawn(move || {
-                        tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_kind(bundle, runtime, kind, timer))
+                        tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks))
                     })
                 })
                 .collect();
@@ -324,7 +324,7 @@ impl Pool {
         let mut threads = Vec::with_capacity(started.len());
         let mut tables = Vec::with_capacity(started.len());
         for result in started {
-            let (thread, raw) = result.map_err(|error| mapped_load_error(error, stacks.as_ref()))?;
+            let (thread, raw) = result.map_err(|error| mapped_load_error(error, stacks.as_deref()))?;
             thread.on_turn(watch.clone());
             threads.push(thread);
             tables.push(raw);
@@ -335,7 +335,7 @@ impl Pool {
         if tables.iter().any(|raw| !same_table(raw, &table)) {
             return Err(LoadError::RegistrationDiffers.into());
         }
-        let registrations = Arc::new(Registrations::check_mapped(table.clone(), &schema, stacks.as_ref())?);
+        let registrations = Arc::new(Registrations::check_mapped(table.clone(), &schema, stacks.as_deref())?);
         let shared_threads = threads.split_off(settings.write_runtimes);
         let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {

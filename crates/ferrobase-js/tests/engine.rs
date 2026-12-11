@@ -311,6 +311,62 @@ fn a_load_of_a_call_runtime_that_throws_fails_only_its_call() {
     assert_eq!(thread.kept(), 0);
 }
 
+/// A map of `server/index.js` that maps the start of each of its first 8 lines to the same line of `server/load.ts`.
+const LINE_MAP: &str = r#"{"version":3,"sources":["server/load.ts"],"names":[],"mappings":"AAAA;AACA;AACA;AACA;AACA;AACA;AACA;AACA"}"#;
+
+/// Starts a runtime thread of `kind` for `code` with the source map `LINE_MAP`.
+fn start_mapped(code: &str, kind: RuntimeKind, timer: Arc<TestTimer>) -> ferrobase_js::RuntimeThread {
+    let bundle = ferrobase_js::Bundle { code: code.to_string(), map: Some(LINE_MAP.to_string()), build_id: "engine-test".to_string() };
+    match ferrobase_js::RuntimeThread::start_kind(&bundle, &ferrobase_js::RuntimeSettings::default(), kind, timer) {
+        Ok((thread, _)) => thread,
+        Err(error) => panic!("the runtime thread did not start: {error}"),
+    }
+}
+
+/// The field `stack` of the one event `name`: present, mapped to `server/load.ts:<line>:`, with no bundle position.
+fn mapped_stack_of(events: &support::Events, name: &str, line: usize) {
+    let named = events.named(name);
+    assert_eq!(named.len(), 1, "{named:?}");
+    let stack = named[0].field("stack").unwrap_or_else(|| panic!("{name} has no field stack: {:?}", named[0]));
+    assert!(stack.contains(&format!("server/load.ts:{line}:")), "{stack}");
+    assert!(!stack.contains("server/index.js"), "{stack}");
+}
+
+/// Task 5 follow-up (a ruling): the engine's `call_load_failed` event carries the stack of the throw, mapped through
+/// the source map of the bundle. Mutation: log the event with no `stack` field, or with the stack not mapped.
+#[test]
+fn the_call_load_failed_event_has_the_mapped_stack() {
+    let body = code("if (__test.loads() === 2) throw new Error('second load')\njobs.define('j', () => 'ok')\n");
+    let events = collect_events();
+    let timer = TestTimer::new();
+    let thread = start_mapped(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    assert!(matches!(driver.run(1), CallEnd::LoadFailed(_)));
+    mapped_stack_of(&events, "call_load_failed", 2);
+}
+
+/// As above, for the event `runtime_load_failed` of a write runtime that is made again (here after a floating
+/// promise) and whose new load throws.
+#[test]
+fn the_runtime_load_failed_event_has_the_mapped_stack() {
+    let body =
+        code("if (__test.loads() === 2) throw new Error('second load')\njobs.define('x', () => { __test.wait('x'); return 'done' })\n");
+    let events = collect_events();
+    let timer = TestTimer::new();
+    let thread = start_mapped(&body, RuntimeKind::Write, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    assert!(matches!(driver.ended(1), CallEnd::Floating(_)));
+    // The second load (at the end of call 1) throws; the next call loads again (the third load) and runs. Its end comes
+    // after the event of the second load, on the one thread.
+    driver.begin(&thread, 2, job(0));
+    driver.started(2);
+    assert!(matches!(driver.ended(2), CallEnd::Floating(_)));
+    mapped_stack_of(&events, "runtime_load_failed", 2);
+}
+
 #[test]
 fn a_call_runtime_whose_table_differs_fails_its_call() {
     let body = code("jobs.define('j' + __test.loads(), () => {})\n");

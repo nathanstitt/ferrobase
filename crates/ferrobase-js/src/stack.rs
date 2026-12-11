@@ -135,6 +135,15 @@ fn wide_characters(line: &str) -> Vec<(u32, u32)> {
     wide
 }
 
+/// The text of a load that threw (`LoadError::Bundle`: the message and the stack), mapped by `map`; `None` for another
+/// error, which has no stack.
+pub(crate) fn load_stack(map: Option<&StackMap>, error: &LoadError) -> Option<String> {
+    match error {
+        LoadError::Bundle(text) => Some(map_stack(map, text)),
+        _ => None,
+    }
+}
+
 /// `stack` mapped by `map`, or as it is with no map (a bundle with no map, as in a test).
 pub(crate) fn map_stack(map: Option<&StackMap>, stack: &str) -> String {
     map.map_or_else(|| stack.to_string(), |map| map.map_stack(stack))

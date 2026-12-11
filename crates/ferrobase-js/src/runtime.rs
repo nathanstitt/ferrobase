@@ -21,7 +21,7 @@ use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, 
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control, escape_cut};
 use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
-use crate::{Bundle, LoadError, RawRegistration, RegistrationKind};
+use crate::{Bundle, LoadError, RawRegistration, RegistrationKind, StackMap};
 
 /// The memory limit of the runtime of `evaluate_pure`.
 pub(crate) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
@@ -158,6 +158,8 @@ pub(crate) struct Start {
     pub(crate) settings: RuntimeSettings,
     pub(crate) kind: RuntimeKind,
     pub(crate) timer: Arc<dyn HookTimer>,
+    /// The source map of the bundle, for the stack of a load that fails on the thread; `None` with no map.
+    pub(crate) stacks: Option<Arc<StackMap>>,
 }
 
 /// What the owner of a runtime thread and the thread share.
@@ -474,14 +476,27 @@ impl RuntimeThread {
     ///
     /// # Errors
     ///
-    /// As for `start`. On a shared thread the load has the memory limit of a call.
+    /// As for `start`. On a shared thread the load has the memory limit of a call. A source map of `bundle` that does
+    /// not parse is `LoadError::SourceMap`: the thread maps the stack of its own load events through it (spec 12.3).
     pub fn start_kind(
         bundle: &Bundle,
         settings: &RuntimeSettings,
         kind: RuntimeKind,
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, kind, timer })
+        let stacks = bundle.map.as_deref().map(|map| StackMap::for_bundle(&bundle.code, map)).transpose()?.map(Arc::new);
+        RuntimeThread::start_mapped(bundle, settings, kind, timer, stacks)
+    }
+
+    /// As `start_kind`, with the source map that the pool read one time for its generation.
+    pub(crate) fn start_mapped(
+        bundle: &Bundle,
+        settings: &RuntimeSettings,
+        kind: RuntimeKind,
+        timer: Arc<dyn HookTimer>,
+        stacks: Option<Arc<StackMap>>,
+    ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
+        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, kind, timer, stacks })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {

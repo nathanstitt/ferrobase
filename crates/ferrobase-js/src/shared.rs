@@ -712,8 +712,13 @@ fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) ->
 
 /// Starts one shared thread; its table must be the table of the pool.
 pub(crate) fn start_shared(shared: &Shared) -> Result<RuntimeThread, LoadError> {
-    let (thread, raw): (RuntimeThread, Vec<RawRegistration>) =
-        RuntimeThread::start_kind(&shared.bundle, &shared.threads.start.settings, shared.threads.start.kind, shared.timer.clone())?;
+    let (thread, raw): (RuntimeThread, Vec<RawRegistration>) = RuntimeThread::start_mapped(
+        &shared.bundle,
+        &shared.threads.start.settings,
+        shared.threads.start.kind,
+        shared.timer.clone(),
+        shared.stacks.clone(),
+    )?;
     if !same_table(&raw, &shared.table) {
         return Err(LoadError::RegistrationDiffers);
     }

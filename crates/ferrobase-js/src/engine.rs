@@ -768,7 +768,16 @@ impl Engine {
     }
 
     fn call_load_failed(&self, id: u64, error: &LoadError) -> CallEnd {
-        tracing::warn!(call = id, code = error.code(), "call_load_failed: the load of the runtime of a call failed: {error}");
+        match crate::stack::load_stack(self.start.stacks.as_deref(), error) {
+            Some(stack) => tracing::warn!(
+                call = id,
+                code = error.code(),
+                stack = %stack,
+                "call_load_failed: the load of the runtime of a call failed: {}",
+                LoadError::Bundle(stack.clone())
+            ),
+            None => tracing::warn!(call = id, code = error.code(), "call_load_failed: the load of the runtime of a call failed: {error}"),
+        }
         CallEnd::LoadFailed(error.to_string())
     }
 
@@ -802,7 +811,20 @@ impl Engine {
             Err(LoadError::MemoryLimit { .. }) => CallEnd::OutOfMemory,
             Err(LoadError::Timeout(_)) => CallEnd::Timeout(TimeoutOf::Load),
             Err(error) => {
-                tracing::warn!(code = error.code(), "runtime_load_failed: the load of the write runtime made again failed: {error}");
+                match crate::stack::load_stack(self.start.stacks.as_deref(), &error) {
+                    Some(stack) => tracing::warn!(
+                        code = error.code(),
+                        stack = %stack,
+                        "runtime_load_failed: the load of the write runtime made again failed: {}",
+                        LoadError::Bundle(stack.clone())
+                    ),
+                    None => {
+                        tracing::warn!(
+                            code = error.code(),
+                            "runtime_load_failed: the load of the write runtime made again failed: {error}"
+                        );
+                    }
+                }
                 CallEnd::LoadFailed(error.to_string())
             }
         };
