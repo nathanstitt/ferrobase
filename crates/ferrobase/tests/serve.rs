@@ -126,14 +126,14 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
     let app = example_copy();
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
-    std::fs::write(app.path().join("packages/notes/migrations/0004_bad.sql"), bad).unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), bad).unwrap();
     let data = tempfile::tempdir().unwrap();
     let output = serve_command(app.path(), data.path()).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line");
     let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
-    for needle in ["notes", "0004_bad.sql", "no_such_table"] {
+    for needle in ["notes", "0005_bad.sql", "no_such_table"] {
         assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
     }
     // One transaction: no migration of core or notes is applied; only the bookkeeping tables of the database exist.
@@ -152,8 +152,8 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
 #[test]
 fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/migrations/0004_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0004_bad.sql", "ferrobase migration"]);
+    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0005_bad.sql", "ferrobase migration"]);
 }
 
 #[test]
@@ -451,7 +451,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
         json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
-    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql"]);
+    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_author_note_count.sql"]);
 }
 
 /// The dev users are written with `with_writer`, which gives no `_seq` and no tombstone: when they add

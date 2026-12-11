@@ -225,7 +225,8 @@ const EXAMPLE_COMPILED: &str = r#"{
         "authors": {
             "fields": {
                 "name": { "type": "text", "required": true },
-                "user": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true }
+                "user": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true },
+                "note_count": { "type": "int", "required": true, "default": 0, "write": { "_or": [] } }
             },
             "indexes": [{ "fields": ["user"], "unique": true }],
             "rules": {
