@@ -13,6 +13,13 @@ use ota_support::{hbc_bundle, plain_bundle, write_manifest};
 
 const FP: &str = "5e9a21c0075632d98638";
 
+/// The store of `data` with the record `"all"` for [`FP`]: an iOS import needs the record of its fingerprint (Task 13).
+fn open_store(data: &Path) -> Store {
+    let store = Store::open(data);
+    store.register_ios_binary(FP, &ferrobase_build::LinkedSet::All).unwrap();
+    store
+}
+
 /// `ok <copied>` or `err <code>`, and the message.
 fn show<T: std::fmt::Debug>(result: Result<T, OtaError>) -> (String, String) {
     match result {
@@ -57,7 +64,7 @@ fn import(store: &Store, bundle: &Path) -> (String, String) {
 #[test]
 fn a_leftover_temporary_directory_does_not_stop_an_import() {
     let (work, b, _) = bundle();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     std::fs::create_dir_all(store.root().join("tmp-0000000000000000/assets")).unwrap();
     std::fs::write(store.root().join("tmp-0000000000000000/bundle.hbc"), "half").unwrap();
     assert_eq!(import(&store, &b).0, "ok true");
@@ -73,7 +80,7 @@ fn a_leftover_temporary_directory_does_not_stop_an_import() {
 #[test]
 fn an_import_replaces_an_update_of_the_store_that_does_not_verify() {
     let (work, b, id) = bundle();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     assert_eq!(import(&store, &b).0, "ok true");
     let launch = store.update_dir(&id).join("bundle.hbc");
     let bytes = std::fs::read(&launch).unwrap();
@@ -86,9 +93,9 @@ fn an_import_replaces_an_update_of_the_store_that_does_not_verify() {
     assert_eq!(show(store.verify_update(&id).map(|_| ())).0, "ok ()");
     assert_eq!(std::fs::read(&launch).unwrap(), bytes);
     // A link at updates/<id> does not verify either: an import replaces it with a directory.
-    let other = Store::open(&work.path().join("other"));
+    let other = open_store(&work.path().join("other"));
     assert_eq!(import(&other, &b).0, "ok true");
-    let linked = Store::open(&work.path().join("linked"));
+    let linked = open_store(&work.path().join("linked"));
     std::fs::create_dir_all(linked.root().join("updates")).unwrap();
     symlink(other.update_dir(&id), linked.update_dir(&id)).unwrap();
     let (result, message) = show(linked.verify_update(&id).map(|_| ()));
@@ -102,7 +109,7 @@ fn an_import_replaces_an_update_of_the_store_that_does_not_verify() {
 #[test]
 fn a_link_at_the_updates_directory_is_refused() {
     let (work, b, id) = bundle();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     std::fs::create_dir_all(store.root()).unwrap();
     std::fs::create_dir_all(work.path().join("elsewhere")).unwrap();
     symlink(work.path().join("elsewhere"), store.root().join("updates")).unwrap();
@@ -119,11 +126,11 @@ fn a_link_in_the_bundle_is_refused() {
     std::fs::copy(b.join("assets/a.png"), work.path().join("real.png")).unwrap();
     std::fs::remove_file(b.join("assets/a.png")).unwrap();
     symlink(work.path().join("real.png"), b.join("assets/a.png")).unwrap();
-    assert_eq!(import(&Store::open(&work.path().join("d")), &b).0, "err ota_bundle_invalid");
+    assert_eq!(import(&open_store(&work.path().join("d")), &b).0, "err ota_bundle_invalid");
     let (work, b, _) = bundle();
     std::fs::rename(b.join("assets"), work.path().join("real")).unwrap();
     symlink(work.path().join("real"), b.join("assets")).unwrap();
-    assert_eq!(import(&Store::open(&work.path().join("d")), &b).0, "err ota_bundle_invalid");
+    assert_eq!(import(&open_store(&work.path().join("d")), &b).0, "err ota_bundle_invalid");
 }
 
 /// A bundle whose copy does not verify is the bundle's fault: `ota_bundle_invalid`, naming the bundle and the file, not
@@ -138,12 +145,12 @@ fn a_bundle_whose_copy_does_not_verify_is_ota_bundle_invalid() {
         ferrobase_build::FileEntry { bytes: 1, sha256: "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881".into() },
     );
     write_manifest(&b, &native);
-    let store = Store::open(&work.path().join("d"));
+    let store = open_store(&work.path().join("d"));
     let (result, message) = import(&store, &b);
     assert_eq!(result, "err ota_bundle_invalid", "{message}");
     assert!(message.contains(&b.display().to_string()) && message.contains("manifest.json"), "{message}");
     assert!(!message.contains("tmp-"), "{message}");
-    assert_eq!(names(store.root()), ["lock", "updates"], "no temporary directory is left");
+    assert_eq!(names(store.root()), ["binaries", "lock", "updates"], "no temporary directory is left");
 }
 
 #[test]
@@ -155,7 +162,7 @@ fn two_paths_that_differ_only_by_case_are_refused() {
     if names(&b.join("assets")).len() == 2 {
         native.files.insert("assets/A.png".into(), entry);
         write_manifest(&b, &native);
-        assert_eq!(import(&Store::open(&work.path().join("d")), &b).0, "err ota_bundle_invalid");
+        assert_eq!(import(&open_store(&work.path().join("d")), &b).0, "err ota_bundle_invalid");
     } else {
         // A file system that ignores case holds one file: nothing to test here.
         assert_eq!(names(&b.join("assets")), ["a.png"]);
@@ -167,7 +174,7 @@ fn two_paths_that_differ_only_by_case_are_refused() {
 #[test]
 fn an_update_with_an_extra_entry_or_a_link_does_not_verify() {
     let (work, b, id) = bundle();
-    let store = Store::open(&work.path().join("d"));
+    let store = open_store(&work.path().join("d"));
     store.import(&b, PlainJs::Refuse).unwrap();
     std::fs::create_dir_all(store.update_dir(&id).join("extra/dir")).unwrap();
     let (result, message) = show(store.verify_update(&id).map(|_| ()));
@@ -177,7 +184,7 @@ fn an_update_with_an_extra_entry_or_a_link_does_not_verify() {
     assert_eq!(show(store.verify_update(&id).map(|_| ())).0, "err ota_store_invalid");
 
     let (work, b, id) = bundle();
-    let store = Store::open(&work.path().join("d"));
+    let store = open_store(&work.path().join("d"));
     store.import(&b, PlainJs::Refuse).unwrap();
     for name in ["native.json", "manifest.json"] {
         let file = store.update_dir(&id).join(name);
@@ -195,7 +202,7 @@ fn an_update_with_an_extra_entry_or_a_link_does_not_verify() {
 #[test]
 fn an_id_that_is_no_update_id_or_not_in_the_store_is_unknown() {
     let (work, b, id) = bundle();
-    let store = Store::open(&work.path().join("d"));
+    let store = open_store(&work.path().join("d"));
     store.import(&b, PlainJs::Refuse).unwrap();
     for bad in ["../x", "", "ABCDEF0123456789ABCDEF0123456789", "0123456789abcdef0123456789abcdef", "/etc", "a/../../b"] {
         assert_eq!(show(store.verify_update(bad).map(|_| ())).0, "err ota_unknown_update", "{bad:?}");
@@ -210,7 +217,7 @@ fn an_id_that_is_no_update_id_or_not_in_the_store_is_unknown() {
 #[test]
 fn an_updates_directory_that_cannot_be_read_is_an_io_error() {
     let (work, b, id) = bundle();
-    let store = Store::open(&work.path().join("d"));
+    let store = open_store(&work.path().join("d"));
     store.import(&b, PlainJs::Refuse).unwrap();
     let updates = store.root().join("updates");
     std::fs::set_permissions(&updates, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -234,14 +241,14 @@ fn imports_from_16_threads_and_8_processes_copy_once() {
         let threads: Vec<_> = (0..16)
             .map(|_| {
                 let (b, data) = (b.clone(), data.clone());
-                scope.spawn(move || import(&Store::open(&data), &b).0)
+                scope.spawn(move || import(&open_store(&data), &b).0)
             })
             .collect();
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
     assert_eq!(results.iter().filter(|r| *r == "ok true").count(), 1, "{results:?}");
     assert_eq!(results.iter().filter(|r| *r == "ok false").count(), 15, "{results:?}");
-    assert_eq!(names(&data.join("ota")), ["lock", "updates"]);
+    assert_eq!(names(&data.join("ota")), ["binaries", "lock", "updates"]);
     assert_eq!(names(&data.join("ota/updates")), std::slice::from_ref(&id));
 
     let data = work.path().join("processes");
@@ -278,5 +285,5 @@ fn imports_from_16_threads_and_8_processes_copy_once() {
 #[test]
 fn one_import_of_a_child_process() {
     let (Some(b), Some(data)) = (std::env::var_os("REVIEW11_BUNDLE"), std::env::var_os("REVIEW11_DATA")) else { return };
-    println!("CHILD {}", import(&Store::open(Path::new(&data)), Path::new(&b)).0);
+    println!("CHILD {}", import(&open_store(Path::new(&data)), Path::new(&b)).0);
 }

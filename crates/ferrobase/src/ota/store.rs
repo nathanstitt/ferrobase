@@ -4,6 +4,7 @@
 //! <data>/ota/
 //!     lock                    an exclusive lock, held only during a change
 //!     index.json              the releases ([`Index`]); replaced by a rename
+//!     binaries/ios/<fingerprint>.json   the link-set record of an iOS binary ([`Store::register_ios_binary`])
 //!     updates/<update id>/    a copy of a bundle, never changed: native.json, the launch file, the assets,
 //!                             and manifest.json (the One.Updates manifest of section 7)
 //! ```
@@ -22,8 +23,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
-    ManifestError, NativeManifest, Platform, UpdateError, no_duplicate_keys, read_native_manifest, read_native_manifest_allowing,
-    update_manifest, update_manifest_json,
+    LinkedSet, ManifestError, NativeManifest, Platform, UpdateError, no_duplicate_keys, read_native_manifest,
+    read_native_manifest_allowing, update_manifest, update_manifest_json,
 };
 use serde::Serialize;
 
@@ -44,6 +45,8 @@ pub const DEFAULT_CHANNEL: &str = "production";
 const MANIFEST: &str = "manifest.json";
 /// The name of the index in the store directory.
 const INDEX: &str = "index.json";
+/// The directory of the link-set records of iOS binaries, below the store directory.
+const RECORDS: &str = "binaries/ios";
 
 /// A channel name: `[a-z][a-z0-9-]{0,31}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -369,6 +372,29 @@ pub enum OtaError {
         /// What is wrong.
         reason: String,
     },
+    /// The index has no such (channel, platform, fingerprint) line.
+    #[error("the index has no line {channel} {platform} {fingerprint}")]
+    UnknownLine {
+        /// The channel.
+        channel: String,
+        /// The platform.
+        platform: Platform,
+        /// The fingerprint.
+        fingerprint: String,
+    },
+    /// The store has no link-set record for the fingerprint of an iOS update.
+    #[error(
+        "the store has no link-set record of the iOS fingerprint {fingerprint}: register the record of the binary with \
+         `ferrobase ota register --fingerprint {fingerprint} --record <file>` (the file that `ota embed` wrote)"
+    )]
+    IosRecordMissing {
+        /// The fingerprint.
+        fingerprint: String,
+    },
+    /// A link-set record cannot be read or is not the record of its fingerprint, or an update uses a group or a
+    /// framework that the record does not hold: the code and the message of `ferrobase_build`.
+    #[error("{0}")]
+    LinkSet(ferrobase_build::BuildError),
     /// A file operation failed.
     #[error("{action} {path}: {source}")]
     Io {
@@ -394,6 +420,9 @@ impl OtaError {
             OtaError::AmbiguousFingerprint { .. } => "ota_ambiguous_fingerprint",
             OtaError::Limit { .. } => "ota_limit",
             OtaError::StoreInvalid { .. } => "ota_store_invalid",
+            OtaError::UnknownLine { .. } => "ota_unknown_line",
+            OtaError::IosRecordMissing { .. } => "ios_link_set_missing",
+            OtaError::LinkSet(error) => error.code(),
             OtaError::Io { .. } => "io_error",
         }
     }
@@ -491,35 +520,88 @@ impl Store {
     /// bundle with [`PlainJs::Refuse`]; [`OtaError::Limit`] for more than [`MAX_FILES`] files or a file larger than
     /// [`MAX_FILE_BYTES`]; [`OtaError::BundleInvalid`] also when the copy does not verify (the bundle changed while it
     /// was copied); [`OtaError::StoreInvalid`] when `updates/` is a symlink; [`OtaError::Io`]. An update of the same id
-    /// that is in the store and does not verify is deleted and copied again.
+    /// that is in the store and does not verify is deleted and copied again. An iOS bundle needs the link-set record of
+    /// its fingerprint ([`Store::register_ios_binary`]): [`OtaError::IosRecordMissing`] without one, and
+    /// [`OtaError::LinkSet`] (`ios_group_not_linked`) when it uses a group or a framework that the record does not hold;
+    /// [`OtaError::BundleInvalid`] for an iOS bundle with no `iosLinkSet`.
+    ///
+    /// An import and then a [`Store::release`] are two changes: a release of another process between them can sweep
+    /// the update. [`Store::import_and_release`] holds the lock over both.
     pub fn import(&self, bundle: &Path, plain_js: PlainJs) -> Result<Imported, OtaError> {
-        let invalid = |reason: String| OtaError::BundleInvalid { dir: bundle.to_path_buf(), reason };
-        let native = read_native_manifest(bundle).map_err(|error: ManifestError| invalid(error.to_string()))?;
-        let Some(fingerprint) = native.fingerprint.clone() else { return Err(OtaError::NoFingerprint { dir: bundle.to_path_buf() }) };
-        if native.launch == "bundle.js" && plain_js == PlainJs::Refuse {
-            return Err(OtaError::PlainJsRefused { dir: bundle.to_path_buf() });
+        let prepared = prepare(bundle, plain_js)?;
+        let _lock = self.lock()?;
+        self.copy_locked(bundle, prepared)
+    }
+
+    /// [`Store::import`] and then [`Store::release`] of the update, with the lock held over both: no sweep of another
+    /// process comes between.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::import`] and [`Store::release`]; a failed import releases nothing.
+    pub fn import_and_release(
+        &self,
+        bundle: &Path,
+        plain_js: PlainJs,
+        channel: &Channel,
+        source: Source,
+        now: u64,
+    ) -> Result<(Imported, Released), OtaError> {
+        let prepared = prepare(bundle, plain_js)?;
+        let _lock = self.lock()?;
+        let imported = self.copy_locked(bundle, prepared)?;
+        let released = self.release_locked(channel, &imported.update_id, source, now)?;
+        Ok((imported, released))
+    }
+}
+
+/// A bundle that verifies against its `native.json`, before the lock.
+struct Prepared {
+    native: NativeManifest,
+    fingerprint: String,
+    platform: Platform,
+    id: String,
+    json: String,
+}
+
+/// The checks of an import that need no lock (see [`Store::import`]).
+fn prepare(bundle: &Path, plain_js: PlainJs) -> Result<Prepared, OtaError> {
+    let invalid = |reason: String| OtaError::BundleInvalid { dir: bundle.to_path_buf(), reason };
+    let native = read_native_manifest(bundle).map_err(|error: ManifestError| invalid(error.to_string()))?;
+    let Some(fingerprint) = native.fingerprint.clone() else { return Err(OtaError::NoFingerprint { dir: bundle.to_path_buf() }) };
+    if native.launch == "bundle.js" && plain_js == PlainJs::Refuse {
+        return Err(OtaError::PlainJsRefused { dir: bundle.to_path_buf() });
+    }
+    if native.files.len() > MAX_FILES {
+        return Err(OtaError::Limit {
+            what: format!("the bundle in {} has {} files; an update has at most {MAX_FILES}", bundle.display(), native.files.len()),
+        });
+    }
+    if let Some((path, entry)) = native.files.iter().find(|(_, entry)| entry.bytes > MAX_FILE_BYTES) {
+        return Err(OtaError::Limit {
+            what: format!("{path} of the bundle in {} has {} bytes; a file has at most {MAX_FILE_BYTES}", bundle.display(), entry.bytes),
+        });
+    }
+    let platform = native.platform.parse::<Platform>().map_err(invalid)?;
+    let manifest = update_manifest(&native).map_err(|error| match error {
+        UpdateError::NoFingerprint => OtaError::NoFingerprint { dir: bundle.to_path_buf() },
+        other => invalid(other.to_string()),
+    })?;
+    if platform == Platform::Ios && native.ios_link_set.is_none() {
+        return Err(invalid("its native.json has no iosLinkSet (an iOS build of ferrobase records it)".into()));
+    }
+    let json = update_manifest_json(&manifest);
+    Ok(Prepared { id: manifest.id, json, native, fingerprint, platform })
+}
+
+impl Store {
+    /// The part of an import under the lock: the link-set record, then the copy (see [`Store::import`]).
+    fn copy_locked(&self, bundle: &Path, prepared: Prepared) -> Result<Imported, OtaError> {
+        let Prepared { native, fingerprint, platform, id, json } = prepared;
+        if let Some(used) = &native.ios_link_set {
+            let record = self.ios_binary(&fingerprint)?.ok_or_else(|| OtaError::IosRecordMissing { fingerprint: fingerprint.clone() })?;
+            ferrobase_build::check_linked(&record, used).map_err(OtaError::LinkSet)?;
         }
-        if native.files.len() > MAX_FILES {
-            return Err(OtaError::Limit {
-                what: format!("the bundle in {} has {} files; an update has at most {MAX_FILES}", bundle.display(), native.files.len()),
-            });
-        }
-        if let Some((path, entry)) = native.files.iter().find(|(_, entry)| entry.bytes > MAX_FILE_BYTES) {
-            return Err(OtaError::Limit {
-                what: format!(
-                    "{path} of the bundle in {} has {} bytes; a file has at most {MAX_FILE_BYTES}",
-                    bundle.display(),
-                    entry.bytes
-                ),
-            });
-        }
-        let platform = native.platform.parse::<Platform>().map_err(invalid)?;
-        let manifest = update_manifest(&native).map_err(|error| match error {
-            UpdateError::NoFingerprint => OtaError::NoFingerprint { dir: bundle.to_path_buf() },
-            other => invalid(other.to_string()),
-        })?;
-        let id = manifest.id.clone();
-        let json = update_manifest_json(&manifest);
         let imported = |copied| Imported {
             update_id: id.clone(),
             bundle_id: native.bundle_id.clone(),
@@ -528,8 +610,6 @@ impl Store {
             bytecode_version: native.bytecode_version,
             copied,
         };
-
-        let _lock = self.lock()?;
         let updates = self.updates_dir(true)?;
         let target = updates.join(&id);
         match std::fs::symlink_metadata(&target) {
@@ -672,6 +752,11 @@ impl Store {
     /// [`MAX_CHANNELS`]; [`OtaError::StoreInvalid`] when the index or the update does not verify; [`OtaError::Io`].
     pub fn release(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
         let _lock = self.lock()?;
+        self.release_locked(channel, update_id, source, now)
+    }
+
+    /// [`Store::release`] for a caller that holds the lock.
+    fn release_locked(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
         let mut index = self.read_index()?;
         let (native, _) = self.verify_update(update_id)?;
         let dir = self.update_dir(update_id);
@@ -724,6 +809,177 @@ impl Store {
             self.sweep(&index);
         }
         Ok(released)
+    }
+
+    /// Section 8, "Release rollback": the release before `current` in the list becomes `current`, or the release `to`.
+    /// `fingerprint`: None takes the one active line of the platform. Only `current` moves.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::NoEarlierRelease`] when the channel and platform have no such line, or `current` is the first
+    /// release; [`OtaError::AmbiguousFingerprint`] when `fingerprint` is None and two or more lines are active (the
+    /// message lists them); [`OtaError::UnknownUpdate`] when `to` is not in the list; [`OtaError::StoreInvalid`];
+    /// [`OtaError::Io`].
+    pub fn rollback(
+        &self,
+        channel: &Channel,
+        platform: Platform,
+        fingerprint: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<Released, OtaError> {
+        let _lock = self.lock()?;
+        let mut index = self.read_index()?;
+        let where_ = format!("{} {platform}", channel.as_str());
+        let no_line = || OtaError::NoEarlierRelease { what: format!("the index has no release for {where_}") };
+        let lines =
+            index.channels.get_mut(channel.as_str()).and_then(|platforms| platforms.get_mut(platform.as_str())).ok_or_else(no_line)?;
+        let fingerprint = match fingerprint {
+            Some(fingerprint) => fingerprint.to_string(),
+            None => {
+                let active: Vec<&String> = lines.iter().filter(|(_, line)| line.active).map(|(fingerprint, _)| fingerprint).collect();
+                match active.as_slice() {
+                    [] => return Err(no_line()),
+                    [one] => (*one).clone(),
+                    many => {
+                        let list = many.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ");
+                        return Err(OtaError::AmbiguousFingerprint {
+                            what: format!("{where_} has more than one active fingerprint ({list}): give --fingerprint"),
+                        });
+                    }
+                }
+            }
+        };
+        let line = lines
+            .get_mut(&fingerprint)
+            .ok_or_else(|| OtaError::NoEarlierRelease { what: format!("the index has no release for {where_} {fingerprint}") })?;
+        let position = line.releases.iter().position(|release| release.update_id == line.current);
+        let target = match to {
+            Some(to) => {
+                line.releases
+                    .iter()
+                    .find(|release| release.update_id == to)
+                    .ok_or_else(|| OtaError::UnknownUpdate { id: to.to_string() })?;
+                to.to_string()
+            }
+            None => match position {
+                Some(position) if position > 0 => line.releases[position - 1].update_id.clone(),
+                _ => {
+                    return Err(OtaError::NoEarlierRelease {
+                        what: format!("{where_} {fingerprint}: the current release {} is the first of the list", line.current),
+                    });
+                }
+            },
+        };
+        let changed = line.current != target;
+        line.current.clone_from(&target);
+        let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current: target, changed };
+        if changed {
+            self.write_index(&index)?;
+            self.sweep(&index);
+        }
+        Ok(released)
+    }
+
+    /// Sets `active: false` on a line: a binary of that fingerprint gets no update (426). The releases stay.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::UnknownLine`] when the index has no such line; [`OtaError::StoreInvalid`]; [`OtaError::Io`].
+    pub fn retire(&self, channel: &Channel, platform: Platform, fingerprint: &str) -> Result<(), OtaError> {
+        let _lock = self.lock()?;
+        let mut index = self.read_index()?;
+        let line = index
+            .channels
+            .get_mut(channel.as_str())
+            .and_then(|platforms| platforms.get_mut(platform.as_str()))
+            .and_then(|lines| lines.get_mut(fingerprint))
+            .ok_or_else(|| OtaError::UnknownLine {
+                channel: channel.as_str().to_string(),
+                platform,
+                fingerprint: fingerprint.to_string(),
+            })?;
+        if line.active {
+            line.active = false;
+            self.write_index(&index)?;
+        }
+        Ok(())
+    }
+
+    /// The path of the link-set record of an iOS fingerprint; only a fingerprint of the right form is joined.
+    fn record_path(&self, fingerprint: &str) -> Result<PathBuf, OtaError> {
+        if !is_fingerprint(fingerprint) {
+            return Err(OtaError::BundleInvalid {
+                dir: self.root.join(RECORDS),
+                reason: format!("{fingerprint:?} is no fingerprint: a fingerprint has the form [0-9a-f]{{20}}"),
+            });
+        }
+        Ok(self.root.join(RECORDS).join(format!("{fingerprint}.json")))
+    }
+
+    /// Keeps the link-set record of an iOS binary of `fingerprint` (spec section 6): the JSON of
+    /// [`ferrobase_build::LinkedSet`] in `<root>/binaries/ios/<fingerprint>.json`, written under the lock by a file
+    /// beside it and a rename. The same record again is no change.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::BundleInvalid`] for a fingerprint that is not `[0-9a-f]{20}`; [`OtaError::LinkSet`]
+    /// (`ios_link_set_invalid`) when the fingerprint has another record, or its record cannot be read; [`OtaError::Io`].
+    pub fn register_ios_binary(&self, fingerprint: &str, record: &LinkedSet) -> Result<(), OtaError> {
+        let path = self.record_path(fingerprint)?;
+        // The form that a read gives (each list sorted, each item once), so that the same record compares equal.
+        let record = LinkedSet::from_json(&record.to_json()).map_err(OtaError::LinkSet)?;
+        let _lock = self.lock()?;
+        if let Some(held) = self.ios_binary(fingerprint)? {
+            if held == record {
+                return Ok(());
+            }
+            return Err(OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid {
+                file: format!("the link-set record of {fingerprint}"),
+                reason: format!(
+                    "the store has the record {} for this fingerprint, not {}: one binary has one record",
+                    held.to_json(),
+                    record.to_json()
+                ),
+            }));
+        }
+        let dir = self.root.join(RECORDS);
+        if std::fs::symlink_metadata(&dir).is_err() {
+            std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+            sync(&self.root.join("binaries"))?;
+            sync(&self.root)?;
+        }
+        // The file beside it is a `tmp-` entry of the store: a stopped write is swept by the next release.
+        let tmp = self.root.join(format!("tmp-{}", random_hex()));
+        std::fs::write(&tmp, format!("{}\n", record.to_json())).map_err(io("write", &tmp))?;
+        sync(&tmp)?;
+        std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
+        sync(&dir)?;
+        sync(&self.root)
+    }
+
+    /// The link-set record of an iOS binary of `fingerprint`, or none. Takes no lock: a record is written by a rename.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::BundleInvalid`] for a fingerprint that is not `[0-9a-f]{20}`; [`OtaError::LinkSet`]
+    /// (`ios_link_set_invalid`) for a file that does not read with [`LinkedSet::from_json`]; [`OtaError::Io`].
+    pub fn ios_binary(&self, fingerprint: &str) -> Result<Option<LinkedSet>, OtaError> {
+        let path = self.record_path(fingerprint)?;
+        let invalid = |reason: String| {
+            OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid {
+                file: format!("the link-set record of {fingerprint}"),
+                reason,
+            })
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(invalid(error.to_string())),
+            Err(error) => return Err(io("read", &path)(error)),
+        };
+        no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
+        LinkedSet::from_json(&value).map(Some).map_err(OtaError::LinkSet)
     }
 
     /// Replaces `index.json`: a new file beside it, on the disk, renamed, and the rename on the disk.
@@ -833,11 +1089,12 @@ mod tests {
 
     const FINGERPRINT: &str = "5e9a21c0075632d98638";
 
-    /// Writes a bytecode bundle with the text `label` into `<work>/<label>` and gives the directory and its update id.
+    /// Writes an Android bytecode bundle (an iOS one needs a link-set record) with the text `label` into
+    /// `<work>/<label>` and gives the directory and its update id.
     fn bundle(work: &Path, label: &str) -> (PathBuf, String) {
         let dir = work.join(label);
         std::fs::create_dir_all(&dir).unwrap();
-        let native = super::ota_support::hbc_bundle(&dir, "ios", Some(FINGERPRINT), label, 99);
+        let native = super::ota_support::hbc_bundle(&dir, "android", Some(FINGERPRINT), label, 99);
         (dir, ferrobase_build::update_id(&native).unwrap())
     }
 
@@ -890,7 +1147,7 @@ mod tests {
                     both.sort();
                     both
                 });
-                assert_eq!(index.channels["production"]["ios"][FINGERPRINT].current, second, "{step:?}");
+                assert_eq!(index.channels["production"]["android"][FINGERPRINT].current, second, "{step:?}");
             } else {
                 assert_eq!(index, before, "{step:?}");
             }

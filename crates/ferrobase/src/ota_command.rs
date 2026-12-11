@@ -1,0 +1,154 @@
+//! `ferrobase ota publish | rollback | retire | status | register` (spec section 9): the commands of the update store
+//! of a data directory.
+//!
+//! Each command takes only the lock of the store (`<data>/ota/lock`), never the lock of the data directory, so it works
+//! beside a running server. It never asks a question. Exit 0: one result line, or with `--json` one JSON object.
+//! Exit 1: `error: <message>` on stderr, and with `--json` `{"error": {"code", "message"}}` on stdout.
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::{LinkedSet, Platform};
+use serde_json::json;
+
+use crate::build_command::{json_line, printable_lines};
+use crate::migrate::Outcome;
+use crate::ota::{Channel, Index, OtaError, PlainJs, Released, Source, Store};
+
+/// What `ota publish` releases.
+#[derive(Debug, Clone)]
+pub enum PublishFrom {
+    /// A `build-native` output directory: it is imported first.
+    Bundle(PathBuf),
+    /// An update id that the store holds (in any channel).
+    Id(String),
+}
+
+/// The time of a release: seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+/// Exit 0 with `value` as one JSON line, or `line` and a line end.
+fn done(json: bool, value: &serde_json::Value, line: &str) -> Outcome {
+    let stdout = if json { json_line(value) } else { format!("{}\n", printable_lines(line)) };
+    Outcome { code: 0, stdout, stderr: String::new() }
+}
+
+/// Exit 1 with the error on stderr, and with `json` the error object on stdout.
+fn failed(json: bool, error: &OtaError) -> Outcome {
+    let message = error.to_string();
+    let stdout = if json { json_line(&json!({"error": {"code": error.code(), "message": message}})) } else { String::new() };
+    Outcome { code: 1, stdout, stderr: format!("error: {}\n", printable_lines(&message)) }
+}
+
+/// The JSON of a release or a rollback, and its text line.
+fn released(json: bool, released: &Released, copied: Option<bool>, verb: &str) -> Outcome {
+    let mut value = json!({
+        "channel": released.channel,
+        "platform": released.platform.as_str(),
+        "fingerprint": released.fingerprint,
+        "updateId": released.current,
+        "changed": released.changed,
+    });
+    if let Some(copied) = copied {
+        value["copied"] = json!(copied);
+    }
+    let no_change = if released.changed { "" } else { " (no change)" };
+    let line =
+        format!("{} {} {}: {verb} {}{no_change}", released.channel, released.platform.as_str(), released.fingerprint, released.current);
+    done(json, &value, &line)
+}
+
+/// `ota publish`: imports the bundle (or takes an update of the store) and releases it to `channel` (source `publish`).
+#[must_use]
+pub fn publish(data: &Path, from: &PublishFrom, channel: &Channel, plain_js: PlainJs, json: bool) -> Outcome {
+    let store = Store::open(data);
+    let result = match from {
+        PublishFrom::Bundle(bundle) => {
+            store.import_and_release(bundle, plain_js, channel, Source::Publish, now()).map(|(imported, done)| (done, imported.copied))
+        }
+        PublishFrom::Id(id) => store.release(channel, id, Source::Publish, now()).map(|done| (done, false)),
+    };
+    match result {
+        Ok((done, copied)) => released(json, &done, Some(copied), "current is"),
+        Err(error) => failed(json, &error),
+    }
+}
+
+/// `ota rollback`: a release rollback (section 8).
+#[must_use]
+pub fn rollback(data: &Path, channel: &Channel, platform: Platform, fingerprint: Option<&str>, to: Option<&str>, json: bool) -> Outcome {
+    match Store::open(data).rollback(channel, platform, fingerprint, to) {
+        Ok(done) => released(json, &done, None, "rolled back to"),
+        Err(error) => failed(json, &error),
+    }
+}
+
+/// `ota retire`: sets `active: false` on a line.
+#[must_use]
+pub fn retire(data: &Path, channel: &Channel, platform: Platform, fingerprint: &str, json: bool) -> Outcome {
+    match Store::open(data).retire(channel, platform, fingerprint) {
+        Ok(()) => {
+            let value = json!({"channel": channel.as_str(), "platform": platform.as_str(), "fingerprint": fingerprint, "active": false});
+            done(json, &value, &format!("{} {} {fingerprint}: inactive", channel.as_str(), platform.as_str()))
+        }
+        Err(error) => failed(json, &error),
+    }
+}
+
+/// `ota status`: the index, as its JSON or as text: one line for each line of the index, and one indented line for each
+/// release, with `*` at the current one.
+#[must_use]
+pub fn status(data: &Path, json: bool) -> Outcome {
+    match Store::open(data).read_index() {
+        Ok(index) if json => match serde_json::to_value(&index) {
+            Ok(value) => done(true, &value, ""),
+            Err(error) => failed(true, &OtaError::Io { action: "write", path: data.join("ota/index.json"), source: error.into() }),
+        },
+        Ok(index) => Outcome { code: 0, stdout: printable_lines(&status_text(&index)), stderr: String::new() },
+        Err(error) => failed(json, &error),
+    }
+}
+
+/// The text of `ota status`.
+fn status_text(index: &Index) -> String {
+    let mut text = String::new();
+    for (channel, platforms) in &index.channels {
+        for (platform, lines) in platforms {
+            for (fingerprint, line) in lines {
+                let state = if line.active { "active" } else { "inactive" };
+                text.push_str(&format!("{channel} {platform} {fingerprint} {state}\n"));
+                for release in &line.releases {
+                    let mark = if release.update_id == line.current { "*" } else { " " };
+                    let source = match release.source {
+                        Source::Serve => "serve",
+                        Source::Publish => "publish",
+                    };
+                    text.push_str(&format!("  {mark} {} {} {source}\n", release.update_id, release.released_at));
+                }
+            }
+        }
+    }
+    if text.is_empty() { "no releases\n".to_string() } else { text }
+}
+
+/// `ota register`: keeps the link-set record of an iOS binary (the file that `ota embed` wrote for it) under its
+/// fingerprint.
+#[must_use]
+pub fn register(data: &Path, fingerprint: &str, record: &Path, json: bool) -> Outcome {
+    let invalid =
+        |reason: String| OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid { file: record.display().to_string(), reason });
+    let read = std::fs::read_to_string(record)
+        .map_err(|source| OtaError::Io { action: "read", path: record.to_path_buf(), source })
+        .and_then(|text| {
+            ferrobase_build::no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
+            serde_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
+        })
+        .and_then(|value| LinkedSet::from_json(&value).map_err(OtaError::LinkSet));
+    match read.and_then(|set| Store::open(data).register_ios_binary(fingerprint, &set).map(|()| set)) {
+        Ok(set) => {
+            let value = json!({"fingerprint": fingerprint, "record": set.to_json()});
+            done(json, &value, &format!("ios {fingerprint}: the record {}", set.to_json()))
+        }
+        Err(error) => failed(json, &error),
+    }
+}

@@ -7,13 +7,39 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use ferrobase::ota::{Channel, Index, MAX_CHANNELS, MAX_FILES, MAX_RELEASES, OtaError, PlainJs, Source, Store, rfc3339};
-use ferrobase_build::{FileEntry, Platform, update_id, update_manifest, update_manifest_json};
+use ferrobase_build::{FileEntry, IosLinkSet, LinkedSet, Platform, update_id, update_manifest, update_manifest_json};
 use ota_support::{asset_path, hbc_bundle, plain_bundle, write_manifest};
 
 const FINGERPRINT: &str = "5e9a21c0075632d98638";
 const OTHER_FINGERPRINT: &str = "0123456789abcdef0123";
+const THIRD_FINGERPRINT: &str = "fedcba9876543210fedc";
 /// 2026-12-07T09:30:00Z.
 const NOW: u64 = 1_796_635_800;
+
+/// The store of `data` with the record `"all"` for each iOS fingerprint of these tests: an iOS import needs the record
+/// of its fingerprint (Task 13).
+fn open_store(data: &Path) -> Store {
+    let store = Store::open(data);
+    for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT, THIRD_FINGERPRINT] {
+        store.register_ios_binary(fingerprint, &LinkedSet::All).unwrap();
+    }
+    store
+}
+
+/// A record of these groups and no framework.
+fn groups(groups: &[&str]) -> LinkedSet {
+    LinkedSet::Set(IosLinkSet::new(groups.iter().map(ToString::to_string), Vec::new()))
+}
+
+/// Writes an iOS bytecode bundle with the text `label` into `<work>/<label>` whose `iosLinkSet` has these groups.
+fn ios_bundle(work: &Path, fingerprint: &str, label: &str, groups: &[&str]) -> std::path::PathBuf {
+    let dir = work.join(label);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut native = hbc_bundle(&dir, "ios", Some(fingerprint), label, 99);
+    native.ios_link_set = Some(IosLinkSet::new(groups.iter().map(ToString::to_string), Vec::new()));
+    write_manifest(&dir, &native);
+    dir
+}
 
 /// Writes a bytecode bundle with the text `label` into `<work>/<label>`, imports it, and gives its update id.
 fn import(store: &Store, work: &Path, platform: &str, fingerprint: &str, label: &str) -> String {
@@ -73,7 +99,7 @@ fn an_import_copies_the_bundle_and_writes_the_manifest() {
     let work = tempfile::tempdir().unwrap();
     let bundle = bundle_dir(work.path());
     let native = hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     assert_eq!(store.root(), work.path().join("data/ota"));
     let imported = store.import(&bundle, PlainJs::Refuse).unwrap();
     let id = update_id(&native).unwrap();
@@ -101,7 +127,7 @@ fn a_second_import_copies_nothing() {
     let work = tempfile::tempdir().unwrap();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "android", Some(FINGERPRINT), "first", 99);
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let first = store.import(&bundle, PlainJs::Refuse).unwrap();
     let inode = std::fs::metadata(store.update_dir(&first.update_id).join("native.json")).unwrap().ino();
     let second = store.import(&bundle, PlainJs::Refuse).unwrap();
@@ -121,7 +147,7 @@ fn a_changed_file_is_ota_bundle_invalid() {
     let mut bytes = std::fs::read(&asset).unwrap();
     bytes[0] ^= 0xff;
     std::fs::write(&asset, bytes).unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let error = store.import(&bundle, PlainJs::Refuse).unwrap_err();
     assert_eq!(error.code(), "ota_bundle_invalid", "{error}");
     assert!(error.to_string().contains(asset_path("ios")), "{error}");
@@ -134,7 +160,7 @@ fn an_extra_file_is_ota_bundle_invalid() {
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
     std::fs::write(bundle.join("extra.txt"), "x").unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let error = store.import(&bundle, PlainJs::Refuse).unwrap_err();
     assert_eq!(error.code(), "ota_bundle_invalid", "{error}");
     assert!(error.to_string().contains("extra.txt"), "{error}");
@@ -150,7 +176,7 @@ fn a_bundle_with_no_fingerprint_is_refused() {
     let work = tempfile::tempdir().unwrap();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", None, "first", 99);
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let error = store.import(&bundle, PlainJs::Allow).unwrap_err();
     assert!(matches!(error, OtaError::NoFingerprint { .. }), "{error:?}");
     assert_eq!(error.code(), "ota_no_fingerprint");
@@ -162,7 +188,7 @@ fn plain_js_is_refused_without_the_flag_and_taken_with_it() {
     let work = tempfile::tempdir().unwrap();
     let bundle = bundle_dir(work.path());
     let native = plain_bundle(&bundle, "ios", Some(FINGERPRINT), "plain");
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let error = store.import(&bundle, PlainJs::Refuse).unwrap_err();
     assert_eq!(error.code(), "plain_js_refused", "{error}");
     assert!(updates(&store).is_empty());
@@ -187,7 +213,7 @@ fn a_bundle_with_10_001_files_is_ota_limit() {
     }
     assert_eq!(native.files.len(), MAX_FILES + 1);
     write_manifest(&bundle, &native);
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let error = store.import(&bundle, PlainJs::Refuse).unwrap_err();
     assert_eq!(error.code(), "ota_limit", "{error}");
     assert!(updates(&store).is_empty(), "{:?}", updates(&store));
@@ -198,7 +224,7 @@ fn an_update_that_was_changed_in_the_store_does_not_verify() {
     let work = tempfile::tempdir().unwrap();
     let bundle = bundle_dir(work.path());
     hbc_bundle(&bundle, "ios", Some(FINGERPRINT), "first", 99);
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let id = store.import(&bundle, PlainJs::Refuse).unwrap().update_id;
     let manifest = store.update_dir(&id).join("manifest.json");
     let mut bytes = std::fs::read(&manifest).unwrap();
@@ -219,7 +245,7 @@ fn an_update_that_was_changed_in_the_store_does_not_verify() {
 #[test]
 fn the_same_files_under_two_fingerprints_are_two_updates() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let first = work.path().join("first");
     let second = work.path().join("second");
     std::fs::create_dir_all(&first).unwrap();
@@ -238,7 +264,7 @@ fn the_same_files_under_two_fingerprints_are_two_updates() {
 #[test]
 fn a_release_adds_to_the_list_and_is_current() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     assert_eq!(store.read_index().unwrap(), Index { format_version: 1, channels: Default::default() }, "no file: the empty index");
     let first = import(&store, work.path(), "ios", FINGERPRINT, "first");
     let released = store.release(&production(), &first, Source::Serve, NOW).unwrap();
@@ -269,7 +295,7 @@ fn a_release_adds_to_the_list_and_is_current() {
 #[test]
 fn index_json_has_the_form_of_the_spec() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let dir = work.path().join("first");
     std::fs::create_dir_all(&dir).unwrap();
     let native = hbc_bundle(&dir, "ios", Some(FINGERPRINT), "first", 99);
@@ -306,7 +332,7 @@ fn index_json_has_the_form_of_the_spec() {
 #[test]
 fn the_11th_release_removes_the_oldest_that_is_not_current_and_its_directory() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let all: Vec<String> = (0..=MAX_RELEASES)
         .map(|n| import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, &format!("r{n}"), Source::Publish))
         .collect();
@@ -327,7 +353,7 @@ fn the_11th_release_removes_the_oldest_that_is_not_current_and_its_directory() {
 #[test]
 fn the_current_release_is_never_removed() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let full: Vec<String> = (0..MAX_RELEASES)
         .map(|n| import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, &format!("r{n}"), Source::Publish))
         .collect();
@@ -354,7 +380,7 @@ fn the_current_release_is_never_removed() {
 #[test]
 fn a_publish_of_a_listed_update_only_moves_current() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let first = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "first", Source::Serve);
     let second = import(&store, work.path(), "ios", FINGERPRINT, "second");
     store.release(&production(), &second, Source::Serve, NOW + 1).unwrap();
@@ -376,7 +402,7 @@ fn a_publish_of_a_listed_update_only_moves_current() {
 #[test]
 fn a_serve_release_of_a_listed_update_changes_nothing() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let first = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "first", Source::Serve);
     let second = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "second", Source::Serve);
     // The operator rolls back to the first release; then the server starts again and builds the second.
@@ -397,7 +423,7 @@ fn a_serve_release_of_a_listed_update_changes_nothing() {
 fn a_new_fingerprint_of_serve_sets_the_others_inactive_and_a_publish_sets_one_active_again() {
     const THIRD: &str = "fedcba9876543210fedc";
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let old = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "old", Source::Serve);
     let other = import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "other", Source::Publish);
     import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "android", Source::Serve);
@@ -435,7 +461,7 @@ fn a_new_fingerprint_of_serve_sets_the_others_inactive_and_a_publish_sets_one_ac
 #[test]
 fn channel_17_is_ota_limit() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let id = import(&store, work.path(), "ios", FINGERPRINT, "one");
     for n in 0..MAX_CHANNELS {
         let channel: Channel = format!("c{n}").parse().unwrap();
@@ -467,7 +493,7 @@ fn a_channel_name_follows_the_pattern() {
 #[test]
 fn an_update_with_no_release_is_swept_by_the_next_change() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let x = import(&store, work.path(), "ios", FINGERPRINT, "x");
     let y = import(&store, work.path(), "ios", FINGERPRINT, "y");
     // What a stopped change leaves.
@@ -478,14 +504,14 @@ fn an_update_with_no_release_is_swept_by_the_next_change() {
     let mut root: Vec<String> =
         std::fs::read_dir(store.root()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     root.sort();
-    assert_eq!(root, ["index.json", "lock", "updates"]);
+    assert_eq!(root, ["binaries", "index.json", "lock", "updates"]);
     assert_eq!(store.verify_update(&x).unwrap_err().code(), "ota_unknown_update");
 }
 
 #[test]
 fn an_index_that_does_not_parse_is_ota_store_invalid() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     let id = import(&store, work.path(), "ios", FINGERPRINT, "one");
     store.release(&production(), &id, Source::Serve, NOW).unwrap();
     let path = store.root().join("index.json");
@@ -519,7 +545,7 @@ fn an_index_that_does_not_parse_is_ota_store_invalid() {
 #[test]
 fn an_index_of_format_2_is_ota_store_invalid() {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(&work.path().join("data"));
+    let store = open_store(&work.path().join("data"));
     std::fs::create_dir_all(store.root()).unwrap();
     std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 2, "channels": {}}"#).unwrap();
     let error = store.read_index().unwrap_err();
@@ -536,4 +562,253 @@ fn rfc3339_gives_the_date() {
     assert_eq!(rfc3339(1_796_635_800), "2026-12-07T09:30:00Z");
     assert_eq!(rfc3339(951_782_400 + 86_400 - 1), "2000-02-29T23:59:59Z");
     assert_eq!(rfc3339(4_107_542_400), "2100-03-01T00:00:00Z");
+}
+
+/// Three releases a, b, c of one Android line of `production`.
+fn three_releases(store: &Store, work: &Path) -> [String; 3] {
+    ["a", "b", "c"].map(|label| import_and_release(store, work, &production(), "android", FINGERPRINT, label, Source::Publish))
+}
+
+#[test]
+fn rollback_takes_the_release_before_current() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let [a, b, c] = three_releases(&store, work.path());
+    let released = store.rollback(&production(), Platform::Android, None, None).unwrap();
+    assert_eq!(released.current, b);
+    assert!(released.changed);
+    assert_eq!(
+        (released.channel.as_str(), released.platform, released.fingerprint.as_str()),
+        ("production", Platform::Android, FINGERPRINT)
+    );
+    assert_eq!(store.rollback(&production(), Platform::Android, Some(FINGERPRINT), None).unwrap().current, a);
+    let index = store.read_index().unwrap();
+    assert_eq!(index.channels["production"]["android"][FINGERPRINT].current, a);
+    assert_eq!(ids(&index, "production", "android", FINGERPRINT), [a, b, c.clone()], "a rollback moves only current");
+    // The updates stay in the store: each is in the list.
+    store.verify_update(&c).unwrap();
+}
+
+#[test]
+fn rollback_to_names_a_release() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let [a, _, c] = three_releases(&store, work.path());
+    assert_eq!(store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap().current, a);
+    // `--to` also moves forward again.
+    let released = store.rollback(&production(), Platform::Android, None, Some(&c)).unwrap();
+    assert_eq!(released.current, c);
+    assert!(released.changed);
+    // To the current release: no change, and no write.
+    let inode = std::fs::metadata(store.root().join("index.json")).unwrap().ino();
+    assert!(!store.rollback(&production(), Platform::Android, None, Some(&c)).unwrap().changed);
+    assert_eq!(std::fs::metadata(store.root().join("index.json")).unwrap().ino(), inode);
+}
+
+#[test]
+fn rollback_with_no_earlier_release_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    // No line at all.
+    let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
+    assert_eq!(error.code(), "no_earlier_release", "{error}");
+    let error = store.rollback(&production(), Platform::Android, Some(FINGERPRINT), None).unwrap_err();
+    assert_eq!(error.code(), "no_earlier_release", "{error}");
+    import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "only", Source::Publish);
+    let before = std::fs::read(store.root().join("index.json")).unwrap();
+    let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
+    assert!(matches!(error, OtaError::NoEarlierRelease { .. }), "{error:?}");
+    assert_eq!(std::fs::read(store.root().join("index.json")).unwrap(), before);
+    // Another channel has no line.
+    let staging: Channel = "staging".parse().unwrap();
+    assert_eq!(store.rollback(&staging, Platform::Android, None, None).unwrap_err().code(), "no_earlier_release");
+}
+
+#[test]
+fn rollback_to_an_unknown_update_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    three_releases(&store, work.path());
+    let other = import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "other", Source::Publish);
+    let before = std::fs::read(store.root().join("index.json")).unwrap();
+    for to in ["0123456789abcdef0123456789abcdef", other.as_str(), "../x"] {
+        let error = store.rollback(&production(), Platform::Android, Some(FINGERPRINT), Some(to)).unwrap_err();
+        assert_eq!(error.code(), "ota_unknown_update", "{to}: {error}");
+    }
+    assert_eq!(std::fs::read(store.root().join("index.json")).unwrap(), before);
+}
+
+#[test]
+fn rollback_needs_a_fingerprint_when_two_are_active() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let [_, b, _] = three_releases(&store, work.path());
+    import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "o1", Source::Publish);
+    import_and_release(&store, work.path(), &production(), "android", OTHER_FINGERPRINT, "o2", Source::Publish);
+    let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
+    assert!(matches!(error, OtaError::AmbiguousFingerprint { .. }), "{error:?}");
+    assert_eq!(error.code(), "ota_ambiguous_fingerprint");
+    for fingerprint in [FINGERPRINT, OTHER_FINGERPRINT] {
+        assert!(error.to_string().contains(fingerprint), "{error}");
+    }
+    assert_eq!(store.rollback(&production(), Platform::Android, Some(FINGERPRINT), None).unwrap().current, b);
+    // One active line again: no fingerprint is needed.
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    let released = store.rollback(&production(), Platform::Android, None, None).unwrap();
+    assert_eq!(released.fingerprint, OTHER_FINGERPRINT);
+}
+
+#[test]
+fn retire_sets_active_false() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let [_, _, c] = three_releases(&store, work.path());
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    let index = store.read_index().unwrap();
+    let line = &index.channels["production"]["android"][FINGERPRINT];
+    assert!(!line.active);
+    assert_eq!(line.current, c, "a retire keeps the releases");
+    // A second retire changes nothing; a line that does not exist is named.
+    let inode = std::fs::metadata(store.root().join("index.json")).unwrap().ino();
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    assert_eq!(std::fs::metadata(store.root().join("index.json")).unwrap().ino(), inode);
+    let error = store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap_err();
+    assert_eq!(error.code(), "ota_unknown_line", "{error}");
+    assert!(error.to_string().contains(FINGERPRINT), "{error}");
+    // A publish sets the line active again.
+    import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "d", Source::Publish);
+    assert!(store.read_index().unwrap().channels["production"]["android"][FINGERPRINT].active);
+}
+
+#[test]
+fn import_and_release_imports_and_releases_in_one_change() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let dir = work.path().join("one");
+    std::fs::create_dir_all(&dir).unwrap();
+    let native = hbc_bundle(&dir, "ios", Some(FINGERPRINT), "one", 99);
+    let (imported, released) = store.import_and_release(&dir, PlainJs::Refuse, &production(), Source::Publish, NOW).unwrap();
+    assert_eq!(imported.update_id, update_id(&native).unwrap());
+    assert!(imported.copied);
+    assert_eq!(released.current, imported.update_id);
+    assert!(released.changed);
+    assert_eq!(updates(&store), std::slice::from_ref(&imported.update_id));
+    // Again: nothing copied, nothing changed.
+    let (again, released) = store.import_and_release(&dir, PlainJs::Refuse, &production(), Source::Serve, NOW).unwrap();
+    assert!(!again.copied && !released.changed);
+    // A bundle that does not import releases nothing.
+    let bad = work.path().join("bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    hbc_bundle(&bad, "ios", None, "bad", 99);
+    let before = std::fs::read(store.root().join("index.json")).unwrap();
+    assert_eq!(
+        store.import_and_release(&bad, PlainJs::Refuse, &production(), Source::Publish, NOW).unwrap_err().code(),
+        "ota_no_fingerprint"
+    );
+    assert_eq!(std::fs::read(store.root().join("index.json")).unwrap(), before);
+}
+
+#[test]
+fn a_publish_of_a_bundle_that_uses_media_to_a_maps_record_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    let media = ios_bundle(work.path(), FINGERPRINT, "media", &["media"]);
+    let error = store.import(&media, PlainJs::Refuse).unwrap_err();
+    assert_eq!(error.code(), "ios_group_not_linked", "{error}");
+    assert!(error.to_string().contains("media") && error.to_string().contains("maps"), "{error}");
+    assert!(updates(&store).is_empty() && leftovers(&store).is_empty());
+    // A bundle of the record's set, or of less, is taken.
+    store.import(&ios_bundle(work.path(), FINGERPRINT, "maps", &["maps"]), PlainJs::Refuse).unwrap();
+    store.import(&ios_bundle(work.path(), FINGERPRINT, "none", &[]), PlainJs::Refuse).unwrap();
+    // An iOS bundle with no link set is not a bundle of this build.
+    let dir = work.path().join("no-set");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut native = hbc_bundle(&dir, "ios", Some(FINGERPRINT), "no-set", 99);
+    native.ios_link_set = None;
+    write_manifest(&dir, &native);
+    assert_eq!(store.import(&dir, PlainJs::Refuse).unwrap_err().code(), "ota_bundle_invalid");
+}
+
+#[test]
+fn a_record_of_all_takes_any_bundle() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(FINGERPRINT, &LinkedSet::All).unwrap();
+    store.import(&ios_bundle(work.path(), FINGERPRINT, "many", &["maps", "media", "web"]), PlainJs::Refuse).unwrap();
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(LinkedSet::All));
+}
+
+#[test]
+fn an_ios_fingerprint_with_no_record_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), None);
+    let error = store.import(&ios_bundle(work.path(), FINGERPRINT, "one", &[]), PlainJs::Refuse).unwrap_err();
+    assert_eq!(error.code(), "ios_link_set_missing", "{error}");
+    assert!(error.to_string().contains("ferrobase ota register") && error.to_string().contains(FINGERPRINT), "{error}");
+    assert!(updates(&store).is_empty());
+    // Android has no record.
+    let dir = work.path().join("android");
+    std::fs::create_dir_all(&dir).unwrap();
+    hbc_bundle(&dir, "android", Some(FINGERPRINT), "android", 99);
+    store.import(&dir, PlainJs::Refuse).unwrap();
+}
+
+#[test]
+fn a_second_record_of_one_fingerprint_is_refused_unless_equal() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    let path = store.root().join(format!("binaries/ios/{FINGERPRINT}.json"));
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode, "the same record is no change");
+    for other in [groups(&["maps", "media"]), LinkedSet::All] {
+        let error = store.register_ios_binary(FINGERPRINT, &other).unwrap_err();
+        assert_eq!(error.code(), "ios_link_set_invalid", "{error}");
+    }
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(groups(&["maps"])));
+    for bad in ["5E9A21C0075632D98638", "short", "../../../../x0123456789"] {
+        assert_eq!(store.register_ios_binary(bad, &LinkedSet::All).unwrap_err().code(), "ota_bundle_invalid", "{bad}");
+    }
+    assert!(leftovers(&store).is_empty(), "{:?}", leftovers(&store));
+}
+
+#[test]
+fn a_record_that_does_not_read_is_ios_link_set_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let dir = store.root().join("binaries/ios");
+    std::fs::create_dir_all(&dir).unwrap();
+    for text in ["{", "\"some\"", "{\"groups\": [\"maps\"]}", "{\"groups\": [], \"frameworks\": [], \"x\": 1}"] {
+        std::fs::write(dir.join(format!("{FINGERPRINT}.json")), text).unwrap();
+        let error = store.ios_binary(FINGERPRINT).unwrap_err();
+        assert_eq!(error.code(), "ios_link_set_invalid", "{text}: {error}");
+        let error = store.import(&ios_bundle(work.path(), FINGERPRINT, "one", &[]), PlainJs::Refuse).unwrap_err();
+        assert_eq!(error.code(), "ios_link_set_invalid", "{text}: {error}");
+    }
+}
+
+#[test]
+fn a_debug_and_a_release_binary_register_two_records() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
+    assert!(
+        fixture.join("node_modules/one/package.json").is_file(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    let version = ferrobase_build::BYTECODE_VERSION;
+    let release = ferrobase_build::fingerprint(&fixture, Platform::Ios, version).unwrap().value;
+    let debug = ferrobase_build::debug_fingerprint(&fixture, Platform::Ios, version).unwrap().value;
+    assert_ne!(release, debug);
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(&release, &groups(&["maps"])).unwrap();
+    store.register_ios_binary(&debug, &LinkedSet::All).unwrap();
+    assert_eq!(store.ios_binary(&release).unwrap(), Some(groups(&["maps"])));
+    assert_eq!(store.ios_binary(&debug).unwrap(), Some(LinkedSet::All));
+    store.import(&ios_bundle(work.path(), &release, "release", &["maps"]), PlainJs::Refuse).unwrap();
+    let error = store.import(&ios_bundle(work.path(), &release, "more", &["maps", "media"]), PlainJs::Refuse).unwrap_err();
+    assert_eq!(error.code(), "ios_group_not_linked", "{error}");
+    store.import(&ios_bundle(work.path(), &debug, "debug", &["maps", "media"]), PlainJs::Refuse).unwrap();
 }

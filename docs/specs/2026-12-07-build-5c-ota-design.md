@@ -198,6 +198,7 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
     updates/<update id>/        a copy of a bundle, never changed
         native.json, bundle.hbc, assets/… or drawable-*/… and raw/…
         manifest.json           the One.Updates manifest of section 7
+    binaries/ios/<fingerprint>.json   the link-set record of an iOS binary (section 6); written by a rename
 ```
 
 `index.json`:
@@ -265,6 +266,7 @@ Each command takes `--data <dir>` and `--json`, never asks a question, and works
 | `ota rollback --platform <p> [--channel <name>] [--fingerprint <f>] [--to <update id>]` | A release rollback. `--fingerprint` is necessary only when the platform has more than one active fingerprint |
 | `ota retire --platform <p> --fingerprint <f> [--channel <name>]` | Sets `active: false` |
 | `ota status` | Prints the index: each channel, platform and fingerprint with its releases and the current one |
+| `ota register --fingerprint <f> --record <file>` | Keeps the link-set record of an iOS binary (the file that `ota embed` wrote) under its fingerprint (section 6). Another record for a fingerprint that has one is refused; the same record is no change |
 | `ota embed --app <dir> --bundle <dir>` | Prints the embedded manifest of the bundle for the binary build (section 12). It reads the installed One of the app for the patch check (section 10). Needs no `--data` |
 | `ota patch --app <dir> [--check]` | Writes the patch of One into `<app>/patches/` and prints the `patchedDependencies` line (section 10). With `--check`: exit 1 when the installed One does not have the patch |
 
@@ -431,6 +433,7 @@ Update files are read from disk for each request (a bundle can be large), not he
 | `ota_unknown_update` | `publish --id`, `rollback --to` | The store has no such update |
 | `no_earlier_release` | `rollback` | The list has no release before the current one |
 | `ota_ambiguous_fingerprint` | `rollback` | More than one active fingerprint and no `--fingerprint` |
+| `ota_unknown_line` | `retire` | The index has no line of that channel, platform and fingerprint |
 | `ota_limit` | import, `publish` | A limit of section 15 |
 | `ota_store_invalid` | each command, `serve` | `index.json` does not parse or has another `formatVersion` |
 | `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the patch |
@@ -587,3 +590,4 @@ S0, 2026-12-07, Linux x64, the branch of this spec: `pnpm install --frozen-lockf
 | 6 (decision 28), 16 | The binary's record is read from what the Release pod compiled (the xcconfig flags), and `ota embed` refuses a compiled set that is not the set of `ios/one-link-set.json` (`ios_link_set_mismatch`) | The record came from the file, which is what `one prebuild` wrote, not what Xcode compiled (review of Task 20a) |
 | 6, F18 | A debug binary's iOS line is `ios-link-set all` (`fingerprint --configuration debug`) | Debug and release binaries had one value but other records (review of Task 20a) |
 | 8 | The store directory is synced after the first creation of `updates/` and after the deletion of a `tmp-` entry or of an update by a failed import or a sweep | A power loss could lose a new `updates/` entry or bring back a deleted entry (review of Task 20a) |
+| 9, 16 | `ota register` keeps a binary's link-set record (`<data>/ota/binaries/ios/<fingerprint>.json`); `ota retire` of a line that does not exist is `ota_unknown_line` | The record had no command; a retire with a wrong fingerprint must not pass as done (Task 13) |

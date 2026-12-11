@@ -16,6 +16,7 @@ mod http;
 pub mod memory;
 pub mod migrate;
 pub mod ota;
+pub mod ota_command;
 mod schema;
 pub mod schema_version;
 mod static_files;
