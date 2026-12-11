@@ -193,7 +193,7 @@ async fn a_new_field_with_no_migration_is_pending() {
     assert_eq!(titles(&h).await.len(), 1);
     let outcome = ferrobase::migrate::generate(&generate_args(&h, "notes", "add_pinned")).await.unwrap();
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    h.send_one(FileChange { path: h.path("packages/notes/migrations/0004_add_pinned.sql"), kind: ChangeKind::Create });
+    h.send_one(FileChange { path: h.path("packages/notes/migrations/0005_add_pinned.sql"), kind: ChangeKind::Create });
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
     let (frame, _) = page.next_of("reload").await;
     assert_eq!(frame["reason"], "schema version", "{frame}");
@@ -226,7 +226,7 @@ async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers(
     let mut h = start().await;
     let mut page = page(&mut h).await;
     let migration = h.write(
-        "packages/notes/migrations/0004_tag.sql",
+        "packages/notes/migrations/0005_tag.sql",
         "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
     );
     h.send_one(migration);
@@ -327,7 +327,7 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
     h.hooks.take_stop_limit();
     let held = h.hooks.hold_write();
     // A new migration file: the procedure goes to the stop (step 3, a read on the writer, is for no new file).
-    h.send_one(h.write("packages/notes/migrations/0004_x.sql", "SELECT 1;\n"));
+    h.send_one(h.write("packages/notes/migrations/0005_x.sql", "SELECT 1;\n"));
     // The stop closed the sync socket and waits for the held write. No lock of the hub slot is held while it waits:
     // an upgrade gets 503 at once.
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
@@ -350,7 +350,7 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
 /// A new migration file that adds a column that `schema.ts` does not declare: step 6 fails, and no backend runs.
 async fn a_shape_failure(h: &mut Harness, page: &mut DevSocket) {
     let migration = h.write(
-        "packages/notes/migrations/0004_tag.sql",
+        "packages/notes/migrations/0005_tag.sql",
         "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
     );
     h.send_one(migration);
