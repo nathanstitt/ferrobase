@@ -44,7 +44,7 @@ import type { WriteQueue } from '../src/queue.ts'
 import type { NewEntry, QueueStorage, QueueStore, StoredEntry } from '../src/queue-storage.ts'
 import { type Faults, faulty } from './faulty-storage.ts'
 import { FrameGate } from './frame-gate.ts'
-import { mounted, testId, untilChanged } from './helpers.ts'
+import { connectAs, mounted, testId, untilChanged } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const SEEDS = Array.from({ length: 40 }, (_, index) => 7000 + index)
@@ -461,7 +461,7 @@ describe('the property of the offline queue against the real server', () => {
             const watch = watchAbove(failing)
             const gateOptions = { pass: () => client.passing, holdWrites: false }
             const gate = new FrameGate(gateOptions)
-            const connection = connect({ url: server.wsUrl, userId: testId(client.user), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
+            const connection = connectAs(server, testId(client.user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
             connections.push(connection)
             let notes: NotesLike
             let view: Changing
@@ -802,7 +802,7 @@ describe('the property of the offline queue against the real server', () => {
             const models = new Map(clients.map((client) => [client, modelOf(client)]))
             const expected = new Map<string, string>()
             for (const model of models.values()) for (const [id, title] of model.rows) expected.set(id, title)
-            const reader = connect({ url: server.wsUrl, userId: testId('alice'), pingAfterMs: 1e9 })
+            const reader = connectAs(server, testId('alice'), { pingAfterMs: 1e9 })
             connections.push(reader)
             const fresh = mounted(createLiveQueryCollection((q) => q.from({ note: createFerrobaseCollection({ connection: reader, package: 'notes', collection: schema.notes }) }).where(({ note }) => inArray(note.id, allIds))))
             await at('the read of the server', fresh.toArrayWhenReady())

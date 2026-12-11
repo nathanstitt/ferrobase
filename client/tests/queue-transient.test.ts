@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { connect, RATE_RETRY_MS, RECONNECT_DELAYS_MS } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import { transientDelay, type WriteQueue } from '../src/queue.ts'
-import { type FakeSocket, fakeSockets } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken } from './fake-socket.ts'
 import { note, testId } from './helpers.ts'
 import {
     closeConnections,
@@ -303,7 +303,7 @@ describe('a transient refusal of a queued write', () => {
 
     it('with no queue, storage rejects the write at once', async () => {
         const { sockets, factory } = fakeSockets()
-        const connection = connect({ url: URL, userId: USER, webSocketFactory: factory })
+        const connection = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: factory })
         connections.push(connection)
         const socket = online(sockets[0])
         const done = connection.write(insert('n1'))

@@ -1,11 +1,14 @@
 // The test tools of the connection tests with a queue (sync 2c plan, Tasks 11 to 14): a connection over a storage
 // through `faulty` and `observed`, on fake sockets, and the waits on its events. A test tool.
 
+import { beforeEach } from 'vitest'
+import { type Auth, createAuth } from '../src/auth/index.ts'
+import { memoryStorage } from '../src/auth/storage.ts'
 import { type Connection, connect, newWriteKey, type QueueLink, queueLinkOf } from '../src/connection.ts'
 import type { FerrobaseError, WriteOp } from '../src/protocol.ts'
 import type { WriteQueue } from '../src/queue.ts'
 import type { NewEntry, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits, StoredMutation } from '../src/queue-storage.ts'
-import { type FakeSocket, fakeSockets, LIMITS, READY_TIME, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, READY_TIME, readyFor } from './fake-socket.ts'
 import { type Faults, faulty, type StorageOp } from './faulty-storage.ts'
 import { note, testId, untilEvent } from './helpers.ts'
 
@@ -158,6 +161,41 @@ export function counterStorage(): QueueStorage {
     return { open: async () => store, close: async () => {} }
 }
 
+/** The users that `opened` can act as: each test gets a new signed-in `Auth` of each (see `authOf`). */
+export const QUEUE_USERS = [USER, 'bob']
+
+/**
+ * A signed-in `Auth` of `user` over a fake `fetch`: each route answers a session of `user` whose access token is
+ * `fakeToken(user)` and never ends. Its token is in memory, so `connect` opens the socket at once, as a test with fake
+ * sockets needs.
+ */
+export async function fakeAuth(user: string, url = 'https://queue.test'): Promise<Auth> {
+    const answer = {
+        accessToken: fakeToken(user),
+        expiresAt: Number.MAX_SAFE_INTEGER,
+        user: { id: user, name: user, email: null, username: null, role: 'member', superuser: false, emailVerified: false },
+        session: { id: `session-${user}`, kind: 'user', mfa: false, provedAt: 0 },
+    }
+    const respond = async () => new Response(JSON.stringify(answer), { status: 200, headers: { 'content-type': 'application/json' } })
+    const auth = createAuth({ url, fetch: respond as unknown as typeof fetch, storage: memoryStorage(), plainStorage: memoryStorage() })
+    await auth.signIn(user, 'a password')
+    return auth
+}
+
+const auths = new Map<string, Auth>()
+// A new `Auth` for each test: a test that ends a session (4003) signs only its own `Auth` out.
+beforeEach(async () => {
+    auths.clear()
+    for (const user of QUEUE_USERS) auths.set(user, await fakeAuth(user))
+})
+
+/** The signed-in `Auth` of `user` for this test. */
+export function authOf(user: string): Auth {
+    const auth = auths.get(user)
+    if (auth === undefined) throw new Error(`no Auth of ${user}: add the user to QUEUE_USERS`)
+    return auth
+}
+
 /** The connections that the tools made; a test file closes them after each test (`closeConnections`). */
 export const connections: Connection[] = []
 
@@ -193,7 +231,7 @@ export function opened(storage: QueueStorage, user = USER): Opened {
             }
         }
     }
-    const connection = connect({ url: URL, userId: user, webSocketFactory: factory, queue: watch.storage, onProtocolError })
+    const connection = connect({ url: URL, auth: authOf(user), webSocketFactory: factory, queue: watch.storage, onProtocolError })
     connections.push(connection)
     const link = queueLinkOf(connection)
     const queue = connection.queue
@@ -215,7 +253,7 @@ export function untilEntries(queue: WriteQueue, entries: number): Promise<void> 
 export function online(socket: FakeSocket | undefined, time = READY_TIME, limits: object = LIMITS): FakeSocket {
     if (socket === undefined) throw new Error('no socket')
     socket.fireOpen()
-    socket.receive(ready(0, SESSION, false, limits, time))
+    socket.receive(readyFor(socket, 0, SESSION, false, limits, time))
     return socket
 }
 

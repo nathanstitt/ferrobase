@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
 import { type Connection, connect, ferrobaseSearch, type Row } from '../src/index.ts'
-import { note, testId, untilChanged } from './helpers.ts'
+import { connectAs, note, testId, untilChanged } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 type Frame = Record<string, unknown>
@@ -55,7 +55,7 @@ describe('ferrobaseSearch on the real server', () => {
     // A connection of the user named `name`; with `throughProxy`, through the proxy that a test can cut.
     function open(name: string, throughProxy = false): Connection {
         const url = throughProxy ? `ws://127.0.0.1:${proxy.port}/ws` : server.wsUrl
-        const connection = connect({ url, userId: testId(name), webSocketFactory: recording })
+        const connection = connectAs(server, testId(name), { url, webSocketFactory: recording })
         connections.push(connection)
         return connection
     }

@@ -27,9 +27,9 @@ import {
     RECONNECT_DELAYS_MS,
 } from '../src/index.ts'
 import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
-import { note, stderrLines, testId, waitFor } from './helpers.ts'
+import { connectAs, note, stderrLines, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 /** A row without the virtual properties (`$key`, `$origin`, ...) that TanStack DB adds to each row that it gives out. */
@@ -176,7 +176,7 @@ describe('ferrobaseAggregate on a fake socket', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: ALICE,
+            auth: () => fakeToken(ALICE),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             now: () => Date.now(),
@@ -910,7 +910,7 @@ describe('ferrobaseAggregate against the real server', () => {
 
     // A connection of the user named `name`: its user id is `testId(name)`.
     function open(name: string, url = server.wsUrl, factory?: (url: string) => WebSocket): Connection {
-        const connection = connect({ url, userId: testId(name), webSocketFactory: factory, onProtocolError: (error) => reports.push(error) })
+        const connection = connectAs(server, testId(name), { url, webSocketFactory: factory, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         return connection
     }

@@ -17,7 +17,7 @@ import { type Connection, connect, createFerrobaseCollection, type WriteOp } fro
 import schema from './fixtures/keyprop/schema.ts'
 import rules from './fixtures/rules/schema.ts'
 import { FrameGate, type HeldFrame } from './frame-gate.ts'
-import { mounted, nameOf, testId } from './helpers.ts'
+import { connectAs, mounted, nameOf, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const PEOPLE = 'keyprop/people'
@@ -111,7 +111,7 @@ describe('relations against the real server', () => {
             }
             return new Promise((resolve) => waiters.push({ match, resolve, from }))
         }
-        const connection = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
+        const connection = connectAs(server, testId(user), { webSocketFactory: gate.factory, random: () => 0.5, pingAfterMs: 1e9 })
         connections.push(connection)
         const people = createFerrobaseCollection({ connection, package: 'keyprop', collection: schema.people })
         const boards = createFerrobaseCollection({ connection, package: 'keyprop', collection: schema.boards })
@@ -127,7 +127,7 @@ describe('relations against the real server', () => {
     }
 
     function writer() {
-        const connection = connect({ url: server.wsUrl, userId: BOB })
+        const connection = connectAs(server, BOB)
         connections.push(connection)
         return connection
     }
@@ -355,7 +355,7 @@ describe('relations against the real server', () => {
         // dave is an admin (tests/server.ts); erin is a member.
         async function membership(order: 'tasks first' | 'join first') {
             const { run, id } = newRun()
-            const daveConnection = connect({ url: server.wsUrl, userId: testId('dave') })
+            const daveConnection = connectAs(server, testId('dave'))
             connections.push(daveConnection)
             await daveConnection.write([
                 { op: 'insert', collection: 'rules/projects', row: { id: id('p1'), name: `${run} one` } },
@@ -364,7 +364,7 @@ describe('relations against the real server', () => {
                 { op: 'insert', collection: 'rules/tasks', row: { id: id('t2'), project: id('p2'), title: `${run} second` } },
                 { op: 'insert', collection: 'rules/members', row: { id: id('m1'), project: id('p1'), user: testId('erin') } },
             ])
-            const erin = connect({ url: server.wsUrl, userId: testId('erin') })
+            const erin = connectAs(server, testId('erin'))
             connections.push(erin)
             const members = createFerrobaseCollection({ connection: erin, package: 'rules', collection: rules.members })
             const tasks = createFerrobaseCollection({ connection: erin, package: 'rules', collection: rules.tasks })
@@ -411,7 +411,7 @@ describe('relations against the real server', () => {
     it('a mutation handler waits for acceptance, not for visibility (lesson 8): the write resolves while TanStack DB still holds the sync write of its own row', async () => {
         const { run, id } = newRun()
         const gate = new FrameGate({ pass: () => true })
-        const real = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory })
+        const real = connectAs(server, testId('alice'), { webSocketFactory: gate.factory })
         connections.push(real)
         const cardId = id('c')
         // What the store showed when the handler's write resolved: the synced row, and a sync write that waits.

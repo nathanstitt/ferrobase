@@ -12,10 +12,10 @@ import { type Connection, connect, createFerrobaseCollection, newWriteKey, type 
 import { memoryQueue } from '../src/memory-queue.ts'
 import { MAX_QUEUE_BYTES, transientDelay, type WriteQueue } from '../src/queue.ts'
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, readyFor } from './fake-socket.ts'
 import { faulty } from './faulty-storage.ts'
 import { mounted, testId, untilChanged } from './helpers.ts'
-import { newEntry, observed, pending, seed, storedEntries, URL, USER } from './queue-kit.ts'
+import { authOf, newEntry, observed, pending, seed, storedEntries, URL, USER } from './queue-kit.ts'
 
 /** A row of `notes/notes` as the server sends it. A type alias, so that it is a `Row`. */
 type NoteRow = { id: string; title: string; private: boolean; owner: string; author: string | null; _version: number }
@@ -77,7 +77,7 @@ function openedWithNotes(inner: QueueStorage, options: { open?: boolean } = {}) 
     const fakes = fakeSockets()
     const { storage: failing, faults } = faulty(inner)
     const watch = observed(failing)
-    const connection = connect({ url: URL, userId: USER, webSocketFactory: fakes.factory, queue: watch.storage, random: () => 0.5 })
+    const connection = connect({ url: URL, auth: authOf(USER), webSocketFactory: fakes.factory, queue: watch.storage, random: () => 0.5 })
     connections.push(connection)
     const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
     const authors = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
@@ -89,7 +89,7 @@ type Opened = ReturnType<typeof openedWithNotes>
 
 /** `ready` (protocol and time of Task 5) at `seq`, then the snapshot of the first `sub` frame with `rows` at `seq`. */
 async function snapshotOf(socket: FakeSocket, rows: Row[], seq = 1): Promise<void> {
-    socket.receive(ready(seq === 1 ? 0 : seq))
+    socket.receive(readyFor(socket, seq === 1 ? 0 : seq))
     const sub = await at('the sub frame', socket.sentFrame((frame) => frame.t === 'sub'))
     socket.receive({ t: 'snapshot', sub: sub.id, rows, seq, expanded: [] })
 }
@@ -170,7 +170,7 @@ async function backOnline(opened: Opened, rows: Row[], seq: number): Promise<Fak
     vi.advanceTimersByTime(1000)
     const socket = socketAt(opened.sockets, 1)
     socket.fireOpen()
-    socket.receive(ready(seq))
+    socket.receive(readyFor(socket, seq))
     const sub = await at('the sub frame after the reconnect', socket.sentFrame((frame) => frame.t === 'sub'))
     socket.receive({ t: 'snapshot', sub: sub.id, rows, seq, expanded: [] })
     return socket
@@ -559,7 +559,7 @@ describe('the overlay of a queued write', () => {
         const again = opened.sockets.at(-1)
         if (again === undefined || again === socket) throw new Error('no new socket')
         again.fireOpen()
-        again.receive(ready(1))
+        again.receive(readyFor(again, 1))
         const frame = await writeFrame(again, 0)
         ok(again, frame, 2)
         again.receive({ t: 'commit', seq: 2 })
@@ -603,7 +603,7 @@ describe('the overlay of a queued write', () => {
         const a = noteRow('a', 'alice')
         let unknown: object
         if (kind === 'another connection') {
-            const other = connect({ url: URL, userId: USER, webSocketFactory: fakeSockets().factory })
+            const other = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: fakeSockets().factory })
             connections.push(other)
             const otherNotes = createFerrobaseCollection({ connection: other, package: 'notes', collection: schema.notes })
             unknown = otherNotes.insert(insertOf(a))
@@ -664,7 +664,7 @@ describe('the overlay of a queued write', () => {
         await at('the held load', slowFaults.untilHeld('load'))
         const socket = socketAt(opened.sockets, 0)
         socket.fireOpen()
-        socket.receive(ready())
+        socket.receive(readyFor(socket))
         // No `sub` goes before the load ended: the snapshot cannot come before the restored overlay.
         expect(await pending(socket.sentFrame((frame) => frame.t === 'sub'))).toBe(true)
         slowFaults.held.delete('load')
@@ -723,7 +723,7 @@ describe('the overlay of a queued write', () => {
 
     it('with no queue the handler is the handler of 2a', async () => {
         const fakes = fakeSockets()
-        const connection = connect({ url: URL, userId: USER, webSocketFactory: fakes.factory, random: () => 0.5 })
+        const connection = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: fakes.factory, random: () => 0.5 })
         connections.push(connection)
         expect(connection.queue).toBeUndefined()
         const notes = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })

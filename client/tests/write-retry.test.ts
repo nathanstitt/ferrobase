@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
 import { MAX_WRITE_WAIT_MS, newWriteKey } from '../src/connection.ts'
-import { fakeSockets, ready } from './fake-socket.ts'
-import { note, testId, waitFor } from './helpers.ts'
+import { fakeSockets, fakeToken, ready } from './fake-socket.ts'
+import { connectAs, note, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 import { Gate } from './sockets.ts'
 
@@ -15,7 +15,7 @@ describe('a write that waits for the reconnect, on a real server', () => {
 
     // A connection of the user named `name`: its user id is `testId(name)`.
     function open(name: string, gate?: Gate): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: gate?.factory })
+        const connection = connectAs(server, testId(name), { webSocketFactory: gate?.factory })
         connections.push(connection)
         return connection
     }
@@ -111,7 +111,7 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
     function openFake(maxWriteWaitMs = WAIT_MS) {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs })
         connections.push(connection)
         const at = (index: number) => {
             const socket = fakes.sockets[index]

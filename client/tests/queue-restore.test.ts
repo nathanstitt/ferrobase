@@ -16,7 +16,7 @@ import type { WriteQueue } from '../src/queue.ts'
 import type { QueueStorage, StoredMutation } from '../src/queue-storage.ts'
 import { faulty } from './faulty-storage.ts'
 import { FrameGate } from './frame-gate.ts'
-import { mounted, testId, untilChanged } from './helpers.ts'
+import { connectAs, mounted, testId, untilChanged } from './helpers.ts'
 import { observed } from './queue-kit.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -81,7 +81,7 @@ describe('the restore of the queue with the real server', () => {
 
     /** A connection of `user` with no gate, that reads and changes the server's rows. */
     function writer(user: string) {
-        const connection = connect({ url: server.wsUrl, userId: testId(user), pingAfterMs: 1e9 })
+        const connection = connectAs(server, testId(user), { pingAfterMs: 1e9 })
         connections.push(connection)
         return connection
     }
@@ -101,7 +101,7 @@ describe('the restore of the queue with the real server', () => {
         const gate = new FrameGate({ pass: () => passing, holdWrites: options.holdWrites ?? false })
         const { storage: failing, faults } = faulty(inner)
         const watch = observed(failing)
-        const connection = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
+        const connection = connectAs(server, testId(user), { webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
         connections.push(connection)
         const register = options.register ?? ['notes', 'authors']
         const notes = register.includes('notes') ? createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes }) : null

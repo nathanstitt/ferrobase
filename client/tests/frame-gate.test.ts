@@ -2,7 +2,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { type Connection, connect, type Row, type SubscriptionHandlers } from '../src/index.ts'
 import { FrameGate } from './frame-gate.ts'
-import { note, testId } from './helpers.ts'
+import { connectAs, note, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 // The snapshots that reach a plain subscription, as lists of ids.
@@ -42,13 +42,13 @@ describe('the frame gate', () => {
 
     // A connection with no gate, to write the rows of a test.
     function direct(): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId('alice') })
+        const connection = connectAs(server, testId('alice'))
         connections.push(connection)
         return connection
     }
 
     function open(gate: FrameGate): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory })
+        const connection = connectAs(server, testId('alice'), { webSocketFactory: gate.factory })
         connections.push(connection)
         return connection
     }
@@ -192,7 +192,7 @@ describe('the frame gate', () => {
         const seen: string[] = []
         ws.addEventListener('message', (event) => seen.push(`message ${String(JSON.parse(String(event.data)).t)}`))
         ws.addEventListener('close', (event) => seen.push(`close ${event.code}`))
-        ws.addEventListener('open', () => ws.send(JSON.stringify({ t: 'hello', protocol: 999, userId: testId('alice') })))
+        ws.addEventListener('open', () => ws.send(JSON.stringify({ t: 'hello', protocol: 999, token: 'not read: the protocol is refused first' })))
         // The server refuses the protocol with an error, then closes with 4001.
         await gate.next((frame) => frame.t === 'close')
         expect(gate.held().map((held) => [held.frame.t, held.frame.code])).toEqual([

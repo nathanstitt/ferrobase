@@ -7,9 +7,10 @@ import { connect, type QueuedWrite } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { FerrobaseError, WriteOp } from '../src/protocol.ts'
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
-import { type FakeSocket, fakeSockets } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 import {
+    authOf,
     closeConnections,
     connections,
     handlers,
@@ -212,7 +213,7 @@ describe('close and sign-out', () => {
         const reports: unknown[] = []
         const make = () => {
             const { factory } = fakeSockets()
-            const made = connect({ url: URL, userId: USER, webSocketFactory: factory, queue: own, onProtocolError: (error) => reports.push(error) })
+            const made = connect({ url: URL, auth: authOf(USER), webSocketFactory: factory, queue: own, onProtocolError: (error) => reports.push(error) })
             connections.push(made)
             return made
         }
@@ -277,7 +278,7 @@ describe('close and sign-out', () => {
         const { factory } = fakeSockets()
         const made = connect({
             url: URL,
-            userId: USER,
+            auth: authOf(USER),
             webSocketFactory: factory,
             queue: failing,
             onProtocolError: (error) => {
@@ -308,7 +309,7 @@ describe('close and sign-out', () => {
 
     it('signOut with no queue closes the connection and resolves', async () => {
         const { factory } = fakeSockets()
-        const connection = connect({ url: URL, userId: USER, webSocketFactory: factory })
+        const connection = connect({ url: URL, auth: () => fakeToken(USER), webSocketFactory: factory })
         connections.push(connection)
         await connection.signOut()
         expect(connection.status()).toBe('closed')
@@ -316,10 +317,8 @@ describe('close and sign-out', () => {
 })
 
 describe('a permanent failure', () => {
-    it.each([
-        ['unsupported_protocol', 4001],
-        ['unknown_user', 4002],
-    ] as const)('%s keeps the entries and their promises, reports one time, and refuses a new write', async (code, closeCode) => {
+    // A refused token is not a permanent failure: see 'signOut after the end of the session deletes the store'.
+    it.each([['unsupported_protocol', 4001]] as const)('%s keeps the entries and their promises, reports one time, and refuses a new write', async (code, closeCode) => {
         const inner = memoryQueue()
         const { connection, link, sockets, faults, reports } = opened(inner)
         await faults.untilDone('load', 1)
@@ -343,7 +342,7 @@ describe('a permanent failure', () => {
         expect(keysOn(again)).toEqual([one.key, two.key])
     })
 
-    it('signOut after unknown_user deletes the store', async () => {
+    it('signOut after the end of the session deletes the store', async () => {
         const inner = memoryQueue()
         const { connection, link, sockets, faults } = opened(inner)
         await faults.untilDone('load', 1)
@@ -351,10 +350,12 @@ describe('a permanent failure', () => {
         await write.stored
         const socket = sockets[0] as FakeSocket
         socket.fireOpen()
-        socket.receive({ t: 'error', code: 'unknown_user', message: 'who' })
-        socket.fireClose(4002)
+        socket.receive({ t: 'error', code: 'session_ended', message: 'the session ended' })
+        socket.fireClose(4003)
+        // The end keeps the store (ruling R-d): the write ends with `closed`, its entry stays.
+        await expect(write.answered).rejects.toMatchObject({ code: 'closed' })
+        expect((await stored(inner)).entries).toHaveLength(1)
         await connection.signOut()
-        await expect(write.answered).rejects.toMatchObject({ code: 'signed_out' })
         expect(await stored(inner)).toEqual({ entries: [], refused: [] })
     })
 })

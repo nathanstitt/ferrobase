@@ -6,8 +6,11 @@ export type TokenReason = 'connect' | 'refused'
 
 /** The private side of an `Auth`, for `connect`. */
 export interface AuthLink {
-    /** A token for the next `hello`, or null when no user is signed in. `refused` makes a new one (a refresh). */
-    tokenFor(reason: TokenReason): Promise<string | null>
+    /**
+     * A token for the next `hello`, or null when no user is signed in. `refused` makes a new one (a refresh). A live
+     * token in memory comes at once (not a promise), so that the socket opens at once.
+     */
+    tokenFor(reason: TokenReason): string | null | Promise<string | null>
     /** The server ended the session (close 4003, or a second 4002): `signedOut`, with no listener and `lastUserId` kept. */
     sessionEnded(): Promise<void>
     /**

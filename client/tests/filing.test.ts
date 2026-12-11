@@ -36,7 +36,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import type { KeySet } from '../src/filing.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
 import { keyLoadOf, testId } from './helpers.ts'
 import { registryOf } from '../src/registry.ts'
@@ -664,7 +664,7 @@ describe('filings against a seeded fake server', () => {
         // runs out.
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
         // `random` gives the back-off no jitter: a reconnect comes after exactly RECONNECT_DELAYS_MS[0].
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => protocolErrors.push(error.code), random: () => 0.5, pingAfterMs: 1e9 })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => protocolErrors.push(error.code), random: () => 0.5, pingAfterMs: 1e9 })
         connections.push(connection)
         const first = fakes.sockets[0] as FakeSocket
         first.fireOpen()

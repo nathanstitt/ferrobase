@@ -12,7 +12,7 @@ import {
     type WriteOp,
 } from '../src/protocol.ts'
 import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, READY_TIME, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, READY_TIME, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
@@ -449,7 +449,7 @@ describe('the filter of each frame that leaves the client', () => {
         vi.useFakeTimers()
         const fakes = fakeSockets()
         const reports: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, onProtocolError: (error) => reports.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5, onProtocolError: (error) => reports.push(error) })
         connections.push(connection)
         const socket = (index: number): FakeSocket => {
             const found = fakes.sockets[index]

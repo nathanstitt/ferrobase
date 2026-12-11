@@ -2,11 +2,14 @@
 // `auth.fetch`, sign-out and its hooks for the offline queue (ruling R-d), and the token source of `connect`. The server
 // is `ferrobase-test` (tests/auth-server.ts), whose clock a test moves. Each wait is on an event.
 
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
 import { keysOf, sha256Hex } from '../src/auth/storage.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
+import { FakeSocket } from './fake-socket.ts'
 import { untilEvent } from './helpers.ts'
 
 let server: AuthServer
@@ -190,6 +193,25 @@ describe('the token source of connect', () => {
         expect(reasons).toEqual(['connect'])
     })
 
+    it('a token that the source gives at once opens the socket at once: a function, or an Auth with a live token', async () => {
+        const made: FakeSocket[] = []
+        const factory = () => {
+            const socket = new FakeSocket()
+            made.push(socket)
+            return socket as unknown as WebSocket
+        }
+        const script = connect({ url: 'wss://fake.test/ws', auth: () => 'a-token', webSocketFactory: factory })
+        connections.push(script)
+        expect(made).toHaveLength(1)
+        made[0]?.fireOpen()
+        expect(made[0]?.frames()[0]).toEqual({ t: 'hello', protocol: 6, token: 'a-token' })
+        const auth = createAuth({ url: server.url, storage: memoryStorage(), plainStorage: memoryStorage() })
+        await auth.signIn('alice@example.test', PASSWORD)
+        const signedIn = connect({ url: 'wss://fake.test/ws', auth, webSocketFactory: factory })
+        connections.push(signedIn)
+        expect(made).toHaveLength(2)
+    })
+
     it('the state goes to signedIn after a start with a stored refresh token', async () => {
         const storage = memoryStorage()
         const first = createAuth({ url: server.url, storage, plainStorage: memoryStorage() })
@@ -211,6 +233,50 @@ describe('the keys of the stores', () => {
             user: `ferrobase.user.${sha256Hex('https://app.example.com').slice(0, 16)}`,
             refresh: `ferrobase.refresh.${sha256Hex('https://app.example.com').slice(0, 16)}`,
         })
+    })
+})
+
+describe('the tests and the dev mode (plan Task 17)', () => {
+    /** The argument text of each call of the function `connect` in `text`: from its open parenthesis to its close. */
+    function connectCalls(text: string): string[] {
+        const calls: string[] = []
+        for (const match of text.matchAll(/(^|[^\w.$])connect\(/g)) {
+            const open = (match.index ?? 0) + match[0].length - 1
+            let depth = 0
+            for (let index = open; index < text.length; index += 1) {
+                const char = text[index]
+                if (char === '(') depth += 1
+                if (char === ')') depth -= 1
+                if (depth === 0) {
+                    calls.push(text.slice(open, index + 1))
+                    break
+                }
+            }
+        }
+        return calls
+    }
+
+    function testFiles(dir: string): string[] {
+        return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+            const path = join(dir, entry.name)
+            if (entry.isDirectory()) return entry.name === 'node_modules' ? [] : testFiles(path)
+            return /\.tsx?$/.test(entry.name) ? [path] : []
+        })
+    }
+
+    it('no test connects with a user id', () => {
+        const files = testFiles(import.meta.dirname)
+        expect(files.length).toBeGreaterThan(20)
+        const calls = files.flatMap((file) => connectCalls(readFileSync(file, 'utf8')).map((call) => ({ file, call })))
+        expect(calls.length).toBeGreaterThan(20)
+        // `userId: x`, or the short form `{ userId }` of a property.
+        const withUserId = calls.filter(({ call }) => /\buserId\s*:|[{,]\s*userId\s*[,}]/.test(call)).map(({ file }) => relative(import.meta.dirname, file))
+        expect([...new Set(withUserId)]).toEqual([])
+        // Positive control: the check finds both forms in a call.
+        // The name is put together, so that this file holds no such call itself.
+        const name = 'connect'
+        const sample = `${name}({ url, userId: 'a' }); ${name}({ url, userId }); re${name}({ userId: 'b' })`
+        expect(connectCalls(sample).filter((call) => /\buserId\s*:|[{,]\s*userId\s*[,}]/.test(call))).toHaveLength(2)
     })
 })
 

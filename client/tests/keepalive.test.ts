@@ -11,7 +11,7 @@ import {
     RECONNECT_DELAYS_MS,
     type Row,
 } from '../src/index.ts'
-import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const NOOP = {
@@ -46,7 +46,7 @@ describe('keepalive and close codes', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: (error) => reports.push(error),
@@ -183,35 +183,47 @@ describe('keepalive and close codes', () => {
         return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'unsupported_protocol' })
     })
 
-    it('the close code 4002 (unknown user) stops the connection for good, also with no error frame before it', () => {
+    it('the close code 4002 (a refused token) gets a new token at once; a second 4002 in sequence stops the connection (signed_out)', () => {
         const { connection, socket, count } = openFake({ ready: false })
         socket(0).fireClose(4002)
-        vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
-        expect(count()).toBe(1)
-        expect(connection.status()).toBe('closed')
-        expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
-        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'unknown_user' })
-    })
-
-    it('an unknown_user error and then close 4002 report once and never reconnect', () => {
-        const { socket, count } = openFake({ ready: false })
-        socket(0).receive({ t: 'error', code: 'unknown_user', message: 'unknown user "alice"' })
-        socket(0).fireClose(4002)
-        vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
-        expect(count()).toBe(1)
-        expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
-    })
-
-    it('an error with no id before ready, then close 4002, stops the connection for good with that error, reported once', () => {
-        const { connection, socket, count } = openFake({ ready: false })
-        socket(0).receive({ t: 'error', code: 'invalid_message', message: 'the user id must be a ULID' })
+        // The token source answers at once, so the second socket is there with no wait.
+        expect(count()).toBe(2)
         expect(reports).toEqual([])
-        socket(0).fireClose(4002)
+        socket(1).fireOpen()
+        socket(1).fireClose(4002)
         vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
-        expect(count()).toBe(1)
+        expect(count()).toBe(2)
         expect(connection.status()).toBe('closed')
-        expect(reports.map((error) => [error.code, error.message])).toEqual([['invalid_message', 'the user id must be a ULID']])
-        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'invalid_message' })
+        expect(reports.map((error) => error.code)).toEqual(['signed_out'])
+        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'signed_out' })
+    })
+
+    it('an invalid_token error and then close 4002 report nothing and connect again; after a ready, a 4002 is a first one again', () => {
+        const { socket, count } = openFake({ ready: false })
+        socket(0).receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        socket(0).fireClose(4002)
+        expect(count()).toBe(2)
+        expect(reports).toEqual([])
+        socket(1).fireOpen()
+        socket(1).receive(ready())
+        socket(1).fireClose(4002)
+        expect(count()).toBe(3)
+        expect(reports).toEqual([])
+    })
+
+    it('an invalid_token error before each of two 4002 in sequence stops the connection, reported once with that code', () => {
+        const { connection, socket, count } = openFake({ ready: false })
+        socket(0).receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        socket(0).fireClose(4002)
+        socket(1).fireOpen()
+        socket(1).receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
+        socket(1).fireClose(4002)
+        vi.advanceTimersByTime(10 * (PING_AFTER_MS + PONG_TIMEOUT_MS))
+        expect(count()).toBe(2)
+        expect(connection.status()).toBe('closed')
+        expect(reports.map((error) => error.code)).toEqual(['signed_out'])
+        expect(reports[0]?.message).toContain('invalid_token')
+        return expect(connection.write(insertOps({ id: testId('n1') }))).rejects.toMatchObject({ code: 'signed_out' })
     })
 
     it('an error with no id before ready, then another close, is reported once and the client reconnects', () => {

@@ -313,10 +313,12 @@ export function createAuth(options: CreateAuthOptions): Auth {
         if (state === 'signedOut' || state === 'pending') {
             return null
         }
-        if (access !== null && access.expiresAt - Date.now() >= ACCESS_TOKEN_MARGIN_MS) {
-            return access.token
-        }
-        return renew()
+        return liveToken() ?? renew()
+    }
+
+    // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more, else null.
+    function liveToken(): string | null {
+        return access !== null && access.expiresAt - Date.now() >= ACCESS_TOKEN_MARGIN_MS ? access.token : null
     }
 
     // A call of a bearer route; after `token_expired`, one more with a new token.
@@ -509,13 +511,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
     }
 
     setAuthLink(made, {
-        async tokenFor(reason: TokenReason) {
+        tokenFor(reason: TokenReason) {
             const state = store.fields.state
             if (state === 'signedOut' || state === 'pending') {
                 return null
             }
             // After a refused `hello` the token in memory is no good: a refresh makes a new one.
-            return reason === 'refused' ? refresh() : accessToken()
+            if (reason === 'refused') {
+                return refresh()
+            }
+            // A live token in memory comes at once, so that the socket opens at once.
+            return liveToken() ?? accessToken()
         },
         sessionEnded: ended,
         queueUser() {

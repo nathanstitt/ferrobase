@@ -295,10 +295,11 @@ export interface Connection {
 
 /**
  * A token source for a script (1c spec section 25): the connection calls it before each `hello`, with `connect`, or
- * with `refused` after the server refused the last token (close 4002). An API token is `async () => token`. Null means
- * "signed out": a function source has no way to report a change, so the connection then stops (`signed_out`).
+ * with `refused` after the server refused the last token (close 4002). An API token is `() => token`: a token given at
+ * once (not a promise) opens the socket at once. Null means "signed out": a function source has no way to report a
+ * change, so the connection then stops (`signed_out`).
  */
-export type TokenSource = (reason: TokenReason) => Promise<string | null>
+export type TokenSource = (reason: TokenReason) => string | null | Promise<string | null>
 
 /**
  * How long a write waits, counted from its creation, in every state of the connection (open with no
@@ -1997,8 +1998,8 @@ export function connect(options: ConnectOptions): Connection {
     }
 
 
-    // A new attempt to connect. With a token source it first gets the token of the `hello` (1c spec section 25); the
-    // dev mode's user id opens the socket at once.
+    // A new attempt to connect. With a token source it first gets the token of the `hello` (1c spec section 25); a token
+    // that the source gives at once (not a promise) opens the socket at once, as the dev mode's user id does.
     function open(reason: TokenReason = 'connect') {
         state = 'connecting'
         isReady = false
@@ -2008,25 +2009,35 @@ export function connect(options: ConnectOptions): Connection {
         }
         tokenAttempt += 1
         const attempt = tokenAttempt
-        tokenSource(reason).then(
-            (token) => {
-                if (stopped || attempt !== tokenAttempt) {
-                    return
-                }
-                if (token === null) {
-                    waitForToken()
-                    return
-                }
-                openSocket(token)
-            },
-            () => {
-                // The source could not make a token now (no network): a failed attempt, with the back-off.
-                if (!stopped && attempt === tokenAttempt) {
-                    state = 'closed'
-                    retryLater()
-                }
+        const take = (token: string | null) => {
+            if (stopped || attempt !== tokenAttempt) {
+                return
             }
-        )
+            if (token === null) {
+                waitForToken()
+                return
+            }
+            openSocket(token)
+        }
+        const failed = () => {
+            // The source could not make a token now (no network): a failed attempt, with the back-off.
+            if (!stopped && attempt === tokenAttempt) {
+                state = 'closed'
+                retryLater()
+            }
+        }
+        let given: string | null | Promise<string | null>
+        try {
+            given = tokenSource(reason)
+        } catch {
+            failed()
+            return
+        }
+        if (given === null || typeof given === 'string') {
+            take(given)
+            return
+        }
+        given.then(take, failed)
     }
 
     // The token source has no token: no user is signed in. An `Auth` reports its sign-in, and the connection tries again

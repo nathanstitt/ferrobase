@@ -1,4 +1,56 @@
 import { onTestFinished, vi } from 'vitest'
+import { createAuth } from '../src/auth/index.ts'
+import { keysOf, memoryStorage } from '../src/auth/storage.ts'
+import { type ConnectBase, type Connection, connect } from '../src/connection.ts'
+
+/** What `connectAs` needs of a test server: its URLs, and an access token of a user (`ferrobase auth token`). */
+export interface TokenServer {
+    url: string
+    wsUrl: string
+    tokenFor(userId: string, fresh?: boolean): Promise<string>
+}
+
+/** The `sid` claim of an access token (a JWT): the id of its session. */
+function sessionOf(token: string): string {
+    const payload = token.split('.')[1] ?? ''
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { sid?: unknown }
+    if (typeof claims.sid !== 'string') throw new Error('an access token with no sid')
+    return claims.sid
+}
+
+/**
+ * A connection of `userId` to the test server, with a token of `ferrobase auth token` (plan Task 17): no test passes a
+ * user id to `connect`. With no queue, the token source is a function: a `refused` call (close 4002) gets a new session.
+ * With a queue, the source is an `Auth` whose last user is `userId` (the queue's user), and whose refresh gives a token
+ * of the CLI.
+ */
+export function connectAs(server: TokenServer, userId: string, options: Omit<ConnectBase, 'url'> & { url?: string } = {}): Connection {
+    const url = options.url ?? server.wsUrl
+    if (options.queue === undefined) {
+        return connect({ ...options, url, auth: (reason) => server.tokenFor(userId, reason === 'refused') })
+    }
+    const plainStorage = memoryStorage()
+    void plainStorage.set(keysOf(server.url).user, userId)
+    let refreshes = 0
+    const answers = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+        const target = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (!target.endsWith('/api/auth/refresh')) {
+            return fetch(input, init)
+        }
+        // The first refresh takes the user's token; a later one (after a refused `hello`) a new session.
+        refreshes += 1
+        const accessToken = await server.tokenFor(userId, refreshes > 1)
+        const body = {
+            accessToken,
+            expiresAt: Date.now() + 9 * 60_000,
+            user: { id: userId, name: userId, email: null, username: null, role: 'member', superuser: false, emailVerified: false },
+            session: { id: sessionOf(accessToken), kind: 'user', mfa: false, provedAt: 0 },
+        }
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const auth = createAuth({ url: server.url, plainStorage, fetch: answers as typeof fetch })
+    return connect({ ...options, url, auth })
+}
 
 /**
  * Records what the code under test writes to stderr from now until the end of the test: `console.error`,

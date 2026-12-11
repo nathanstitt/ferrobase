@@ -18,9 +18,9 @@ import { holds } from '../src/collection.ts'
 import type { Scalar } from '../src/protocol.ts'
 import { collection, type CompiledCollection, coreSchema, defineSchema, type InferInsert, json } from '../src/schema.ts'
 import type { Condition } from '../src/wire.ts'
-import { fakeSockets, ready } from './fake-socket.ts'
+import { fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
-import { mounted, testId, waitFor } from './helpers.ts'
+import { connectAs, mounted, testId, waitFor } from './helpers.ts'
 import { buildWordWhere, random } from './null-trees.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -42,7 +42,7 @@ describe('ferrobaseCollection', () => {
 
     // A connection of the user named `name`: its user id is `testId(name)`.
     function connectionFor(name: string, gate?: Gate): Connection {
-        const real = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: gate?.factory })
+        const real = connectAs(server, testId(name), { webSocketFactory: gate?.factory })
         connections.push(real)
         return {
             ...real,
@@ -117,7 +117,7 @@ describe('ferrobaseCollection', () => {
 
     it('a load that starts while the collection writes, on a closed connection, fails with offline and reports nothing else', async () => {
         const errors: FerrobaseError[] = []
-        const real = connect({ url: server.wsUrl, userId: testId('alice'), onProtocolError: (error) => errors.push(error) })
+        const real = connectAs(server, testId('alice'), { onProtocolError: (error) => errors.push(error) })
         connections.push(real)
         await connectionFor('bob').write(['n1', 'n2', 'n3', 'n4', 'n5', 'n6'].map((name) => ({ op: 'insert', collection: 'notes/notes', row: newNote(name, 'bob', `title ${7 - Number(name.slice(1))}`) })))
         const notes = createCollection(ferrobaseCollection({ connection: real, package: 'notes', collection: schema.notes }))
@@ -200,12 +200,12 @@ describe('ferrobaseCollection', () => {
         expect(view.toArray).toHaveLength(0)
     })
 
-    it('a user id that is no ULID fails every load and write with the server\'s invalid_message, and the client does not reconnect', async () => {
+    it('a token that the server refuses fails every load and write with signed_out after one more try, and the client does not reconnect', async () => {
         let opened = 0
         const reports: FerrobaseError[] = []
         const connection = connect({
             url: server.wsUrl,
-            userId: 'alice',
+            auth: () => 'not a token',
             webSocketFactory: (url) => {
                 opened += 1
                 return new WebSocket(url)
@@ -214,20 +214,20 @@ describe('ferrobaseCollection', () => {
         })
         connections.push(connection)
         const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
-        const isRefusal = (error: unknown) =>
-            error instanceof FerrobaseError && error.code === 'invalid_message' && /the user id must be a ULID/.test(error.message)
+        const isRefusal = (error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out' && /invalid_token/.test(error.message)
         const view = everything(notes)
         await expect(view.preload()).rejects.toSatisfy(isRefusal)
         await waitFor(() => connection.status() === 'closed', 'the connection to be closed')
         // The health of the live query holds the same error as the load.
         expect(view.status).toBe('error')
-        expect(view.health.error).toMatchObject({ code: 'invalid_message', message: expect.stringMatching(/the user id must be a ULID/) })
+        expect(view.health.error).toMatchObject({ code: 'signed_out', message: expect.stringMatching(/invalid_token/) })
         expect(reports).toHaveLength(1)
         expect(reports[0]).toSatisfy(isRefusal)
         await expect(connection.write([{ op: 'insert', collection: 'notes/notes', row: newNote('n1', 'alice') }])).rejects.toSatisfy(isRefusal)
-        // Closed for good: a load after the refusal fails at once, and no socket opened after the first.
+        // Closed for good: a load after the refusal fails at once, and no socket opened after the second (the one more
+        // try with a token of the `refused` call).
         await expect(everything(notes).preload()).rejects.toSatisfy(isRefusal)
-        expect(opened).toBe(1)
+        expect(opened).toBe(2)
         expect(connection.status()).toBe('closed')
     })
 
@@ -343,7 +343,7 @@ describe('ferrobaseCollection', () => {
         }
         const local = createCollection(localOnlyCollectionOptions({ getKey: (row: (typeof rows)[number]) => row.id, initialData: rows }))
         const sent: Row[][] = []
-        const real = connect({ url: server.wsUrl, userId: testId('bob') })
+        const real = connectAs(server, testId('bob'))
         connections.push(real)
         const recording: Connection = {
             ...real,
@@ -528,7 +528,7 @@ describe('ferrobaseCollection', () => {
         }
         const local = createCollection(localOnlyCollectionOptions({ getKey: (row: (typeof rows)[number]) => row.id, initialData: rows }))
         const sent: Row[][] = []
-        const real = connect({ url: server.wsUrl, userId: testId('alice') })
+        const real = connectAs(server, testId('alice'))
         connections.push(real)
         const recording: Connection = {
             ...real,
@@ -890,10 +890,21 @@ describe('ferrobaseCollection', () => {
         // The live query adds its own `$` properties to each row; the fields are the rest.
         const fieldsOf = (row: object | undefined) => Object.fromEntries(Object.entries(row ?? {}).filter(([key]) => !key.startsWith('$')))
         const own = fieldsOf(view.toArray.find((row) => row.id === testId('alice')))
-        expect(own).toEqual({ id: testId('alice'), name: '', role: 'member', email: null, username: null, email_verified: false, disabled: false, superuser: false, _version: 1 })
+        // tests/server.ts makes each user with `ferrobase auth create-user`: an email and a name.
+        expect(own).toEqual({
+            id: testId('alice'),
+            name: 'alice',
+            role: 'member',
+            email: 'alice@example.test',
+            username: null,
+            email_verified: false,
+            disabled: false,
+            superuser: false,
+            _version: 1,
+        })
         // The example app has no manager roles: another user's private fields are not sent.
         const other = fieldsOf(view.toArray.find((row) => row.id === testId('bob')))
-        expect(other).toEqual({ id: testId('bob'), name: '', _version: 1 })
+        expect(other).toEqual({ id: testId('bob'), name: 'bob', _version: 1 })
     })
 })
 
@@ -1367,7 +1378,7 @@ describe('ordered loads on a fake socket', () => {
     // The adapter's `sync` called by the test, with a commit whose receipt the test can hold back.
     function adapter(options: { holdCommits?: boolean } = {}) {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = fakes.sockets[0]
         if (!socket) throw new Error('no socket')
@@ -1576,7 +1587,7 @@ describe('ordered loads on a fake socket', () => {
 
     it('a load that is unloaded before its first snapshot settles: isLoadingSubset turns false, and a late snapshot writes no row', async () => {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = fakes.sockets[0]
         if (!socket) throw new Error('no socket')
@@ -1597,7 +1608,7 @@ describe('ordered loads on a fake socket', () => {
 
     it('a query that joins a shared window after a delete inside it reaches the full limit: core asks for the missing row by a cursor load', async () => {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = fakes.sockets[0]
         if (!socket) throw new Error('no socket')
@@ -1651,7 +1662,7 @@ describe('ordered loads on a fake socket', () => {
         function reconnectable() {
             vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
             const fakes = fakeSockets()
-            const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
+            const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5 })
             connections.push(connection)
             const socket = (index: number) => {
                 const found = fakes.sockets[index]
@@ -1804,7 +1815,7 @@ describe('ordered loads on a fake socket', () => {
 
     it('the collection options ask core for lexical text order and an eager BasicIndex', () => {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const options = ferrobaseCollection({ connection, package: 'notes', collection: schema.notes })
         expect(options.defaultStringCollation).toEqual({ stringSort: 'lexical' })

@@ -28,6 +28,11 @@ process.on('exit', () => {
 export interface TestServer {
     url: string
     wsUrl: string
+    /**
+     * An access token of `userId` (`ferrobase auth token --user <id> --json`). The same token comes again for the same
+     * user until `fresh` asks for a new session (a connection whose `hello` the server refused).
+     */
+    tokenFor(userId: string, fresh?: boolean): Promise<string>
     stop(): Promise<void>
     /**
      * Stops the server and starts it again on the same port and data directory. `options` replaces those of the start
@@ -46,9 +51,13 @@ interface Started {
 const START_DEADLINE_MS = 60_000
 
 // The users that the client tests act as: `owner` is a relation to `users`, so each must exist. A user id is
-// `testId(name)`. tests/rules.test.ts acts as dave (an admin), erin and frank.
-const DEV_USERS = ['alice', 'bob', 'dave', 'erin', 'frank']
-const DEV_ROLES: Readonly<Record<string, string>> = { dave: 'admin' }
+// `testId(name)`. tests/rules.test.ts acts as dave (an admin), erin and frank. The server makes no user: each is made
+// with `ferrobase auth create-user` before the first start (plan Task 17).
+const USERS = ['alice', 'bob', 'dave', 'erin', 'frank']
+const ROLES: Readonly<Record<string, string>> = { dave: 'admin' }
+
+/** The password of each user of the test server. */
+export const TEST_PASSWORD = 'correct horse battery staple 41'
 
 /** What a test can change in the server that it starts. */
 export interface ServerOptions {
@@ -58,23 +67,60 @@ export interface ServerOptions {
      */
     aggregateIntervalMs?: number
     /**
-     * Roles to set, by user name, in addition to dave's `admin` (`--dev-user <id>:<role>`). A user that is not named keeps
-     * the role that it has. The role is part of the session fingerprint, so a restart that changes the role of a user
-     * gives that user's next `ready` as not resumed.
+     * Roles to set, by user name, in addition to dave's `admin` (`ferrobase auth set-role` while the server is stopped).
+     * A user that is not named keeps the role that it has. The role is part of the session fingerprint, so a restart
+     * that changes the role of a user gives that user's next `ready` as not resumed.
      */
     roles?: Readonly<Record<string, string>>
 }
 
-function launch(dataDir: string, port: number, options: ServerOptions): Promise<Started> {
-    const roles: Record<string, string | undefined> = { ...DEV_ROLES, ...options.roles }
-    const devUsers = DEV_USERS.flatMap((name) => {
-        const role = roles[name]
-        return ['--dev-user', role === undefined ? testId(name) : `${testId(name)}:${role}`]
+/** Runs `ferrobase <args>` with `stdin`, and gives its stdout. A failure rejects with its stderr. */
+function run(args: readonly string[], stdin?: string): Promise<string> {
+    return new Promise((resolveRun, rejectRun) => {
+        const child = execFile(binary, [...args], (error, stdout, stderr) => {
+            if (error !== null) {
+                rejectRun(new Error(`ferrobase ${args.slice(0, 2).join(' ')} failed: ${error.message} ${stdout} ${stderr}`))
+                return
+            }
+            resolveRun(stdout)
+        })
+        child.stdin?.end(stdin ?? '')
     })
+}
+
+/** Runs `ferrobase auth <args> --data <dir> --json` with no server (the direct path) and gives its `result`. */
+async function auth(dataDir: string, args: readonly string[], stdin?: string): Promise<Record<string, unknown>> {
+    const direct = ['--app', exampleApp(), '--public-url', 'http://localhost']
+    const answer = JSON.parse(await run(['auth', ...args, '--data', dataDir, '--json', ...direct], stdin)) as
+        | { ok: true; result: Record<string, unknown> }
+        | { ok: false; error: { code: string; message: string } }
+    if (!answer.ok) {
+        throw new Error(`ferrobase auth ${args[0]}: ${answer.error.code}: ${answer.error.message}`)
+    }
+    return answer.result
+}
+
+// The users, made one at a time: each command takes the lock of the data directory.
+async function makeUsers(dataDir: string): Promise<void> {
+    for (const name of USERS) {
+        const role = ROLES[name] ?? 'member'
+        await auth(dataDir, ['create-user', '--email', `${name}@example.test`, '--role', role, '--id', testId(name), '--name', name, '--password-stdin'], `${TEST_PASSWORD}\n`)
+    }
+}
+
+// The roles of `options`, set while the server is stopped.
+async function setRoles(dataDir: string, options: ServerOptions): Promise<void> {
+    for (const [name, role] of Object.entries(options.roles ?? {})) {
+        await auth(dataDir, ['set-role', '--user', testId(name), '--role', role])
+    }
+}
+
+function launch(dataDir: string, port: number, options: ServerOptions): Promise<Started> {
     const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
     // The first start is on port 0, so the URL has no port. The origin is local, which the sync server lets in anyway.
     const publicUrl = ['--public-url', 'http://localhost']
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), ...publicUrl, '--insecure-dev-auth', ...interval, ...devUsers], {
+    // `serve` needs the dev flag until plan Task 19; each client test connects with a token.
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), ...publicUrl, '--insecure-dev-auth', ...interval], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)
@@ -112,27 +158,64 @@ function terminate(child: ChildProcess): Promise<void> {
 
 export async function startServer(options: ServerOptions = {}): Promise<TestServer> {
     const dataDir = mkdtempSync(join(tmpdir(), 'ferrobase-test-'))
+    await makeUsers(dataDir)
+    await setRoles(dataDir, options)
     let current = await launch(dataDir, 0, options)
     let currentOptions = options
     // The same port is needed after a restart, so that the client reconnects to the same url.
     const port = current.port
+    // The token of each user, made at its first use. A token holds no role (the server reads it at each `hello`), so a
+    // change of role keeps it.
+    const tokens = new Map<string, Promise<string>>()
+    // The `auth token` commands that run: a stop waits for them, so that none takes the direct path into a data
+    // directory that the stop removes.
+    const commands = new Set<Promise<unknown>>()
+    const settled = () => Promise.allSettled([...commands])
     return {
         url: `http://127.0.0.1:${port}`,
         wsUrl: `ws://127.0.0.1:${port}/ws`,
+        tokenFor(userId, fresh = false) {
+            const known = tokens.get(userId)
+            if (known !== undefined && !fresh) {
+                return known
+            }
+            // Through the control socket of the running server.
+            const command = run(['auth', 'token', '--user', userId, '--data', dataDir, '--json'])
+            commands.add(command)
+            command.then(
+                () => commands.delete(command),
+                () => commands.delete(command)
+            )
+            const made = command.then((stdout) => {
+                const answer = JSON.parse(stdout) as { ok: boolean; result?: { accessToken?: unknown } }
+                if (!answer.ok || typeof answer.result?.accessToken !== 'string') {
+                    throw new Error(`ferrobase auth token gave no access token for ${userId}`)
+                }
+                return answer.result.accessToken
+            })
+            // A failed command is not kept: the next call tries again.
+            made.catch(() => {
+                if (tokens.get(userId) === made) tokens.delete(userId)
+            })
+            tokens.set(userId, made)
+            return made
+        },
         async stop() {
+            await settled()
             await terminate(current.child)
             rmSync(dataDir, { recursive: true, force: true })
         },
         async restart(options) {
             currentOptions = options ?? currentOptions
+            await settled()
             await terminate(current.child)
+            await setRoles(dataDir, currentOptions)
             current = await launch(dataDir, port, currentOptions)
         },
         async restartWithNewId() {
+            await settled()
             await terminate(current.child)
-            await new Promise<void>((resolveRun, rejectRun) => {
-                execFile(binary, ['data', 'new-id', '--data', dataDir], (error) => (error === null ? resolveRun() : rejectRun(error)))
-            })
+            await run(['data', 'new-id', '--data', dataDir])
             current = await launch(dataDir, port, currentOptions)
         },
     }

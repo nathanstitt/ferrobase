@@ -3,7 +3,7 @@
 // after a wait, and the app gets no error (spec section 10). A fake socket and fake timers.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, RATE_RETRY_MS, type Row } from '../src/index.ts'
-import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 // An insert of the note named `name`: its id is `testId(name)`.
@@ -53,7 +53,7 @@ describe('pacing and rate_limited', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             now: () => Date.now(),
@@ -187,7 +187,7 @@ describe('pacing and rate_limited', () => {
 
     it('a write that waits in the send queue while the socket is open until its wait limit passes rejects with rate_limited and is never sent', async () => {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs: 5_000, now: () => Date.now() })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, maxWriteWaitMs: 5_000, now: () => Date.now() })
         connections.push(connection)
         const socket = fakes.sockets[0] as FakeSocket
         socket.fireOpen()
@@ -261,7 +261,7 @@ describe('write order under rate_limited refusals', () => {
 
     function openReady(limits: object = LIMITS) {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
         connections.push(connection)
         const socket = fakes.sockets[0] as FakeSocket
         socket.fireOpen()
