@@ -21,6 +21,7 @@ tokio.workspace = true
 rolldown = { workspace = true, features = ["experimental"] }
 rolldown_dev.workspace = true
 rolldown_utils.workspace = true
+rolldown_sourcemap.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
 oxc_resolver.workspace = true

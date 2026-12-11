@@ -29,6 +29,7 @@ use swc_ecma_transforms_base::{
 };
 use swc_ecma_visit::{VisitMut, VisitMutWith};
 
+use super::maps::{self, Stepped};
 use crate::error::BuildError;
 use crate::react_compiler::{Insertion, Insertions};
 
@@ -83,7 +84,20 @@ fn run(
     minify: bool,
     pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
 ) -> Result<String, BuildError> {
-    transform(step, file, code, syntax, Read::Program, minify, |cm, program| {
+    run_mapped(step, file, code, syntax, minify, false, pass).map(|stepped| stepped.code)
+}
+
+/// [`run`], with the map of the step when `maps` (the printer's map; the text is the same).
+fn run_mapped(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    minify: bool,
+    maps: bool,
+    pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
+) -> Result<Stepped, BuildError> {
+    transform_mapped(step, file, code, syntax, Read::Program, minify, maps, |cm, program| {
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, matches!(syntax, Syntax::Flow(_))).process(program);
@@ -105,6 +119,22 @@ fn transform(
     minify: bool,
     work: impl FnOnce(Lrc<SourceMap>, &mut Program) -> Result<(), String>,
 ) -> Result<String, BuildError> {
+    transform_mapped(step, file, code, syntax, read, minify, false, work).map(|stepped| stepped.code)
+}
+
+/// [`transform`], with the map of the printed text to `code` when `maps`. The map's one source is `file`. The printer
+/// is the same with and without the map, so the text is the same.
+#[expect(clippy::too_many_arguments, reason = "the arguments of `transform` and the flag of the map")]
+fn transform_mapped(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    read: Read,
+    minify: bool,
+    maps: bool,
+    work: impl FnOnce(Lrc<SourceMap>, &mut Program) -> Result<(), String>,
+) -> Result<Stepped, BuildError> {
     let failed = |reason: String| BuildError::NativeTransform { step, file: file.to_string(), reason };
     // SWC's parser and passes read thread-local state (marks, the error handler, the helpers), so all
     // the work runs inside the three scopes.
@@ -135,16 +165,27 @@ fn transform(
                     return Err(failed(reason));
                 }
                 let mut out = Vec::new();
+                let mut places = Vec::new();
                 {
                     let mut emitter = Emitter {
                         cfg: swc_ecma_codegen::Config::default().with_minify(minify),
                         cm: cm.clone(),
                         comments: None,
-                        wr: JsWriter::new(cm.clone(), "\n", &mut out, None),
+                        wr: JsWriter::new(cm.clone(), "\n", &mut out, maps.then_some(&mut places)),
                     };
                     emitter.emit_program(&program).map_err(|e| failed(format!("cannot print the result: {e}")))?;
                 }
-                String::from_utf8(out).map_err(|e| failed(format!("the result is not UTF-8: {e}")))
+                let code = String::from_utf8(out).map_err(|e| failed(format!("the result is not UTF-8: {e}")))?;
+                let map = if maps {
+                    let built = cm.build_source_map(&places, None, swc_common::source_map::DefaultSourceMapGenConfig);
+                    let mut json = Vec::new();
+                    built.to_writer(&mut json).map_err(|e| failed(format!("cannot write the source map: {e}")))?;
+                    let json = String::from_utf8(json).map_err(|e| failed(format!("the source map is not UTF-8: {e}")))?;
+                    Some(maps::parse(&json, file)?)
+                } else {
+                    None
+                };
+                Ok(Stepped { code, map })
             })
         })
     })
@@ -205,7 +246,25 @@ pub(crate) fn is_flow_spec(id: &str) -> bool {
 /// A [`BuildError::NativeTransform`] with the step `codegen` when `code` does not parse, or the spec
 /// has no view config (React Native's generator fails on it too).
 pub(crate) fn codegen(id: &str, code: &str) -> Result<String, BuildError> {
-    transform(CODEGEN, id, code, spec_syntax(id), Read::Module, false, |cm, program| generate_view_config(id, cm, program))
+    codegen_with(id, code, false).map(|stepped| stepped.code)
+}
+
+/// [`codegen`] and its map.
+///
+/// # Errors
+///
+/// As [`codegen`].
+pub(crate) fn codegen_mapped(id: &str, code: &str) -> Result<Stepped, BuildError> {
+    codegen_with(id, code, true)
+}
+
+fn codegen_with(id: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    transform_mapped(CODEGEN, id, code, spec_syntax(id), Read::Module, false, maps, |cm, program| {
+        let export = maps.then(|| default_export_span(program)).flatten();
+        generate_view_config(id, cm, program)?;
+        place_generated_code(program, export);
+        Ok(())
+    })
 }
 
 /// [`codegen`] and the Flow strip in one pass, for a Flow spec. SWC prints Flow types in a form that
@@ -217,8 +276,23 @@ pub(crate) fn codegen(id: &str, code: &str) -> Result<String, BuildError> {
 ///
 /// As [`codegen`].
 pub(crate) fn codegen_and_strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
-    transform(CODEGEN, id, code, flow_syntax(), Read::Module, false, |cm, program| {
+    codegen_and_strip_flow_with(id, code, false).map(|stepped| stepped.code)
+}
+
+/// [`codegen_and_strip_flow`] and its map.
+///
+/// # Errors
+///
+/// As [`codegen`].
+pub(crate) fn codegen_and_strip_flow_mapped(id: &str, code: &str) -> Result<Stepped, BuildError> {
+    codegen_and_strip_flow_with(id, code, true)
+}
+
+fn codegen_and_strip_flow_with(id: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    transform_mapped(CODEGEN, id, code, flow_syntax(), Read::Module, false, maps, |cm, program| {
+        let export = maps.then(|| default_export_span(program)).flatten();
         generate_view_config(id, cm, program)?;
+        place_generated_code(program, export);
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, true).process(program);
@@ -247,6 +321,34 @@ fn generate_view_config(id: &str, cm: Lrc<SourceMap>, program: &mut Program) -> 
     visitor.into_result().map_err(|e| format!("{e:#}"))
 }
 
+/// The span of the default export of a module (the `codegenNativeComponent` call of a spec), if it has one.
+fn default_export_span(program: &Program) -> Option<Span> {
+    let Program::Module(module) = program else { return None };
+    module.body.iter().find_map(|item| match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(export)) => Some(export.span),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export)) => Some(export.span),
+        _ => None,
+    })
+}
+
+/// With the map of the codegen (`export`: the span of the spec's default export), each node that the codegen made has
+/// no place in the spec, so it would map to no source. Each such node gets the place of the default export that it
+/// replaces: the view config maps to the line of `codegenNativeComponent`. Only the mapped form does this; the
+/// production text does not depend on it (the native_swc test `the_production_text_of_each_step_is_unchanged`).
+fn place_generated_code(program: &mut Program, export: Option<Span>) {
+    struct Place(Span);
+    impl VisitMut for Place {
+        fn visit_mut_span(&mut self, span: &mut Span) {
+            if span.is_dummy() {
+                *span = self.0;
+            }
+        }
+    }
+    if let Some(export) = export.filter(|span| !span.is_dummy()) {
+        program.visit_mut_with(&mut Place(Span::new(export.lo, export.lo)));
+    }
+}
+
 /// Parses a spec as [`codegen`] does and prints it with the same printer, with no transform: the two
 /// outputs that the codegen test compares go through it.
 ///
@@ -272,7 +374,22 @@ pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
 ///
 /// A [`BuildError::NativeTransform`] with the step `flow-strip` when `code` does not parse.
 pub(crate) fn strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
-    run(FLOW_STRIP, id, code, flow_syntax(), false, |_, unresolved, top_level| Box::new(strip_flow_types(unresolved, top_level)))
+    strip_flow_with(id, code, false).map(|stepped| stepped.code)
+}
+
+/// [`strip_flow`] and its map.
+///
+/// # Errors
+///
+/// As [`strip_flow`].
+pub(crate) fn strip_flow_mapped(id: &str, code: &str) -> Result<Stepped, BuildError> {
+    strip_flow_with(id, code, true)
+}
+
+fn strip_flow_with(id: &str, code: &str, maps: bool) -> Result<Stepped, BuildError> {
+    run_mapped(FLOW_STRIP, id, code, flow_syntax(), false, maps, |_, unresolved, top_level| {
+        Box::new(strip_flow_types(unresolved, top_level))
+    })
 }
 
 /// The import and export-from sources that stay after [`strip_flow`]'s pass, in order: what the Babel comparison of
@@ -363,6 +480,19 @@ pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
 /// A [`BuildError::NativeTransform`] with the step `worklets` when `code` does not parse or the
 /// transform reports an error.
 pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
+    worklets_with(id, code, plugin_version, false).map(|stepped| stepped.code)
+}
+
+/// [`worklets`] and its map.
+///
+/// # Errors
+///
+/// As [`worklets`].
+pub(crate) fn worklets_mapped(id: &str, code: &str, plugin_version: &str) -> Result<Stepped, BuildError> {
+    worklets_with(id, code, plugin_version, true)
+}
+
+fn worklets_with(id: &str, code: &str, plugin_version: &str, maps: bool) -> Result<Stepped, BuildError> {
     use swc_react_native_worklets::{CommonOptions, Options, WorkletsOptions};
     let (syntax, is_ts) = worklets_syntax(id);
     // Release mode leaves out the source location and the version; with no bundle mode and no relative
@@ -372,7 +502,7 @@ pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<Str
         plugin_version: plugin_version.to_string(),
         ..Default::default()
     });
-    run(WORKLETS, id, code, syntax, false, |cm, unresolved, top_level| {
+    run_mapped(WORKLETS, id, code, syntax, false, maps, |cm, unresolved, top_level| {
         let worklets = swc_react_native_worklets::worklets(cm, options);
         if is_ts { Box::new((strip_types(unresolved, top_level), worklets)) } else { Box::new(worklets) }
     })
@@ -531,7 +661,21 @@ const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
 /// top-level `await`, and for a marker that is missing from a chunk or present in a patch. The error of an `import()`
 /// or of an `await` names its module.
 pub(crate) fn hermes_dev_text(code: &str, kind: HermesText) -> Result<String, BuildError> {
-    transform(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::Program, false, |_, program| {
+    hermes_dev_text_with(code, kind, false).map(|stepped| stepped.code)
+}
+
+/// The map of [`hermes_dev_text`] (the text for Hermes and the lowering of block scoping are one SWC pass, so its map
+/// covers the removed exports, the rewrites and the module scope).
+///
+/// # Errors
+///
+/// As [`hermes_dev_text`].
+pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Stepped, BuildError> {
+    hermes_dev_text_with(code, kind, true)
+}
+
+fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Stepped, BuildError> {
+    transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::Program, false, maps, |_, program| {
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, false).process(program);

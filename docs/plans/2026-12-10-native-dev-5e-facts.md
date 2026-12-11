@@ -120,9 +120,22 @@ Consequence: none. The later options (Hermes bytecode in dev, lazy routes) are n
 
 ## N6: the source map of a native dev bundle and of a patch gives the right source line
 
-State: Not proved (Task 7)
-Evidence: none yet.
-Consequence: if false, stage 3 is not built (Tasks 26 and 27): no map, `/symbolicate` answers 404.
+State: Proved (Task 7, 2026-12-11), with line and column, through React Compiler, codegen, the Flow strip, worklets and the lowering step.
+Evidence:
+- `crates/ferrobase-build/tests/native_dev_facts.rs`, 7 passed (iOS, `maps: true`, on the fixture copy). Each test finds the generated place of a marker string in the bundle as a phone gets it (the head line, then the lowered text of `lower_mapped`) and reads the source name and line from the map:
+  - `n6_a_throw_in_a_compiled_component_maps_to_its_line`: `app/memo.tsx`, the line that the test added in `Compiled` (React Compiler compiles it);
+  - `n6_a_throw_in_a_worklet_file_maps_to_its_line`: `app/worklet.tsx` (React Compiler with the worklet directives, then the worklets transform);
+  - `n6_a_line_of_a_flow_file_maps_to_its_line`: `lib/flow-sample.js` (`// @flow`, a typed function), line 3; the types are gone;
+  - `n6_a_codegen_spec_file_still_maps`: the name `"RNSScreen"` of the view config in the module of `react-native-screens/src/fabric/ScreenNativeComponent.ts` maps into that file;
+  - `n6_a_patch_maps_through_the_lowering_step`: a patch of `app/memo.tsx` and its map (`Patch::map`), to the added line;
+  - `n6_the_head_line_and_the_notice_line_move_each_line_by_two`: line 2 is the notice line, the marker of `app/index.tsx` maps to its line, and no token is on line 1 or 2;
+  - `n6_no_source_name_is_absolute_or_has_two_dots_at_the_start_for_an_app_file`: the sources have `app/index.tsx`, `app/memo.tsx`, `app/_layout.tsx` and `lib/app-log.ts`, none is absolute, and no app file has a `../` name (the names come from the web build's `map_path_transform`).
+- `native_swc.rs` `the_production_text_of_each_step_is_unchanged`: the mapped form of each step prints the text of the production form, for each Flow file of `fixture-flow-strip-expected` (451), each spec of `fixture-codegen-expected` that has a view config, and two worklet samples. The production bundle ids of `tests/native.rs` do not change.
+- Unit tests `native::maps::tests` (the join, the head lines).
+- The red run: `error[E0432]: unresolved import ferrobase_build::lower_mapped`.
+- One change was needed: the codegen makes the view config with no source place, so the module of a spec had no mapping at all (the first run: the name mapped to the module before it, `react-native-screens/src/core.ts`). In the mapped form only, each node that the codegen made gets the place of the default export that it replaces (`swc::place_generated_code`): the view config maps to the line of `codegenNativeComponent`. This is a line, not the exact column of a generated property; the code that the app wrote keeps its exact place.
+- A module that only One's dependency patches change (`crate::depfix`, files of `node_modules`) gives no map from the hook, so Rolldown has no mappings for it. No test reads such a module.
+Consequence: none. Stage 3 stays (Tasks 26 and 27).
 
 ## Other records
 

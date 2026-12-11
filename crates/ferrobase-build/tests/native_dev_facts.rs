@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange};
 use ferrobase_build::{
-    BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower, lower_patch,
+    BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower, lower_mapped,
+    lower_patch,
 };
 use rquickjs::CatchResultExt;
 
@@ -607,4 +608,161 @@ async fn n4_with_fast_refresh_off_the_chunk_has_no_refresh_code() {
         assert_eq!(dev.refresh_copies_for_tests(), 1, "{platform}: React Native's own copy is still one");
         dev.close().await.unwrap();
     }
+}
+
+// N6: the source map of a native dev bundle and of a patch, through the SWC steps, React Compiler and the lowering step.
+
+fn map_options(platform: Platform) -> NativeDevOptions {
+    NativeDevOptions { maps: true, fast_refresh: true, ..options(platform) }
+}
+
+/// The 0-based line and the column (in bytes, the texts are ASCII there) of the first `needle` in `text`.
+fn position_of(text: &str, needle: &str) -> (u32, u32) {
+    position_at(text, text.find(needle).unwrap_or_else(|| panic!("no {needle} in the text")))
+}
+
+/// The 0-based line and the column (in bytes) of the byte `at` of `text`.
+fn position_at(text: &str, at: usize) -> (u32, u32) {
+    let line = text[..at].matches('\n').count();
+    let column = at - text[..at].rfind('\n').map_or(0, |end| end + 1);
+    (u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+}
+
+/// The source name and the 1-based source line of the generated place (0-based `line`, `column`) in `map`.
+fn source_position(map: &str, line: u32, column: u32) -> (String, u32) {
+    let map = oxc_sourcemap::SourceMap::from_json_string(map).unwrap();
+    let table = map.generate_lookup_table();
+    let token = map.lookup_token(&table, line, column).unwrap_or_else(|| panic!("no token at {line}:{column}"));
+    let source = token.get_source_id().and_then(|id| map.get_source(id)).unwrap_or_default().to_string();
+    (source, token.get_src_line() + 1)
+}
+
+/// The source of the generated place of `needle` (its first place) in `text`.
+fn source_of(text: &str, map: &str, needle: &str) -> (String, u32) {
+    let (line, column) = position_of(text, needle);
+    source_position(map, line, column)
+}
+
+/// The bundle as a phone gets it (the head line, then the lowered text) and its map.
+fn bundle_and_map(platform: Platform, task: &NativeTask) -> (String, String) {
+    let out = output(platform, task);
+    let chunk_map = out.map.as_deref().unwrap_or_else(|| panic!("{platform}: the chunk has no map"));
+    let (lowered, map) = lower_mapped(&out.chunk, Some(chunk_map)).unwrap();
+    (format!("{HEAD_LINE}\n{lowered}"), map.unwrap_or_else(|| panic!("{platform}: the lowered text has no map")))
+}
+
+/// Writes `line` into the app file `file` after the first line that starts with `after`, and gives its 1-based line.
+fn insert_line(app: &App, file: &str, after: &str, line: &str) -> u32 {
+    let text = app.read(file);
+    let mut lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|l| l.starts_with(after)).unwrap_or_else(|| panic!("no line {after} in {file}"));
+    lines.insert(at + 1, line);
+    app.write(file, format!("{}\n", lines.join("\n")));
+    u32::try_from(at + 2).unwrap()
+}
+
+#[tokio::test]
+async fn n6_a_throw_in_a_compiled_component_maps_to_its_line() {
+    let app = App::new();
+    let line = insert_line(&app, "app/memo.tsx", "function Compiled() {", "    if (globalThis.__n6) throw new Error('N6_COMPILED')");
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (bundle, map) = bundle_and_map(Platform::Ios, &task);
+    assert_eq!(source_of(&bundle, &map, "\"N6_COMPILED\""), ("app/memo.tsx".to_string(), line));
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn n6_a_throw_in_a_worklet_file_maps_to_its_line() {
+    let app = App::new();
+    let line = insert_line(&app, "app/worklet.tsx", "function Box(", "    if (globalThis.__n6) throw new Error('N6_WORKLET')");
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (bundle, map) = bundle_and_map(Platform::Ios, &task);
+    assert_eq!(source_of(&bundle, &map, "\"N6_WORKLET\""), ("app/worklet.tsx".to_string(), line));
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn n6_a_line_of_a_flow_file_maps_to_its_line() {
+    let app = App::new();
+    app.write(
+        "lib/flow-sample.js",
+        "// @flow\nexport function flowSample(value: number): string {\n    return 'N6_FLOW' + String(value);\n}\n",
+    );
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!("import {{ flowSample }} from '../lib/flow-sample'\n{index}\nexport const n6Flow = flowSample(1)\n"),
+    );
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (bundle, map) = bundle_and_map(Platform::Ios, &task);
+    assert!(!bundle.contains("flowSample(value: number)"), "the Flow types are not stripped");
+    assert_eq!(source_of(&bundle, &map, "\"N6_FLOW\""), ("lib/flow-sample.js".to_string(), 3));
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn n6_a_codegen_spec_file_still_maps() {
+    let app = App::new();
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (bundle, map) = bundle_and_map(Platform::Ios, &task);
+    // The codegen replaces the default export of `ScreenNativeComponent.ts` with its view config: the component name
+    // of the view config, in that module's text, maps into that file.
+    let module = bundle
+        .match_indices("createModuleHotContext(\"")
+        .map(|(at, _)| at)
+        .find(|at| bundle[*at..].split(')').next().is_some_and(|call| call.ends_with("/src/fabric/ScreenNativeComponent.ts\"")))
+        .expect("the spec module is in the bundle");
+    let at = module + bundle[module..].find("\"RNSScreen\"").expect("the view config's name in the spec module");
+    let (line, column) = position_at(&bundle, at);
+    let (source, _) = source_position(&map, line, column);
+    assert!(source.contains("react-native-screens") && source.ends_with("src/fabric/ScreenNativeComponent.ts"), "{source}");
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn n6_a_patch_maps_through_the_lowering_step() {
+    let app = App::new();
+    let (dev, _) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    dev.register_client(CLIENT).await;
+    let line = insert_line(&app, "app/memo.tsx", "function Compiled() {", "    if (globalThis.__n6) throw new Error('N6_PATCH')");
+    let task = dev.change(&[update(app.root.join("app/memo.tsx"))]).await;
+    output(Platform::Ios, &task);
+    let patch = the_patch(Platform::Ios, &task);
+    let map = patch.map.as_deref().expect("the patch has a map");
+    assert_eq!(source_of(&patch.code, map, "\"N6_PATCH\""), ("app/memo.tsx".to_string(), line));
+    dev.close().await.unwrap();
+}
+
+/// Spec 8: the head line is line 1 of a bundle and the notice line is line 2; the map counts both, and maps neither.
+#[tokio::test]
+async fn n6_the_head_line_and_the_notice_line_move_each_line_by_two() {
+    let app = App::new();
+    let line =
+        insert_line(&app, "app/index.tsx", "export default function Home() {", "    if (globalThis.__n6) throw new Error('N6_HOME')");
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (bundle, map) = bundle_and_map(Platform::Ios, &task);
+    assert!(bundle.lines().nth(1).is_some_and(|l| l.starts_with("// Copied from vxrn")), "line 2 is not the notice line");
+    assert_eq!(source_of(&bundle, &map, "\"N6_HOME\""), ("app/index.tsx".to_string(), line));
+    let parsed = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
+    assert!(parsed.get_tokens().all(|token| token.get_dst_line() >= 2), "a token maps the head line or the notice line");
+    dev.close().await.unwrap();
+}
+
+/// Spec 7 and the Global Constraints: no source name of a map is absolute, and an app file is named relative to the app.
+#[tokio::test]
+async fn n6_no_source_name_is_absolute_or_has_two_dots_at_the_start_for_an_app_file() {
+    let app = App::new();
+    let (dev, task) = DevNative::start(&app.root, map_options(Platform::Ios)).await.unwrap();
+    let (_, map) = bundle_and_map(Platform::Ios, &task);
+    let parsed = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
+    let sources: Vec<&str> = parsed.get_sources().collect();
+    assert!(sources.iter().all(|s| !s.starts_with('/') && !s.contains(":\\")), "an absolute source: {sources:?}");
+    for file in ["app/index.tsx", "app/memo.tsx", "app/_layout.tsx", "lib/app-log.ts"] {
+        assert!(sources.contains(&file), "no source {file}: {sources:?}");
+    }
+    assert!(
+        !sources.iter().any(|s| s.starts_with("../") && (s.contains("/app/") || s.contains("/lib/")) && !s.contains("node_modules")),
+        "{sources:?}"
+    );
+    dev.close().await.unwrap();
 }

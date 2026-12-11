@@ -19,7 +19,7 @@ use std::{
 
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, DevModeOptions, Either, ExperimentalOptions, InputItem, JsxOptions, ModuleType,
-    OutputFormat, RawMinifyOptions,
+    OutputFormat, RawMinifyOptions, SourceMapType,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
         HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
@@ -53,6 +53,7 @@ pub mod dev;
 pub(crate) mod dev_stubs;
 pub(crate) mod entry;
 pub(crate) mod hermes;
+pub(crate) mod maps;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
@@ -63,6 +64,7 @@ use assets::{NativeAsset, is_native_asset_extension};
 use dev_stubs::{NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, native_preamble_module};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
+use maps::Stepped;
 pub use output::{
     Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report, read_native_manifest,
 };
@@ -301,6 +303,8 @@ struct NativePlugin {
     sources: BTreeMap<PathBuf, String>,
     /// In dev mode with Fast Refresh: the `runtime.js` that the native preamble imports. `None`: no preamble, no footer.
     refresh_runtime: Option<PathBuf>,
+    /// Whether the `transform` hook gives the map of its steps (dev mode with maps, stage 3).
+    maps: bool,
 }
 
 impl NativePlugin {
@@ -579,18 +583,31 @@ impl Plugin for NativePlugin {
         if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
             return Err(self.fail(file(), worklets_missing(&self.app, file())));
         }
-        let transformed = match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
-            Ok(Some(code)) => Some(code),
-            Ok(None) => patched,
-            Err(error) => return Err(self.fail(file(), error)),
+        // With maps (dev mode, stage 3) the steps also give the joined map of React Compiler and the SWC steps; the
+        // text is the same. One's dependency patches give no map: they change files of `node_modules` only.
+        let transformed = if self.maps {
+            match source_transforms_mapped(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+                Ok(Some(stepped)) => Some(stepped),
+                Ok(None) => patched.map(|code| Stepped { code, map: None }),
+                Err(error) => return Err(self.fail(file(), error)),
+            }
+        } else {
+            match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
+                Ok(Some(code)) => Some(Stepped { code, map: None }),
+                Ok(None) => patched.map(|code| Stepped { code, map: None }),
+                Err(error) => return Err(self.fail(file(), error)),
+            }
         };
         // The dev footer goes last, after the compiler step and the SWC steps, so that it is the last statement before
         // the registrations of the refresh transform (5d fact F3). It follows the last line, so no position moves.
         let footer = self.refresh_runtime.is_some() && crate::react_compiler::is_source(&self.app, &self.sources, args.id);
+        let map = |map: Option<maps::Map>| map.map_or(HookTransformOutputMap::Omitted, Into::into);
         Ok(match (transformed, footer) {
-            (Some(code), false) => Some(HookTransformOutput { code: Some(code), ..Default::default() }),
+            (Some(stepped), false) => Some(HookTransformOutput { code: Some(stepped.code), map: map(stepped.map), ..Default::default() }),
             (None, false) => None,
-            (Some(code), true) => Some(HookTransformOutput { code: Some(format!("{code}{FOOTER}")), ..Default::default() }),
+            (Some(stepped), true) => {
+                Some(HookTransformOutput { code: Some(format!("{}{FOOTER}", stepped.code)), map: map(stepped.map), ..Default::default() })
+            }
             // `map: null` (not an omitted map): the module keeps its mappings (5d fact U9).
             (None, true) => Some(HookTransformOutput {
                 code: Some(format!("{}{FOOTER}", args.code)),
@@ -668,6 +685,8 @@ struct NativeInputs<'a> {
     /// In dev mode with Fast Refresh: the `runtime.js` of `react-refresh` that the native preamble imports
     /// (`dev_stubs::native_refresh_runtime`). `None`: no preamble and no dev footer.
     refresh_runtime: Option<&'a Path>,
+    /// Whether the build makes source maps (dev mode, `NativeDevOptions::maps`; stage 3). Production makes none.
+    maps: bool,
 }
 
 /// The plugin of one bundle run, or of one dev engine, with `findings` as its shared state and `step` as its React
@@ -683,6 +702,7 @@ fn plugin(inputs: &NativeInputs<'_>, step: Option<Arc<Step>>, findings: &Finding
     Ok(NativePlugin {
         sources,
         refresh_runtime: inputs.refresh_runtime.map(Path::to_path_buf),
+        maps: inputs.maps,
         app: app.to_path_buf(),
         platform: inputs.options.platform,
         minify: inputs.options.minify,
@@ -815,6 +835,49 @@ fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets
     }
 }
 
+/// [`native_transforms`] with the map of the steps (dev mode with maps, stage 3). The text is the same.
+fn native_transforms_mapped(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<Stepped, BuildError> {
+    match (is_spec, flow, worklets) {
+        (true, true, _) => swc::codegen_and_strip_flow_mapped(file, code),
+        (true, false, None) => swc::codegen_mapped(file, code),
+        (true, false, Some(version)) => {
+            let spec = swc::codegen_mapped(file, code)?;
+            let worklets = swc::worklets_mapped(file, &spec.code, version)?;
+            Ok(Stepped { map: maps::join(spec.map.as_ref(), worklets.map.as_ref()), code: worklets.code })
+        }
+        (false, true, _) => swc::strip_flow_mapped(file, code),
+        (false, false, Some(version)) => swc::worklets_mapped(file, code, version),
+        (false, false, None) => Ok(Stepped { code: code.to_string(), map: None }),
+    }
+}
+
+/// [`source_transforms`] with the joined map of React Compiler and the SWC steps (dev mode with maps). `None`: no
+/// step changed the module.
+///
+/// # Errors
+///
+/// As [`source_transforms`].
+fn source_transforms_mapped(
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<Stepped>, BuildError> {
+    let file = std::cell::LazyCell::new(file);
+    let compiled = compile(step, id, code, worklets_version, || file.clone())?;
+    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    let is_spec = swc::is_codegen_spec(id, code);
+    let flow = is_flow_module(id, code);
+    let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
+    if !is_spec && !flow && worklets.is_none() {
+        return Ok(compiled.map(|module| Stepped { code: module.code, map: module.map }));
+    }
+    let stepped = native_transforms_mapped(&file, code, is_spec, flow, worklets)?;
+    let compiler_map = compiled.and_then(|module| module.map);
+    Ok(Some(Stepped { map: maps::join(compiler_map.as_ref(), stepped.map.as_ref()), code: stepped.code }))
+}
+
 /// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
 /// binary starts the component of its module name, which One's `prebuild` takes from `native.app.name` in
 /// `vite.config.ts`; Ferrobase does not read that file, so an app gives the same name in `package.json` as
@@ -922,6 +985,10 @@ fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
             // The intro keeps the notice as its first line: no SWC pass prints the chunk in the build.
             post_banner: None,
             keep_names: Some(true),
+            // Stage 3: a map of the chunk and of each patch, with the source names of the web build (relative to the
+            // app; a linked package by its label), so that no name is absolute.
+            sourcemap: inputs.maps.then_some(SourceMapType::File),
+            sourcemap_path_transform: inputs.maps.then(|| crate::web::map_path_transform(inputs.app)),
             transform: Some(BundlerTransformOptions {
                 jsx: Some(Either::Right(crate::dev::preamble::jsx_options(fast_refresh))),
                 ..production.transform.clone().unwrap_or_default()
@@ -1087,6 +1154,7 @@ pub(crate) async fn bundle_native(
         cache: cache.as_ref(),
         mode: NativeMode::Production,
         refresh_runtime: None,
+        maps: false,
     };
     let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,

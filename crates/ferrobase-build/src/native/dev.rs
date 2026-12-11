@@ -23,7 +23,7 @@ use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
 use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
-    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, bundler_options, dev_stubs, entry::entry_module,
+    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, bundler_options, dev_stubs, entry::entry_module, maps,
     native_app_name, notice, plugin, swc, worklets_version,
 };
 use crate::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch, dedup, fast_refresh_state, joined, page_change, with_delivery};
@@ -136,6 +136,8 @@ struct Core {
     pending: Arc<Mutex<Pending>>,
     /// Held by each call that runs a task and reads its results: the callbacks of the engine write into one `pending`.
     turn: tokio::sync::Mutex<()>,
+    /// Whether the engine makes source maps (`NativeDevOptions::maps`).
+    maps: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -154,6 +156,23 @@ pub fn lower(code: &str) -> Result<String, BuildError> {
     let text = swc::hermes_dev_text(code, swc::HermesText::Chunk)?;
     let notice = notice(NativeMode::Dev { fast_refresh: false });
     Ok(if code.starts_with(notice) { format!("{notice}\n{text}") } else { text })
+}
+
+/// The lowered text and its map (when `NativeDevOptions::maps`): [`lower`], and the map of the bundle that a phone gets,
+/// which is the head line, then the lowered text (spec 8: the head line is line 1 and the notice line is line 2, and
+/// neither has a mapping). With no `chunk_map`, no map.
+///
+/// # Errors
+///
+/// The errors of [`lower`], and a [`BuildError::NativeTransform`] with the step `source-map` when `chunk_map` is not a
+/// source map.
+pub fn lower_mapped(chunk: &str, chunk_map: Option<&str>) -> Result<(String, Option<String>), BuildError> {
+    let Some(chunk_map) = chunk_map else { return lower(chunk).map(|text| (text, None)) };
+    let stepped = swc::hermes_dev_text_mapped(chunk, swc::HermesText::Chunk)?;
+    let notice = notice(NativeMode::Dev { fast_refresh: false });
+    let (text, head_lines) = if chunk.starts_with(notice) { (format!("{notice}\n{}", stepped.code), 2) } else { (stepped.code, 1) };
+    let map = stepped.map.as_ref().map(|lowering| maps::lowered_map(chunk_map, lowering, head_lines)).transpose()?;
+    Ok((text, map))
 }
 
 /// The lowering step for a patch: as [`lower`], with no module scope function (a patch has no prelude) and with
@@ -279,9 +298,10 @@ impl Core {
             cache: cache.as_ref(),
             mode: NativeMode::Dev { fast_refresh },
             refresh_runtime: runtime.as_deref().filter(|_| fast_refresh),
+            maps: options.maps,
         };
         let step = match react_compiler {
-            Setting::On => Ok(Arc::new(Step::new(&app, false, Build::Native, cache.clone())?.watched(&options.watch))),
+            Setting::On => Ok(Arc::new(Step::new(&app, options.maps, Build::Native, cache.clone())?.watched(&options.watch))),
             Setting::Off(state) => Err(state),
         };
         let findings = Findings::default();
@@ -324,7 +344,16 @@ impl Core {
             },
         )
         .map_err(BuildError::Bundler)?;
-        let core = Core { engine, app, platform: options.platform, findings, step, pending, turn: tokio::sync::Mutex::default() };
+        let core = Core {
+            engine,
+            app,
+            platform: options.platform,
+            findings,
+            step,
+            pending,
+            turn: tokio::sync::Mutex::default(),
+            maps: options.maps,
+        };
         core.engine.run().await.map_err(BuildError::Bundler)?;
         core.settle().await;
         let mut task = core.take_task();
@@ -395,7 +424,7 @@ impl Core {
             .updates
             .into_iter()
             .map(|update| {
-                client_update(update).unwrap_or_else(|(client, error)| {
+                client_update(update, self.maps).unwrap_or_else(|(client, error)| {
                     errors.extend(error.diagnostics());
                     ClientUpdate::FullReload { client, reason: format!("the patch could not be lowered: {error}") }
                 })
@@ -419,18 +448,22 @@ impl Core {
                         }
                     }
                     warnings.extend(env_report.warnings(ClientTarget::Native(self.platform)));
-                    let chunks: Vec<&str> = output
+                    let chunks: Vec<_> = output
                         .assets
                         .iter()
                         .chain(&pending.assets)
                         .filter_map(|o| match o {
-                            Output::Chunk(chunk) => Some(chunk.code.as_str()),
+                            Output::Chunk(chunk) => Some(chunk),
                             Output::Asset(_) => None,
                         })
                         .collect();
                     match chunks.as_slice() {
                         _ if !errors.is_empty() => Err(dedup(std::mem::take(&mut errors))),
-                        [chunk] => Ok(NativeDevOutput { chunk: Arc::from(*chunk), map: None, assets: BTreeMap::new() }),
+                        [chunk] => Ok(NativeDevOutput {
+                            chunk: Arc::from(chunk.code.as_str()),
+                            map: chunk.map.as_ref().map(|map| Arc::from(map.to_json_string())),
+                            assets: BTreeMap::new(),
+                        }),
                         other => Err(BuildError::NativeTransform {
                             step: "dev",
                             file: String::new(),
@@ -461,24 +494,35 @@ impl Core {
 
 /// The update of one client, with the code of a patch lowered (and the statement that reports it as run). `Err`: the
 /// client and the error of the lowering step.
-fn client_update(update: ClientHmrUpdate) -> Result<ClientUpdate, (String, BuildError)> {
+fn client_update(update: ClientHmrUpdate, maps: bool) -> Result<ClientUpdate, (String, BuildError)> {
     let client = update.client_id;
     match update.update {
-        HmrUpdate::Patch(patch) => match lower_patch(&patch.code) {
-            Ok(code) => Ok(ClientUpdate::Patch {
-                patch: Patch {
-                    // The lowering step prints no comment, so the patch has no map comment (stage 3 has the maps).
-                    code: with_delivery(&code, &patch.filename, None),
-                    file: patch.filename,
-                    map: None,
-                    map_file: None,
-                    seq: patch.seq,
-                    changed_ids: patch.changed_ids,
-                },
-                client,
-            }),
-            Err(error) => Err((client, error)),
-        },
+        HmrUpdate::Patch(patch) => {
+            // With maps (stage 3), the map of the lowered patch: the lowering step's map joined with the engine's.
+            let lowered = match (maps, patch.sourcemap.as_deref()) {
+                (true, Some(engine_map)) => swc::hermes_dev_text_mapped(&patch.code, swc::HermesText::Patch).and_then(|stepped| {
+                    let map = stepped.map.as_ref().map(|lowering| maps::lowered_map(engine_map, lowering, 0)).transpose()?;
+                    Ok((stepped.code, map))
+                }),
+                _ => lower_patch(&patch.code).map(|code| (code, None)),
+            };
+            match lowered {
+                Ok((code, map)) => Ok(ClientUpdate::Patch {
+                    patch: Patch {
+                        // The lowering step prints no comment, so the patch has no map comment; the delivery statement
+                        // is a line after the last mapped line, so the map still holds.
+                        code: with_delivery(&code, &patch.filename, None),
+                        map_file: map.as_ref().map(|_| format!("{}.map", patch.filename)),
+                        file: patch.filename,
+                        map,
+                        seq: patch.seq,
+                        changed_ids: patch.changed_ids,
+                    },
+                    client,
+                }),
+                Err(error) => Err((client, error)),
+            }
+        }
         HmrUpdate::FullReload { reason } => Ok(ClientUpdate::FullReload { client, reason }),
         HmrUpdate::Noop => Ok(ClientUpdate::Noop { client }),
     }

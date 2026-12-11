@@ -746,7 +746,7 @@ fn map_source_name(app: &Path, map_dir: &Path, source: &str) -> String {
 }
 
 /// Rolldown's hook that renames the sources of each map (see `map_source_name`).
-fn map_path_transform(app: &Path) -> SourceMapPathTransform {
+pub(crate) fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     let app = app.to_path_buf();
     SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
         let app = app.clone();

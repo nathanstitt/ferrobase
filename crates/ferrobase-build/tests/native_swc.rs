@@ -6,8 +6,8 @@ mod worklets;
 
 use ferrobase_build::{
     BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,
-    native_module_for_tests, native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests,
-    worklet_directives_for_tests, worklets_for_tests,
+    native_module_for_tests, native_source_transforms_for_tests, native_step_texts_for_tests, needs_worklets_for_tests,
+    strip_flow_for_tests, worklet_directives_for_tests, worklets_for_tests,
 };
 use ferrobase_react_compiler::{Options, Outlining};
 
@@ -784,6 +784,43 @@ fn a_worklet_that_reads_a_ref_and_one_that_calls_another_worklet() {
     let out = worklet_shape("measured.tsx", source, 2);
     let closures = worklets::check(&out).closures;
     assert!(closures.iter().any(|c| ["ref", "double", "sv"].iter().all(|name| c.iter().any(|n| n == name))), "{closures:?}\n{out}");
+}
+
+/// Fact N6 (Task 7): each SWC step that also gives a map prints the same text as the production step, for each file of
+/// `fixture-flow-strip-expected` (the Flow strip), of `fixture-codegen-expected` (the codegen, with the Flow strip for a
+/// Flow spec), and for worklet samples. Needs the example's `node_modules` (`pnpm install --frozen-lockfile` in
+/// `example/`).
+#[test]
+fn the_production_text_of_each_step_is_unchanged() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let modules = manifest.join("../../example/node_modules");
+    assert!(modules.join("react-native").is_dir(), "run `pnpm install --frozen-lockfile` in example/");
+    let same = |step: &str, id: &str, code: &str| {
+        let (text, mapped) = native_step_texts_for_tests(step, id, code, WORKLETS_VERSION).unwrap_or_else(|e| panic!("{step} {id}: {e}"));
+        assert_eq!(text, mapped, "{step} {id}: the mapped step prints another text");
+    };
+    let flow = std::fs::read_to_string(manifest.join("tests/fixture-flow-strip-expected/sources.txt")).unwrap();
+    let flow_files: Vec<&str> = flow.lines().filter_map(|line| line.strip_prefix("== ")).collect();
+    assert!(flow_files.len() > 400, "{} Flow files", flow_files.len());
+    for file in flow_files {
+        let code = std::fs::read_to_string(modules.join("react-native").join(file)).unwrap();
+        same("flow-strip", &format!("node_modules/react-native/{file}"), &code);
+    }
+    let specs = std::fs::read_to_string(manifest.join("tests/fixture-codegen-expected/specs.txt")).unwrap();
+    let mut checked = 0;
+    for file in specs.lines().filter(|line| !line.is_empty()) {
+        let code = std::fs::read_to_string(modules.join(file)).unwrap();
+        let id = format!("node_modules/{file}");
+        // A spec with no view config fails in both forms (its `.expected.err`); only the texts of a good codegen are compared.
+        if native_step_texts_for_tests("codegen", &id, &code, WORKLETS_VERSION).is_ok() {
+            same("codegen", &id, &code);
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "{checked} specs");
+    for (id, code) in [("app/w.js", "function f(){'worklet';return 1}\nexport { f }\n"), ("app/b.js", BOUND_ERROR_WORKLET)] {
+        same("worklets", id, code);
+    }
 }
 
 /// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not

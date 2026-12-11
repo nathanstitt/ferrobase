@@ -44,7 +44,7 @@ pub use server_bundle::{build_server_bundle, build_server_bundle_with_files};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 #[doc(hidden)]
-pub use native::dev::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, lower, lower_patch};
+pub use native::dev::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, lower, lower_mapped, lower_patch};
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
     NativeOutput, Platform, build_native, build_native_with_report, bytecode_version, read_native_manifest,
@@ -230,6 +230,27 @@ pub fn worklet_directives_for_tests(id: &str, code: &str) -> Result<Option<Strin
 #[doc(hidden)]
 pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
     native::swc::codegen(id, code)
+}
+
+/// The text of one SWC step of the native build in its production form and in the form that also gives a map (fact N6),
+/// for the tests of the crate: `step` is `flow-strip`, `codegen` (with the Flow strip for a Flow spec, as the build
+/// does), or `worklets` (with `worklets_version`).
+///
+/// # Errors
+///
+/// The error of the production form, then of the mapped form; a `BuildError::NativeTransform` for another `step`.
+#[doc(hidden)]
+pub fn native_step_texts_for_tests(step: &str, id: &str, code: &str, worklets_version: &str) -> Result<(String, String), BuildError> {
+    use native::swc;
+    match step {
+        "flow-strip" => Ok((swc::strip_flow(id, code)?, swc::strip_flow_mapped(id, code)?.code)),
+        "codegen" if swc::is_flow_spec(id) => {
+            Ok((swc::codegen_and_strip_flow(id, code)?, swc::codegen_and_strip_flow_mapped(id, code)?.code))
+        }
+        "codegen" => Ok((swc::codegen(id, code)?, swc::codegen_mapped(id, code)?.code)),
+        "worklets" => Ok((swc::worklets(id, code, worklets_version)?, swc::worklets_mapped(id, code, worklets_version)?.code)),
+        other => Err(BuildError::NativeTransform { step: "test", file: id.to_string(), reason: format!("no step {other}") }),
+    }
 }
 
 /// Parses a spec as the codegen does and prints it with the same printer, with no transform, for the
