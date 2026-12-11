@@ -527,7 +527,7 @@ const notes = collection({
 })
 ```
 
-`inList` is true when a field equals one of the values:
+`inList` is true when a field equals one of the values. In a rule, the first argument can also be `user.id` or `user.role`: `inList(user.role, ['owner', 'admin'])`.
 
 <!-- test: readme-rules -->
 ```ts
@@ -693,7 +693,7 @@ The server refuses these forms. The message names the key:
 - `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`.
 - `null` in a list of `_in` or `_nin` (`a list cannot hold null: use "_is_null"`), and `null` as a value of `_on` (`a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value`).
 - A field with no operator: `{"a": {}}`.
-- `_in` and `_nin` under `_user`.
+- `_in` and `_nin` under `_user` in a filter. A rule accepts them: `{"_user": {"role": {"_in": ["owner", "admin"]}}}`.
 - A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
 - These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_nsimilar`, `_regex`, `_nregex`, `_iregex`, `_niregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
 

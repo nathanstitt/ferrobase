@@ -429,7 +429,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     assert_eq!(json["status"], "ok");
     assert_eq!(json["packages"][0]["package"], "core");
     let core_applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(core_applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
+    assert_eq!(core_applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql"]);
     assert_eq!(json["packages"][1]["package"], "notes");
     assert_eq!(json["packages"][1]["applied"][0]["checksum"], "ok");
     assert_eq!(json["packages"][1]["pending"], json!([]));
@@ -653,7 +653,10 @@ fn schema_print_gives_the_compiled_schema_of_a_package_and_of_core() {
     core.assert_code(0);
     let file = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/core/schema.compiled.json")).unwrap();
     assert_eq!(core.stdout, file, "byte-equal with the checked-in file");
-    assert_eq!(core.json()["collections"]["users"]["fields"]["role"], json!({"type": "text", "required": true, "default": "member"}));
+    // The core text is printed as embedded: with the marker of the manager roles, not filled in.
+    let role = &core.json()["collections"]["users"]["fields"]["role"];
+    assert_eq!((&role["type"], &role["default"]), (&json!("text"), &json!("member")), "{role}");
+    assert_eq!(role["read"]["_or"][1], json!({"_user": {"role": {"_in": ["$managerRoles"]}}}), "{role}");
 }
 
 #[test]

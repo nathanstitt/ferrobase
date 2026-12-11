@@ -25,10 +25,34 @@ import {
     or,
     real,
     relation,
+    MANAGER_ROLES_MARKER,
     type RuleExpr,
     text,
     user,
 } from '../src/schema.ts'
+
+/** The read rule of a private field of `users`: the user, or a manager (spec 1c, section 5.1). */
+const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in: ['$managerRoles'] } } }] }
+
+/** The compiled core schema: `users` with the fields and rules of spec 1c, section 5.1. */
+const CORE_COMPILED = {
+    formatVersion: 4,
+    collections: {
+        users: {
+            fields: {
+                name: { type: 'text', required: true, default: '' },
+                role: { type: 'text', required: true, default: 'member', read: PRIVATE },
+                email: { type: 'text', required: false, read: PRIVATE },
+                username: { type: 'text', required: false, read: PRIVATE },
+                email_verified: { type: 'bool', required: true, default: false, read: PRIVATE },
+                disabled: { type: 'bool', required: true, default: false, read: PRIVATE },
+                superuser: { type: 'bool', required: true, default: false, read: PRIVATE },
+            },
+            indexes: [],
+            rules: { read: {}, create: null, update: null, delete: null },
+        },
+    },
+}
 
 const notes = () =>
     defineSchema({
@@ -427,9 +451,15 @@ describe('inList and isNull', () => {
         expect(() => things({ read: (row) => inList(row.n, [...hundred, 100]) })).toThrow(/inList.*101.*100/)
     })
 
-    it('refuses a first argument that is not a field, and a literal that is not a scalar', () => {
+    it('takes a user value as the first argument in a rule', () => {
+        const { compiled } = things({ read: () => inList(user.role, ['owner', 'admin']), update: () => inList(user.id, []) })
+        expect(compiled.collections.things?.rules.read).toEqual({ _user: { role: { _in: ['owner', 'admin'] } } })
+        expect(compiled.collections.things?.rules.update).toEqual({ _user: { id: { _in: [] } } })
+    })
+
+    it('refuses a first argument that is not a field or a user value, and a literal that is not a scalar', () => {
         expect(() => inList('x' as never, ['x'])).toThrow(/inList/)
-        expect(() => inList(user.id as never, ['x'])).toThrow(/inList/)
+        expect(() => inList({ user: 'id' } as never, ['x'])).toThrow(/inList/)
         expect(() => things({ read: (row) => inList(row.n, [{} as never]) })).toThrow(/inList/)
         expect(() => things({ read: (row) => inList(row.n, 'abc' as never) })).toThrow(/inList/)
     })
@@ -625,16 +655,7 @@ describe('exists', () => {
     it('names a core collection core/<name> in an app, and by its short name in the core schema', () => {
         const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
         expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'core/users', _on: { id: { _user: 'id' } } } })
-        const expected = {
-            formatVersion: 4,
-            collections: {
-                users: {
-                    fields: { role: { type: 'text', required: true, default: 'member' } },
-                    indexes: [],
-                    rules: { read: { id: { _eq: { _user: 'id' } } }, create: null, update: null, delete: null },
-                },
-            },
-        }
+        const expected = CORE_COMPILED
         expect(defineSchema(core).compiled).toEqual(expected)
         expect(coreSchema.compiled).toEqual(expected)
         expect(coreSchema.users.compiled).toBe(coreSchema.compiled.collections.users)
@@ -933,11 +954,14 @@ describe('the JSON form of the compiled schema (format 4)', () => {
         expect(compiled.collections.docs?.fields.body?.read).toEqual({ owner: { _is_null: false } })
     })
 
-    it('the core schema has format 4 and its read rule in the JSON form', () => {
-        expect(coreSchema.compiled).toEqual({
-            formatVersion: 4,
-            collections: { users: { fields: { role: { type: 'text', required: true, default: 'member' } }, indexes: [], rules: { read: { id: { _eq: { _user: 'id' } } }, create: null, update: null, delete: null } } },
-        })
+    it('the core schema has format 4 and its read rules in the JSON form, with the manager roles marker', () => {
+        expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
+        expect(coreSchema.compiled).toEqual(CORE_COMPILED)
+        // The server hashes the text of the compiled file, so the order of the fields is part of the result.
+        expect(Object.keys(coreSchema.compiled.collections.users?.fields ?? {})).toEqual(['name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser'])
+        // The server fills the marker of each private field's read rule; the marker is in no other place.
+        const text = JSON.stringify(coreSchema.compiled)
+        expect(text.split(JSON.stringify(MANAGER_ROLES_MARKER)).length - 1).toBe(6)
     })
 
     it('a rule with no JSON form fails with the collection and the rule in the message', () => {

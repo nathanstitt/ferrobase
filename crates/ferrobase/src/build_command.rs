@@ -411,7 +411,8 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 /// The steps: the schemas, the server code, the web app.
 async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
-    let app = App::load(&args.app).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
+    let app = App::load(&args.app, &[]).await.map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "building the server code");
     tracing::info!("building the server code");
     // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.

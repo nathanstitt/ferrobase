@@ -882,19 +882,29 @@ async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_use
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let error = hello_error(&mut alice, &test_id("bob")).await;
     assert_eq!((error["code"].as_str(), error.get("id")), (Some("invalid_message"), None), "{error}");
-    // The connection still acts as alice: `users` gives her row, not bob's.
+    // The connection still acts as alice: of the `users` rows, only hers has the private field `role`.
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
-    let ids: Vec<&Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| &row["id"]).collect();
-    assert_eq!(ids, vec![&json!(test_id("alice"))], "{snapshot}");
+    let with_role: Vec<&Value> =
+        snapshot["rows"].as_array().unwrap().iter().filter(|row| row.get("role").is_some()).map(|row| &row["id"]).collect();
+    assert_eq!(with_role, vec![&json!(test_id("alice"))], "{snapshot}");
+}
+
+/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c.
+fn own_users_row(id: &str, role: &str) -> Value {
+    json!({
+        "id": id, "name": "", "role": role, "email": null, "username": null,
+        "email_verified": false, "disabled": false, "superuser": false, "_version": 1
+    })
 }
 
 /// The guard of `find_user` in the server: `hello` looks the user up with an empty role, which works
-/// only while the core `users` read rule does not name `user.role`. A member and an admin must both
-/// complete `hello` and read their own `users` row with the stored role; a read rule of `users` that
-/// names the role would make this test fail with `unknown_user`.
+/// only while the core `users` rules let a user read the own row and its `role` by `user.id`. A member
+/// and an admin must both complete `hello` and read their own `users` row whole with the stored role, and
+/// each other row with `id` and `name` only (the test server has no manager roles). Core rules that hid
+/// the own `role` would make this test fail at `hello`.
 #[tokio::test]
-async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
+async fn a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only() {
     let server = serve().await;
     server.add_user_with_role(&test_id("carol"), "admin");
     for (user, role) in [(test_id("alice"), "member"), (test_id("carol"), "admin")] {
@@ -902,18 +912,25 @@ async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
         client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
         let snapshot = client.next().await;
         assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-        assert_eq!(snapshot["rows"], json!([{"id": user, "role": role, "_version": 1}]), "{snapshot}");
+        let rows = snapshot["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "alice, bob and carol: {snapshot}");
+        for row in rows {
+            let expected =
+                if row["id"] == json!(user) { own_users_row(&user, role) } else { json!({"id": row["id"], "name": "", "_version": 1}) };
+            assert_eq!(row, &expected, "{snapshot}");
+        }
     }
 }
 
 #[tokio::test]
-async fn a_sub_to_users_that_names_another_user_gives_no_row_and_no_error() {
+async fn a_sub_to_users_that_names_another_user_gives_the_id_and_name_only() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let filter = json!({"id": {"_eq": test_id("bob")}});
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": filter})).await;
     let snapshot = alice.next().await;
-    assert_eq!((snapshot["t"].as_str(), snapshot["rows"].clone()), (Some("snapshot"), json!([])), "{snapshot}");
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([{"id": test_id("bob"), "name": "", "_version": 1}]), "{snapshot}");
 }
 
 #[tokio::test]
@@ -935,11 +952,12 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
     }
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
-    assert_eq!(snapshot["rows"], json!([{"id": test_id("alice"), "role": "member", "_version": 1}]), "the role is unchanged: {snapshot}");
+    let rows = json!([own_users_row(&test_id("alice"), "member"), {"id": test_id("bob"), "name": "", "_version": 1}]);
+    assert_eq!(snapshot["rows"], rows, "the rows are unchanged: {snapshot}");
 }
 
 #[tokio::test]
-async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() {
+async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields_of_the_reader() {
     use ferrobase_data::{Change, CollectionName, Commit, OldRow, Value as Data};
     use std::{collections::BTreeMap, sync::Arc};
 
@@ -947,18 +965,42 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     assert_eq!(alice.next().await["t"], "snapshot");
-    let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
-        BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
+    // A whole row of `users`, as the writer's capture gives it.
+    let row = |id: &str, name: &str, version: i64| -> BTreeMap<String, Data> {
+        BTreeMap::from([
+            ("id".to_string(), Data::Text(id.to_string())),
+            ("name".to_string(), Data::Text(name.to_string())),
+            ("role".to_string(), Data::Text("member".into())),
+            ("email".to_string(), Data::Null),
+            ("username".to_string(), Data::Null),
+            ("email_verified".to_string(), Data::Bool(false)),
+            ("disabled".to_string(), Data::Bool(false)),
+            ("superuser".to_string(), Data::Bool(false)),
+            ("_version".to_string(), Data::Int(version)),
+        ])
     };
-    let change =
-        |id: &str| Change { collection: CollectionName::parse("users").unwrap(), old: OldRow::Row(row(id, 1)), new: Some(row(id, 2)) };
+    let change = |id: &str| Change {
+        collection: CollectionName::parse("users").unwrap(),
+        old: OldRow::Row(row(id, "", 1)),
+        new: Some(row(id, "New", 2)),
+    };
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
     on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))] }));
+    let other = alice.next().await;
+    assert_eq!(
+        (other["t"].as_str(), &other["row"]),
+        (Some("change"), &json!({"id": test_id("bob"), "name": "New", "_version": 2})),
+        "{other}"
+    );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
     on_commit(Arc::new(Commit { seq: 2, changes: vec![change(&test_id("alice"))] }));
     let own = alice.next().await;
-    assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some(test_id("alice").as_str())), "{own}");
+    assert_eq!(
+        (own["t"].as_str(), own["row"]["id"].as_str(), own["row"]["role"].as_str()),
+        (Some("change"), Some(test_id("alice").as_str()), Some("member")),
+        "{own}"
+    );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
 }
 

@@ -871,14 +871,29 @@ describe('ferrobaseCollection', () => {
         await waitFor(() => bobsView.toArray.length === 2 && bobsView.toArray.every((card) => card.title !== 'Card'), 'bob to see both cards')
     })
 
-    it('reads the own users row with its role through the typed core collection, addressed by its name', async () => {
+    it('reads the own users row whole and the id and name of another user through the typed core collection, addressed by its name', async () => {
         const users = createCollection(ferrobaseCollection({ connection: connectionFor('alice'), collection: coreSchema.users }))
-        expectTypeOf<FerrobaseRow<typeof coreSchema.users>>().toEqualTypeOf<{ id: string; role: string; readonly _version: number }>()
+        expectTypeOf<FerrobaseRow<typeof coreSchema.users>>().toEqualTypeOf<{
+            id: string
+            name: string
+            role?: string
+            email?: string | null
+            username?: string | null
+            email_verified?: boolean
+            disabled?: boolean
+            superuser?: boolean
+            readonly _version: number
+        }>()
         const view = createLiveQueryCollection((q) => q.from({ user: users }))
         await view.preload()
         expect(subscribed.map((s) => s.collection)).toEqual(['users'])
-        expect(view.toArray).toHaveLength(1)
-        expect(view.toArray[0]).toMatchObject({ id: testId('alice'), role: 'member', _version: 1 })
+        // The live query adds its own `$` properties to each row; the fields are the rest.
+        const fieldsOf = (row: object | undefined) => Object.fromEntries(Object.entries(row ?? {}).filter(([key]) => !key.startsWith('$')))
+        const own = fieldsOf(view.toArray.find((row) => row.id === testId('alice')))
+        expect(own).toEqual({ id: testId('alice'), name: '', role: 'member', email: null, username: null, email_verified: false, disabled: false, superuser: false, _version: 1 })
+        // The example app has no manager roles: another user's private fields are not sent.
+        const other = fieldsOf(view.toArray.find((row) => row.id === testId('bob')))
+        expect(other).toEqual({ id: testId('bob'), name: '', _version: 1 })
     })
 })
 

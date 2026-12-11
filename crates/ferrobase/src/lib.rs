@@ -339,7 +339,8 @@ pub async fn serve(
         Some(dir) => Some(load_web(dir).await?),
         None => None,
     };
-    let app = App::load(app_dir).await?;
+    // The manager roles go into the core rules, so the schema version changes with them (spec 5.1).
+    let app = App::load(app_dir, &auth_settings.manager_roles).await?;
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
     let (site, build_id, source) = match (prebuilt_web, prebuilt) {

@@ -127,6 +127,12 @@ fn the_reader_builds_the_named_tree() {
             Expr::And(vec![Expr::Eq(field("user"), text("_field")), Expr::In(field("value"), vec![Scalar::Text("id".into())])]),
         ),
         (r#"{"a":{"_nin":[2,1]}}"#, Expr::Not(Box::new(Expr::In(field("a"), vec![Scalar::Int(2), Scalar::Int(1)])))),
+        // A user value in a list: the core's manager roles (spec 1c, section 5.1).
+        (
+            r#"{"_user":{"role":{"_in":["owner","admin"]}}}"#,
+            Expr::In(user("role"), vec![Scalar::Text("owner".into()), Scalar::Text("admin".into())]),
+        ),
+        (r#"{"_user":{"id":{"_nin":[]}}}"#, Expr::Not(bx(Expr::In(user("id"), vec![])))),
         (r#"{"a":{"_is_null":true}}"#, Expr::IsNull(field("a"))),
         (r#"{"a":{"_is_null":false}}"#, Expr::Not(bx(Expr::IsNull(field("a"))))),
         (r#"{"_not":{"a":{"_is_null":true}}}"#, Expr::Not(bx(Expr::IsNull(field("a"))))),
@@ -267,8 +273,8 @@ fn each_refusal_has_its_message() {
         assert_refused(json, r#""_user" takes "id" or "role""#);
     }
     assert_refused(r#"{"_user":{"id":1}}"#, r#"the user value "id" takes an object of operators"#);
-    assert_refused(r#"{"_user":{"id":{"_in":["x"]}}}"#, r#""_in" needs a field"#);
-    assert_refused(r#"{"_user":{"role":{"_nin":["x"]}}}"#, r#""_nin" needs a field"#);
+    assert_refused(r#"{"_user":{"role":{"_in":["a",null]}}}"#, "a list cannot hold null");
+    assert_refused(r#"{"_user":{"role":{"_nin":"x"}}}"#, r#""_nin" takes a list of literals"#);
     let exists = r#"{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"}}}}"#;
     assert_refused(exists, r#"cannot use "_exists""#);
     assert_refused(&format!(r#"{{"_or":[{exists}]}}"#), r#"cannot use "_exists""#);
@@ -358,7 +364,7 @@ fn write_refuses_what_has_no_form() {
         Expr::Eq(condition(), int(1)),
         Expr::Lt(field("a"), condition()),
         Expr::In(int(1), vec![]),
-        Expr::In(user("id"), vec![Scalar::Int(1)]),
+        Expr::In(user("name"), vec![Scalar::Int(1)]),
         Expr::Not(bx(Expr::In(int(1), vec![]))),
         Expr::Field("a".into()),
         Expr::Not(bx(Expr::Value(Scalar::Bool(true)))),

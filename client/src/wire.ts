@@ -165,7 +165,8 @@ function writeIsNull(body: unknown, isNull: boolean): Json {
 function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
     const [left, list] = twoOf(body)
     const side = sideOf(left)
-    if (side.kind !== 'field') {
+    // A user value in a list is for a rule (the core's manager roles); a filter refuses it before this.
+    if (side.kind !== 'field' && side.kind !== 'user') {
         throw new Error(NOT_VALID)
     }
     const literals = listOf(list, MAX_LITERALS, `an ${operator} list takes at most ${MAX_LITERALS} literals`).map((item) => {

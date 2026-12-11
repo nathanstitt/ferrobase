@@ -3,6 +3,7 @@ import {
     and,
     bool,
     collection,
+    coreSchema,
     date,
     defineSchema,
     type CollectionDefinition,
@@ -346,9 +347,26 @@ describe('part 1b: field rules, inList and exists', () => {
                 d: collection({ fields, rules: { read: (note) => inList(note.data, [1]) } }),
                 // @ts-expect-error a string is not an int
                 e: collection({ fields, rules: { read: (note) => inList(note.n, ['1']) } }),
+                // A user value is text: its list holds text.
+                f: collection({ fields, rules: { read: () => inList(user.role, ['owner', 'admin']) } }),
+                // @ts-expect-error a number is not a text value of the user
+                g: collection({ fields, rules: { read: () => inList(user.role, [1]) } }),
             })
         }
         void unused
+    })
+
+    it('types the core users row: id and name for each user, the private fields optional', () => {
+        expectTypeOf<InferRow<typeof coreSchema.users>>().toEqualTypeOf<{
+            id: string
+            name: string
+            role?: string
+            email?: string | null
+            username?: string | null
+            email_verified?: boolean
+            disabled?: boolean
+            superuser?: boolean
+        }>()
     })
 
     it('gives the exists callback a proxy with the fields of the other collection', () => {

@@ -9,25 +9,30 @@ use crate::app::{Package, packages};
 /// The merged and validated schema of the app in `app`: the core schema (`users`) first, then each package's `packages/<package>/schema.ts` in package-name order. A package with no
 /// `schema.ts` has no collections.
 ///
+/// The core rules have no manager roles here. This is the schema of the migration tools: the manager roles
+/// change only rules, and a rule does not change a table. `serve` loads the app with the roles of its settings.
+///
 /// # Errors
 ///
 /// An app directory or package directory that cannot be read or has a name that is not valid; a
 /// `schema.ts` that does not build, throws, is not pure or gives a compiled schema that is not valid
 /// (the error names the file relative to the app); or a merged schema that is not valid.
 pub async fn load_schema(app: &Path) -> anyhow::Result<Schema> {
-    schema_of(app, &packages(app)?).await
+    Ok(compiled_schemas(app, &packages(app)?, &[]).await?.0)
 }
 
-/// As `load_schema`, for packages that the caller has listed already.
-pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Result<Schema> {
-    Ok(compiled_schemas(app, packages).await?.0)
-}
-
-/// As `load_schema`, and also the compiled schema (JSON text, as `schema.ts` gives it) of each package
-/// that has a `schema.ts`, in package-name order.
-pub(crate) async fn compiled_schemas(app: &Path, packages: &[Package]) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
-    let mut schema = crate::core_package::schema().context("the core schema compiled into ferrobase is not valid")?;
-    let mut texts = Vec::new();
+/// As `load_schema` with `manager_roles` in the core rules, and also the compiled schema (JSON text) of core,
+/// with the roles filled in, then of each package that has a `schema.ts` (as `schema.ts` gives it), in
+/// package-name order.
+pub(crate) async fn compiled_schemas(
+    app: &Path,
+    packages: &[Package],
+    manager_roles: &[String],
+) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
+    let invalid = "the core schema compiled into ferrobase is not valid";
+    let core = crate::core_package::compiled_schema(manager_roles).context(invalid)?;
+    let mut schema = Schema::from_compiled(&PackageName::core(), &core).context(invalid)?;
+    let mut texts = vec![(PackageName::core(), core)];
     for package in packages {
         let file = format!("packages/{}/schema.ts", package.name);
         if !package.dir.join("schema.ts").is_file() {

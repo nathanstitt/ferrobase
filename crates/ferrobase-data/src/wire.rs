@@ -279,10 +279,8 @@ fn read_operator(left: &Expr, operator: &str, value: &Json) -> Result<Expr, Stri
         return Ok(node(left_box(), Box::new(read_operand(value)?)));
     }
     match operator {
+        // The left side is a field or a user value (`read_user`); a filter refuses the user value later (`check`).
         "_in" | "_nin" => {
-            if !matches!(left, Expr::Field(_)) {
-                return Err(format!("{} needs a field", shown_key(operator)));
-            }
             let in_list = Expr::In(left_box(), read_literals(operator, value)?);
             Ok(if operator == "_in" { in_list } else { Expr::Not(Box::new(in_list)) })
         }
@@ -375,7 +373,7 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
 /// A comparison of two literals, a comparison with a null literal, a list with null, a masked operand,
 /// a real that is not finite, or a tree that
 /// `Expr::check_shape` would refuse (an operand that is a condition, a condition that is an operand,
-/// an `In` whose first part is not a field, an `IsNull` of a literal or a condition, a user value other
+/// an `In` whose first part is not a field or a user value, an `IsNull` of a literal or a condition, a user value other
 /// than `id` and `role`, a field name that does not match `^[a-z][a-z0-9_]*$`).
 pub fn write_condition(expr: &Expr) -> Result<serde_json::Value, String> {
     let list = |items: &[Expr]| items.iter().map(write_condition).collect::<Result<Vec<_>, _>>();
@@ -442,6 +440,9 @@ fn write_in(left: &Expr, literals: &[Scalar], operator: &str) -> Result<serde_js
     match left {
         Expr::Masked { .. } => Err(MASKED.into()),
         Expr::Field(name) if short_name_ok(name) => {
+            write_entry(left, operator, serde_json::Value::Array(literals.iter().map(write_literal).collect::<Result<_, _>>()?))
+        }
+        Expr::User(key) if USER_KEYS.contains(&key.as_str()) => {
             write_entry(left, operator, serde_json::Value::Array(literals.iter().map(write_literal).collect::<Result<_, _>>()?))
         }
         _ => Err(NOT_VALID.into()),

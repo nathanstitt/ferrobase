@@ -521,7 +521,8 @@ pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> any
 /// the file and the reason).
 pub async fn print_schema(app: &Path, package: &str, pretty: bool) -> anyhow::Result<Outcome> {
     let package = find_package(app, package)?;
-    let (_, texts) = crate::schema::compiled_schemas(app, &packages(app)?).await?;
+    // The package texts do not depend on the manager roles; only core's text has them.
+    let (_, texts) = crate::schema::compiled_schemas(app, &packages(app)?, &[]).await?;
     let Some((_, text)) = texts.into_iter().find(|(name, _)| *name == package.name) else {
         bail!("the package {} has no packages/{}/schema.ts", package.name, package.name);
     };
@@ -581,7 +582,7 @@ mod tests {
     /// file is written.
     #[test]
     fn verify_refuses_a_migration_that_does_not_make_the_wanted_tables() {
-        let schema = core_package::schema().expect("core");
+        let schema = core_package::schema(&[]).expect("core");
         let package = PackageName::parse("notes").expect("name");
         let empty = PackageMigrations { package: package.clone(), files: Vec::new() };
         let mut current = Current::build(&empty).expect("build");

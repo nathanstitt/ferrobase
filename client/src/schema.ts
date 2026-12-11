@@ -200,10 +200,17 @@ const IN_LIST_LIMIT = 100
 /**
  * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
  * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled.
+ *
+ * The first argument is a field of the row, or a user value (`user.id`, `user.role`) in a rule:
+ * `inList(user.role, ['owner', 'admin'])`. A filter of an aggregate refuses a user value.
  */
-export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr {
-    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field)) {
-        throw new Error(`${inRule('inList')}the first argument must be a field of the row (not a literal, a user value or a field of the other collection of an exists)`)
+export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr
+export function inList(field: UserRef, values: readonly string[]): RuleExpr
+export function inList(field: FieldRef<'ordered' | 'equality'> | UserRef, values: readonly unknown[]): RuleExpr {
+    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field || 'user' in field)) {
+        throw new Error(
+            `${inRule('inList')}the first argument must be a field of the row or a user value (not a literal or a field of the other collection of an exists)`
+        )
     }
     if (!Array.isArray(values)) {
         throw new Error(`${inRule('inList')}the second argument must be an array of literals; got ${describeValue(values)}`)
@@ -1156,20 +1163,65 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
 }
 
 /**
+ * The marker of the manager roles in the compiled core schema. The server replaces the list `[MANAGER_ROLES_MARKER]`
+ * by the roles of its setting `auth.managerRoles`. It cannot be a role: a role matches `[a-z][a-z0-9_]*`.
+ */
+export const MANAGER_ROLES_MARKER = '$managerRoles'
+
+/** The read rule of a private field of `users`: the user of the row, or a manager. */
+function userOrManager(row: { readonly id: FieldRef<'ordered', string> }): RuleExpr {
+    return or(eq(row.id, user.id), inList(user.role, [MANAGER_ROLES_MARKER]))
+}
+
+/**
  * The core collections, which every app has. `core.users` is the collection definition of `users`, for `exists`
- * in an app's rule; in an app's compiled schema it is named `core/users`. A user can read the row of that user;
- * no client can create, update or delete a user: a missing rule denies.
+ * in an app's rule; in an app's compiled schema it is named `core/users`. Each signed-in user reads each row's
+ * `id` and `name`. The other fields are private: the user of the row and a manager read them. No client can
+ * create, update or delete a user: a missing rule denies. The server writes `users` (sign-up, invites, the admin
+ * routes).
  *
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
+ *
+ * A manager is a user whose role is in the server setting `auth.managerRoles`. The builder cannot know that
+ * setting, so each private field's rule holds `inList(user.role, [MANAGER_ROLES_MARKER])`, and the server puts
+ * the roles in place of the marker at start.
  */
-export const core: { readonly users: CollectionDefinition<{ role: FieldSpec<string, true, true, 'ordered'> }, never> } = Object.freeze({
+export const core: {
+    readonly users: CollectionDefinition<
+        {
+            name: FieldSpec<string, true, true, 'ordered'>
+            role: FieldSpec<string, true, true, 'ordered'>
+            email: FieldSpec<string, false, false, 'ordered'>
+            username: FieldSpec<string, false, false, 'ordered'>
+            email_verified: FieldSpec<boolean, true, true, 'equality'>
+            disabled: FieldSpec<boolean, true, true, 'equality'>
+            superuser: FieldSpec<boolean, true, true, 'equality'>
+        },
+        'role' | 'email' | 'username' | 'email_verified' | 'disabled' | 'superuser'
+    >
+} = Object.freeze({
     users: collection({
         fields: {
+            name: text({ required: true, default: '' }),
             role: text({ required: true, default: 'member' }),
+            email: text(),
+            username: text(),
+            email_verified: bool({ required: true, default: false }),
+            disabled: bool({ required: true, default: false }),
+            superuser: bool({ required: true, default: false }),
         },
         rules: {
-            read: (u) => eq(u.id, user.id),
+            // Each signed-in user: an `and` of no parts is true.
+            read: () => and(),
+        },
+        fieldRules: {
+            role: { read: userOrManager },
+            email: { read: userOrManager },
+            username: { read: userOrManager },
+            email_verified: { read: userOrManager },
+            disabled: { read: userOrManager },
+            superuser: { read: userOrManager },
         },
     }),
 })

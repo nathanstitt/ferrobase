@@ -317,9 +317,14 @@ async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a
     let data = tempfile::tempdir().unwrap();
     let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--dev-user", &with_role("carol", "admin")]);
     let mut carol = Client::connect(server.port(), &test_id("carol")).await;
-    carol.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    let own = json!({"id": {"_eq": test_id("carol")}});
+    carol.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": own})).await;
     let snapshot = carol.next().await;
-    assert_eq!(snapshot["rows"], json!([{"id": test_id("carol"), "role": "admin", "_version": 1}]), "{snapshot}");
+    let row = json!({
+        "id": test_id("carol"), "name": "", "role": "admin", "email": null, "username": null,
+        "email_verified": false, "disabled": false, "superuser": false, "_version": 1
+    });
+    assert_eq!(snapshot["rows"], json!([row]), "{snapshot}");
     drop((carol, server));
     assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("carol", "admin")]));
 
@@ -393,7 +398,7 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(json["packages"][0]["package"], "core");
     let applied: Vec<&str> = json["packages"][0]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
-    assert_eq!(applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
+    assert_eq!(applied, ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql"]);
 
     start_and_stop(data.path(), &["--dev-user", &with_role("dave", "admin")]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "member"), ("bob", "member"), ("dave", "admin"), ("erin", "member")]));
@@ -466,7 +471,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
     let applied = |package: usize| -> Vec<String> {
         json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
-    assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
+    assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql", "0004_users_auth.sql"]);
     assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql"]);
 }
 

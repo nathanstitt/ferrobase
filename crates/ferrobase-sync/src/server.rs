@@ -49,8 +49,8 @@ use axum::{
 };
 use ferrobase_data::{
     AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json, KeyField,
-    MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey,
-    effective_filter, is_ulid, read_condition,
+    MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Scalar, Snapshot, User, UserId, Value, Window, WindowEnd,
+    WriteKey, effective_filter, is_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -1484,24 +1484,25 @@ fn shown(id: &str) -> String {
 }
 
 /// The user of a `hello`: the id, and the role that `users` holds for it; `None` when `users` has no
-/// row for the id. The read is a query as that user: the rule of `users` lets a user read the row of
-/// that user, so the row is there exactly when the user exists. A schema with no `users` collection
-/// knows no user.
+/// row for the id. The read is a query as that user, with a filter on that id: the core rules let a user
+/// read the own row and its `role`, so the row is there exactly when the user exists. A schema with no
+/// `users` collection knows no user.
 ///
 /// The query runs before the role is known, as a user with an empty role. That is safe ONLY while the
-/// core read rule of `users` does not name `user.role`: today it names `user.id` only (core defines it,
-/// and no app can change it), and an empty role matches no role, because a role is never empty. A core
-/// `users` read rule that names the role would make this lookup return no row, and every `hello` would
-/// get `unknown_user`. The protocol test `a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role`
-/// guards this. A row whose `role` is not text (the schema makes it
-/// `TEXT NOT NULL`) is a storage error.
+/// core rules of `users` let a user read the own row and its `role` by `user.id`: the row rule is true,
+/// and the read rule of `role` is `or(id = user.id, user.role in <manager roles>)` (core defines them, and
+/// no app can change them). An empty role is in no list, because a role is never empty. Core rules that
+/// hid the own `role` would make every `hello` fail. The protocol test
+/// `a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only` guards this. A row whose `role` is not
+/// text (the schema makes it `TEXT NOT NULL`) is a storage error.
 async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, String> {
     let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;
     if !database.schema().collections.contains_key(&users) {
         return Ok(None);
     }
     let (database, lookup) = (database.clone(), User { id: user_id.clone(), role: String::new() });
-    let snapshot = match blocking(move || database.query(&lookup, &users, None)).await {
+    let own = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(user_id.to_string()))));
+    let snapshot = match blocking(move || database.query(&lookup, &users, Some(&own))).await {
         Ok(Ok(snapshot)) => snapshot,
         Ok(Err(failure)) => return Err(failure.to_string()),
         Err(failure) => return Err(failure.to_string()),

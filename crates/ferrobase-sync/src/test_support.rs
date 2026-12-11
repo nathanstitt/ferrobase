@@ -824,9 +824,10 @@ impl HeldAggregates {
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 
-/// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
-/// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":4,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+/// The compiled core schema: the `users` collection with the fields of part 1c. It must equal
+/// `crates/ferrobase/core/schema.compiled.json`; a test of the `ferrobase` crate compares them. The private fields' rules
+/// keep the marker `$managerRoles` (no role equals it), so the test server has no manager roles.
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":4,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
 /// server. The id of each is [`test_id`] of its name.

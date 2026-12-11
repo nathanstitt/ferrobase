@@ -30,7 +30,8 @@ export const connection = connect({ url: wsUrl, userId })
 export const notesCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
 export const authorsCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
 
-// The core `users` collection: a user reads only the own row, which holds the user's role.
+// The core `users` collection: a user reads the own row whole (it holds the user's role), and only the id and name
+// of the other rows.
 export const usersCollection = createFerrobaseCollection({ connection, collection: coreSchema.users })
 
 // A live count of the public notes: one row, because there is no `groupBy`. The server counts the notes that the user may

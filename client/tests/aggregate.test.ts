@@ -79,6 +79,7 @@ describe('compileFilter', () => {
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => eq(n.owner, user.id),
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => and(eq(n.private, false), not(eq(user.role, 'admin'))),
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => or(eq(n.private, false), eq(n.owner, user.id)),
+            () => inList(user.role, ['admin']),
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => exists(core.users, (u) => eq(u.id, n.owner)),
             (n: Parameters<Parameters<typeof compile>[0]>[0]) => and(not(exists(core.users, (u) => eq(u.id, n.owner)))),
         ]

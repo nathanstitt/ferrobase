@@ -153,9 +153,9 @@ pub enum ExprError {
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
-    /// An `In` whose first part is not a field.
-    #[error("\"_in\" needs a field")]
-    InNeedsAField,
+    /// An `In` whose first part is not a field or a user value.
+    #[error("\"_in\" needs a field or a user value")]
+    InNeedsAnOperand,
     /// An `In` with more than `MAX_LITERALS` literals. The reader of the JSON form refuses such a list
     /// first; this is the guard for a tree built in code.
     #[error("\"_in\" has {0} literals; at most {MAX_LITERALS}")]
@@ -443,8 +443,8 @@ impl Expr {
     }
 
     /// The shape rule: an operand is a field, a known user value or a literal; a condition is a comparison
-    /// of two operands, an `in` of a field and at most `MAX_LITERALS` literals, or and/or/not of conditions.
-    /// `eval` and `to_sql` rely on it.
+    /// of two operands, an `in` of a field or a user value and at most `MAX_LITERALS` literals, or
+    /// and/or/not of conditions. `eval` and `to_sql` rely on it.
     pub(crate) fn check_shape(&self) -> Result<(), ExprError> {
         if self.node_count() > MAX_NODES {
             return Err(ExprError::TooLarge);
@@ -461,9 +461,10 @@ impl Expr {
                 a.check_operand()?;
                 b.check_operand()
             }
+            // A user value in a list is for a rule (the core's manager roles); `check_names` refuses it in a filter.
             Expr::In(a, literals) => {
-                if !matches!(**a, Expr::Field(_) | Expr::Masked { .. }) {
-                    return Err(ExprError::InNeedsAField);
+                if !matches!(**a, Expr::Field(_) | Expr::User(_) | Expr::Masked { .. }) {
+                    return Err(ExprError::InNeedsAnOperand);
                 }
                 a.check_operand()?;
                 if literals.len() > MAX_LITERALS {
@@ -1242,6 +1243,18 @@ mod tests {
         assert!(Expr::Not(Box::new(list)).eval(&state(text("y")), &user()));
     }
 
+    /// `eval` and the SQL agree on a list of a user value: the role of `user()` is `member`.
+    #[test]
+    fn in_of_a_user_value_is_the_same_in_eval_and_in_sql() {
+        let role_in =
+            |roles: &[&str]| Expr::In(Box::new(Expr::User("role".into())), roles.iter().map(|role| Scalar::Text((*role).into())).collect());
+        for (expr, expected) in [(role_in(&["owner", "member"]), true), (role_in(&["owner"]), false), (role_in(&[]), false)] {
+            assert_eq!(expr.check_shape(), Ok(()), "{expr:?}");
+            assert_eq!(expr.eval(&row(&[]), &user()), expected, "{expr:?}");
+            assert_eq!(sql_on_row(&expr, &Scalar::Null, &Scalar::Null), Some(i64::from(expected)), "{expr:?}");
+        }
+    }
+
     #[test]
     fn check_allows_in_on_every_kind_but_json_and_refuses_another_first_operand_and_a_long_list() {
         for name in ["t", "n", "r", "d", "b", "e", "p"] {
@@ -1249,9 +1262,17 @@ mod tests {
         }
         assert_eq!(is_in("j", vec![Scalar::Int(1)]).check(&typed_fields(), true), Err(ExprError::JsonOperand { field: "j".into() }));
         assert_eq!(is_in("nope", vec![]).check(&typed_fields(), true), Err(ExprError::UnknownField("nope".into())));
-        for first in [Expr::User("id".into()), Expr::Value(Scalar::Int(1)), Expr::IsNull(Box::new(field("t")))] {
-            assert_eq!(Expr::In(Box::new(first), vec![]).check(&typed_fields(), true), Err(ExprError::InNeedsAField));
+        for first in [Expr::Value(Scalar::Int(1)), Expr::IsNull(Box::new(field("t")))] {
+            assert_eq!(Expr::In(Box::new(first), vec![]).check(&typed_fields(), true), Err(ExprError::InNeedsAnOperand));
         }
+        // A user value is a first operand of a rule (the core's manager roles), never of a filter.
+        let role_in = || Expr::In(Box::new(Expr::User("role".into())), vec![Scalar::Text("owner".into())]);
+        assert_eq!(role_in().check(&typed_fields(), true), Ok(()));
+        assert_eq!(role_in().check(&typed_fields(), false), Err(ExprError::UserNotAllowed));
+        assert_eq!(
+            Expr::In(Box::new(Expr::User("name".into())), vec![]).check(&typed_fields(), true),
+            Err(ExprError::UnknownUserValue("name".into()))
+        );
         let literals = |count: i64| (0..count).map(Scalar::Int).collect::<Vec<_>>();
         assert_eq!(is_in("n", literals(100)).check(&typed_fields(), true), Ok(()));
         assert_eq!(is_in("n", literals(101)).check(&typed_fields(), true), Err(ExprError::TooManyLiterals(101)));
@@ -1293,7 +1314,7 @@ mod tests {
         );
         assert_eq!(message(is_in("n", vec![Scalar::Null])), r#"a list cannot hold null: use "_is_null""#);
         assert_eq!(message(Expr::IsNull(Box::new(Expr::Value(Scalar::Int(1))))), r#""_is_null" needs a field or a user value"#);
-        assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field"#);
+        assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field or a user value"#);
         assert_eq!(message(is_in("n", (0..101).map(Scalar::Int).collect())), r#""_in" has 101 literals; at most 100"#);
         assert_eq!(message(Expr::Field("n".into())), r#"a filter or rule must be a comparison, or "_and", "_or" or "_not" of comparisons"#);
     }
