@@ -131,7 +131,7 @@ fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
 fn install_makes_each_table() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
-    assert_eq!(PRIVATE_TABLES.len(), 16);
+    assert_eq!(PRIVATE_TABLES.len(), 17);
     let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
     for table in PRIVATE_TABLES {
         assert!(tables.contains(*table), "{table} is missing: {tables:?}");
@@ -526,8 +526,8 @@ fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
         for (who, session) in [(&gone, "session-gone"), (&stays, "session-stays")] {
             tx.execute(
                 "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, refresh_hash, prev_hash, \
-                 prev_until, expires_at, user_agent, ip, grace_pair, tokens_until, family_key) \
-                 VALUES (?1, ?2, 'user', 'password', 0, 0, 0, ?3, ?4, 1, 1, '', '', x'01', 0, x'02')",
+                 prev_until, expires_at, user_agent, ip, grace_pair, tokens_until, family_key, seq) \
+                 VALUES (?1, ?2, 'user', 'password', 0, 0, 0, ?3, ?4, 1, 1, '', '', x'01', 0, x'02', 0)",
                 rusqlite::params![session, who, format!("{session}-current").into_bytes(), format!("{session}-prev").into_bytes()],
             )?;
         }

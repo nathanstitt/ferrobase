@@ -506,10 +506,12 @@ impl TestAuth {
         let database = self.database.clone();
         tokio::task::spawn_blocking(move || {
             database.system_write(Vec::new(), move |tx| {
+                let seq = crate::sessions::next_session_seq(tx)?;
                 tx.execute(
                     "INSERT INTO _sessions (id, user, kind, actor, method, created_at, last_used_at, proved_at, expires_at, \
-                     user_agent, ip, tokens_until) VALUES (?1, ?2, 'impersonation', ?3, 'impersonation', ?4, ?4, ?4, ?5, '', '', ?5)",
-                    rusqlite::params![id, user, by, now, expires_at],
+                     user_agent, ip, tokens_until, seq) \
+                     VALUES (?1, ?2, 'impersonation', ?3, 'impersonation', ?4, ?4, ?4, ?5, '', '', ?5, ?6)",
+                    rusqlite::params![id, user, by, now, expires_at, seq],
                 )?;
                 Ok(())
             })

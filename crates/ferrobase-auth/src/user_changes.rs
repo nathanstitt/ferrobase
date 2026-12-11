@@ -228,7 +228,7 @@ impl Auth {
     }
 
     /// One system write: the delete of the row of `change`, and the ends of `end` (which gets the row's `upto`: the
-    /// largest session row number at a disable); then the ended-session set and the sockets.
+    /// last number of the session sequence at a disable); then the ended-session set and the sockets.
     fn end_with_row(
         &self,
         change: &UserChange,

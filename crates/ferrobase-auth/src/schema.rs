@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 
 use crate::{AuthError, AuthResult};
 
-/// The private tables of spec 5.2, `_auth_changes` included.
+/// The private tables of spec 5.2, `_auth_changes` and `_session_seq` included.
 pub const PRIVATE_TABLES: &[&str] = &[
     "_credentials",
     "_sessions",
@@ -31,6 +31,7 @@ pub const PRIVATE_TABLES: &[&str] = &[
     "_impersonation_commits",
     "_settings",
     "_auth_changes",
+    "_session_seq",
 ];
 
 /// The tables, each `STRICT`, and their indexes (spec 5.2). Times are milliseconds.
@@ -46,7 +47,7 @@ CREATE TABLE IF NOT EXISTS "_sessions" (
     "mfa_at" INTEGER, "refresh_hash" BLOB, "prev_hash" BLOB, "prev_until" INTEGER, "expires_at" INTEGER NOT NULL,
     "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB,
     "tokens_until" INTEGER NOT NULL, "grace_replays" INTEGER NOT NULL DEFAULT 0, "generation" INTEGER NOT NULL DEFAULT 0,
-    "family_key" BLOB
+    "family_key" BLOB, "seq" INTEGER NOT NULL
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_sessions_refresh_hash" ON "_sessions" ("refresh_hash");
 CREATE INDEX IF NOT EXISTS "_sessions_prev_hash" ON "_sessions" ("prev_hash");
@@ -117,6 +118,8 @@ CREATE TABLE IF NOT EXISTS "_settings" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL, "upto" INTEGER) STRICT;
+CREATE TABLE IF NOT EXISTS "_session_seq" ("one" INTEGER PRIMARY KEY NOT NULL CHECK ("one" = 1), "last" INTEGER NOT NULL) STRICT;
+INSERT OR IGNORE INTO "_session_seq" ("one", "last") VALUES (1, 0);
 "#;
 
 /// Each trigger on `users`: its name and the text that SQLite keeps for it (the text of `CREATE TRIGGER` with no
@@ -150,7 +153,7 @@ BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); EN
     (
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
-BEGIN INSERT INTO "_auth_changes" ("user", "kind", "upto") VALUES (OLD."id", 'disabled', (SELECT coalesce(max(rowid), 0) FROM "_sessions")); END"#,
+BEGIN INSERT INTO "_auth_changes" ("user", "kind", "upto") VALUES (OLD."id", 'disabled', (SELECT "last" FROM "_session_seq" WHERE "one" = 1)); END"#,
     ),
     (
         "users_auth_change_superuser",

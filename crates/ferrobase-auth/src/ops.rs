@@ -211,9 +211,10 @@ impl Auth {
         Ok(ended)
     }
 
-    /// Ends, in `tx`, the sessions of `user` and the impersonation sessions that `user` started whose row number is at
-    /// most `upto`, and each session that one of them started: the sessions that existed at a disable that is applied
-    /// after a re-enable (review 16, item 6). A later session of the user stays.
+    /// Ends, in `tx`, the sessions of `user` and the impersonation sessions that `user` started whose session sequence
+    /// number is at most `upto`, and each session that one of them started: the sessions that existed at a disable that
+    /// is applied after a re-enable (review 16, item 6). A later session of the user stays: the sequence never goes back,
+    /// as a row number can (the ruling after Task 17).
     pub(crate) fn end_older_in(
         &self,
         tx: &Transaction<'_>,
@@ -224,7 +225,7 @@ impl Auth {
     ) -> Result<Ended, WriteError> {
         let older: Vec<String> = tx
             .prepare(
-                "SELECT id FROM _sessions WHERE (user = ?1 OR (actor = ?1 AND kind = 'impersonation')) AND rowid <= ?2 \
+                "SELECT id FROM _sessions WHERE (user = ?1 OR (actor = ?1 AND kind = 'impersonation')) AND seq <= ?2 \
                  AND ended_at IS NULL",
             )?
             .query_map(rusqlite::params![user.as_str(), upto], |row| row.get(0))?

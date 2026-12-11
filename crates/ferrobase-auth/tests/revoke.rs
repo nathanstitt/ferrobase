@@ -302,6 +302,35 @@ async fn a_stale_disable_after_a_re_enable_ends_only_the_older_sessions() {
     assert_eq!((old.status, code(&old).as_str()), (401, "session_ended"), "{old:?}");
 }
 
+/// The ruling after Task 17: the bound of a stale disable is a session sequence that never goes back, not a row
+/// number. SQLite gives a deleted top row number again (here B's session, as the trim deletes it), so a bound by row
+/// number would end the session that A makes after the re-enable.
+#[tokio::test]
+async fn a_stale_disable_never_ends_a_session_that_takes_a_freed_row_number() {
+    let scene = Scene::start(SettingsPatch::default()).await;
+    scene.auth.auth().fail_next_user_change();
+    system_sql(&scene.auth, "UPDATE users SET disabled = 1 WHERE id = ?1", &scene.a.id).await;
+    scene.auth.user_changes_settled().await;
+    // B's session has the top row number at the disable. Its delete frees that number for the next session. The retry
+    // at its commit fails too.
+    scene.auth.auth().fail_next_user_change();
+    system_sql(&scene.auth, "DELETE FROM _sessions WHERE user = ?1", &scene.b_user.id).await;
+    scene.auth.user_changes_settled().await;
+    scene.auth.auth().fail_next_user_change();
+    system_sql(&scene.auth, "UPDATE users SET disabled = 0 WHERE id = ?1", &scene.a.id).await;
+    scene.auth.user_changes_settled().await;
+    assert_eq!(live_rows(&scene.auth, &scene.a.id), 2, "the failed writes ended nothing");
+    let fresh = scene.auth.sign_in(&scene.a).await;
+    scene.auth.user_changes_settled().await;
+    scene.marker().await;
+    scene.auth.user_changes_settled().await;
+    assert_eq!(live_rows(&scene.auth, &scene.a.id), 1, "only the session made after the re-enable is live");
+    let me = scene.auth.http().with_bearer(&fresh.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "{me:?}");
+    let old = scene.auth.http().with_bearer(&scene.a1.signed.access_token).get("/api/auth/me").await;
+    assert_eq!((old.status, code(&old).as_str()), (401, "session_ended"), "{old:?}");
+}
+
 /// Review 15, item 2: a disable by another path closes the user's sockets before the worker's write that ends the
 /// sessions: while that write is held, the socket is closed already.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

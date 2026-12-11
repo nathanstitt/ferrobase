@@ -234,6 +234,13 @@ pub(crate) fn user_row(tx: &rusqlite::Connection, user: &str) -> rusqlite::Resul
     .optional()
 }
 
+/// The next number of the session sequence, raised in the transaction. The number never goes back, also when session
+/// rows are deleted, so a stale disable bound by it never ends a session that is made later (the ruling after Task 17;
+/// SQLite gives a freed top row number again).
+pub(crate) fn next_session_seq(tx: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    tx.query_row("UPDATE _session_seq SET last = last + 1 WHERE one = 1 RETURNING last", [], |row| row.get(0))
+}
+
 /// The sessions that `which` names among the sessions that did not end, in the transaction: the id, the user, and the
 /// latest `exp` of an access token that the session got (`tokens_until`, in milliseconds).
 fn select_live(tx: &Transaction<'_>, which: Which<'_>) -> rusqlite::Result<Vec<(String, String, i64)>> {
@@ -536,10 +543,11 @@ impl Auth {
                     .wrap_key(WrapLabel::RefreshFamily)
                     .seal(SESSIONS, id.as_bytes(), family.as_slice())
                     .map_err(|error| WriteError::Storage(error.message))?;
+                let seq = next_session_seq(tx)?;
                 tx.execute(
                     "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
-                     expires_at, user_agent, ip, tokens_until, family_key) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                     expires_at, user_agent, ip, tokens_until, family_key, seq) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         id,
                         user_id,
@@ -552,7 +560,8 @@ impl Auth {
                         source.user_agent,
                         source.ip,
                         expires_at,
-                        sealed_family
+                        sealed_family,
+                        seq
                     ],
                 )?;
                 let fields = EventFields {
