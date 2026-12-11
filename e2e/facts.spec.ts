@@ -1,4 +1,5 @@
 import { expect, type Page, test, type WebSocket } from '@playwright/test'
+import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
@@ -57,8 +58,11 @@ async function doneLoading(page: Page): Promise<boolean> {
 }
 
 let proxy: Proxy | undefined
+const contexts = contextList()
 
-test.afterEach(async () => {
+// The contexts that a test made itself close here, before the proxy; the `page` fixture's context closes after the hook.
+test.afterEach(async ({}, testInfo) => {
+    await contexts.closeAll(testInfo)
     await proxy?.close()
     proxy = undefined
 })
@@ -171,13 +175,13 @@ test('holdSockets holds a WebSocket and lets a page load', async ({ page }) => {
 test('holdUplink holds what the page sends and lets the server\'s frames through', async ({ browser }) => {
     proxy = await startProxy(port)
     const [fromBob, fromAlice, marker] = ['bob', 'alice', 'marker'].map((name) => `Uplink ${name} ${test.info().testId}`)
-    const alice = await (await browser.newContext()).newPage()
+    const alice = await (await contexts.newContext(browser)).newPage()
     const aliceErrors = errorsOf(alice)
     const aliceSocket = alice.waitForEvent('websocket')
     await alice.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
     await expect(alice.getByTestId('notes-count')).toBeVisible()
     const socket = await aliceSocket
-    const bob = await (await browser.newContext()).newPage()
+    const bob = await (await contexts.newContext(browser)).newPage()
     const bobErrors = errorsOf(bob)
     await bob.goto(`/?user=${testId('bob')}`)
     await expect(bob.getByTestId('notes-count')).toBeVisible()

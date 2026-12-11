@@ -1,4 +1,5 @@
 import { type Browser, type BrowserContext, type BrowserServer, expect, type Page, test, type WebSocket } from '@playwright/test'
+import { contextList, watchStack } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
@@ -33,21 +34,20 @@ interface Opened {
 }
 
 let proxy: Proxy | undefined
-const contexts: BrowserContext[] = []
+const contexts = contextList()
 const opened: Opened[] = []
 
-test.afterEach(async () => {
-    for (const { errors } of opened.splice(0)) expect(errors).toEqual([])
+// The pages close before the proxy: a proxy that closes first makes each page behind it connect again to a closed port.
+// After a failure `closeAll` first attaches the JS stack of each page (a page whose main thread was blocked shows where).
+test.afterEach(async ({}, testInfo) => {
+    const pages = opened.splice(0)
+    await contexts.closeAll(testInfo)
     await proxy?.close()
     proxy = undefined
-    for (const context of contexts.splice(0)) await context.close()
+    for (const { errors } of pages) expect(errors).toEqual([])
 })
 
-async function newContext(browser: Browser): Promise<BrowserContext> {
-    const context = await browser.newContext()
-    contexts.push(context)
-    return context
-}
+const newContext = (browser: Browser) => contexts.newContext(browser)
 
 /** Records the errors and the WebSocket frames of `page`. */
 function watch(page: Page): Opened {
@@ -79,7 +79,9 @@ function watch(page: Page): Opened {
  * (the `load` event of the document).
  */
 async function open(context: BrowserContext, base: string, user: string, options: { wait: 'count' | 'none' } = { wait: 'count' }): Promise<Opened> {
-    const result = watch(await context.newPage())
+    const page = await context.newPage()
+    await watchStack(page)
+    const result = watch(page)
     await result.page.goto(`${base}/?user=${testId(user)}`)
     if (options.wait === 'count') await expect(result.page.getByTestId('notes-count')).toBeVisible()
     return result
@@ -328,8 +330,8 @@ test.describe('with the back/forward cache of Chromium on', () => {
     test.skip(({ browserName }) => browserName !== 'chromium', 'only Chromium has a back/forward cache that a test can turn on')
 
     let launched: BrowserServer | undefined
-    test.afterEach(async () => {
-        for (const context of contexts.splice(0)) await context.close()
+    test.afterEach(async ({}, testInfo) => {
+        await contexts.closeAll(testInfo)
         await launched?.kill()
         launched = undefined
     })
@@ -340,8 +342,7 @@ test.describe('with the back/forward cache of Chromium on', () => {
         launched = await playwright.chromium.launchServer({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
         const cached = await playwright.chromium.connect(launched.wsEndpoint())
         await throughProxy()
-        const context = await cached.newContext()
-        contexts.push(context)
+        const context = await contexts.newContext(cached)
         const [start, older, newer] = ['start', 'older', 'newer'].map((name) => titleOf(`Name ${name}`))
         const note = titleOf('Offline cache note')
         const tabA = await open(context, proxied(), 'alice')
