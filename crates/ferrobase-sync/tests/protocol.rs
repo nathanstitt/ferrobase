@@ -255,7 +255,8 @@ async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
     const BUNDLE: &str = "import { hooks } from 'ferrobase:server'
 hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'loop') { for (;;) {} } })
 ";
-    let settings = ferrobase_js::PoolSettings { write_runtimes: 1, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
+    let settings =
+        ferrobase_js::PoolSettings { write_runtimes: 1, server_sessions: 0, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
     let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let stuck = alice.write("w1", insert(&test_id("n1"), "loop", &test_id("alice"), false)).await;

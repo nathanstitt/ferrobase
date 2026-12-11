@@ -67,7 +67,7 @@ fn text_log_of<F: std::future::Future<Output = ()>>(work: impl FnOnce() -> F) ->
 }
 
 fn settings() -> PoolSettings {
-    PoolSettings { write_runtimes: 1, shared_threads: 1, ..PoolSettings::default() }
+    PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() }
 }
 
 /// Item 1: a hook throw, a job error and a job name with a line feed and a forged line stay in one field of one line.

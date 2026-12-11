@@ -29,6 +29,13 @@ const MIB: usize = 1024 * 1024;
 /// The longest wait of `Pool::wait_for_counts` and `Pool::wait_for_request_for_tests`: a hang guard of the tests.
 pub const WAIT_GUARD: Duration = Duration::from_secs(60);
 
+/// The default number of server sessions for `write_runtimes` write runtimes: half of them, at least 1, and always
+/// below `write_runtimes` (0 for one write runtime; the ruling of review 7 of 3a, item 6).
+#[must_use]
+pub fn default_server_sessions(write_runtimes: usize) -> usize {
+    (write_runtimes / 2).max(1).min(write_runtimes.saturating_sub(1))
+}
+
 /// The settings of a pool (spec section 13).
 #[derive(Debug, Clone)]
 pub struct PoolSettings {
@@ -78,7 +85,7 @@ impl Default for PoolSettings {
             call_limit: Duration::from_secs(10),
             queue_limit: 1000,
             queue_wait: Duration::from_secs(5),
-            server_sessions: (write_runtimes / 2).max(1),
+            server_sessions: default_server_sessions(write_runtimes),
             after_backlog: 10_000,
             after_calls: 1,
             guard_limits: HookLimits::default(),
@@ -101,10 +108,14 @@ impl PoolSettings {
         if self.write_runtimes == 0 {
             return Some("write_runtimes is 0: the sessions of client batches need at least one write runtime".to_string());
         }
-        if self.server_sessions == 0 {
-            return Some(
-                "server_sessions is 0: a write with hooks of a call on a shared thread would never get a write runtime".to_string(),
-            );
+        // One write runtime always stays free of server sessions, for the sessions of client batches. 0 server sessions
+        // is allowed: a write with hooks of a call on a shared thread then gets `server_busy` (the ruling of review 7
+        // of 3a, item 6).
+        if self.server_sessions >= self.write_runtimes {
+            return Some(format!(
+                "server_sessions ({}) is not below write_runtimes ({}): one write runtime must stay free for the writes of clients",
+                self.server_sessions, self.write_runtimes
+            ));
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(

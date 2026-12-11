@@ -43,6 +43,7 @@ fn a_call_that_waits_on_a_shared_thread_holds_no_os_thread() {
         let runtime = tokio_runtime();
         let settings = PoolSettings {
             write_runtimes: 1,
+            server_sessions: 0,
             shared_threads: 4,
             shared_call_memory_bytes: CALL_MEMORY,
             shared_thread_memory_bytes: 128 * CALL_MEMORY,

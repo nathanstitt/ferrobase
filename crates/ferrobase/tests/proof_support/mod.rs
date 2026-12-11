@@ -107,7 +107,7 @@ pub fn schema_json(rules: &RowRules) -> String {
 
 /// A server of `schema_json` with a pool of the fixture's bundle (two write runtimes, one shared thread), and `carol`.
 pub async fn serve(schema_json: &str) -> (TestServer, Arc<Pool>) {
-    let settings = PoolSettings { write_runtimes: 2, shared_threads: 1, ..PoolSettings::default() };
+    let settings = PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() };
     let (server, pool) = start_with_pool(schema_json, bundle(), settings).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     (server, pool)

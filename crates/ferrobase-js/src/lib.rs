@@ -44,7 +44,7 @@ pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;
-pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD};
+pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD, default_server_sessions};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use queue::QUEUE_FULL_LOG_PERIOD;
 pub use runtime::{

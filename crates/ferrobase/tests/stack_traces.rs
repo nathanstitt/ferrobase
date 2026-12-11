@@ -23,7 +23,7 @@ use server_code::{built_bundle, copy_dir, fixture_dir, start_built};
 const HOOK_LINE: usize = 11;
 
 fn settings() -> PoolSettings {
-    PoolSettings { write_runtimes: 1, shared_threads: 1, ..PoolSettings::default() }
+    PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..PoolSettings::default() }
 }
 
 /// A tokio runtime whose threads (its workers and its blocking pool) send their events to `events`.

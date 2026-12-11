@@ -202,10 +202,20 @@ fn a_count_above_its_largest_value_is_refused_with_its_name() {
     assert!(huge.is_err(), "{huge:?}");
     let attempts = parse(&["--job-attempts", "101"]).map(|flags| flags.settings().is_err());
     assert!(!matches!(attempts, Ok(false)), "--job-attempts 101 passed");
-    // A derived default above its largest value is refused too, with the name of its flag: 256 threads of 1,048,576
-    // places give a default of 134,217,728 `after` runs at one time.
-    let derived = parse(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]).unwrap();
-    let error = format!("{:#}", derived.settings().unwrap_err());
+}
+
+/// Review 7 of 3a, item 5: a derived default above its largest value is clamped to it, not refused (only a value that
+/// is given is refused): 256 threads of 1,048,576 places give a default of 134,217,728 `after` runs at one time, and
+/// 256 threads a job concurrency of 1,024. Red before the fix: the derived default was refused. Mutation: the clamp of
+/// a derived default is removed → refused again.
+#[test]
+fn a_derived_default_above_its_largest_value_is_clamped() {
+    let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
+    assert_eq!(derived.after_hook_concurrency, ferrobase::MAX_AFTER_HOOK_CONCURRENCY);
+    assert_eq!(derived.job_concurrency, 1024);
+    // The twin: the same value given is refused with the name of its flag.
+    let given = (ferrobase::MAX_AFTER_HOOK_CONCURRENCY + 1).to_string();
+    let error = format!("{:#}", parse(&["--after-hook-concurrency", &given]).unwrap().settings().unwrap_err());
     assert!(error.contains("--after-hook-concurrency"), "{error}");
 }
 
@@ -218,9 +228,29 @@ fn server_sessions_at_or_above_the_write_runtimes_are_refused() {
         assert!(error.contains("--server-sessions") && error.contains("--write-runtimes"), "{error}");
     }
     assert_eq!(settings_of(&["--write-runtimes", "4", "--server-sessions", "3"]).server_sessions, 3);
-    // One write runtime leaves no room for a server session.
-    assert!(parse(&["--write-runtimes", "1"]).unwrap().settings().is_err(), "one write runtime passed");
     assert_eq!(settings_of(&["--write-runtimes", "2"]).server_sessions, 1);
+    // The ruling of review 7 of 3a: one write runtime gives a default of 0 server sessions; only a given value at or
+    // above it is refused.
+    assert_eq!(settings_of(&["--write-runtimes", "1"]).server_sessions, 0);
+    let error = format!("{:#}", parse(&["--write-runtimes", "1", "--server-sessions", "1"]).unwrap().settings().unwrap_err());
+    assert!(error.contains("--server-sessions") && error.contains("--write-runtimes"), "{error}");
+}
+
+/// The ruling of review 7 of 3a, item 6: `serve --write-runtimes 1` starts, with 0 server sessions. Red before the
+/// ruling: the start was refused. Mutation: `PoolSettings::refusal` refuses 0 server sessions again → no
+/// `server_code_settings` line (the start fails).
+#[test]
+fn one_write_runtime_starts_with_no_server_session() {
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--write-runtimes", "1", "--log-format", "json"], "ferrobase=info");
+    let started = line_where(stderr, |line| line.contains("server_code_settings"));
+    let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
+    assert_eq!(
+        (started["fields"]["write_runtimes"].as_u64(), started["fields"]["server_sessions"].as_u64()),
+        (Some(1), Some(0)),
+        "{started}"
+    );
 }
 
 #[test]

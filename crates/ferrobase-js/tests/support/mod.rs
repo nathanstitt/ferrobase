@@ -487,7 +487,12 @@ const rejectWith = (reason, message) => {
 
 /// The settings of the pool tests: `write_runtimes` write runtimes, no shared thread, the other defaults.
 pub fn pool_settings(write_runtimes: usize) -> PoolSettings {
-    PoolSettings { write_runtimes, shared_threads: 0, ..PoolSettings::default() }
+    PoolSettings {
+        write_runtimes,
+        shared_threads: 0,
+        server_sessions: ferrobase_js::default_server_sessions(write_runtimes),
+        ..PoolSettings::default()
+    }
 }
 
 /// A pool for the bundle `POOL_PRELUDE` + `body`, with `settings`, on a held timer: no limit comes by real time.
@@ -646,6 +651,7 @@ pub const CALL_MEMORY: usize = 16 * 1024 * 1024;
 pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
     PoolSettings {
         write_runtimes: 1,
+        server_sessions: 0,
         shared_threads: threads,
         shared_call_memory_bytes: CALL_MEMORY,
         shared_thread_memory_bytes: places * CALL_MEMORY,

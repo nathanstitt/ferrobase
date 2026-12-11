@@ -246,8 +246,8 @@ impl ServerCodeFlags {
     ///
     /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
-    /// be above the largest. A count above its largest value (`MAX_WRITE_RUNTIMES` and the others), given or derived. A
-    /// `--server-sessions` that is not below `--write-runtimes`.
+    /// be above the largest. A given count above its largest value (`MAX_WRITE_RUNTIMES` and the others); a derived one
+    /// is clamped. A given `--server-sessions` that is not below `--write-runtimes`.
     pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
@@ -264,25 +264,29 @@ impl ServerCodeFlags {
                 settings.job_retry_max.as_millis()
             );
         }
-        // Each count has a largest value (spec 13), also as a default that follows other values (review 6 of 3a,
-        // item 2): a larger job concurrency panicked in the semaphore of the runner.
+        // Each count has a largest value (spec 13): a larger job concurrency panicked in the semaphore of the runner
+        // (review 6 of 3a, item 2). A given value above it is refused; a default that follows other values is clamped
+        // to it in `resolve` (review 7 of 3a, item 5).
         let counts = [
-            ("--write-runtimes", settings.write_runtimes, MAX_WRITE_RUNTIMES),
-            ("--shared-threads", settings.shared_threads, MAX_SHARED_THREADS),
-            ("--shared-idle-runtimes", settings.shared_idle_runtimes, MAX_IDLE_RUNTIMES),
-            ("--after-hook-concurrency", settings.after_hook_concurrency, MAX_AFTER_HOOK_CONCURRENCY),
-            ("--runtime-queue-limit", settings.runtime_queue_limit, MAX_RUNTIME_QUEUE_LIMIT),
-            ("--after-hook-backlog", settings.after_hook_backlog, MAX_AFTER_HOOK_BACKLOG),
-            ("--job-concurrency", settings.job_concurrency, MAX_JOB_CONCURRENCY),
+            ("--write-runtimes", self.write_runtimes, MAX_WRITE_RUNTIMES),
+            ("--shared-threads", self.shared_threads, MAX_SHARED_THREADS),
+            ("--shared-idle-runtimes", self.shared_idle_runtimes, MAX_IDLE_RUNTIMES),
+            ("--after-hook-concurrency", self.after_hook_concurrency, MAX_AFTER_HOOK_CONCURRENCY),
+            ("--runtime-queue-limit", self.runtime_queue_limit, MAX_RUNTIME_QUEUE_LIMIT),
+            ("--after-hook-backlog", self.after_hook_backlog, MAX_AFTER_HOOK_BACKLOG),
+            ("--job-concurrency", self.job_concurrency, MAX_JOB_CONCURRENCY),
         ];
         for (flag, value, largest) in counts {
-            if value > largest {
-                bail!("{flag} ({value}, given or derived from other settings) is above its largest value, {largest}");
+            if let Some(value) = value
+                && value > largest
+            {
+                bail!("{flag} ({value}) is above its largest value, {largest}");
             }
         }
         // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
-        // item 4).
-        if settings.server_sessions >= settings.write_runtimes {
+        // item 4). The default is below `--write-runtimes` (0 for one write runtime); only a given value can be at or
+        // above it (the ruling of review 7 of 3a, item 6).
+        if self.server_sessions.is_some() && settings.server_sessions >= settings.write_runtimes {
             bail!(
                 "--server-sessions ({}) is not below --write-runtimes ({}): one write runtime must stay free for the writes of clients",
                 settings.server_sessions,
@@ -292,11 +296,11 @@ impl ServerCodeFlags {
         Ok(settings)
     }
 
-    /// The settings with no check.
+    /// The settings with no check. A default that follows other values is clamped to the largest value of its count.
     fn resolve(&self) -> ServerCodeSettings {
         let cores = std::thread::available_parallelism().map_or(2, NonZero::get);
-        let shared_threads = self.shared_threads.unwrap_or((cores / 4).max(1));
-        let write_runtimes = self.write_runtimes.unwrap_or(cores.saturating_sub(shared_threads).max(2));
+        let shared_threads = self.shared_threads.unwrap_or_else(|| (cores / 4).clamp(1, MAX_SHARED_THREADS));
+        let write_runtimes = self.write_runtimes.unwrap_or_else(|| cores.saturating_sub(shared_threads).clamp(2, MAX_WRITE_RUNTIMES));
         let shared_call_memory_mb = self.shared_call_memory_mb.unwrap_or(16);
         let shared_thread_memory_mb = self.shared_thread_memory_mb.unwrap_or(2048);
         let places = shared_thread_memory_mb.checked_div(shared_call_memory_mb).unwrap_or(0);
@@ -309,8 +313,10 @@ impl ServerCodeFlags {
             shared_thread_memory_mb,
             shared_turn_limit: ms(self.shared_turn_limit_ms, 1000),
             shared_idle_runtimes: self.shared_idle_runtimes.unwrap_or(0),
-            server_sessions: self.server_sessions.unwrap_or((write_runtimes / 2).max(1)),
-            after_hook_concurrency: self.after_hook_concurrency.unwrap_or((shared_threads.saturating_mul(places) / 2).max(1)),
+            server_sessions: self.server_sessions.unwrap_or_else(|| ferrobase_js::default_server_sessions(write_runtimes)),
+            after_hook_concurrency: self
+                .after_hook_concurrency
+                .unwrap_or_else(|| (shared_threads.saturating_mul(places) / 2).clamp(1, MAX_AFTER_HOOK_CONCURRENCY)),
             runtime_load_limit: ms(self.runtime_load_limit_ms, 5000),
             hook_limit: ms(self.hook_limit_ms, 100),
             before_commit_limit: ms(self.before_commit_limit_ms, 100),
@@ -322,7 +328,7 @@ impl ServerCodeFlags {
             runtime_queue_limit: self.runtime_queue_limit.unwrap_or(1000),
             runtime_queue_wait: ms(self.runtime_queue_wait_ms, 5000),
             after_hook_backlog: self.after_hook_backlog.unwrap_or(10_000),
-            job_concurrency: self.job_concurrency.unwrap_or(shared_threads.saturating_mul(4).max(1)),
+            job_concurrency: self.job_concurrency.unwrap_or_else(|| shared_threads.saturating_mul(4).clamp(1, MAX_JOB_CONCURRENCY)),
             job_attempts: self.job_attempts.unwrap_or(5),
             job_retry_base: ms(self.job_retry_base_ms, 10_000),
             job_retry_max: ms(self.job_retry_max_ms, 3_600_000),

@@ -143,28 +143,28 @@ fn leaked(ops: Vec<Op>) -> &'static [Op] {
 
 #[test]
 fn a_write_of_a_collection_with_no_hook_takes_no_session() {
-    let (pool, _timer) = gated(settings(1, 1, 10));
+    let (pool, _timer) = gated(settings(2, 1, 10));
     let authors = leaked(create_author());
     assert_eq!(within_guard(&server_answer(&pool, authors, far()), "the session of an authors write"), Answer::NoSession);
-    assert_eq!(pool.counts().free_write, 1, "a write with no hook took a runtime");
+    assert_eq!(pool.counts().free_write, 2, "a write with no hook took a runtime");
     let notes_write = leaked(create_note());
     assert_eq!(within_guard(&server_answer(&pool, notes_write, far()), "the session of a notes write"), Answer::Granted);
 
     let timer = TestTimer::held();
-    let committed = pool_at(&format!("{GATED}hooks.beforeCommit('notes/notes', () => {{}})\n"), settings(1, 1, 10), &timer);
+    let committed = pool_at(&format!("{GATED}hooks.beforeCommit('notes/notes', () => {{}})\n"), settings(2, 1, 10), &timer);
     assert_eq!(
         within_guard(&server_answer(&committed, authors, far()), "the session of an authors write with a beforeCommit hook"),
         Answer::Granted
     );
 
-    let after = pool_at("hooks.after('notes/notes', 'create', () => {})\n", settings(1, 1, 10), &timer);
+    let after = pool_at("hooks.after('notes/notes', 'create', () => {})\n", settings(2, 1, 10), &timer);
     assert_eq!(within_guard(&transaction_answer(&after, far()), "the session of a transaction with an after hook"), Answer::NoSession);
-    assert_eq!(after.counts().free_write, 1, "a transaction with only an after hook took a runtime");
+    assert_eq!(after.counts().free_write, 2, "a transaction with only an after hook took a runtime");
 
     assert_eq!(within_guard(&transaction_answer(&pool, far()), "the session of a transaction with a before hook"), Answer::Granted);
-    let guarded = pool_at("hooks.guard('notes/notes', 'update', () => {})\n", settings(1, 1, 10), &timer);
+    let guarded = pool_at("hooks.guard('notes/notes', 'update', () => {})\n", settings(2, 1, 10), &timer);
     assert_eq!(within_guard(&transaction_answer(&guarded, far()), "the session of a transaction with a guard"), Answer::Granted);
-    let only_commit = pool_at("hooks.beforeCommit('notes/notes', () => {})\n", settings(1, 1, 10), &timer);
+    let only_commit = pool_at("hooks.beforeCommit('notes/notes', () => {})\n", settings(2, 1, 10), &timer);
     assert_eq!(
         within_guard(&transaction_answer(&only_commit, far()), "the session of a transaction with a beforeCommit hook"),
         Answer::Granted
@@ -198,8 +198,8 @@ fn at_most_server_sessions_write_runtimes_serve_calls_of_shared_threads() {
 
 #[test]
 fn a_server_session_whose_end_is_past_is_busy_at_once() {
-    let (pool, timer) = gated(settings(2, 2, 10));
-    let held = [hold(&pool), hold(&pool)];
+    let (pool, timer) = gated(settings(3, 2, 10));
+    let held = [hold(&pool), hold(&pool), hold(&pool)];
     assert_eq!(within_guard(&transaction_answer(&pool, timer.now()), "the answer of a session whose end is past"), Answer::Busy);
     assert_eq!(pool.counts().waiting_server_sessions, 0);
     for held in &held {
@@ -207,9 +207,9 @@ fn a_server_session_whose_end_is_past_is_busy_at_once() {
     }
 
     let wait = Duration::from_millis(20);
-    let short = PoolSettings { queue_wait: wait, ..settings(2, 2, 10) };
+    let short = PoolSettings { queue_wait: wait, ..settings(3, 2, 10) };
     let (pool, timer) = gated(short.clone());
-    let held = [hold(&pool), hold(&pool)];
+    let held = [hold(&pool), hold(&pool), hold(&pool)];
     let waiting = transaction_answer(&pool, far());
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
     timer.advance(wait);
@@ -226,8 +226,8 @@ fn a_server_session_whose_end_is_past_is_busy_at_once() {
 
 #[test]
 fn client_sessions_and_server_sessions_get_a_runtime_in_arrival_order() {
-    let (pool, _timer) = gated(settings(1, 1, 10));
-    let held = hold(&pool);
+    let (pool, _timer) = gated(settings(2, 1, 10));
+    let held = [hold(&pool), hold(&pool)];
     let (answers, answered) = channel();
     let first = take_on_thread(&pool, Kind::Client, 1, &answers);
     pool.wait_for_counts(|counts| counts.waiting_sessions == 1);
@@ -235,13 +235,15 @@ fn client_sessions_and_server_sessions_get_a_runtime_in_arrival_order() {
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
     let third = take_on_thread(&pool, Kind::Client, 3, &answers);
     pool.wait_for_counts(|counts| counts.waiting_sessions == 2);
-    held.open();
+    // One runtime is free at a time: the grants come one by one, in arrival order.
+    held[0].open();
     assert_eq!(within_guard(&answered, "the first grant"), (1, Answer::Granted));
     first.send(()).unwrap();
     assert_eq!(within_guard(&answered, "the second grant"), (2, Answer::Granted));
     second.send(()).unwrap();
     assert_eq!(within_guard(&answered, "the third grant"), (3, Answer::Granted));
     third.send(()).unwrap();
+    held[1].open();
 }
 
 /// The pool of `one_more_client`, the receiver of the answers, the releases of the waiters, and the held runtimes.
@@ -289,7 +291,7 @@ fn a_server_session_runs_a_hook_by_its_index_on_its_write_runtime() {
     let timer = TestTimer::new();
     let pool = pool_at(
         "let count = 0\nhooks.before('notes/notes', 'create', async ({ record }) => { record.title = String(++count) })\n",
-        settings(1, 1, 10),
+        settings(2, 1, 10),
         &timer,
     );
     let title_of = |lease: &mut Lease| match lease.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
@@ -308,13 +310,13 @@ fn a_server_session_runs_a_hook_by_its_index_on_its_write_runtime() {
     assert_eq!(title_of(&mut server), Some(Value::Text("2".to_string())), "the server session ran on another runtime");
     drop(server);
     let counts = pool.counts();
-    assert_eq!((counts.server_sessions, counts.free_write), (0, 1), "the drop did not free the runtime: {counts:?}");
+    assert_eq!((counts.server_sessions, counts.free_write), (0, 2), "the drop did not free the runtime: {counts:?}");
 }
 
 #[test]
 fn a_server_session_that_gives_up_frees_its_place_in_the_cap() {
-    let (pool, timer) = gated(settings(1, 1, 10));
-    let held = hold(&pool);
+    let (pool, timer) = gated(settings(2, 1, 10));
+    let held = [hold(&pool), hold(&pool)];
     let wait = Duration::from_millis(20);
     let first = transaction_answer(&pool, timer.now() + wait);
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
@@ -325,15 +327,16 @@ fn a_server_session_that_gives_up_frees_its_place_in_the_cap() {
     pool.wake_limits_for_tests();
     assert_eq!(within_guard(&first, "the end of the wait of the first server session"), Answer::Busy);
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
-    held.open();
+    held[0].open();
     assert_eq!(within_guard(&answered, "the grant of the second server session"), (2, Answer::Granted));
     drop(second);
+    held[1].open();
 }
 
 #[test]
 fn a_session_with_no_runtime_has_the_table_of_the_pool_and_refuses_a_call() {
     let timer = TestTimer::held();
-    let pool = pool_at("hooks.after('notes/notes', 'create', () => {})\n", settings(1, 1, 10), &timer);
+    let pool = pool_at("hooks.after('notes/notes', 'create', () => {})\n", settings(2, 1, 10), &timer);
     let mut session = pool.no_hooks_session();
     assert_eq!(session.table(), &pool.registrations().hooks);
     assert_eq!(session.table().after.values().map(Vec::len).sum::<usize>(), 1);
@@ -341,24 +344,36 @@ fn a_session_with_no_runtime_has_the_table_of_the_pool_and_refuses_a_call() {
         session.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()),
         Err(HookError::Failed("a session with no runtime got a hook call".to_string()))
     );
-    assert_eq!(pool.counts().free_write, 1, "the session took a runtime");
+    assert_eq!(pool.counts().free_write, 2, "the session took a runtime");
 }
 
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "no_hooks_session")]
 fn a_session_with_no_runtime_for_a_table_with_hooks_is_a_defect() {
-    let (pool, _timer) = gated(settings(1, 1, 10));
+    let (pool, _timer) = gated(settings(2, 1, 10));
     let _ = pool.no_hooks_session();
 }
 
+/// The ruling of review 7 of 3a, item 6: one write runtime always stays free of server sessions, so a pool whose
+/// server sessions are not below its write runtimes is refused, with the names of the two settings. A pool with 0
+/// server sessions starts, and a server session there is `Busy` at once (a hooked write of a job gets `server_busy`).
+/// Red before the ruling: the pool with 0 server sessions was refused, and the one with as many as its runtimes
+/// started. Mutation: `refusal` compares with `>` → the pool with 2 of 2 starts.
 #[test]
-fn a_pool_with_no_server_session_is_refused() {
-    match Pool::start(bundle(&format!("{POOL_PRELUDE}{GATED}")), Arc::new(pool_schema()), settings(2, 0, 10)) {
-        Err(ferrobase_js::PoolError::Settings(text)) => assert!(text.contains("server_sessions"), "{text}"),
-        Err(other) => panic!("expected a settings error, got {other}"),
-        Ok(_) => panic!("the pool started with no server session"),
+fn server_sessions_not_below_the_write_runtimes_are_refused_and_0_starts() {
+    for (write, sessions) in [(2, 2), (1, 1), (2, 3)] {
+        match Pool::start(bundle(&format!("{POOL_PRELUDE}{GATED}")), Arc::new(pool_schema()), settings(write, sessions, 10)) {
+            Err(ferrobase_js::PoolError::Settings(text)) => {
+                assert!(text.contains("server_sessions") && text.contains("write_runtimes"), "{text}");
+            }
+            Err(other) => panic!("expected a settings error, got {other}"),
+            Ok(_) => panic!("the pool started with {sessions} server sessions of {write} write runtimes"),
+        }
     }
+    let (pool, _timer) = gated(settings(1, 0, 10));
+    assert_eq!(within_guard(&transaction_answer(&pool, far()), "a server session of a pool with none"), Answer::Busy);
+    assert_eq!(pool.counts().free_write, 1);
 }
 
 #[test]
@@ -369,7 +384,7 @@ fn a_remade_write_runtime_of_a_server_session_ends_each_call_on_it() {
         "hooks.before('notes/notes', 'create', async () => { await __test.wait('nest') })
 hooks.before('notes/notes', 'create', () => { __test.mark('inner'); for (;;) {} })
 ",
-        settings(1, 1, 10),
+        settings(2, 1, 10),
         &timer,
     );
     let session = match pool.server_session(SessionFor::Transaction, far()) {
@@ -388,7 +403,7 @@ hooks.before('notes/notes', 'create', () => { __test.mark('inner'); for (;;) {} 
     assert_eq!(pool.counts().write_recreations, 1);
     drop(session);
     let counts = pool.counts();
-    assert_eq!((counts.server_sessions, counts.free_write), (0, 1), "{counts:?}");
+    assert_eq!((counts.server_sessions, counts.free_write), (0, 2), "{counts:?}");
 }
 
 /// A pool of `write` runtimes with a cap of `cap` server sessions, on a test clock (the reviewer's probes of Task 12D).
@@ -503,7 +518,7 @@ fn the_cap_holds_while_many_server_sessions_come_and_go() {
 
 #[test]
 fn a_caller_that_panics_with_a_server_session_frees_it() {
-    let (pool, _timer) = capped(1, 1);
+    let (pool, _timer) = capped(2, 1);
     let caller = pool.clone();
     let ended = std::thread::spawn(move || {
         let _lease = caller.server_session(SessionFor::Transaction, far()).unwrap().unwrap();
@@ -512,6 +527,6 @@ fn a_caller_that_panics_with_a_server_session_frees_it() {
     .join();
     assert!(ended.is_err());
     let counts = pool.counts();
-    assert_eq!((counts.server_sessions, counts.free_write), (0, 1), "{counts:?}");
+    assert_eq!((counts.server_sessions, counts.free_write), (0, 2), "{counts:?}");
     assert!(pool.server_session(SessionFor::Transaction, far()).unwrap().is_some());
 }

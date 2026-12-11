@@ -115,6 +115,7 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
     };
     let settings = PoolSettings {
         write_runtimes: 1,
+        server_sessions: 0,
         shared_threads: 1,
         runtime: RuntimeSettings::default(),
         shared_call_memory_bytes: CALL_MEMORY,

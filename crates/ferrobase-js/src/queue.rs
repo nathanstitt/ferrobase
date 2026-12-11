@@ -353,7 +353,8 @@ impl Queue {
     /// `timer`, and no wait ends by real time: a waiting session reads the timer at each wake (`wake_for_tests`).
     pub(crate) fn take(&self, kind: Kind, limit: usize, wait: Duration, timer: &dyn HookTimer) -> Result<Grant, Busy> {
         let mut state = self.state();
-        if state.closed {
+        // A pool with no server session (one write runtime; review 7 of 3a, item 6) has none to wait for.
+        if state.closed || (kind == Kind::Server && state.server_cap == 0) {
             return Err(Busy);
         }
         let admitted = match kind {

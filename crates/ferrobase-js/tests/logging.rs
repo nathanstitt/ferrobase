@@ -79,6 +79,7 @@ fn insert_note(id: &str, title: &str) -> Op {
 fn settings() -> PoolSettings {
     PoolSettings {
         write_runtimes: 2,
+        server_sessions: 1,
         shared_threads: 1,
         shared_call_memory_bytes: CALL_MEMORY,
         shared_thread_memory_bytes: 8 * CALL_MEMORY,

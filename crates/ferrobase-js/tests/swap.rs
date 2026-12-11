@@ -290,6 +290,7 @@ impl Server {
         let timer = TestTimer::held();
         let settings = PoolSettings {
             write_runtimes: 2,
+            server_sessions: 1,
             shared_threads: 1,
             shared_call_memory_bytes: CALL_MEMORY,
             shared_thread_memory_bytes: places * CALL_MEMORY,
