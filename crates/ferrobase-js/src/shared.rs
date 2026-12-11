@@ -39,11 +39,28 @@ impl Class {
     }
 }
 
+/// The function of a top-level call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopTarget {
+    /// An `after` hook, by its index in the table of the generation of the place: an `after` run never leaves the
+    /// generation of its commit, so the index stays valid for each attempt.
+    After {
+        /// The index of the registration.
+        index: usize,
+    },
+    /// A job function, by its name: each attempt finds it in the table of the generation of its own place, so a job
+    /// that a thread end moved to a new generation runs its own function there, or fails with `CallError::UnknownJob`.
+    Job {
+        /// The name of `jobs.define`.
+        name: String,
+    },
+}
+
 /// One top-level call for a shared thread.
 #[derive(Debug, Clone)]
 pub struct TopCall {
     /// The function of the call.
-    pub target: CallTarget,
+    pub target: TopTarget,
     /// The context object of the function, as JSON text.
     pub input: String,
     /// Where the call comes from.
@@ -81,6 +98,9 @@ pub enum CallError {
     Recreated(&'static str),
     /// The call ran in a thread that was abandoned.
     Abandoned,
+    /// The generation of the place defines no job with the name of the call (a job that moved to a new generation
+    /// whose bundle dropped it); the text is the name.
+    UnknownJob(String),
 }
 
 impl CallError {
@@ -88,7 +108,7 @@ impl CallError {
     #[must_use]
     pub fn outcome(&self) -> &'static str {
         match self {
-            CallError::Thrown { .. } | CallError::NeverEnds | CallError::LoadFailed(_) => "error",
+            CallError::Thrown { .. } | CallError::NeverEnds | CallError::LoadFailed(_) | CallError::UnknownJob(_) => "error",
             CallError::Timeout(_) => "timeout",
             CallError::OutOfMemory => "out_of_memory",
             CallError::Recreated(_) => "recreated",
@@ -104,9 +124,12 @@ impl CallError {
             CallError::Timeout(TimeoutOf::Turn) => Some("turn"),
             CallError::Timeout(TimeoutOf::Load) => Some("load"),
             CallError::Recreated(reason) => Some(reason),
-            CallError::Thrown { .. } | CallError::OutOfMemory | CallError::NeverEnds | CallError::LoadFailed(_) | CallError::Abandoned => {
-                None
-            }
+            CallError::Thrown { .. }
+            | CallError::OutOfMemory
+            | CallError::NeverEnds
+            | CallError::LoadFailed(_)
+            | CallError::Abandoned
+            | CallError::UnknownJob(_) => None,
         }
     }
 }
@@ -1076,13 +1099,21 @@ impl Place {
     /// timer) and the limit of the pool `limit`, which the attempts of the call share.
     async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
         let shared = &self.shared;
+        let target = match &call.target {
+            TopTarget::After { index } => CallTarget::After { index: *index },
+            // The table of this place's generation, not the one of the first place of the call.
+            TopTarget::Job { name } => match self.generation.registrations.jobs.get(name) {
+                Some(index) => CallTarget::Job { index: *index },
+                None => return Attempt::Ended(Err(CallError::UnknownJob(name.clone()))),
+            },
+        };
         let id = shared.call_id();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let start = CallStart {
             id,
             parent: None,
-            target: call.target,
+            target,
             input: call.input.clone(),
             origin: call.origin.clone(),
             deadline,

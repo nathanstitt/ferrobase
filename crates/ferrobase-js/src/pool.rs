@@ -615,7 +615,7 @@ impl Pool {
     /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
     /// The function gets `{ payload: <input>, job: { id: null, name: <job>, attempt: 1 }, db }`; `input` is JSON text.
     /// The call is not a job run: it has no job id, and its writes have no key. A name that is not a registered job
-    /// gives `CallError::Thrown` with the code `unknown_job`.
+    /// gives `CallError::UnknownJob`.
     ///
     /// # Errors
     ///
@@ -639,18 +639,10 @@ impl Pool {
     #[cfg(feature = "test-support")]
     async fn run_test_call(self: &Arc<Self>, id: Option<&str>, job: &str, input: &str) -> Result<String, CallError> {
         let Some(place) = self.place(Class::Job).await else { return Err(CallError::Recreated("thread_ended")) };
-        // The index of the job in the table of the place's generation.
-        let Some(index) = place.registrations().jobs.get(job).copied() else {
-            return Err(CallError::Thrown {
-                code: Some("unknown_job".to_string()),
-                message: format!("no job is registered with the name {job}"),
-                stack: String::new(),
-            });
-        };
         let name = serde_json::to_string(job).unwrap_or_else(|_| "null".to_string());
         let id_text = id.map_or_else(|| "null".to_string(), |id| serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()));
         let call = TopCall {
-            target: crate::CallTarget::Job { index },
+            target: crate::TopTarget::Job { name: job.to_string() },
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
             origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new() },
             limit: self.call_limit,

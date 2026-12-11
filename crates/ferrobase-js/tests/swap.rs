@@ -197,6 +197,54 @@ fn an_old_thread_that_ends_early_is_not_started_again() {
     assert_eq!(pool.counts().shared_recreations, 0, "the old thread was started again");
 }
 
+/// Bundle 1 of the tests of a job whose old thread ends before it starts: `panic` blocks the one shared thread at the
+/// gate `g` and then panics; `a` is the job at index 1 of this table.
+const PANIC_ONE: &str = "jobs.define('panic', () => { __test.block('g'); __test.panic() })
+jobs.define('a', () => 'one-a')
+";
+
+/// Makes the job `a` a call that its thread of generation 0 ends before it starts, holds it after the drop of its
+/// place, swaps to `next`, and lets it go on: the result of `a`.
+fn a_job_put_back_across_a_swap(next: &str) -> Result<String, ferrobase_js::CallError> {
+    let runtime = tokio_runtime();
+    let pool = start(PANIC_ONE, shared_settings(1, 2));
+    pool.hold_requeue_for_tests(true);
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let x = spawn_job(&runtime, &pool, "panic", Duration::from_secs(3600));
+    seen(&pool, "block:g");
+    let a = spawn_job(&runtime, &pool, "a", Duration::from_secs(3600));
+    wait_for(&pool, |counts| counts.shared_calls == 2);
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Err(ferrobase_js::CallError::Recreated("panic")));
+    support::wait_for_shared(&pool, |counts| counts.held_requeues == 1);
+    wait_for(&pool, |counts| counts.shared_recreations == 1);
+    pool.swap(generation(next, "b2")).unwrap();
+    pool.hold_requeue_for_tests(false);
+    job_result(&a, "A")
+}
+
+/// Task 8 follow-up (a latent defect): a job whose thread of an old generation ended before it started runs on the
+/// current generation by its name, never by the index of the old table. In bundle 2 index 1 is `x`. Red before the fix:
+/// `two-x`. Mutation: the attempt takes the index of the first place's table → `two-x`.
+#[test]
+fn a_job_put_back_after_a_swap_runs_its_own_function_on_the_new_generation() {
+    let next = "jobs.define('b', () => 'two-b')
+jobs.define('x', () => 'two-x')
+jobs.define('a', () => 'two-a')
+";
+    assert_eq!(a_job_put_back_across_a_swap(next), Ok("\"two-a\"".to_string()));
+}
+
+/// The twin: a new generation with no job `a` fails the job with `UnknownJob`, which names it; it never runs another
+/// function. Red before the fix: `two-x`.
+#[test]
+fn a_job_put_back_after_a_swap_whose_name_the_new_generation_lacks_fails() {
+    let next = "jobs.define('b', () => 'two-b')
+jobs.define('x', () => 'two-x')
+";
+    assert_eq!(a_job_put_back_across_a_swap(next), Err(ferrobase_js::CallError::UnknownJob("a".to_string())));
+}
+
 /// Review 7 of 3a, item 1: a swap leaves no slot and no generation behind. After 100 swaps, each with its old
 /// runtimes ended, the pool keeps the slots of one generation and at most 2 generations (a hold of the last one can
 /// still end). Red before the fix: `101 generations are kept`. Mutation: an old shared slot whose thread ended stays in

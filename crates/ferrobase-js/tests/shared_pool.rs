@@ -442,7 +442,7 @@ fn run_for_tests_of_an_unknown_job_is_an_error() {
     let runtime = tokio_runtime();
     let pool = pool("jobs.define('echo', ({ payload, job }) => [payload, job.name, job.attempt])\n", shared_settings(1, 2));
     let unknown = runtime.block_on(pool.run_for_tests("nothing", "1"));
-    assert!(matches!(unknown, Err(CallError::Thrown { code: Some(ref code), .. }) if code == "unknown_job"), "{unknown:?}");
+    assert_eq!(unknown, Err(CallError::UnknownJob("nothing".to_string())));
     let echoed = runtime.block_on(pool.run_for_tests("echo", "{\"n\":1}"));
     assert_eq!(echoed, Ok("[{\"n\":1},\"echo\",1]".to_string()));
 }

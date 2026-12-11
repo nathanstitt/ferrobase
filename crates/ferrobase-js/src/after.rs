@@ -21,9 +21,8 @@ use serde_json::{Map, Value, json};
 
 use tracing::Instrument;
 
-use crate::CallTarget;
 use crate::pool::{Generation, Shared};
-use crate::shared::{self, CallError, Class, Place, PlaceWait, TopCall};
+use crate::shared::{self, CallError, Class, Place, PlaceWait, TopCall, TopTarget};
 use crate::trace::{Outcome, PACKAGE, record_end};
 
 /// One `after` hook call that waits or runs.
@@ -392,7 +391,7 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
     let result = match input_text(&run) {
         Ok(input) => {
             let call = TopCall {
-                target: CallTarget::After { index: run.index },
+                target: TopTarget::After { index: run.index },
                 input,
                 origin: run.origin.clone(),
                 limit: shared.after.call_limit,
@@ -443,7 +442,12 @@ fn report(run: &AfterRun, result: &Result<String, CallError>) {
         CallError::Recreated(_) | CallError::Abandoned => {
             lost(&run.collection, run.operation, run.seq, error.reason().unwrap_or("abandoned"));
         }
-        CallError::Thrown { .. } | CallError::Timeout(_) | CallError::OutOfMemory | CallError::NeverEnds | CallError::LoadFailed(_) => {
+        CallError::Thrown { .. }
+        | CallError::Timeout(_)
+        | CallError::OutOfMemory
+        | CallError::NeverEnds
+        | CallError::LoadFailed(_)
+        | CallError::UnknownJob(_) => {
             tracing::error!(
                 collection = %run.collection,
                 operation = run.operation.as_str(),
@@ -465,6 +469,7 @@ fn detail(error: &CallError) -> String {
         CallError::Thrown { message, .. } => message.clone(),
         CallError::NeverEnds => "the call awaits a promise that nothing resolves".to_string(),
         CallError::LoadFailed(reason) => format!("the load of the runtime failed: {reason}"),
+        CallError::UnknownJob(name) => format!("no job is defined with the name {name}"),
         CallError::Timeout(_) | CallError::OutOfMemory | CallError::Recreated(_) | CallError::Abandoned => String::new(),
     }
 }

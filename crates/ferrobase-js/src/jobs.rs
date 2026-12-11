@@ -20,7 +20,7 @@ use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
 
 use crate::trace::{Outcome, PACKAGE, record_end};
-use crate::{CallError, CallTarget, Class, Place, Pool, PoolSettings, Registrations, TopCall};
+use crate::{CallError, Class, Place, Pool, PoolSettings, Registrations, TopCall, TopTarget};
 
 /// The job permits of each shared thread by default (spec 11.3).
 const PERMITS_PER_THREAD: usize = 4;
@@ -467,11 +467,6 @@ fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span 
 /// The call of the job on its place, with the request id of the run: how its row ends, and the outcome of its span.
 async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id: String) -> (JobEnd, Outcome) {
     let registrations = place.registrations();
-    let Some(index) = registrations.jobs.get(&job.name).copied() else {
-        drop(place);
-        tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
-        return (JobEnd::Failed { error: "unknown_job".to_string() }, Outcome::ERROR);
-    };
     let payload: serde_json::Value = match serde_json::from_str(&job.payload) {
         Ok(payload) => payload,
         Err(error) => {
@@ -482,7 +477,9 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
     };
     let input = json!({ "payload": payload, "job": { "id": job.id, "name": job.name, "attempt": job.attempts } }).to_string();
     let call = TopCall {
-        target: CallTarget::Job { index },
+        // By its name: each attempt finds the function in the table of its own place's generation (a thread end can move
+        // the call to a new generation).
+        target: TopTarget::Job { name: job.name.clone() },
         input,
         origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new() },
         limit: inner.pool.call_limit(),
@@ -492,6 +489,11 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
     let outcome = Outcome::of_result(&result);
     match result {
         Ok(_) => (JobEnd::Done, outcome),
+        Err(CallError::UnknownJob(_)) => {
+            // Spec 11.4: a claimed job that the bundle does not define fails at once, with no retry.
+            tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
+            (JobEnd::Failed { error: "unknown_job".to_string() }, outcome)
+        }
         Err(failure) => (failed_attempt(inner, &registrations, job, &failure), outcome),
     }
 }
@@ -539,6 +541,7 @@ fn error_text(failure: &CallError) -> String {
         CallError::Abandoned => "runtime_thread_abandoned".to_string(),
         CallError::NeverEnds => "error: never_ends".to_string(),
         CallError::LoadFailed(reason) => format!("error: load_failed: {reason}"),
+        CallError::UnknownJob(_) => "unknown_job".to_string(),
         CallError::Timeout(_) => format!("{}: {}", failure.outcome(), failure.reason().unwrap_or_default()),
     }
 }

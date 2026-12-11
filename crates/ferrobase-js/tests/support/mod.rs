@@ -12,7 +12,7 @@ use ferrobase_data::{
 };
 use ferrobase_js::{
     Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, Pool, PoolCounts, PoolSettings, RuntimeKind, RuntimeSettings,
-    RuntimeThread, SharedTestCounts, TopCall,
+    RuntimeThread, SharedTestCounts, TopCall, TopTarget,
 };
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
@@ -669,9 +669,9 @@ pub fn tokio_runtime() -> tokio::runtime::Runtime {
 /// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
 /// it has no job id, so its writes have no key.
 pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
-    let index = *pool.registrations().jobs.get(name).unwrap_or_else(|| panic!("no job {name}"));
+    assert!(pool.registrations().jobs.contains_key(name), "no job {name}");
     TopCall {
-        target: CallTarget::Job { index },
+        target: TopTarget::Job { name: name.to_string() },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new() },
         limit,
@@ -699,14 +699,11 @@ pub fn spawn_call(
     class: Class,
 ) -> Receiver<Option<Result<String, CallError>>> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    let (pool, call, name) = (pool.clone(), job_call(pool, name, limit), name.to_string());
+    let (pool, call) = (pool.clone(), job_call(pool, name, limit));
     runtime.spawn(async move {
+        // The job is named by its name: each attempt finds it in the table of its place's generation.
         let result = match pool.place(class).await {
-            Some(place) => {
-                // The index of the job in the table of the place's generation: a swap can come before the place.
-                let index = *place.registrations().jobs.get(&name).unwrap_or_else(|| panic!("no job {name}"));
-                Some(place.run(TopCall { target: CallTarget::Job { index }, ..call }).await)
-            }
+            Some(place) => Some(place.run(call).await),
             None => None,
         };
         let _ = sender.send(result);
