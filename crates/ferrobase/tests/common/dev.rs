@@ -140,7 +140,7 @@ impl Harness {
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
         });
         let (signal, on_signal) = oneshot::channel::<()>();
         let (close, listener_closed) = oneshot::channel();

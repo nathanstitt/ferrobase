@@ -1,28 +1,110 @@
-//! The checks of a request to the dev server (spec 17, decision D29): a local `Host` with the listener's port, no
-//! request of another site or origin, and no `Origin` but the dev server's own; and the headers of each response.
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use ferrobase_sync::server::origin_allowed;
+//! The checks of a request to the dev server (spec 17, decision D29; spec 13 of 5e): a peer of the listener's list, a
+//! `Host` of the listener's hosts with its port, no request of another site or origin, and no `Origin` but the dev
+//! server's own; and the headers of each response.
+use std::net::IpAddr;
 
-/// 403 for a `Host` that is not `localhost`, `127.0.0.1` or `[::1]` with the listener's `port` (no port is port 80),
-/// for a `Sec-Fetch-Site` with a token that is not `same-origin` or `none`, and for an `Origin` that is not the dev
-/// server's own: a local name with the listener's `port`. The same rule for the dev socket and for each HTTP request
-/// (rulings of the reviews of Tasks 19 and 20). A page of another site or of another local port sends no `Origin`
-/// when it includes a file with no CORS (a `<script>`), but a browser that sends `Sec-Fetch-Site` names it
-/// `cross-site` or `same-site`. A request with no `Origin` and no `Sec-Fetch-Site` passes (a tool, an old browser);
-/// [`protect`] keeps the bytes of a response from a page of another origin in a browser.
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+
+/// The host of the machine as the Android emulator sees it.
+const EMULATOR_HOST: &str = "10.0.2.2";
+
+/// What one listener accepts (spec 13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lists {
+    /// The port of the listener.
+    pub port: u16,
+    /// The hosts of `Host` and `Origin`, lowercase, with no port: names, IPv4 literals, IPv6 literals in brackets.
+    pub hosts: Vec<String>,
+    /// `Some`: only these peer addresses pass (a LAN listener). `None`: each peer passes (the loopback listener).
+    pub peers: Option<Vec<IpAddr>>,
+}
+
+impl Lists {
+    /// The loopback listener: `localhost`, `127.0.0.1`, `[::1]`, and `10.0.2.2` when `android` is true.
+    #[must_use]
+    pub fn loopback(port: u16, android: bool) -> Lists {
+        let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string(), "[::1]".to_string()];
+        if android {
+            hosts.push(EMULATOR_HOST.to_string());
+        }
+        Lists { port, hosts, peers: None }
+    }
+
+    /// The origins that the sync upgrade accepts for this listener: `http://<host>:<port>` and `https://<host>:<port>`
+    /// of each host.
+    #[must_use]
+    pub fn sync_origins(&self) -> Vec<String> {
+        self.hosts.iter().flat_map(|host| ["http", "https"].map(|scheme| format!("{scheme}://{host}:{}", self.port))).collect()
+    }
+
+    /// Whether `peer` may connect: each peer on a listener with no list; else a peer of the list. An IPv4-mapped IPv6
+    /// address (a dual-stack socket) is its IPv4 address, on both sides.
+    fn admits(&self, peer: IpAddr) -> bool {
+        self.peers.as_ref().is_none_or(|peers| peers.iter().any(|listed| listed.to_canonical() == peer.to_canonical()))
+    }
+
+    /// Whether `host` (as an authority: a host and an optional port) names this listener: one of its hosts, in any
+    /// case, and its port (`default` when there is no port).
+    fn names(&self, authority: &str, default: u16) -> bool {
+        // A user, path, query or fragment part would hide the real host of an authority.
+        if authority.contains(['/', '@', '?', '#', '\\']) {
+            return false;
+        }
+        let (host, rest) = match authority.strip_prefix('[') {
+            Some(inner) => match inner.split_once(']') {
+                Some((host, rest)) => (format!("[{host}]"), rest),
+                None => return false,
+            },
+            None => match authority.find(':') {
+                Some(index) => (authority[..index].to_string(), &authority[index..]),
+                None => (authority.to_string(), ""),
+            },
+        };
+        let port = if rest.is_empty() {
+            Some(default)
+        } else {
+            // Digits with no sign and no leading zero, as a browser writes a port.
+            rest.strip_prefix(':').and_then(|digits| digits.parse::<u16>().ok().filter(|port| port.to_string() == digits))
+        };
+        let host = host.to_ascii_lowercase();
+        port == Some(self.port) && self.hosts.contains(&host)
+    }
+
+    /// Whether `origin` is an origin of this listener: `http` or `https` (in lower case, as a browser writes it), then a
+    /// host of the list with the listener's port.
+    fn origin(&self, origin: &str) -> bool {
+        if let Some(authority) = origin.strip_prefix("http://") {
+            self.names(authority, 80)
+        } else if let Some(authority) = origin.strip_prefix("https://") {
+            self.names(authority, 443)
+        } else {
+            false
+        }
+    }
+}
+
+/// 403 for a peer that is not in the list of a LAN listener (first, before the headers are read), for a `Host` that is
+/// not a host of the listener with its port (no port is port 80), for a `Sec-Fetch-Site` with a token that is not
+/// `same-origin` or `none`, and for an `Origin` that is not the dev server's own: `http` or `https`, a host of the
+/// listener and its port. The same rule for the dev socket and for each HTTP request (rulings of the reviews of Tasks
+/// 19 and 20 of 5d). A page of another site or of another local port sends no `Origin` when it includes a file with no
+/// CORS (a `<script>`), but a browser that sends `Sec-Fetch-Site` names it `cross-site` or `same-site`. A request with
+/// no `Origin` and no `Sec-Fetch-Site` passes (a tool, an old browser, a phone); [`protect`] keeps the bytes of a
+/// response from a page of another origin in a browser.
 ///
 /// # Errors
 ///
 /// `StatusCode::FORBIDDEN`.
-pub fn check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
+pub fn check(headers: &HeaderMap, lists: &Lists, peer: IpAddr) -> Result<(), StatusCode> {
+    if !lists.admits(peer) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let mut hosts = headers.get_all(header::HOST).iter();
     let host = match (hosts.next(), hosts.next()) {
         (Some(host), None) => host.to_str().map_err(|_| StatusCode::FORBIDDEN)?,
         _ => return Err(StatusCode::FORBIDDEN),
     };
-    // `origin_allowed` parses an origin: a host with a path, user or query part would hide its real host there.
-    let as_origin = format!("http://{host}");
-    if host.contains(['/', '@', '?', '#']) || !origin_allowed(&as_origin) || origin_port(&as_origin) != Some(port) {
+    if !lists.names(host, 80) {
         return Err(StatusCode::FORBIDDEN);
     }
     let other_site = headers.get_all("sec-fetch-site").iter().any(|value| {
@@ -33,10 +115,7 @@ pub fn check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
     if other_site {
         return Err(StatusCode::FORBIDDEN);
     }
-    let foreign_origin = headers
-        .get_all(header::ORIGIN)
-        .iter()
-        .any(|value| !value.to_str().is_ok_and(|origin| origin_allowed(origin) && origin_port(origin) == Some(port)));
+    let foreign_origin = headers.get_all(header::ORIGIN).iter().any(|value| !value.to_str().is_ok_and(|origin| lists.origin(origin)));
     if foreign_origin {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -49,27 +128,6 @@ pub fn check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
 pub fn protect(headers: &mut HeaderMap) {
     headers.insert(header::HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-}
-
-/// The port of an `http` or `https` origin (the scheme's default when it has none), as a browser writes it: digits
-/// with no leading zero.
-fn origin_port(origin: &str) -> Option<u16> {
-    let (scheme, authority) = origin.split_once("://")?;
-    let default = match scheme {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let rest = match authority.strip_prefix('[') {
-        Some(inner) => inner.split_once(']')?.1,
-        None => authority.find(':').map_or("", |index| &authority[index..]),
-    };
-    if rest.is_empty() {
-        return Some(default);
-    }
-    let digits = rest.strip_prefix(':')?;
-    let port: u16 = digits.parse().ok()?;
-    (port.to_string() == digits).then_some(port)
 }
 
 #[cfg(test)]
@@ -93,14 +151,130 @@ mod tests {
     /// The port of the listener in these tests.
     const PORT: u16 = 4320;
 
+    /// The peer of a connection on the loopback listener.
+    const LOOPBACK: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    /// The check of the loopback listener on `port` (no `--native android`), for a loopback peer: the rules of 5d.
+    fn local(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
+        check(headers, &Lists::loopback(port, false), LOOPBACK)
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// Spec 13: `10.0.2.2` (the host as the Android emulator sees it) is a `Host` and an `Origin` host of the loopback
+    /// listener only with `--native android`, and only with the listener's port. A name or an address that only holds
+    /// it is refused.
+    #[test]
+    fn the_emulator_host_is_only_for_android_on_loopback() {
+        let android = Lists::loopback(PORT, true);
+        let web = Lists::loopback(PORT, false);
+        let emulator = with_host("10.0.2.2:4320");
+        assert_eq!(check(&emulator, &android, LOOPBACK), Ok(()));
+        assert_eq!(check(&emulator, &web, LOOPBACK), Err(StatusCode::FORBIDDEN));
+        let origin = headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, "http://10.0.2.2:4320")]);
+        assert_eq!(check(&origin, &android, LOOPBACK), Ok(()));
+        assert_eq!(check(&origin, &web, LOOPBACK), Err(StatusCode::FORBIDDEN));
+        for host in ["10.0.2.2:1", "10.0.2.20:4320", "x.10.0.2.2:4320", "10.0.2.2", "10.0.2.2.:4320", "010.0.2.2:4320"] {
+            assert_eq!(check(&with_host(host), &android, LOOPBACK), Err(StatusCode::FORBIDDEN), "{host}");
+        }
+        for origin in ["http://10.0.2.2:1", "http://10.0.2.20:4320", "http://x.10.0.2.2:4320", "ftp://10.0.2.2:4320"] {
+            let map = headers(&[(header::HOST, "10.0.2.2:4320"), (header::ORIGIN, origin)]);
+            assert_eq!(check(&map, &android, LOOPBACK), Err(StatusCode::FORBIDDEN), "{origin}");
+        }
+        // The other hosts of the loopback listener stay with `--native android`.
+        assert_eq!(check(&with_host("localhost:4320"), &android, LOOPBACK), Ok(()));
+        assert_eq!(check(&with_host("[::1]:4320"), &android, LOOPBACK), Ok(()));
+    }
+
+    /// The lists of a LAN listener (spec 13).
+    fn lan() -> Lists {
+        Lists { port: PORT, hosts: vec!["192.168.1.2".into()], peers: Some(vec![ip("192.168.1.7"), ip("fd00::7")]) }
+    }
+
+    /// Spec 13: on a LAN listener the peer must be in the `--device` list, before any other check; then the checks of
+    /// the headers with the listener's own hosts.
+    #[test]
+    fn a_listener_with_a_peer_list_refuses_other_peers_first() {
+        let lists = lan();
+        let good = with_host("192.168.1.2:4320");
+        for peer in ["192.168.1.8", "127.0.0.1", "::1", "fd00::8", "10.0.2.2"] {
+            assert_eq!(check(&good, &lists, ip(peer)), Err(StatusCode::FORBIDDEN), "peer {peer}");
+        }
+        // A request with no Host from a peer of the list is still refused; a peer outside the list is refused also with
+        // the headers of a browser on the listener's own origin.
+        let browser = headers(&[(header::HOST, "192.168.1.2:4320"), (header::ORIGIN, "http://192.168.1.2:4320")]);
+        assert_eq!(check(&browser, &lists, ip("192.168.1.9")), Err(StatusCode::FORBIDDEN));
+        for host in ["localhost:4320", "127.0.0.1:4320", "192.168.1.2:1", "192.168.1.7:4320", "evil.example:4320"] {
+            assert_eq!(check(&with_host(host), &lists, ip("192.168.1.7")), Err(StatusCode::FORBIDDEN), "{host}");
+        }
+        assert_eq!(check(&HeaderMap::new(), &lists, ip("192.168.1.7")), Err(StatusCode::FORBIDDEN));
+        assert_eq!(check(&good, &lists, ip("192.168.1.7")), Ok(()));
+        assert_eq!(check(&good, &lists, ip("fd00::7")), Ok(()));
+        assert_eq!(check(&browser, &lists, ip("192.168.1.7")), Ok(()));
+        let foreign = headers(&[(header::HOST, "192.168.1.2:4320"), (header::ORIGIN, "http://localhost:4320")]);
+        assert_eq!(check(&foreign, &lists, ip("192.168.1.7")), Err(StatusCode::FORBIDDEN));
+        let site = headers(&[(header::HOST, "192.168.1.2:4320"), (header::HeaderName::from_static("sec-fetch-site"), "cross-site")]);
+        assert_eq!(check(&site, &lists, ip("192.168.1.7")), Err(StatusCode::FORBIDDEN));
+    }
+
+    /// A dual-stack socket gives an IPv4 peer as an IPv4-mapped IPv6 address: it is the listed IPv4 address.
+    #[test]
+    fn an_ipv4_mapped_peer_is_compared_as_ipv4() {
+        let lists = lan();
+        let good = with_host("192.168.1.2:4320");
+        assert_eq!(check(&good, &lists, ip("::ffff:192.168.1.7")), Ok(()));
+        assert_eq!(check(&good, &lists, ip("::ffff:192.168.1.8")), Err(StatusCode::FORBIDDEN));
+        // A listed mapped address is the IPv4 address too.
+        let mapped = Lists { peers: Some(vec![ip("::ffff:192.168.1.7")]), ..lan() };
+        assert_eq!(check(&good, &mapped, ip("192.168.1.7")), Ok(()));
+        // An IPv4-compatible address (`::c0a8:107`) is no IPv4 address.
+        assert_eq!(check(&good, &lists, ip("::192.168.1.7")), Err(StatusCode::FORBIDDEN));
+    }
+
+    /// Spec 13: the sync upgrade of `dev` accepts the origins of the listener's lists, both schemes, with its port.
+    #[test]
+    fn the_sync_origins_of_a_listener() {
+        assert_eq!(
+            Lists::loopback(PORT, false).sync_origins(),
+            [
+                "http://localhost:4320",
+                "https://localhost:4320",
+                "http://127.0.0.1:4320",
+                "https://127.0.0.1:4320",
+                "http://[::1]:4320",
+                "https://[::1]:4320",
+            ]
+        );
+        let android = Lists::loopback(PORT, true).sync_origins();
+        assert_eq!(&android[6..], ["http://10.0.2.2:4320", "https://10.0.2.2:4320"]);
+        assert_eq!(lan().sync_origins(), ["http://192.168.1.2:4320", "https://192.168.1.2:4320"]);
+        // Each origin passes the guard of its own listener.
+        for origin in Lists::loopback(PORT, true).sync_origins() {
+            let map = headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, &origin)]);
+            assert_eq!(check(&map, &Lists::loopback(PORT, true), LOOPBACK), Ok(()), "{origin}");
+        }
+    }
+
+    /// The hosts of the loopback listener (spec 13).
+    #[test]
+    fn the_loopback_lists() {
+        assert_eq!(
+            Lists::loopback(PORT, false),
+            Lists { port: PORT, hosts: vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()], peers: None }
+        );
+        assert_eq!(Lists::loopback(PORT, true).hosts, ["localhost", "127.0.0.1", "[::1]", "10.0.2.2"]);
+    }
+
     #[test]
     fn the_host_must_be_local() {
         for host in ["localhost:4320", "LOCALHOST:4320", "127.0.0.1:4320", "[::1]:4320"] {
-            assert_eq!(check(&with_host(host), PORT), Ok(()), "{host}");
+            assert_eq!(local(&with_host(host), PORT), Ok(()), "{host}");
         }
         // Review of Task 20 (item 7): the port of the Host is the listener's; no port is the port 80 of `http`.
         for host in ["localhost", "127.0.0.1", "[::1]", "localhost:80", "[::1]:80"] {
-            assert_eq!(check(&with_host(host), 80), Ok(()), "{host} on port 80");
+            assert_eq!(local(&with_host(host), 80), Ok(()), "{host} on port 80");
         }
         let refused = [
             "localhost",
@@ -126,11 +300,11 @@ mod tests {
             "localhost#x",
         ];
         for host in refused {
-            assert_eq!(check(&with_host(host), PORT), Err(StatusCode::FORBIDDEN), "{host:?}");
+            assert_eq!(local(&with_host(host), PORT), Err(StatusCode::FORBIDDEN), "{host:?}");
         }
-        assert_eq!(check(&HeaderMap::new(), PORT), Err(StatusCode::FORBIDDEN), "no Host");
+        assert_eq!(local(&HeaderMap::new(), PORT), Err(StatusCode::FORBIDDEN), "no Host");
         let two = headers(&[(header::HOST, "localhost:4320"), (header::HOST, "localhost:4320")]);
-        assert_eq!(check(&two, PORT), Err(StatusCode::FORBIDDEN), "two Host headers");
+        assert_eq!(local(&two, PORT), Err(StatusCode::FORBIDDEN), "two Host headers");
     }
 
     /// Review of Task 20 (item 1, security ruling): only a request of the page itself (`same-origin`) or one that the
@@ -152,14 +326,14 @@ mod tests {
         ];
         for value in refused {
             let map = headers(&[(header::HOST, "localhost:4320"), (site.clone(), value)]);
-            assert_eq!(check(&map, PORT), Err(StatusCode::FORBIDDEN), "{value:?}");
+            assert_eq!(local(&map, PORT), Err(StatusCode::FORBIDDEN), "{value:?}");
         }
         for value in ["same-origin", "none", "Same-Origin", " none ", "same-origin, none"] {
-            assert_eq!(check(&headers(&[(header::HOST, "localhost:4320"), (site.clone(), value)]), PORT), Ok(()), "{value:?}");
+            assert_eq!(local(&headers(&[(header::HOST, "localhost:4320"), (site.clone(), value)]), PORT), Ok(()), "{value:?}");
         }
         let two = headers(&[(header::HOST, "localhost:4320"), (site.clone(), "same-origin"), (site.clone(), "same-site")]);
-        assert_eq!(check(&two, PORT), Err(StatusCode::FORBIDDEN), "two values");
-        assert_eq!(check(&with_host("localhost:4320"), PORT), Ok(()), "no Sec-Fetch-Site");
+        assert_eq!(local(&two, PORT), Err(StatusCode::FORBIDDEN), "two values");
+        assert_eq!(local(&with_host("localhost:4320"), PORT), Ok(()), "no Sec-Fetch-Site");
         // The probes of the review: a script include of a page of another local port, and of an old browser.
         let include = headers(&[
             (header::HOST, "localhost:4320"),
@@ -167,10 +341,10 @@ mod tests {
             (header::HeaderName::from_static("sec-fetch-mode"), "no-cors"),
             (header::HeaderName::from_static("sec-fetch-dest"), "script"),
         ]);
-        assert_eq!(check(&include, PORT), Err(StatusCode::FORBIDDEN), "a script of another local port");
+        assert_eq!(local(&include, PORT), Err(StatusCode::FORBIDDEN), "a script of another local port");
         // A browser with no Sec-Fetch-* passes the check; `Cross-Origin-Resource-Policy` keeps the bytes from the page.
         let old = headers(&[(header::HOST, "localhost:4320"), (header::REFERER, "http://evil.com/")]);
-        assert_eq!(check(&old, PORT), Ok(()), "an old browser");
+        assert_eq!(local(&old, PORT), Ok(()), "an old browser");
     }
 
     /// Review of Task 20 (item 1): each dev response keeps its bytes from a page of another origin.
@@ -217,21 +391,21 @@ mod tests {
         ];
         for origin in refused {
             let map = headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, origin)]);
-            assert_eq!(check(&map, PORT), Err(StatusCode::FORBIDDEN), "{origin:?}");
+            assert_eq!(local(&map, PORT), Err(StatusCode::FORBIDDEN), "{origin:?}");
         }
         for origin in
             ["http://localhost:4320", "http://127.0.0.1:4320", "http://[::1]:4320", "https://localhost:4320", "http://LOCALHOST:4320"]
         {
             let map = headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, origin)]);
-            assert_eq!(check(&map, PORT), Ok(()), "{origin:?}");
+            assert_eq!(local(&map, PORT), Ok(()), "{origin:?}");
         }
         // The default port of the scheme.
         let map = headers(&[(header::HOST, "localhost"), (header::ORIGIN, "http://localhost")]);
-        assert_eq!(check(&map, 80), Ok(()));
-        assert_eq!(check(&with_host("localhost:4320"), PORT), Ok(()), "no Origin");
+        assert_eq!(local(&map, 80), Ok(()));
+        assert_eq!(local(&with_host("localhost:4320"), PORT), Ok(()), "no Origin");
         let two =
             headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, "http://localhost:4320"), (header::ORIGIN, "http://evil.com")]);
-        assert_eq!(check(&two, PORT), Err(StatusCode::FORBIDDEN));
+        assert_eq!(local(&two, PORT), Err(StatusCode::FORBIDDEN));
     }
 
     /// The Host forms of the review of Task 19: each is refused but the local names with a port.
@@ -266,10 +440,10 @@ mod tests {
         for host in refused {
             let mut map = HeaderMap::new();
             map.append(header::HOST, HeaderValue::from_bytes(host).unwrap());
-            assert_eq!(check(&map, PORT), Err(StatusCode::FORBIDDEN), "{:?}", String::from_utf8_lossy(host));
+            assert_eq!(local(&map, PORT), Err(StatusCode::FORBIDDEN), "{:?}", String::from_utf8_lossy(host));
         }
         for host in ["LocalHost:4320", "[::1]:4320"] {
-            assert_eq!(check(&with_host(host), PORT), Ok(()), "{host}");
+            assert_eq!(local(&with_host(host), PORT), Ok(()), "{host}");
         }
     }
 }

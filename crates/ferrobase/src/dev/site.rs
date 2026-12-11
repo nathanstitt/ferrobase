@@ -6,7 +6,7 @@
 //! (`Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`), and no response has an
 //! `Access-Control-Allow-Origin` header (spec 17).
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
     sync::Arc,
 };
@@ -22,8 +22,15 @@ use ferrobase_build::{
     one_artifact_stub, public_files,
 };
 
-use super::{frames::KEPT_PATCHES, guard::protect};
+use super::{
+    frames::{ClientPlatform, KEPT_PATCHES},
+    guard::protect,
+    secret::SessionSecret,
+};
 use crate::static_files::{content_type, is_page_request, lookup_key, not_found, stub_response};
+
+/// The header of the session secret on a request for a payload of a native engine (spec 9 of 5e).
+pub const SECRET_HEADER: &str = "x-ferrobase-dev-secret";
 
 /// The paths of the dev server itself: one of them that is no kept file is 404, never the page.
 const DEV_PATHS: &str = "__ferrobase";
@@ -43,6 +50,26 @@ struct Payload {
     map: Option<(String, Bytes)>,
 }
 
+/// The payloads and the build state of the engine of one platform (spec 9 of 5e, ruling R15).
+struct EngineSlot {
+    /// The number of the engine that runs for this platform ([`payload_url`]`(number, file)`).
+    number: u64,
+    /// The build number of a native engine: 0 until [`DevSite::set_native_build`]. The web engine's is the page's
+    /// ([`DevSite::build`]).
+    build: u64,
+    /// The last [`KEPT_PATCHES`] patches of this engine, the oldest first.
+    patches: VecDeque<Payload>,
+    /// The lazy chunks of this engine (web only), each kept for the engine's life (a page can load a route at any
+    /// time), by file name.
+    lazy: BTreeMap<String, Payload>,
+}
+
+impl EngineSlot {
+    fn new(number: u64) -> EngineSlot {
+        EngineSlot { number, build: 0, patches: VecDeque::new(), lazy: BTreeMap::new() }
+    }
+}
+
 /// The site of one dev session.
 pub struct DevSite {
     session: String,
@@ -52,12 +79,8 @@ pub struct DevSite {
     style: HashMap<String, File>,
     /// The files of `public/` as the last good read found them, by their path in the output.
     public: HashMap<String, File>,
-    /// The number of the current engine: the payload URLs of another engine are 404.
-    engine: Option<u64>,
-    /// The last [`KEPT_PATCHES`] patches of the engine, the oldest first.
-    patches: VecDeque<Payload>,
-    /// The lazy chunks of the engine, each kept for the engine's life (a page can load a route at any time).
-    lazy_chunks: Vec<Payload>,
+    /// The engine of each platform that the session runs: the payload URLs of any other engine number are 404.
+    engines: BTreeMap<ClientPlatform, EngineSlot>,
     /// The refresh script of the engine (Fast Refresh), at [`REFRESH_PATH`]; the page runs it before the entry.
     refresh: Option<Bytes>,
     /// The entry of the last good build; `None` before the first.
@@ -79,9 +102,7 @@ impl DevSite {
             files: HashMap::new(),
             style: HashMap::new(),
             public: HashMap::new(),
-            engine: None,
-            patches: VecDeque::new(),
-            lazy_chunks: Vec::new(),
+            engines: BTreeMap::new(),
             refresh: None,
             entry: None,
             stylesheet: None,
@@ -161,54 +182,86 @@ impl DevSite {
         Ok(())
     }
 
-    /// A new engine (`DevOptions::engine`): the payloads of the old one go, and only the URLs of `engine`
-    /// ([`payload_url`]) are served. A page of the old engine that asks for a patch gets 404 and reloads.
-    pub fn set_engine(&mut self, engine: u64) {
-        // The engine that runs is no new engine: its payloads stay (review of Task 22).
-        if self.engine == Some(engine) {
+    /// A new engine of `platform` (`DevOptions::engine`, or the number that the session gives a native engine): only
+    /// the payloads of the old engine of that platform go, and only the URLs of `engine` ([`payload_url`]) are served
+    /// for it. The payloads of each other platform stay (spec 9 of 5e). A page of the old engine that asks for a patch
+    /// gets 404 and reloads. The session gives each engine its own number.
+    pub fn set_engine(&mut self, platform: ClientPlatform, engine: u64) {
+        // The engine that runs is no new engine: its payloads stay (review of Task 22 of 5d).
+        if self.engines.get(&platform).is_some_and(|slot| slot.number == engine) {
             return;
         }
-        self.engine = Some(engine);
-        self.patches.clear();
-        self.lazy_chunks.clear();
+        let build = self.engines.get(&platform).map_or(0, |slot| slot.build);
+        self.engines.insert(platform, EngineSlot { build, ..EngineSlot::new(engine) });
     }
 
-    /// Keeps a patch (and its map: the file name and the text) for its [`payload_url`]. A name that is kept already is
-    /// replaced. The oldest goes when there are more than [`KEPT_PATCHES`]; a page that asks for it reloads.
-    pub fn add_patch(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
-        self.patches.retain(|patch| patch.file != file);
-        self.patches.push_back(payload(file, code, map));
-        while self.patches.len() > KEPT_PATCHES {
-            self.patches.pop_front();
+    /// Keeps a patch of the engine of `platform` (and its map: the file name and the text) for its [`payload_url`]. A
+    /// name that is kept already is replaced. The oldest goes when the engine has more than [`KEPT_PATCHES`]; a page
+    /// that asks for it reloads. A patch of a native platform is served only to a request with the header
+    /// [`SECRET_HEADER`] (spec 9 of 5e). A platform with no engine ([`DevSite::set_engine`]) keeps nothing: no URL
+    /// could name the patch.
+    pub fn add_patch(&mut self, platform: ClientPlatform, file: &str, code: &str, map: Option<(&str, &str)>) {
+        let Some(slot) = self.engines.get_mut(&platform) else { return };
+        slot.patches.retain(|patch| patch.file != file);
+        slot.patches.push_back(payload(file, code, map));
+        while slot.patches.len() > KEPT_PATCHES {
+            slot.patches.pop_front();
         }
     }
 
-    /// Keeps a lazy chunk (and its map) for its [`payload_url`] until the next engine. A name that is kept already is
-    /// replaced.
-    pub fn add_lazy_chunk(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
-        self.lazy_chunks.retain(|chunk| chunk.file != file);
-        self.lazy_chunks.push(payload(file, code, map));
+    /// The build number of the engine of `platform`: the page's for `Web`; `None` for a native platform with no
+    /// engine.
+    #[must_use]
+    pub fn build_of(&self, platform: ClientPlatform) -> Option<u64> {
+        match platform {
+            ClientPlatform::Web => Some(self.build),
+            native => self.engines.get(&native).map(|slot| slot.build),
+        }
     }
 
-    /// GET and HEAD of `uri` (its query is not part of the path). Each response has `Cache-Control: no-store`,
+    /// Sets the build number of the native engine of `platform`. The web number comes from `set_build` and
+    /// `set_stylesheet`, so `Web` changes nothing here; nor does a platform with no engine.
+    pub fn set_native_build(&mut self, platform: ClientPlatform, build: u64) {
+        if platform == ClientPlatform::Web {
+            return;
+        }
+        if let Some(slot) = self.engines.get_mut(&platform) {
+            slot.build = build;
+        }
+    }
+
+    /// Keeps a lazy chunk of the web engine (and its map) for its [`payload_url`] until the next web engine. A name
+    /// that is kept already is replaced. With no web engine nothing is kept: no URL could name it.
+    pub fn add_lazy_chunk(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
+        if let Some(slot) = self.engines.get_mut(&ClientPlatform::Web) {
+            slot.lazy.insert(file.to_string(), payload(file, code, map));
+        }
+    }
+
+    /// GET and HEAD of `uri` (its query is not part of the path). A payload of a native engine needs `secret` in the
+    /// header [`SECRET_HEADER`]: else 403, before the file is looked up. Each response has `Cache-Control: no-store`,
     /// `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and none has an
     /// `Access-Control-Allow-Origin` header.
-    pub fn respond(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> Response {
-        let mut response = self.answer(method, uri.path(), headers);
+    pub fn respond(&self, method: &Method, uri: &Uri, headers: &HeaderMap, secret: &SessionSecret) -> Response {
+        let mut response = self.answer(method, uri.path(), headers, secret);
         let out = response.headers_mut();
         out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         protect(out);
         response
     }
 
-    fn answer(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response {
+    fn answer(&self, method: &Method, path: &str, headers: &HeaderMap, secret: &SessionSecret) -> Response {
         if method != Method::GET && method != Method::HEAD {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET, HEAD")]).into_response();
         }
         let head = method == Method::HEAD;
         // A payload that is not kept is 404, never the page: the page then reloads (spec 16).
         if path.starts_with(PAYLOAD_PATH) {
-            return self.payload(path).map_or_else(not_found, |found| send(&found, head));
+            return match self.payload(path, headers, secret) {
+                Ok(found) => send(&found, head),
+                Err(StatusCode::FORBIDDEN) => StatusCode::FORBIDDEN.into_response(),
+                Err(_) => not_found(),
+            };
         }
         if path == REFRESH_PATH {
             return self.refresh.as_ref().map_or_else(not_found, |code| send(&(code.clone(), content_type(path)), head));
@@ -234,20 +287,46 @@ impl DevSite {
         not_found()
     }
 
-    /// The kept payload or map whose URL is `path`: the [`payload_url`] of the current engine, with a name of one part
-    /// (percent-encoded as in a URL).
-    fn payload(&self, path: &str) -> Option<File> {
-        let name = path.strip_prefix(&payload_url(self.engine?, ""))?;
-        if name.is_empty() || name.ends_with('/') {
-            return None;
+    /// The kept payload or map whose URL is `path`: the [`payload_url`] of the engine of a platform, with a name of one
+    /// part (percent-encoded as in a URL). `Err(FORBIDDEN)` for a path of a native engine with no secret or a wrong
+    /// one, before the name is read (a wrong secret cannot learn which files exist); `Err(NOT_FOUND)` for any other
+    /// path that names no kept file.
+    fn payload(&self, path: &str, headers: &HeaderMap, secret: &SessionSecret) -> Result<File, StatusCode> {
+        let found: Vec<(ClientPlatform, &EngineSlot, &str)> = self
+            .engines
+            .iter()
+            .filter_map(|(platform, slot)| Some((*platform, slot, path.strip_prefix(&payload_url(slot.number, ""))?)))
+            .collect();
+        let Some((_, _, name)) = found.first() else { return Err(StatusCode::NOT_FOUND) };
+        // Two platforms with one engine number would be a fault of the session: a payload of either then needs the
+        // secret.
+        if found.iter().any(|(platform, ..)| platform.native().is_some()) && !has_secret(headers, secret) {
+            return Err(StatusCode::FORBIDDEN);
         }
-        let name = lookup_key(&format!("/{name}")).filter(|name| !name.contains('/'))?;
-        self.patches.iter().chain(&self.lazy_chunks).find_map(|payload| {
-            if payload.file == name {
-                return Some((payload.code.clone(), content_type(&name)));
-            }
-            payload.map.as_ref().filter(|(map, _)| *map == name).map(|(_, text)| (text.clone(), content_type(&name)))
-        })
+        if name.is_empty() || name.ends_with('/') {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let name = lookup_key(&format!("/{name}")).filter(|name| !name.contains('/')).ok_or(StatusCode::NOT_FOUND)?;
+        found
+            .iter()
+            .flat_map(|(_, slot, _)| slot.patches.iter().chain(slot.lazy.values()))
+            .find_map(|payload| {
+                if payload.file == name {
+                    return Some((payload.code.clone(), content_type(&name)));
+                }
+                payload.map.as_ref().filter(|(map, _)| *map == name).map(|(_, text)| (text.clone(), content_type(&name)))
+            })
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+}
+
+/// Whether `headers` have exactly one [`SECRET_HEADER`], and it is `secret`. Two values are refused, also when one of
+/// them is the secret: a proxy or a client that adds a value must not make a request pass.
+fn has_secret(headers: &HeaderMap, secret: &SessionSecret) -> bool {
+    let mut values = headers.get_all(SECRET_HEADER).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value.to_str().is_ok_and(|value| secret.matches(value)),
+        _ => false,
     }
 }
 
@@ -330,8 +409,170 @@ mod tests {
         path.parse().unwrap()
     }
 
+    /// The secret of the session of these tests.
+    static SECRET: std::sync::LazyLock<SessionSecret> = std::sync::LazyLock::new(|| SessionSecret::new().unwrap());
+
+    fn respond_to(site: &DevSite, method: &Method, uri: &Uri, headers: &HeaderMap) -> Response {
+        site.respond(method, uri, headers, &SECRET)
+    }
+
     fn get(site: &DevSite, path: &str) -> Response {
-        site.respond(&Method::GET, &uri(path), &html_accept())
+        respond_to(site, &Method::GET, &uri(path), &html_accept())
+    }
+
+    /// A GET of `path` with the values of `X-Ferrobase-Dev-Secret` in `secrets`.
+    fn get_with(site: &DevSite, path: &str, secrets: &[&str]) -> Response {
+        let mut headers = HeaderMap::new();
+        for secret in secrets {
+            headers.append(SECRET_HEADER, HeaderValue::from_str(secret).unwrap());
+        }
+        respond_to(site, &Method::GET, &uri(path), &headers)
+    }
+
+    /// A GET of `path` with the session secret.
+    fn get_native(site: &DevSite, path: &str) -> Response {
+        get_with(site, path, &[SECRET.expose()])
+    }
+
+    /// The site of the tests of the engines: engine 1 is `Web`, 2 is `Ios`, 3 is `Android`, and each has the patch
+    /// `hmr_patch_1.js` with its own text.
+    fn three_engines() -> DevSite {
+        let mut site = DevSite::new("s1");
+        for (platform, engine) in [(ClientPlatform::Web, 1), (ClientPlatform::Ios, 2), (ClientPlatform::Android, 3)] {
+            site.set_engine(platform, engine);
+            site.add_patch(platform, "hmr_patch_1.js", &format!("{} patch", platform.as_str()), Some(("hmr_patch_1.js.map", "{}")));
+        }
+        site
+    }
+
+    /// Spec 9: a payload of a native engine needs the session secret, and a request with no secret or a wrong one gets
+    /// 403 before the file is looked up (a wrong secret cannot learn which files exist).
+    #[tokio::test]
+    async fn a_native_payload_needs_the_secret() {
+        let site = three_engines();
+        for engine in [2, 3] {
+            for path in [at(engine, "hmr_patch_1.js"), at(engine, "hmr_patch_1.js.map"), at(engine, "hmr_patch_9.js"), at(engine, "")] {
+                assert_eq!(get(&site, &path).status(), StatusCode::FORBIDDEN, "{path} with no secret");
+                for wrong in ["", "x", &SECRET.expose()[1..], &format!("{} ", SECRET.expose()), &SECRET.expose().to_uppercase()] {
+                    assert_eq!(get_with(&site, &path, &[wrong]).status(), StatusCode::FORBIDDEN, "{path} with {wrong:?}");
+                }
+            }
+            let patch = get_native(&site, &at(engine, "hmr_patch_1.js"));
+            assert_eq!(patch.status(), StatusCode::OK);
+            assert_dev_headers(&patch, "a native patch");
+            let platform = if engine == 2 { "ios" } else { "android" };
+            assert_eq!(text(patch).await, format!("{platform} patch"));
+            assert_eq!(text(get_native(&site, &at(engine, "hmr_patch_1.js.map"))).await, "{}");
+            assert_eq!(get_native(&site, &at(engine, "hmr_patch_9.js")).status(), StatusCode::NOT_FOUND);
+            // A HEAD is a read too.
+            let head = respond_to(&site, &Method::HEAD, &uri(&at(engine, "hmr_patch_1.js")), &HeaderMap::new());
+            assert_eq!(head.status(), StatusCode::FORBIDDEN);
+        }
+        // A header value that is not text is no secret.
+        let mut headers = HeaderMap::new();
+        headers.insert(SECRET_HEADER, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(respond_to(&site, &Method::GET, &uri(&at(2, "hmr_patch_1.js")), &headers).status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Spec 9: a web payload needs no secret (a page cannot hold one), and a secret changes nothing for it.
+    #[tokio::test]
+    async fn a_web_payload_needs_no_secret() {
+        let site = three_engines();
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "web patch");
+        assert_eq!(text(get_native(&site, &at(1, "hmr_patch_1.js"))).await, "web patch");
+        assert_eq!(text(get_with(&site, &at(1, "hmr_patch_1.js"), &["wrong"])).await, "web patch");
+        assert_eq!(status(&site, &at(1, "hmr_patch_9.js")), StatusCode::NOT_FOUND);
+        // The engine number of no engine is 404 with or without a secret.
+        assert_eq!(status(&site, &at(7, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+        assert_eq!(get_native(&site, &at(7, "hmr_patch_1.js")).status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Two values of the secret header are refused, also when one of them is the secret.
+    #[test]
+    fn two_secret_headers_are_refused() {
+        let site = three_engines();
+        let secret = SECRET.expose();
+        for pair in [[secret, secret], [secret, "x"], ["x", secret]] {
+            assert_eq!(get_with(&site, &at(2, "hmr_patch_1.js"), &pair).status(), StatusCode::FORBIDDEN, "{pair:?}");
+        }
+    }
+
+    /// Review focus 5, and H3 of the pre-flight review: each engine keeps its own payloads, and one file name of two
+    /// engines is two payloads.
+    #[tokio::test]
+    async fn a_web_patch_and_a_native_patch_are_both_served() {
+        let site = three_engines();
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "web patch");
+        assert_eq!(text(get_native(&site, &at(2, "hmr_patch_1.js"))).await, "ios patch");
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+    }
+
+    /// Spec 9: a new engine of a platform (a Config change) replaces only the payloads of that platform.
+    #[tokio::test]
+    async fn a_new_native_engine_keeps_the_web_patches() {
+        let mut site = three_engines();
+        site.set_engine(ClientPlatform::Ios, 4);
+        assert_eq!(get_native(&site, &at(2, "hmr_patch_1.js")).status(), StatusCode::NOT_FOUND);
+        assert_eq!(get_native(&site, &at(4, "hmr_patch_1.js")).status(), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "web patch");
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+        // The new iOS engine is a native engine: its payloads need the secret.
+        site.add_patch(ClientPlatform::Ios, "hmr_patch_1.js", "new ios", None);
+        assert_eq!(get(&site, &at(4, "hmr_patch_1.js")).status(), StatusCode::FORBIDDEN);
+        assert_eq!(text(get_native(&site, &at(4, "hmr_patch_1.js"))).await, "new ios");
+    }
+
+    /// The reverse of `a_new_native_engine_keeps_the_web_patches`.
+    #[tokio::test]
+    async fn a_new_web_engine_keeps_the_native_patches() {
+        let mut site = three_engines();
+        site.add_lazy_chunk("lazy_compile_0.js", "lazy", None);
+        site.set_engine(ClientPlatform::Web, 5);
+        for path in [at(1, "hmr_patch_1.js"), at(1, "lazy_compile_0.js"), at(5, "hmr_patch_1.js"), at(5, "lazy_compile_0.js")] {
+            assert_eq!(status(&site, &path), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(text(get_native(&site, &at(2, "hmr_patch_1.js"))).await, "ios patch");
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+    }
+
+    /// Spec 9: 64 patches for each engine.
+    #[tokio::test]
+    async fn each_engine_has_its_own_ring_of_64() {
+        let mut site = three_engines();
+        for n in 2..=KEPT_PATCHES + 1 {
+            site.add_patch(ClientPlatform::Web, &format!("hmr_patch_{n}.js"), "web", None);
+        }
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js")).await, "web");
+        assert_eq!(text(get_native(&site, &at(2, "hmr_patch_1.js"))).await, "ios patch");
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+        for n in 2..=KEPT_PATCHES {
+            site.add_patch(ClientPlatform::Ios, &format!("hmr_patch_{n}.js"), "ios", None);
+        }
+        assert_eq!(text(get_native(&site, &at(2, "hmr_patch_1.js"))).await, "ios patch", "64 iOS patches dropped the first");
+        site.add_patch(ClientPlatform::Ios, "hmr_patch_65.js", "ios", None);
+        assert_eq!(get_native(&site, &at(2, "hmr_patch_1.js")).status(), StatusCode::NOT_FOUND);
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+    }
+
+    /// H4 of the pre-flight review and spec 9: each engine has its own build number.
+    #[test]
+    fn the_build_number_is_by_engine() {
+        let mut site = DevSite::new("s1");
+        assert_eq!(site.build_of(ClientPlatform::Web), Some(1));
+        assert_eq!(site.build_of(ClientPlatform::Ios), None);
+        site.set_build(&output(&[("assets/entry.js", "e")]), None, 5);
+        site.set_engine(ClientPlatform::Ios, 2);
+        site.set_native_build(ClientPlatform::Ios, 3);
+        assert_eq!(site.build_of(ClientPlatform::Ios), Some(3));
+        assert_eq!(site.build_of(ClientPlatform::Web), Some(5));
+        assert_eq!(site.build_of(ClientPlatform::Android), None);
+        site.set_stylesheet(None, 6);
+        assert_eq!(site.build_of(ClientPlatform::Web), Some(6));
+        assert_eq!(site.build_of(ClientPlatform::Ios), Some(3));
+        // The number of the engine that runs is no new engine: its build number stays.
+        site.set_engine(ClientPlatform::Ios, 2);
+        assert_eq!(site.build_of(ClientPlatform::Ios), Some(3));
     }
 
     /// The URL of a payload of the engine `engine`.
@@ -407,7 +648,7 @@ mod tests {
             assert_eq!(ok_text(&site, path).await, index, "{path}");
         }
         // A page path with no `Accept` header is a page too (`*/*`).
-        assert_eq!(text(site.respond(&Method::GET, &uri("/notes"), &HeaderMap::new())).await, index);
+        assert_eq!(text(respond_to(&site, &Method::GET, &uri("/notes"), &HeaderMap::new())).await, index);
 
         assert_eq!(status(&site, "/assets/nope.js"), StatusCode::NOT_FOUND);
         assert_eq!(status(&site, "/assets/notes"), StatusCode::NOT_FOUND);
@@ -428,11 +669,11 @@ mod tests {
     #[tokio::test]
     async fn a_head_has_the_length_and_no_body() {
         let site = built();
-        let response = site.respond(&Method::HEAD, &uri("/assets/entry.js"), &HeaderMap::new());
+        let response = respond_to(&site, &Method::HEAD, &uri("/assets/entry.js"), &HeaderMap::new());
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(header::CONTENT_LENGTH).map(HeaderValue::as_bytes), Some(&b"10"[..]));
         assert_eq!(text(response).await, "");
-        let page = site.respond(&Method::HEAD, &uri("/notes/7"), &html_accept());
+        let page = respond_to(&site, &Method::HEAD, &uri("/notes/7"), &html_accept());
         assert_eq!(page.status(), StatusCode::OK);
         assert_eq!(text(page).await, "");
     }
@@ -517,8 +758,8 @@ mod tests {
     #[tokio::test]
     async fn a_payload_and_its_map_are_served_by_name() {
         let mut site = built();
-        site.set_engine(3);
-        site.add_patch("hmr_patch_1.js", "patch code", Some(("hmr_patch_1.js.map", "{\"version\":3}")));
+        site.set_engine(ClientPlatform::Web, 3);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "patch code", Some(("hmr_patch_1.js.map", "{\"version\":3}")));
         site.add_lazy_chunk("lazy_compile_1.js", "lazy code", None);
         assert_eq!(at(3, "hmr_patch_1.js"), "/__ferrobase/dev/payload/3/hmr_patch_1.js");
         let patch = get(&site, &at(3, "hmr_patch_1.js"));
@@ -546,11 +787,11 @@ mod tests {
     #[tokio::test]
     async fn the_65th_patch_drops_the_first() {
         let mut site = DevSite::new("s1");
-        site.set_engine(1);
+        site.set_engine(ClientPlatform::Web, 1);
         site.add_lazy_chunk("lazy_compile_0.js", "lazy", Some(("lazy_compile_0.js.map", "{}")));
         for n in 1..=KEPT_PATCHES + 1 {
             let name = format!("hmr_patch_{n}.js");
-            site.add_patch(&name, &format!("patch {n}"), Some((&format!("{name}.map"), "{}")));
+            site.add_patch(ClientPlatform::Web, &name, &format!("patch {n}"), Some((&format!("{name}.map"), "{}")));
         }
         assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
         assert_eq!(status(&site, &at(1, "hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
@@ -564,12 +805,12 @@ mod tests {
     #[tokio::test]
     async fn a_payload_added_again_by_its_name_replaces_the_old_one() {
         let mut site = DevSite::new("s1");
-        site.set_engine(1);
-        site.add_patch("hmr_patch_1.js", "old", Some(("hmr_patch_1.js.map", "{}")));
+        site.set_engine(ClientPlatform::Web, 1);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "old", Some(("hmr_patch_1.js.map", "{}")));
         for n in 2..=KEPT_PATCHES {
-            site.add_patch(&format!("hmr_patch_{n}.js"), "x", None);
+            site.add_patch(ClientPlatform::Web, &format!("hmr_patch_{n}.js"), "x", None);
         }
-        site.add_patch("hmr_patch_1.js", "new", None);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "new", None);
         assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "new");
         assert_eq!(status(&site, &at(1, "hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
         // The name is one payload, so 64 names are kept.
@@ -581,14 +822,14 @@ mod tests {
     #[tokio::test]
     async fn a_new_engine_clears_the_payloads_of_the_old_one() {
         let mut site = DevSite::new("s1");
-        site.set_engine(1);
-        site.add_patch("hmr_patch_1.js", "old engine", None);
+        site.set_engine(ClientPlatform::Web, 1);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "old engine", None);
         site.add_lazy_chunk("lazy_compile_0.js", "old lazy", None);
-        site.set_engine(2);
+        site.set_engine(ClientPlatform::Web, 2);
         for url in [at(1, "hmr_patch_1.js"), at(2, "hmr_patch_1.js"), at(1, "lazy_compile_0.js"), at(2, "lazy_compile_0.js")] {
             assert_eq!(status(&site, &url), StatusCode::NOT_FOUND, "{url}");
         }
-        site.add_patch("hmr_patch_1.js", "new engine", None);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "new engine", None);
         assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "new engine");
         assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
     }
@@ -609,10 +850,10 @@ mod tests {
     #[tokio::test]
     async fn the_same_engine_number_keeps_the_payloads() {
         let mut site = DevSite::new("s1");
-        site.set_engine(2);
-        site.add_patch("hmr_patch_1.js", "kept", None);
+        site.set_engine(ClientPlatform::Web, 2);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "kept", None);
         site.add_lazy_chunk("lazy_compile_0.js", "kept lazy", None);
-        site.set_engine(2);
+        site.set_engine(ClientPlatform::Web, 2);
         assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "kept");
         assert_eq!(ok_text(&site, &at(2, "lazy_compile_0.js")).await, "kept lazy");
     }
@@ -621,8 +862,8 @@ mod tests {
     #[test]
     fn a_dev_path_that_is_no_file_is_404_never_the_page() {
         let mut site = built();
-        site.set_engine(3);
-        site.add_patch("hmr_patch_1.js", "p", None);
+        site.set_engine(ClientPlatform::Web, 3);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "p", None);
         for path in [
             "/__ferrobase/dev/payload",
             "/__ferrobase/dev/payload?x",
@@ -644,8 +885,8 @@ mod tests {
     #[tokio::test]
     async fn a_query_is_not_part_of_the_path() {
         let mut site = built();
-        site.set_engine(3);
-        site.add_patch("hmr_patch_1.js", "patch code", None);
+        site.set_engine(ClientPlatform::Web, 3);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "patch code", None);
         assert_eq!(ok_text(&site, "/assets/entry.js?v=1").await, "entry code");
         assert_eq!(ok_text(&site, &format!("{}?t=2", at(3, "hmr_patch_1.js"))).await, "patch code");
         let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2, false);
@@ -672,7 +913,7 @@ mod tests {
         let loaded_from = format!("/__ferrobase/dev/lazy?id={}&client={client}", id.replace('/', "%2F"));
         let resolved = resolve(&loaded_from, reference);
         let mut site = DevSite::new("s1");
-        site.set_engine(4);
+        site.set_engine(ClientPlatform::Web, 4);
         let map = (chunk.map_file.as_deref().unwrap(), chunk.map.as_deref().unwrap());
         site.add_lazy_chunk(&chunk.file, &chunk.code, Some(map));
         let response = get(&site, &resolved);
@@ -726,8 +967,8 @@ mod tests {
     #[test]
     fn each_response_has_no_store_and_nosniff_and_no_cors_header() {
         let mut site = built();
-        site.set_engine(1);
-        site.add_patch("hmr_patch_1.js", "p", Some(("hmr_patch_1.js.map", "{}")));
+        site.set_engine(ClientPlatform::Web, 1);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "p", Some(("hmr_patch_1.js.map", "{}")));
         let mut origin = html_accept();
         origin.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:4320"));
         for (method, path) in [
@@ -741,7 +982,7 @@ mod tests {
             (Method::HEAD, "/assets/entry.js"),
             (Method::POST, "/"),
         ] {
-            let response = site.respond(&method, &uri(path), &origin);
+            let response = respond_to(&site, &method, &uri(path), &origin);
             assert_dev_headers(&response, &format!("{method} {path}"));
         }
         assert_dev_headers(&get(&DevSite::new("s1"), "/"), "the shell page");
@@ -751,18 +992,18 @@ mod tests {
     fn a_post_is_405() {
         let site = built();
         for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
-            let response = site.respond(&method, &uri("/"), &html_accept());
+            let response = respond_to(&site, &method, &uri("/"), &html_accept());
             assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
             assert_eq!(response.headers().get(header::ALLOW).map(HeaderValue::as_bytes), Some(&b"GET, HEAD"[..]), "{method}");
         }
-        assert_eq!(site.respond(&Method::POST, &uri("/assets/entry.js"), &HeaderMap::new()).status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(respond_to(&site, &Method::POST, &uri("/assets/entry.js"), &HeaderMap::new()).status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[test]
     fn a_path_with_dot_dot_or_a_nul_is_404() {
         let mut site = built();
-        site.set_engine(1);
-        site.add_patch("hmr_patch_1.js", "p", None);
+        site.set_engine(ClientPlatform::Web, 1);
+        site.add_patch(ClientPlatform::Web, "hmr_patch_1.js", "p", None);
         for path in [
             "/assets/..%2f..%2fx",
             "/assets/../assets/entry.js",

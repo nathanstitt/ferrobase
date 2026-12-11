@@ -4,6 +4,7 @@
 //! sends frames to a page by its client id.
 use std::{
     collections::BTreeMap,
+    net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -89,8 +90,8 @@ pub fn is_client_id(text: &str) -> bool {
 /// The dev sockets of a session.
 pub struct Clients {
     session: String,
-    /// The port of the listener, for the Origin and Host checks.
-    port: u16,
+    /// What the listener accepts, for the checks of an upgrade (`guard::check`).
+    lists: guard::Lists,
     state: watch::Sender<PageState>,
     /// The pages after `hello`, by client id.
     pages: Mutex<BTreeMap<String, Page>>,
@@ -144,14 +145,14 @@ impl Drop for Slot {
 }
 
 impl Clients {
-    /// The sockets of the session `session` on the listener's `port`, with build 1 and no error, and the receiver of
+    /// The sockets of the session `session` on the listener of `lists`, with build 1 and no error, and the receiver of
     /// their events.
     #[must_use]
-    pub fn new(session: String, port: u16) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
+    pub fn new(session: String, lists: guard::Lists) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
         let (events, receiver) = mpsc::channel(CLIENT_EVENTS);
         let clients = Clients {
             session,
-            port,
+            lists,
             state: watch::Sender::new(PageState { build: 1, error: None, route_errors: BTreeMap::new() }),
             pages: Mutex::default(),
             events,
@@ -269,10 +270,10 @@ impl Clients {
         let _ = self.sockets.subscribe().wait_for(|open| *open == count).await;
     }
 
-    /// The handler of `GET /__ferrobase/dev/ws`: 403 for a request that `guard::check` refuses, 503 when
-    /// [`MAX_DEV_SOCKETS`] sockets are open.
-    pub async fn upgrade(self: Arc<Self>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
-        if let Err(status) = guard::check(&headers, self.port) {
+    /// The handler of `GET /__ferrobase/dev/ws`: 403 for a request that `guard::check` refuses (with the lists of the
+    /// listener and the `peer` address of the connection), 503 when [`MAX_DEV_SOCKETS`] sockets are open.
+    pub async fn upgrade(self: Arc<Self>, headers: HeaderMap, peer: IpAddr, upgrade: WebSocketUpgrade) -> Response {
+        if let Err(status) = guard::check(&headers, &self.lists, peer) {
             return status.into_response();
         }
         if *self.closing.borrow() {

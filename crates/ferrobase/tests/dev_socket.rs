@@ -1,11 +1,17 @@
 //! The dev socket (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 13): `hello`, the frames of a page, the
 //! limits, and the checks of an upgrade. Each test serves `Clients::upgrade` on a port of its own and waits on frames
 //! and events, never on time (`HANG_GUARD` is a failure, not a wait).
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
-use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
+use axum::{
+    Router,
+    extract::{ConnectInfo, WebSocketUpgrade},
+    http::HeaderMap,
+    routing::get,
+};
 use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, PAGE_QUEUE, PageState};
 use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame};
+use ferrobase::dev::guard::Lists;
 use ferrobase::dev::rules::Action;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -32,16 +38,16 @@ impl Server {
     async fn start() -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (clients, events) = Clients::new(SESSION.to_string(), port);
+        let (clients, events) = Clients::new(SESSION.to_string(), Lists::loopback(port, false));
         let handler = clients.clone();
         let router = Router::new().route(
             "/__ferrobase/dev/ws",
-            get(move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+            get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                 let clients = handler.clone();
-                async move { clients.upgrade(headers, upgrade).await }
+                async move { clients.upgrade(headers, peer.ip(), upgrade).await }
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });
         Server { port, clients, events }
     }
 

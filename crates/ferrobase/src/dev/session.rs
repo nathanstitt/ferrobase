@@ -8,6 +8,7 @@
 //! loop, which owns the engine.
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
     time::Instant,
@@ -16,7 +17,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Router,
-    extract::{Query, Request, WebSocketUpgrade},
+    extract::{ConnectInfo, Query, Request, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -38,8 +39,9 @@ use super::classify::{Classes, Layout, app_path, classify};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
 use super::events::{BackendState, BuildState, CompilerCounts, Event};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
-use super::guard;
+use super::guard::{self, Lists};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
+use super::secret::SessionSecret;
 use super::site::DevSite;
 use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
 use crate::{
@@ -604,7 +606,10 @@ struct LazyQuery {
 /// What the router shares with the loop.
 #[derive(Clone)]
 struct Shared {
-    port: u16,
+    /// What the listener accepts (spec 13 of 5e). Stage 1 has the loopback listener only.
+    lists: Arc<Lists>,
+    /// The session secret (spec 9 of 5e): a payload of a native engine needs it.
+    secret: Arc<SessionSecret>,
     clients: Arc<Clients>,
     site: Arc<RwLock<DevSite>>,
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
@@ -852,16 +857,20 @@ impl DevSession {
         // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
         // (review 30).
         let session = session_id()?;
+        let secret = SessionSecret::new().context("cannot make the session secret")?;
         let mut layout = layout_of(&app)?;
         layout.server_read.clone_from(&inputs.read);
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
         let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         let stop_limit = Limit::default();
-        let (clients, client_events) = Clients::new(session.clone(), port);
+        // Task 15 sets `android` from the native engines of the session; until then the session has none.
+        let lists = Lists::loopback(port, false);
+        let (clients, client_events) = Clients::new(session.clone(), lists.clone());
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
         let shared = Shared {
-            port,
+            lists: Arc::new(lists),
+            secret: Arc::new(secret),
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
@@ -975,11 +984,15 @@ impl DevSession {
         let _ = turn;
     }
 
-    /// The router: the guard for each request (`guard::check`, and `guard::protect` on each answer), `/ws` on the
-    /// current backend, the dev paths of spec 13, then the site.
+    /// The router: the guard for each request (`guard::check` with the lists of the listener and the peer, and
+    /// `guard::protect` on each answer), `/ws` on the current backend, the dev paths of spec 13, then the site.
+    ///
+    /// The router needs the peer of each connection: serve it with
+    /// `into_make_service_with_connect_info::<SocketAddr>()`. A request with no peer is refused with 500 (a server that
+    /// was not made so), never let in.
     pub fn router(&self) -> Router {
         let shared = self.shared.clone();
-        let port = shared.port;
+        let lists = shared.lists.clone();
         Router::new()
             .route(
                 "/ws",
@@ -995,9 +1008,9 @@ impl DevSession {
                 "/__ferrobase/dev/ws",
                 get({
                     let clients = shared.clients.clone();
-                    move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+                    move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                         let clients = clients.clone();
-                        async move { clients.upgrade(headers, upgrade).await }
+                        async move { clients.upgrade(headers, peer.ip(), upgrade).await }
                     }
                 }),
             )
@@ -1014,18 +1027,30 @@ impl DevSession {
             )
             .fallback({
                 let site = shared.site.clone();
+                let secret = shared.secret.clone();
                 move |method: Method, uri: Uri, headers: HeaderMap| {
                     let site = site.clone();
-                    async move { read_site(&site).respond(&method, &uri, &headers) }
+                    let secret = secret.clone();
+                    async move { read_site(&site).respond(&method, &uri, &headers, &secret) }
                 }
             })
-            .layer(middleware::from_fn(move |request: Request, next: Next| async move {
-                let mut response = match guard::check(request.headers(), port) {
-                    Ok(()) => next.run(request).await,
-                    Err(status) => status.into_response(),
-                };
-                guard::protect(response.headers_mut());
-                response
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                let lists = lists.clone();
+                async move {
+                    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(peer)| peer.ip());
+                    let mut response = match peer {
+                        Some(peer) => match guard::check(request.headers(), &lists, peer) {
+                            Ok(()) => next.run(request).await,
+                            Err(status) => status.into_response(),
+                        },
+                        None => {
+                            tracing::error!("a request of the dev server has no peer address: it is refused");
+                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        }
+                    };
+                    guard::protect(response.headers_mut());
+                    response
+                }
             }))
     }
 
@@ -1193,7 +1218,7 @@ impl DevSession {
             tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
         }
         self.engine += 1;
-        write_site(&self.shared.site).set_engine(self.engine);
+        write_site(&self.shared.site).set_engine(ClientPlatform::Web, self.engine);
         let pages = std::mem::take(&mut self.pages);
         match DevWeb::start(&self.app, self.dev_options()).await {
             Ok((web, task)) => {
@@ -1747,7 +1772,7 @@ impl DevSession {
             let mut site = write_site(&self.shared.site);
             for update in &task.updates {
                 if let ClientUpdate::Patch { patch, .. } = update {
-                    site.add_patch(&patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
+                    site.add_patch(ClientPlatform::Web, &patch.file, &patch.code, patch.map_file.as_deref().zip(patch.map.as_deref()));
                 }
             }
         }

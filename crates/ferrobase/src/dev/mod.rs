@@ -222,6 +222,9 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let (stop_listener, stop) = watch::channel(false);
     let (closed, on_closed) = oneshot::channel();
     let listener = UntilStop { inner: Some(ferrobase_sync::server::listener(tcp)), addr, stop, closed: Some(closed) };
+    // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
+    // no other listener of ours: the tap does nothing more.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
     let first_signal = {
         let mut interrupt = interrupt.clone();
         async move {
@@ -235,7 +238,8 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         tracing::info!("stopping: the listener is closed");
     };
     tokio::select! {
-        served = axum::serve(listener, router) => {
+        // The guard reads the peer of each connection (spec 13 of 5e).
+        served = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()) => {
             // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
             // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
             // serve loop has no exit today, so no test reaches this branch.)
