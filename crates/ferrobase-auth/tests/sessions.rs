@@ -184,6 +184,49 @@ async fn grace_allows_one_replay() {
     assert_eq!(reuses.len(), 1, "one event, for the second post: {reuses:?}");
 }
 
+/// The ruling after Task 10 (spec 8): the replay limit of the grace time is per channel. Browser tabs race on the same
+/// cookie, so the cookie may replay 5 times; a body token replays one time. Each replay gets the same pair, and one more
+/// replay than the channel allows is reuse.
+#[tokio::test]
+async fn grace_replays_per_channel() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let browser = auth.http().with_origin(TEST_PUBLIC_URL);
+    let with_cookie = |cookie: &str| browser.clone().with_cookie(&format!("__Host-fb_refresh={cookie}"));
+    // Three tabs send cookie A at the same time: one rotates, the two others replay, and all three stay signed in.
+    let signed = browser.post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+    let cookie_a = cookie_value(&signed).expect("a cookie");
+    let tab_1 = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
+    let tab_2 = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
+    let tab_3 = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
+    let cookie_b = cookie_value(&tab_1).expect("a new cookie");
+    for tab in [&tab_1, &tab_2, &tab_3] {
+        assert_eq!(tab.status, 200, "{tab:?}");
+        assert_eq!(cookie_value(tab).as_deref(), Some(cookie_b.as_str()), "the same pair: {tab:?}");
+        assert_eq!(tab.json()["accessToken"], tab_1.json()["accessToken"]);
+        assert_eq!(whoami(&auth, tab.json()["accessToken"].as_str().expect("accessToken")).await.status, 200);
+    }
+    // Replays 3 to 5 of the cookie work too; the sixth is reuse and ends the session.
+    for _ in 3..=5 {
+        let replay = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
+        assert_eq!(cookie_value(&replay).as_deref(), Some(cookie_b.as_str()), "{replay:?}");
+    }
+    let sixth = with_cookie(&cookie_a).post(REFRESH, &json!({})).await;
+    assert_eq!((sixth.status, code(&sixth).as_str()), (401, "invalid_refresh"), "{sixth:?}");
+    let after = with_cookie(&cookie_b).post(REFRESH, &json!({})).await;
+    assert_eq!((after.status, code(&after).as_str()), (401, "invalid_refresh"), "the session ended: {after:?}");
+    // The positive control of the body channel: one replay works; the second replay ends the session.
+    let native = auth.sign_in(&user).await;
+    let b = refresh_token_of(&refresh(&auth, &native.refresh_token).await);
+    assert_eq!(refresh_token_of(&refresh(&auth, &native.refresh_token).await), b, "the one replay");
+    let second = refresh(&auth, &native.refresh_token).await;
+    assert_eq!((second.status, code(&second).as_str()), (401, "invalid_refresh"), "{second:?}");
+    assert_eq!(code(&refresh(&auth, &b).await), "invalid_refresh", "the session ended");
+    let reuses = auth.events().into_iter().filter(|event| event.event == "session.reuse").count();
+    assert_eq!(reuses, 2, "one event for each end");
+}
+
 /// Review 9, item 6: R4 ends each session whose credential it gets: the bearer's session and the session of a refresh
 /// token in the body; the cookie's session and the body's session.
 #[tokio::test]

@@ -23,6 +23,7 @@ use crate::{
     account::EVENTS_PAGE,
     password::MAX_PASSWORD_BYTES,
     service::{Actor, Auth, Caller, Request, SessionAnswer, SignedIn},
+    sessions::Channel,
     throttle::{LimitClass, ThrottleKey},
 };
 
@@ -252,7 +253,8 @@ impl TokenBody {
 async fn refresh(State(state): State<HttpState>, headers: HeaderMap, client: ClientInfo, JsonBody(body): JsonBody<TokenBody>) -> Response {
     let from_cookie = cookie_token(&headers);
     let cookie = from_cookie.is_some();
-    match refresh_answer(&state, &headers, &client, from_cookie.or_else(|| body.token())).await {
+    let channel = if cookie { Channel::Cookie } else { Channel::Body };
+    match refresh_answer(&state, &headers, &client, from_cookie.or_else(|| body.token()), channel).await {
         Ok(response) => response,
         Err(error) => {
             let clear = cookie && error.code == "invalid_refresh";
@@ -270,6 +272,7 @@ async fn refresh_answer(
     headers: &HeaderMap,
     client: &ClientInfo,
     token: Option<Zeroizing<String>>,
+    channel: Channel,
 ) -> AuthResult<Response> {
     cookie_needs_origin(headers, REFRESH_COOKIE)?;
     if let Some(token) = &token {
@@ -282,7 +285,7 @@ async fn refresh_answer(
         return Err(AuthError::new("invalid_refresh", 401, "the request has no refresh token"));
     };
     let (ip, user_agent, browser) = (client.ip, client.user_agent.clone(), client.browser);
-    let result = state.auth.blocking(move |auth| auth.refresh(&token, &Request { ip, user_agent: &user_agent, browser })).await;
+    let result = state.auth.blocking(move |auth| auth.refresh(&token, channel, &Request { ip, user_agent: &user_agent, browser })).await;
     match result {
         Ok(answer) => Ok(session_response(answer, browser, state.settings.session_idle_days)),
         Err(error) => {

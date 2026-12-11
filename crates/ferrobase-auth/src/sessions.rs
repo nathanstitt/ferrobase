@@ -31,6 +31,26 @@ pub const REFRESH_PREFIX: &str = "fb_rt_";
 /// The longest refresh token text that the server reads: the prefix and 43 characters of base64url.
 pub const REFRESH_TOKEN_BYTES: usize = 49;
 
+/// How a refresh token came to R3. The replay limit of the grace time is per channel (spec 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// The refresh cookie of a browser. Tabs race on the same cookie, so it may replay more than one time.
+    Cookie,
+    /// A refresh token in the body (a native app or a script).
+    Body,
+}
+
+impl Channel {
+    /// The replays of the previous token that the grace time allows for this channel. One more is reuse.
+    #[must_use]
+    pub const fn grace_replays(self) -> i64 {
+        match self {
+            Self::Cookie => 5,
+            Self::Body => 1,
+        }
+    }
+}
+
 /// The shortest time between two loads of the keys for a token with an unknown `kid` (spec 10).
 const KID_RELOAD_MS: i64 = 10_000;
 
@@ -401,16 +421,16 @@ impl Auth {
     }
 
     /// R3: a new access token for the session of `refresh_token` (spec 8). The current token rotates, and the new pair
-    /// is kept, sealed, for the grace time. The previous token before `prev_until` is one replay: it gets back exactly
-    /// that pair (a lost answer), and then the grace time ends. Each other token of the session's family (the previous
-    /// token after its grace time or after its replay, an older token) is reuse: the session ends, with the event
-    /// `session.reuse`. A session past its idle or absolute limit ends with the event `session.expired`; a session of
-    /// a disabled or deleted user ends.
+    /// is kept, sealed, for the grace time. The previous token before `prev_until` can replay up to the limit of its
+    /// `channel` ([`Channel::grace_replays`]): each replay gets back exactly that pair (a lost answer, or tabs that race
+    /// on one cookie). Each other token of the session's family (the previous token after its grace time or past its
+    /// replays, an older token) is reuse: the session ends, with the event `session.reuse`. A session past its idle or
+    /// absolute limit ends with the event `session.expired`; a session of a disabled or deleted user ends.
     ///
     /// # Errors
     ///
     /// `invalid_refresh`, `user_disabled`, `storage`.
-    pub fn refresh(&self, refresh_token: &str, request: &Request<'_>) -> AuthResult<SessionAnswer> {
+    pub fn refresh(&self, refresh_token: &str, channel: Channel, request: &Request<'_>) -> AuthResult<SessionAnswer> {
         if !refresh_token.starts_with(REFRESH_PREFIX) || refresh_token.len() > REFRESH_TOKEN_BYTES {
             return Err(invalid_refresh());
         }
@@ -428,11 +448,11 @@ impl Auth {
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
                 // Each refresh token that a session gave is in its family (review 9, item 1).
-                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>);
+                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64);
                 let found: Option<Row> = tx
                     .query_row(
                         "SELECT s.id, s.user, s.kind, s.mfa_at IS NOT NULL, s.proved_at, s.last_used_at, s.expires_at, s.ended_at, \
-                         s.prev_until, s.refresh_hash IS ?1, s.prev_hash IS ?1, s.grace_pair \
+                         s.prev_until, s.refresh_hash IS ?1, s.prev_hash IS ?1, s.grace_pair, s.grace_replays \
                          FROM _refresh_tokens f JOIN _sessions s ON s.id = f.session WHERE f.hash = ?1",
                         [hash.as_slice()],
                         |row| {
@@ -449,6 +469,7 @@ impl Auth {
                                 row.get(9)?,
                                 row.get(10)?,
                                 row.get(11)?,
+                                row.get(12)?,
                             ))
                         },
                     )
@@ -466,6 +487,7 @@ impl Auth {
                     current,
                     previous,
                     grace_pair,
+                    grace_replays,
                 )) = found
                 else {
                     return refused(invalid_refresh());
@@ -490,8 +512,9 @@ impl Auth {
                     Ok(Refreshed::Refused { error, ended })
                 };
                 let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
-                // A token of the family that is not the current one, and not the previous one in its grace time, is reuse.
-                let in_grace = previous && prev_until.is_some_and(|until| now < until);
+                // A token of the family that is not the current one, and not the previous one in its grace time with a
+                // replay left for its channel, is reuse.
+                let in_grace = previous && prev_until.is_some_and(|until| now < until) && grace_replays < channel.grace_replays();
                 if !current && !in_grace {
                     return reuse();
                 }
@@ -512,13 +535,14 @@ impl Auth {
                 let wrap = auth.master.wrap_key(WrapLabel::RefreshGrace);
                 let sealing = |error: AuthError| WriteError::Storage(error.message);
                 if !current {
-                    // The one replay of the grace time: the pair that was made for this token, then no more.
+                    // A replay of the grace time: the pair that was made for this token. The count is kept, so one more
+                    // replay than the channel allows is reuse.
                     let Some(sealed) = grace_pair else { return reuse() };
                     let opened = wrap.open(SESSIONS, id.as_bytes(), &sealed).map_err(sealing)?;
                     let pair: GracePair =
                         serde_json::from_slice(&opened).map_err(|_| WriteError::Storage("a stored grace pair does not parse".into()))?;
                     tx.execute(
-                        "UPDATE _sessions SET grace_pair = NULL, prev_until = NULL, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
+                        "UPDATE _sessions SET grace_replays = grace_replays + 1, last_used_at = max(last_used_at, ?1) WHERE id = ?2",
                         params![now, id],
                     )?;
                     let answer = SessionAnswer {
@@ -544,7 +568,7 @@ impl Auth {
                 // `last_used_at` and `tokens_until` never go back, also when the clock does.
                 tx.execute(
                     "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
-                     last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) WHERE id = ?6",
+                     grace_replays = 0, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) WHERE id = ?6",
                     params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id],
                 )?;
                 tx.execute("INSERT INTO _refresh_tokens (hash, session) VALUES (?1, ?2)", params![new_hash.as_slice(), id])?;
