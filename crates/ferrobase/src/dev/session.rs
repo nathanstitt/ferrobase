@@ -41,7 +41,7 @@ use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page
 use super::guard;
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::site::DevSite;
-use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, StopError, schema_pending, start_backend};
+use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend};
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
@@ -656,7 +656,9 @@ impl DevSession {
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
         if let Some(backend) = self.backend.take() {
-            self.stop_backend(backend).await.with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
+            self.stop_backend(backend, Stop::Final)
+                .await
+                .with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
         }
         Ok(())
     }
@@ -961,7 +963,7 @@ impl DevSession {
             // end of the statement, so the stop does not wait with the lock held.
             *self.shared.hub.write().await = None;
             self.hooks_after_batch();
-            if let Err(stop) = self.stop_backend(running).await {
+            if let Err(stop) = self.stop_backend(running, Stop::Restart).await {
                 let message = format!("the backend did not stop: {stop}");
                 self.stop_failed = Some(message.clone());
                 self.backend_failed_with(message);
@@ -1051,9 +1053,10 @@ impl DevSession {
         self.backend = Some(backend);
     }
 
-    /// Stops `backend` with the limit [`STOP_LIMIT`] (a test fires it through [`BackendHooks::fire_stop_limit`]).
-    fn stop_backend(&self, backend: Backend) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
-        backend.stop_until(self.limit())
+    /// Stops `backend` for the reason `stop`, with the limit [`STOP_LIMIT`] (a test fires it through
+    /// [`BackendHooks::fire_stop_limit`]).
+    fn stop_backend(&self, backend: Backend, stop: Stop) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
+        backend.stop_until(stop, self.limit())
     }
 
     /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no

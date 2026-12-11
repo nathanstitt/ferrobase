@@ -14,7 +14,7 @@ use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
-    server::{CLOSE_SERVICE_RESTART, Hub},
+    server::{CLOSE_GOING_AWAY, CLOSE_SERVICE_RESTART, Hub},
 };
 
 use crate::{Settings, app::App, core_package, dev_users, dev_users::DevUser, hooks, schema_version};
@@ -118,19 +118,39 @@ pub(crate) enum StopError {
     Panicked,
 }
 
+/// Why a backend stops: the close code and reason that its sync sockets get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// A new backend starts in the process: 1012, "the server restarts".
+    Restart,
+    /// The server stops and starts no backend again (the end of `ferrobase dev`): 1001, "going away".
+    Final,
+}
+
+impl Stop {
+    /// The close code and reason of the sync sockets.
+    fn close(self) -> (u16, &'static str) {
+        match self {
+            Stop::Restart => (CLOSE_SERVICE_RESTART, "the server restarts"),
+            Stop::Final => (CLOSE_GOING_AWAY, "the server stops"),
+        }
+    }
+}
+
 impl Backend {
-    /// Closes each sync socket with 1012 and stops the database (its writer thread and its readers), so that the same
-    /// data directory can open again in the process. It waits until `limit` ends: the dev session gives the end of
-    /// [`STOP_LIMIT`] (and a test hook that fires it), a test of this file gives a limit that it fires.
+    /// Closes each sync socket with the code of `stop` and stops the database (its writer thread and its readers), so
+    /// that the same data directory can open again in the process. It waits until `limit` ends: the dev session gives
+    /// the end of [`STOP_LIMIT`] (and a test hook that fires it), a test of this file gives a limit that it fires.
     ///
     /// # Errors
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
-    pub(crate) async fn stop_until(self, limit: impl Future<Output = ()>) -> Result<(), StopError> {
+    pub(crate) async fn stop_until(self, stop: Stop, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
+        let (code, reason) = stop.close();
         tokio::select! {
             biased;
-            () = self.hub.close_all(CLOSE_SERVICE_RESTART, "the server restarts") => {}
+            () = self.hub.close_all(code, reason) => {}
             () = &mut limit => return Err(StopError::Sockets),
         }
         let database = self.database;
@@ -507,6 +527,16 @@ mod tests {
     /// old database fails with its "stopped" error. A `stop` that only forgets the backend fails both.
     #[tokio::test]
     async fn stop_closes_each_sync_socket_with_1012_and_stops_the_database() {
+        stop_closes_each_sync_socket_with(Stop::Restart, CLOSE_SERVICE_RESTART, "the server restarts").await;
+    }
+
+    /// Ruling before Task 27: a final stop is no restart, so each sync socket closes with 1001 ("going away").
+    #[tokio::test]
+    async fn a_final_stop_closes_each_sync_socket_with_1001_and_stops_the_database() {
+        stop_closes_each_sync_socket_with(Stop::Final, CLOSE_GOING_AWAY, "the server stops").await;
+    }
+
+    async fn stop_closes_each_sync_socket_with(stop: Stop, code: u16, reason: &str) {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
         let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
@@ -518,13 +548,13 @@ mod tests {
         backend.hub.until("one open sync socket", |hub| hub.open_sockets() == 1).await;
         let database = backend.database.clone();
 
-        backend.stop_until(std::future::pending()).await.unwrap();
+        backend.stop_until(stop, std::future::pending()).await.unwrap();
 
         let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
         let collection = CollectionName::parse("notes/authors").unwrap();
         let error = database.write(&writer, vec![Op::Insert { collection, row: author("a2") }]).unwrap_err();
         assert!(error.to_string().contains("stopped"), "{error}");
-        assert_eq!(client.read_close().await, Some((CLOSE_SERVICE_RESTART, "the server restarts".into())));
+        assert_eq!(client.read_close().await, Some((code, reason.into())));
     }
 
     /// Review of Task 20 (item 5): a stop whose database cannot stop (a write that does not end) fails with a named
@@ -545,7 +575,7 @@ mod tests {
         });
         on_entered.recv_timeout(HANG_GUARD).expect("the writer did not take the held job");
         let (fire, limit) = tokio::sync::oneshot::channel::<()>();
-        let stopping = tokio::spawn(backend.stop_until(async move {
+        let stopping = tokio::spawn(backend.stop_until(Stop::Restart, async move {
             let _ = limit.await;
         }));
         fire.send(()).unwrap();
@@ -565,7 +595,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
         backend.database.panic_writer();
-        match backend.stop_until(std::future::pending()).await {
+        match backend.stop_until(Stop::Restart, std::future::pending()).await {
             Err(error @ StopError::Panicked) => assert!(error.to_string().contains("panicked"), "{error}"),
             other => panic!("not StopError::Panicked: {other:?}"),
         }
@@ -632,7 +662,7 @@ mod tests {
         let hub = backend.hub.clone();
         let held = hub.hold_task_ends().await;
         let (fire, limit) = tokio::sync::oneshot::channel::<()>();
-        let stopping = tokio::spawn(backend.stop_until(async move {
+        let stopping = tokio::spawn(backend.stop_until(Stop::Restart, async move {
             let _ = limit.await;
         }));
         // The task sent its close frame and waits at its end: `close_all` cannot end.
@@ -662,7 +692,7 @@ mod tests {
             Ok(_) => panic!("a start with a file in place of the database directory"),
         }
         std::fs::remove_file(data.path().join("db")).unwrap();
-        started(&inputs, data.path()).stop_until(std::future::pending()).await.unwrap();
+        started(&inputs, data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
         // b1: tables that do not match, then the schema as before.
         let schema = app.join("packages/notes/schema.ts");
         let before = std::fs::read_to_string(&schema).unwrap();
@@ -670,7 +700,7 @@ mod tests {
         let changed = BackendInputs::load(&app).await.unwrap();
         assert!(matches!(start_backend(&changed, data.path(), &[user()], &crate::Settings::default()), Err(StartFailure::Shape(_))));
         std::fs::write(&schema, before).unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(std::future::pending()).await.unwrap();
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
@@ -685,10 +715,10 @@ mod tests {
         let seq = first.database.seq().unwrap();
         assert!(seq > first.seq, "the write gave a new seq");
         let version = first.schema_version.clone();
-        first.stop_until(std::future::pending()).await.unwrap();
+        first.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
         let second = started(&inputs, data.path());
         assert_eq!((second.seq, second.schema_version.as_str()), (seq, version.as_str()));
-        second.stop_until(std::future::pending()).await.unwrap();
+        second.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
@@ -705,14 +735,14 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
-        backend.stop_until(std::future::pending()).await.unwrap();
+        backend.stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
     async fn tables_that_do_not_match_are_shape_with_the_command() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(std::future::pending()).await.unwrap();
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
         replace(
             &app.join("packages/notes/schema.ts"),
             "private: bool({ required: true }),",

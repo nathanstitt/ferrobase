@@ -62,7 +62,7 @@ Fast Refresh: not in this version; each JavaScript change reloads the page.
 
 There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
 
-Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close, the backend stops, and the database closes cleanly. The exit code is then 130 (SIGINT) or 143 (SIGTERM). 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the backend stops, and the database closes cleanly. The exit code is then 130 (SIGINT) or 143 (SIGTERM). 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
 
 ### Events
 

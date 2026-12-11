@@ -339,6 +339,10 @@ struct FeedReceiver {
 /// The close code of a server that starts its backend again: the client connects again and resumes.
 pub const CLOSE_SERVICE_RESTART: u16 = 1012;
 
+/// The close code of a server that stops and does not start again ("going away"): the client connects again with its
+/// back-off, and resumes when a server is there.
+pub const CLOSE_GOING_AWAY: u16 = 1001;
+
 type Connections = Arc<Mutex<HashMap<u64, Feed>>>;
 
 fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, Feed>> {

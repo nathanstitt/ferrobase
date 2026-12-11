@@ -321,7 +321,7 @@ fn write_ahead_logs(data: &Path) -> Vec<PathBuf> {
 }
 
 /// Ruling (Task 26): `ferrobase dev` stops in order on SIGINT and SIGTERM. The dev socket and the sync socket get a
-/// close frame, the backend stops (the database closes: no write-ahead log stays), and the exit code is that of the
+/// close frame (the sync socket 1001, ruling before Task 27), the backend stops (the database closes: no write-ahead log stays), and the exit code is that of the
 /// signal (128 + its number), never 0 (spec 5). The child process gets the signal from `kill`.
 async fn a_signal_stops_the_server_in_order(signal: &str, code: i32) {
     use futures_util::{SinkExt, StreamExt};
@@ -340,16 +340,19 @@ async fn a_signal_stops_the_server_in_order(signal: &str, code: i32) {
     let killed = Command::new("kill").args([&format!("-{signal}"), &server.child.id().to_string()]).status().unwrap();
     assert!(killed.success());
     // Each socket gets a close frame before the process ends (an end of the process alone gives no frame).
+    let mut codes = Vec::new();
     for (name, socket) in [("the dev socket", &mut page), ("the sync socket", &mut sync)] {
-        let mut closed = false;
+        let mut closed = None;
         while let Ok(Some(Ok(message))) = tokio::time::timeout(HANG_GUARD, socket.next()).await {
-            if let Message::Close(_) = message {
-                closed = true;
+            if let Message::Close(frame) = message {
+                closed = Some(frame.map(|frame| u16::from(frame.code)));
                 break;
             }
         }
-        assert!(closed, "{name} got no close frame");
+        codes.push(closed.unwrap_or_else(|| panic!("{name} got no close frame")));
     }
+    // A final stop is no restart (ruling before Task 27): the sync socket closes with 1001 ("going away"), not 1012.
+    assert_eq!(codes[1], Some(1001), "the close code of the sync socket");
     let status = server.wait_exit();
     let stderr = server.stop();
     assert_eq!(status.code(), Some(code), "{status:?}\n{}", stderr.join("\n"));
