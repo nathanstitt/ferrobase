@@ -422,7 +422,9 @@ fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
     let mut files = BTreeSet::new();
     let mut failed = Vec::new();
     for root in roots {
-        let walk = walkdir::WalkDir::new(root).into_iter().filter_entry(|entry| {
+        // A root that is a link is not followed (review of Task 25): the walk of a path that an event names (a link made
+        // again) must not know files through it. The roots of the start and of a rescan are canonical: no link.
+        let walk = walkdir::WalkDir::new(root).follow_root_links(false).into_iter().filter_entry(|entry| {
             entry.depth() == 0
                 || !(entry.file_type().is_dir()
                     && (NEVER_WATCHED.iter().any(|name| entry.file_name() == *name) || ignored.iter().any(|dir| dir == entry.path())))
@@ -696,6 +698,32 @@ mod tests {
         for file in [&a, &b, &new] {
             assert!(merged.iter().any(|change| change.path == *file && change.kind != ChangeKind::Delete), "{file:?}: {merged:#?}");
         }
+    }
+
+    /// Review of Task 25 (probe `probe25_link_test`): a link of a directory made again (`ln -sfn`, pnpm) gives a
+    /// `Delete` of the link, which exists. The walk of that path does not go through the link, as the walk at the start
+    /// does not: no `Create` comes for the files below it, and the handler does not know them.
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_of_a_link_that_exists_again_does_not_walk_through_it() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let outside = tempfile::tempdir().unwrap();
+        let real = outside.path().canonicalize().unwrap();
+        std::fs::write(real.join("x.ts"), "1").unwrap();
+        std::fs::create_dir(root.join("packages")).unwrap();
+        let link = root.join("packages/foo");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Create)]);
+        let _ = batches.try_recv();
+        let known_before: Vec<PathBuf> = handler.files.keys().cloned().collect();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Delete)]);
+        let through: Vec<FileChange> =
+            batches.try_recv().unwrap_or_default().into_iter().filter(|change| change.path.starts_with(&link) && change.path != link).collect();
+        assert_eq!(through, [], "changes through the link");
+        let known: Vec<PathBuf> = handler.files.keys().filter(|file| file.starts_with(&link) && **file != link).cloned().collect();
+        assert_eq!(known, Vec::<PathBuf>::new(), "files known through the link; before: {known_before:?}");
     }
 
     /// Review of Task 14: a file that the walk found and that is gone before its stamp is a `Delete`, not an `Update`.
