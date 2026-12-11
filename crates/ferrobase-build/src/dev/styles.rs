@@ -20,7 +20,7 @@ use crate::output::put;
 use crate::sources::display;
 use crate::tailwind::{EntryScan, TAILWIND_VERSION, TailwindSettings, check_version, optimize, scan_entry};
 use crate::uniwind::{Uniwind, UniwindRun};
-use crate::web::tailwind_entries;
+use crate::web::{imports_uniwind, tailwind_entries};
 
 /// The stylesheet of one good run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,9 +106,11 @@ impl DevStyles {
     pub async fn run(&mut self, app: &Path, css_files: &[PathBuf]) -> Result<StyleStep, BuildError> {
         let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
         let uniwind = Uniwind::detect(&app)?;
-        // Dev mode loads each route file (layouts too) when a page opens it, so before the first page the build has no
-        // CSS file: no stylesheet yet, and the entry rule of uniwind waits for the route that imports the entry.
-        let entries = tailwind_entries(&app, css_files, uniwind.as_ref().filter(|_| !css_files.is_empty()))?;
+        // Dev mode loads each route file (layouts too) when a page opens it, so the build can have no CSS file yet, or
+        // only files that are not uniwind's entry (a nested layout imports the entry): the production build, which reads
+        // each route, has the entry. So the entry rule of uniwind waits for the route that imports the entry.
+        let entry_loaded = css_files.iter().any(|file| imports_uniwind(file));
+        let entries = tailwind_entries(&app, css_files, uniwind.as_ref().filter(|_| entry_loaded))?;
         let marks = UrlMarks::new()?;
         let uniwind_scan = match (&uniwind, entries.uniwind) {
             (Some(adapter), Some(entry)) => {
