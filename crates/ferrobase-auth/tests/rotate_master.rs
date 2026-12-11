@@ -130,9 +130,8 @@ async fn rotate_master_key_signing_keys() {
             .auth_read(|conn| conn.query_row("SELECT count(*) FROM _sessions WHERE family_key IS NOT NULL", [], |row| row.get(0)))
             .expect("a count")
     };
-    assert_eq!(family_keys(&auth), 0, "the rotation erased the family keys (plan Correction 21)");
+    assert_eq!(family_keys(&auth), 1, "the rotation sealed the family key again (the ruling after Task 12)");
     refresh_works(&auth, &signed.refresh_token).await;
-    assert_eq!(family_keys(&auth), 1, "the refresh gave the session a new family key");
     let new_key = std::fs::read(&key_file).expect("the key file");
     assert_eq!(new_key.len(), 32);
     assert_ne!(new_key, old_key, "a new key");
@@ -153,6 +152,40 @@ async fn rotate_master_key_signing_keys() {
     write_key(&stopped.data_dir().join("secret.key"), &old_key);
     let (refused, _) = stopped.start().await.err().expect("a start with the old key fails");
     assert!(refused.contains("reset-secrets"), "{refused}");
+}
+
+/// The ruling after Task 12 (it corrects the ruling after Task 11): a master key rotation seals each family key again, so
+/// the reuse of a token from before the rotation is still detected. The current token refreshes after the rotation (the
+/// positive control); then a verified token of an older generation, from before the rotation, is reuse and ends the
+/// session.
+#[tokio::test]
+async fn rotate_master_key_keeps_reuse_detection() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let first = signed.refresh_token.clone();
+    let second = refresh_works(&auth, &first).await;
+    let current = refresh_works(&auth, &second).await;
+    let family_keys = |auth: &TestAuth| -> i64 {
+        auth.database()
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM _sessions WHERE family_key IS NOT NULL", [], |row| row.get(0)))
+            .expect("a count")
+    };
+    assert_eq!(family_keys(&auth), 1);
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master"})).await;
+    assert!(result(&rotated)["rewrapped"].as_u64().is_some_and(|count| count >= 2), "the signing key and the family key: {rotated}");
+    assert_eq!(family_keys(&auth), 1, "the rotation sealed the family key again");
+    let after = refresh_works(&auth, &current).await;
+    let reuse = auth.http().post(REFRESH, &json!({"refreshToken": first})).await;
+    assert_eq!(code(&reuse), "invalid_refresh", "{reuse:?}");
+    let session = signed.session.clone();
+    let reason: Option<String> = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT ended_reason FROM _sessions WHERE id = ?1", [session], |row| row.get(0)))
+        .expect("the session row");
+    assert_eq!(reason.as_deref(), Some("reuse"), "a verified token of generation 0 from before the rotation ends the session");
+    let ended = auth.http().post(REFRESH, &json!({"refreshToken": after})).await;
+    assert_eq!(code(&ended), "invalid_refresh", "the session ended: {ended:?}");
 }
 
 /// Spec 10 and plan Task 12, with `toEnv`: no file changes; the answer holds the new key one time; no event row and no

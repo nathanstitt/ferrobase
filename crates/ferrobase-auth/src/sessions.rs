@@ -23,7 +23,7 @@ use crate::{
     mfa, names,
     password::{QueueKeys, Verified},
     random,
-    secrets::{MacLabel, WrapKey, WrapLabel},
+    secrets::{MacLabel, WrapLabel},
     service::{Actor, Auth, Caller, Request, SessionAnswer, SessionView, SignedIn, UserView},
     settings::SignInWith,
     throttle::{LimitClass, ThrottleKey},
@@ -277,13 +277,6 @@ fn new_refresh(family: &[u8], session: &str, generation: i64) -> AuthResult<(Zer
     token.push_str(&secret);
     let hash = random::sha256(&token);
     Ok((token, hash))
-}
-
-/// A new family key for a session, and the key sealed for its row of `_sessions`.
-fn new_family_key(wrap: &WrapKey, session: &str) -> AuthResult<(Zeroizing<[u8; FAMILY_KEY_BYTES]>, Vec<u8>)> {
-    let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
-    let sealed = wrap.seal(SESSIONS, session.as_bytes(), family.as_slice())?;
-    Ok((family, sealed))
 }
 
 /// The session, the generation and the secret that a refresh token names, when its text has the form of
@@ -641,23 +634,16 @@ impl Auth {
                     return refused(invalid_refresh());
                 }
                 // The secret of each generation comes from the session's family key, so a token of any generation is
-                // verified exactly (the ruling after Task 11). The current and the previous token also match their
-                // stored hashes, which still hold after a master key rotation erased the family key. A token that does
-                // not verify is unknown, with no other effect: the session id and the generation are public, the
-                // secret is not.
-                let family = match &family_key {
-                    Some(sealed) => Some(master.wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), sealed).map_err(sealing)?),
-                    None => None,
+                // verified exactly (the ruling after Task 11). A master key rotation seals the family key again (the
+                // ruling after Task 12); only an end of the session and the delete trigger of its user erase it, with
+                // the hashes, so no token of a session without its family key verifies. A token that does not verify
+                // is unknown, with no other effect: the session id and the generation are public, the secret is not.
+                let Some(family_key) = family_key else { return refused(invalid_refresh()) };
+                let family = master.wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), &family_key).map_err(sealing)?;
+                let verified = current || previous || {
+                    let expected = generation_secret(&family, presented).map_err(sealing)?;
+                    bool::from(expected.as_bytes().ct_eq(secret.as_bytes()))
                 };
-                let verified = current
-                    || previous
-                    || match &family {
-                        Some(family) => {
-                            let expected = generation_secret(family, presented).map_err(sealing)?;
-                            bool::from(expected.as_bytes().ct_eq(secret.as_bytes()))
-                        }
-                        None => false,
-                    };
                 if !verified {
                     return refused(invalid_refresh());
                 }
@@ -723,15 +709,6 @@ impl Auth {
                     };
                     return Ok(Refreshed::Live(answer));
                 }
-                // A master key rotation erased the family key: the session gets a new one, and the tokens of the
-                // generations before it are unknown from now on (they no longer verify).
-                let (family, family_key) = match family {
-                    Some(family) => (family, family_key),
-                    None => {
-                        let (family, sealed) = new_family_key(master.wrap_key(WrapLabel::RefreshFamily), &id).map_err(sealing)?;
-                        (Zeroizing::new(family.to_vec()), Some(sealed))
-                    }
-                };
                 let generation = generation.saturating_add(1);
                 let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
                 let (access_token, expires_at) = auth.access_token_of(&user.id, &id, kind, now);
@@ -747,9 +724,9 @@ impl Auth {
                 // `last_used_at` and `tokens_until` never go back, also when the clock does.
                 tx.execute(
                     "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
-                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5), \
-                     family_key = ?8 WHERE id = ?6",
-                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation, family_key],
+                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) \
+                     WHERE id = ?6",
+                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation],
                 )?;
                 let answer = SessionAnswer { access_token, expires_at, refresh_token: Some(token.to_string()), user, session };
                 Ok(Refreshed::Live(answer))

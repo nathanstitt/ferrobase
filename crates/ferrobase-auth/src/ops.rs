@@ -523,9 +523,9 @@ impl fmt::Debug for MasterRotated {
 /// 1. Without `to_env`, `<data>/secret.key` must hold the key of the server (else the next start would not read the
 ///    new key), and the new key goes to `<data>/secret.key.new` (mode 0600, synced).
 /// 2. One write transaction: each value of [`WRAPPED`](crate::secrets::WRAPPED) is opened with the old key and sealed
-///    with the new one; the grace pairs and the family keys of the sessions are erased (they are not sealed again); the
-///    check value becomes the one of the new key; the event `key.master_rotated`. A value that does not open rolls it
-///    all back. At the end of the transaction, on the writer, the server takes the new key in memory: each write after
+///    with the new one (the family keys of the sessions too, so reuse detection holds over the rotation); the grace pairs
+///    of the sessions are erased (they are not sealed again); the check value becomes the one of the new key; the event
+///    `key.master_rotated`. A value that does not open rolls it all back. At the end of the transaction, on the writer, the server takes the new key in memory: each write after
 ///    the commit seals with the new key, and each one before it sealed with the old key.
 /// 3. After the commit, the new file takes the name `secret.key`.
 ///
@@ -558,7 +558,7 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, to_env: bool) -> AuthResult
             return Err(WriteError::Storage("the master key changed during the rotation".into()));
         }
         let rewrapped = crate::secrets::rewrap_all(tx, &old, &sealed_by).map_err(failed)?;
-        tx.execute("UPDATE _sessions SET grace_pair = NULL, family_key = NULL WHERE grace_pair IS NOT NULL OR family_key IS NOT NULL", [])?;
+        tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL", [])?;
         crate::secrets::rebind(tx, &old, &sealed_by).map_err(|error| WriteError::Storage(error.to_string()))?;
         note(tx, "key.master_rotated", None, &actor, now, json!({"rewrapped": rewrapped, "toEnv": to_env}))?;
         // The last step on the writer: a write after the commit seals with the new key.

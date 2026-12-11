@@ -75,9 +75,13 @@ pub struct Wrapped {
 }
 
 /// Each wrapped value that a master key rotation opens with the old key and seals with the new one (spec 10). Tasks 24,
-/// 32 and 33 add theirs. The sealed grace pairs and family keys of `_sessions` are not here: a rotation erases them.
-pub static WRAPPED: &[Wrapped] =
-    &[Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey }];
+/// 32 and 33 add theirs. The family key of each session is here, so the reuse of a token from before a rotation is
+/// still detected after it (the ruling after Task 12). The sealed grace pairs of `_sessions` are not here: a rotation
+/// erases them.
+pub static WRAPPED: &[Wrapped] = &[
+    Wrapped { table: "_signing_keys", key_column: "kid", value_column: "secret", label: WrapLabel::SigningKey },
+    Wrapped { table: "_sessions", key_column: "id", value_column: "family_key", label: WrapLabel::RefreshFamily },
+];
 
 /// The bytes of a row key as associated data: the text or the blob as it is.
 fn key_bytes(value: &rusqlite::types::Value) -> AuthResult<Vec<u8>> {
