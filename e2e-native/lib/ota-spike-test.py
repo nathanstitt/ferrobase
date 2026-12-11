@@ -807,6 +807,46 @@ class FixtureLock(unittest.TestCase):
         self.assertRegex(result.stdout, r'^[0-9]+ test\nreleased\n$')
 
 
+class BinaryRecord(unittest.TestCase):
+    """lib/record.sh: the binary record runs no Python (review of Task 16, item 6)."""
+
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix='ota-record-')
+        self.bin = os.path.join(self.work, 'bin')
+        os.mkdir(self.bin)
+        for tool in ['python3', 'python']:
+            path = os.path.join(self.bin, tool)
+            with open(path, 'w') as handle:
+                handle.write('#!/bin/sh\necho "stand-in: $0 was called" >&2\nexit 97\n')
+            os.chmod(path, 0o755)
+        self.out = os.path.join(self.work, 'out')
+        os.mkdir(self.out)
+
+    def tearDown(self):
+        shutil.rmtree(self.work)
+
+    def record(self, native):
+        with open(os.path.join(self.out, 'native.json'), 'w') as handle:
+            json.dump(native, handle)
+        lib = os.path.join(HERE, 'record.sh')
+        return subprocess.run(['/bin/bash', '-c', f'. {q(lib)}; binary_record ios 0123456789abcdef0123 {q(self.out)}'],
+                              capture_output=True, text=True, env=dict(os.environ, PATH=self.bin + ':/usr/bin:/bin'))
+
+    def test_the_ios_link_set_is_compact_and_sorted(self):
+        result = self.record({'platform': 'ios', 'iosLinkSet': {'groups': ['media', 'maps', 'maps'], 'frameworks': ['b', 'A']}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('stand-in', result.stderr)
+        self.assertEqual(result.stdout, 'fingerprint 0123456789abcdef0123\n'
+                                        'ios-link-set {"groups":["maps","media"],"frameworks":["A","b"]}\n')
+
+    def test_a_bundle_with_no_link_set_fails(self):
+        result = self.record({'platform': 'android'})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn('stand-in', result.stderr)
+        self.assertIn('has no iosLinkSet', result.stderr)
+        self.assertNotIn('ios-link-set', result.stdout)
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The dry run of ota-spike.sh.
 

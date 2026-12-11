@@ -15,15 +15,10 @@ binary_record() {
     local platform="$1" fingerprint="$2" out="$3" set
     echo "fingerprint $fingerprint"
     if [ "$platform" = ios ]; then
-        set=$(python3 -I -c '
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    native = json.load(f)
-if "iosLinkSet" not in native:
-    sys.exit(sys.argv[1] + " has no iosLinkSet (not an iOS build)")
-links = native["iosLinkSet"]
-print(json.dumps({"groups": sorted(set(links["groups"])), "frameworks": sorted(set(links["frameworks"]))}, separators=(",", ":")))
-' "$out/native.json") || return 1
+        # jq, not Python (review of Task 16, item 6): `unique` sorts by code point, as the old tool did.
+        set=$(jq -c --arg file "$out/native.json" '
+            if has("iosLinkSet") then {groups: (.iosLinkSet.groups | unique), frameworks: (.iosLinkSet.frameworks | unique)}
+            else error($file + " has no iosLinkSet (not an iOS build)") end' "$out/native.json") || return 1
         echo "ios-link-set $set"
         return 0
     fi
