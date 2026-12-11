@@ -85,9 +85,10 @@ jobs:
               with:
                   node-version: 26
             # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
-            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). Only the native
-            # bundle test of crates/ferrobase-build/tests/native.rs reads the native e2e fixture (CI builds no native
-            # binary).
+            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). The native e2e
+            # fixture (One with the launcher patch) is read by the native tests of ferrobase-build (part `build`) and by
+            # the tests of `ota patch`, `ota embed` and `fingerprint` of the ferrobase crate (part `rest`); CI builds no
+            # native binary.
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: client
@@ -98,7 +99,7 @@ jobs:
               if: matrix.part != 'sync'
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'build'
+              if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
             # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
             # part fails, so no part can pass with no tests.
@@ -235,6 +236,9 @@ jobs:
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # The native e2e fixture (with the launcher patch of One), for the step fixture-numbers.
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
             # The web build of a generated app of 300 routes (new process for each build): prints the times, the peak memory
             # and the sizes; fails on an error (a failed build, or two builds with different bytes), never on a number.
             # It needs the node_modules of example/ and of the uniwind fixture (installed above).
@@ -266,6 +270,23 @@ jobs:
               with:
                   name: native-ids-${{ matrix.os }}
                   path: native-ids.txt
+            # The runtime fingerprint of the native e2e fixture for iOS and Android (fact N4 of the OTA spec), and the
+            # input lines of each: the job fixture-id-agree fails when a fingerprint differs between the targets, and
+            # the fixtureInput line that differs names the cause. Then the Hermes bytecode build of the fixture with
+            # that fingerprint (fact N5): the bundle id, the SHA-256 of bundle.hbc, and the SHA-256 of the file list of
+            # native.json, for each platform.
+            - name: fixture-numbers
+              run: |
+                  set -o pipefail
+                  cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture | tee fixture-numbers.txt
+                  grep -E '^(fixtureFingerprint|fixtureInput|fixtureBundleId|fixtureHbcSha256|fixtureFilesSha256|fixtureUpdateId) ' fixture-numbers.txt > fixture-ids.txt
+                  for key in fixtureFingerprint fixtureBundleId fixtureHbcSha256 fixtureFilesSha256 fixtureUpdateId; do
+                      test "$(grep -c "^$key " fixture-ids.txt)" = 2
+                  done
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: fixture-ids-${{ matrix.os }}
+                  path: fixture-ids.txt
             # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size
             # and the time of a patch, and the resident size after many changes. They print; they fail on an error, never
             # on a number.
@@ -312,14 +333,24 @@ jobs:
             # The TypeScript of `e2e` checks the two files of the dev client (`tools/dev-client`).
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
+            # The native e2e fixture's own TypeScript, with the client sources that it links (ruling after Task 20 of
+            # part 5c).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            # The native file of the updates module (client/src/updates.native.ts) against One's and React Native's
+            # types: the client has no `one`, so its own tsc leaves the file out.
+            - run: pnpm exec tsc --noEmit -p tsconfig.updates.json
+              working-directory: example
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
+            - run: pnpm exec tsc --noEmit
+              working-directory: e2e-native/fixture
             - run: pnpm exec vitest run
               working-directory: client
             # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
@@ -467,4 +498,44 @@ jobs:
                       echo "the bytecode (bundle.hbc) is byte-equal on the three targets"
                   else
                       echo "the bytecode (bundle.hbc) is not byte-equal on the three targets"
+                  fi
+    fixture-id-agree:
+        # The runtime fingerprint of the native e2e fixture is equal on every target (fact N4): a server on Linux
+        # computes the fingerprint that a binary built on a Mac has. The bundle id of its bytecode build is equal too.
+        # The bytecode can differ between hosts (fact N5): this job prints whether it is byte-equal, and does not fail
+        # on it (then each phone downloads the bundle one time after an install).
+        needs: build-numbers
+        runs-on: ubuntu-24.04
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: fixture-ids-*
+                  path: ids
+            - name: Compare the fixture fingerprints
+              run: |
+                  for f in ids/*/fixture-ids.txt; do echo "$f:"; cat "$f"; done
+                  set -- ids/*/fixture-ids.txt
+                  test "$#" -eq 3
+                  # -eq: the wc of macOS writes spaces before the number (the same lines run on a Mac).
+                  test "$(grep -h '^fixtureFingerprint ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2
+                  echo "the fingerprints of the native fixture are equal on the three targets"
+                  test "$(grep -h '^fixtureBundleId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2
+                  echo "the bundle ids of the native fixture are equal on the three targets"
+                  if [ "$(grep -h '^fixtureHbcSha256 ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
+                      echo "the fixture bytecode is byte-equal on the three targets"
+                  else
+                      echo "the fixture bytecode is not byte-equal on the three targets"
+                  fi
+                  # Each file of the build (bytecode and assets): when only these differ, an asset differs. No failure.
+                  if [ "$(grep -h '^fixtureFilesSha256 ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
+                      echo "the files of the fixture build are byte-equal on the three targets"
+                  else
+                      echo "the files of the fixture build are not byte-equal on the three targets"
+                  fi
+                  # The update id covers the bytecode: when it differs, each phone downloads the bundle one time after an
+                  # install (spec section 5). No failure.
+                  if [ "$(grep -h '^fixtureUpdateId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
+                      echo "the fixture update ids are equal on the three targets"
+                  else
+                      echo "the fixture update ids are not equal on the three targets"
                   fi

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # The Android emulator half of e2e-native/run.sh (sourced; bash). Port of spike/scripts/android-try.sh and the
 # Android parts of check-native.sh and q6-device.sh.
 #
@@ -16,7 +17,8 @@ APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPT
 # run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
 # Native's own fatal lines by their tag.
 APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
-# The host's loopback as the app reaches it: the emulator's alias of the host's 127.0.0.1.
+# The host's loopback as the app reaches it (the sync and update servers of run.sh): the emulator's alias of the
+# host's 127.0.0.1.
 HOST_LOOPBACK=10.0.2.2
 
 platform_tools() {
@@ -24,7 +26,8 @@ platform_tools() {
     ADB="$ANDROID_HOME/platform-tools/adb"
     [ -x "$ADB" ] || fail_setup "no adb in $ANDROID_HOME/platform-tools"
     # The newest build-tools by version order (a text sort puts 9.0.0 after 36.0.0).
-    BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+    BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+    [ -n "$BUILD_TOOLS" ] || fail_setup "no directory in $ANDROID_HOME/build-tools"
     [ -x "$BUILD_TOOLS/aapt2" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ] \
         || fail_setup "no aapt2, zipalign or apksigner in $BUILD_TOOLS"
     # zipalign with no arguments prints its usage and exits 2: read the text, not the exit.
@@ -32,8 +35,9 @@ platform_tools() {
     usage=$("$BUILD_TOOLS/zipalign" 2>&1 || true)
     grep -q -- '-P <pagesize_kb>' <<< "$usage" \
         || fail_setup "$BUILD_TOOLS/zipalign has no -P (16 KB pages of .so files): install build-tools 35 or newer"
+    # One's prebuild writes the keystore, which can come after this check: prepare_binary (its user) checks that it
+    # exists.
     KEYSTORE="$FIXTURE/android/app/debug.keystore"
-    [ -f "$KEYSTORE" ] || fail_setup "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android"
 }
 
 adb_device() { "$ADB" -s "$DEVICE" "$@"; }
@@ -45,23 +49,22 @@ binary_runtime_version() {
     grep -A1 "string/one_updates_runtime_version" "$RUN/apk-resources.txt" | sed -n 's/.*"\(.*\)".*/\1/p' | head -1
 }
 
-# prepare_binary <build-native out dir> <bundle id> <copy dir>: a copy of the release APK in <copy dir> with the new
-# bundle and an embedded manifest whose id is the bundle id, both stored (not compressed), aligned (16 KB pages for
-# the .so files) and signed with the debug keystore. Each step is checked here (the caller runs this in a `||` list,
-# where `set -e` does not act), and the result is compared with the build output.
+# The id of the binary's embedded manifest (assets/one-updates-embedded.json).
+binary_embedded_id() {
+    unzip -p "$BINARY" assets/one-updates-embedded.json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])'
+}
+
+# prepare_binary <build-native out dir> <embedded manifest> <copy dir>: a copy of the release APK in <copy dir> with
+# the new bundle and the embedded manifest (the text of `ferrobase ota embed`, written as it is), both stored (not
+# compressed), aligned (16 KB pages for the .so files) and signed with the debug keystore. Each step is checked here
+# (the caller runs this in a `||` list, where `set -e` does not act), and the result is compared with the build output.
 prepare_binary() {
-    local bundle="$1" id="$2" copy="$3"
+    local bundle="$1" embedded="$2" copy="$3"
     local work="$copy/apk"
+    [ -f "$KEYSTORE" ] || { echo "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android" >&2; return 1; }
     rm -rf "$copy" && mkdir -p "$work/assets" || return 1
     cp "$bundle/bundle.hbc" "$work/assets/index.android.bundle" || return 1
-    unzip -p "$BINARY" assets/one-updates-embedded.json > "$work/embedded.json" || return 1
-    python3 -I - "$work/embedded.json" "$id" "$work/assets/one-updates-embedded.json" <<'PY' || return 1
-import json, sys
-source, bundle_id, target = sys.argv[1:]
-manifest = json.load(open(source))
-manifest['id'] = bundle_id
-open(target, 'w').write(json.dumps(manifest, separators=(',', ':')))
-PY
+    printf '%s' "$embedded" > "$work/assets/one-updates-embedded.json" || return 1
     cp "$BINARY" "$copy/fixture.apk" || return 1
     (cd "$work" && zip -q -0 "$copy/fixture.apk" assets/index.android.bundle assets/one-updates-embedded.json) || return 1
     local INSTALL_APK="$copy/fixture-aligned.apk"
@@ -71,8 +74,8 @@ PY
     unzip -p "$INSTALL_APK" assets/index.android.bundle | cmp - "$bundle/bundle.hbc" \
         || { echo "the APK copy does not hold this run's bundle.hbc" >&2; return 1; }
     local got
-    got=$(unzip -p "$INSTALL_APK" assets/one-updates-embedded.json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])') || return 1
-    [ "$got" = "$id" ] || { echo "the embedded manifest id is $got, not $id" >&2; return 1; }
+    got=$(unzip -p "$INSTALL_APK" assets/one-updates-embedded.json) || return 1
+    [ "$got" = "$embedded" ] || { echo "the embedded manifest is $got, not $embedded" >&2; return 1; }
 }
 
 device_start() {
@@ -131,8 +134,13 @@ log_reader_start() {
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
 }
+# The wait takes the end of the reader here, so that bash does not print its job notice ("Terminated") later into
+# the output of another command (it ended up as the last line of the smoke run's log).
 log_reader_stop() {
-    [ -z "$LOG_READER_PID" ] || kill "$LOG_READER_PID" 2> /dev/null || true
+    [ -n "$LOG_READER_PID" ] || return 0
+    kill "$LOG_READER_PID" 2> /dev/null || true
+    wait "$LOG_READER_PID" 2> /dev/null || true
+    LOG_READER_PID=
 }
 
 # log_dump <file> <start time, not used> <end marker>: waits until the reader's file has the end marker (a file
@@ -140,6 +148,53 @@ log_reader_stop() {
 log_dump() {
     python3 -I "$HERE/lib/assert-log.py" wait "$LOG_FILE" 0 "$3" "$LOG_READER_PID" > /dev/null 2> "$1.err" || return 1
     cp "$LOG_FILE" "$1"
+}
+
+# log_wait_start <file>: a reader of the live device log into <file> (the app's lines, React Native's errors, the
+# crash and the end of the app's process); sets LOG_WAIT_PID. It replays the buffers from their start, so the step
+# reads only the lines after its own marker (log_wait_line counts from that line). It returns when the reader has
+# the runner's marker `wait <nonce>` (the event that the reader is attached), or 1 when the reader ended first.
+LOG_WAIT_PID=
+LOG_WAIT_AFTER=0
+log_wait_start() {
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
+    LOG_WAIT_PID=$!
+    log_wait_attached "$1"
+}
+
+# log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
+# (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
+# hang guard ended the wait.
+log_wait_line() {
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
+        > /dev/null 2> "$1.wait-err"
+}
+
+# app_ended_pattern: the reader's line for the end of the app's process (ActivityManager), or a Java crash.
+app_ended_pattern() {
+    echo "$APP_END_PATTERN"
+}
+
+log_wait_stop() {
+    [ -n "$LOG_WAIT_PID" ] || return 0
+    kill "$LOG_WAIT_PID" 2> /dev/null || true
+    wait "$LOG_WAIT_PID" 2> /dev/null || true
+    LOG_WAIT_PID=
+}
+
+# log_wait_attached <file>: writes the marker `wait <nonce>`, waits until the reader has it, and keeps its line
+# number in LOG_WAIT_AFTER.
+log_wait_attached() {
+    local marker
+    marker="e2e-runner wait $(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    runner_log "${marker#e2e-runner }" > /dev/null || { echo "cannot write the marker $marker" > "$1.wait-err"; return 1; }
+    LOG_WAIT_AFTER=$(python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" "--guard=$HANG_GUARD" \
+        2> "$1.wait-err")
+}
+
+# app_launch: starts the app with no link and does not wait (its URL file stays).
+app_launch() {
+    adb_device shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1
 }
 
 # Android reads the whole buffer each time; no start time.
@@ -160,6 +215,11 @@ appearance() {
     local night=no
     [ "$1" = dark ] && night=yes
     adb_device shell cmd uimode night "$night" > /dev/null
+}
+
+# Ends the app's process (as the system does; no clean exit of the app).
+app_stop() {
+    adb_device shell am force-stop "$APP_ID"
 }
 
 # Maestro's setOrientation needs the automatic rotation off.

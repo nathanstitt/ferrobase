@@ -11,9 +11,12 @@ mod env;
 mod error;
 mod fingerprint;
 #[cfg(feature = "test-support")]
+pub mod fixture_lock;
+#[cfg(feature = "test-support")]
 pub mod module_order;
 mod native;
 mod output;
+mod pnpm_patches;
 mod public;
 mod quickjs;
 mod react_compiler;
@@ -30,11 +33,15 @@ mod web;
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, FailedBuild};
-pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
+pub use fingerprint::{
+    FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, InstalledPackage, NativePackage, debug_fingerprint, fingerprint,
+    installed_package, update_fingerprint,
+};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
-    read_manifest,
+    no_duplicate_keys, read_manifest,
 };
+pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
@@ -44,9 +51,31 @@ pub use server_bundle::{build_server_bundle, build_server_bundle_with_files};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{
-    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
-    NativeOutput, Platform, build_native, build_native_with_report, bytecode_version, read_native_manifest,
+    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, IosLinkSet, KnownBytecode, LinkCatalog, LinkUsage, LinkedSet,
+    NATIVE_FORMAT_VERSION, NativeFingerprint, NativeManifest, NativeOptions, NativeOutput, Platform, SdkManifest, UPDATE_CREATED_AT,
+    UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, app_ios_link_set, app_link_catalog,
+    asset_hash, build_native, build_native_with_report, bytecode_version, check_linked, check_update_fields, compiled_link_set,
+    is_dom_component, read_native_manifest, read_native_manifest_allowing, update_id, update_id_of, update_manifest, update_manifest_json,
 };
+
+/// One's member rewrite of the iOS bundle (`native::one_members`) on the module `id` with the code `code`, against
+/// One's `one-shared.native.js` at `shared`, for the tests of the crate: the new code (none when the module stays), the
+/// escapes, and the modules that the new imports name.
+#[doc(hidden)]
+#[must_use]
+pub fn one_members_rewrite_for_tests(shared: &std::path::Path, code: &str, id: &str) -> (Option<String>, Vec<String>, Vec<String>) {
+    let rewritten = native::one_members::OneMembers::new(shared).rewrite(code, id);
+    (rewritten.code, rewritten.escapes, rewritten.imports)
+}
+
+/// Whether One's object, against One's `one-shared.native.js` at `shared`, resolves `One.<path>` whole (the member
+/// table of One's member rewrite), for the tests of the crate: the `resolves` argument of
+/// [`LinkCatalog::analyze_module`].
+#[doc(hidden)]
+pub fn one_members_resolves_for_tests(shared: &std::path::Path) -> impl Fn(&[String]) -> bool {
+    let members = native::one_members::OneMembers::new(shared);
+    move |path| members.resolves(path)
+}
 
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
 /// `@tailwindcss/node`), for the tests of the crate; `None` when the app does not list uniwind.
@@ -79,6 +108,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         react_compiler: ReactCompiler::FromApp,
         cache: None,
         watch: CompileWatch::default(),
+        known_bytecode: Vec::new(),
     };
     native::bundle_native(app, &options, &[], &mut error::Collected::default())
         .await?
@@ -118,6 +148,7 @@ pub async fn uniwind_resolutions_for_tests(
         react_compiler,
         cache: None,
         watch: CompileWatch::default(),
+        known_bytecode: Vec::new(),
     };
     Ok(native::bundle_native(app, &options, &[], &mut error::Collected::default()).await?.uniwind_resolutions)
 }

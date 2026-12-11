@@ -1,5 +1,6 @@
 bin/
-fixture/ios/
+fixture/ios/*
+!fixture/ios/one-link-set.json
 fixture/android/
 fixture/node_modules/
 out/

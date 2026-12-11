@@ -216,7 +216,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 /// A 500 for a file that changed after the start. Every static response has `nosniff`.
-fn server_error() -> Response {
+pub(crate) fn server_error() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
@@ -302,15 +302,20 @@ pub(crate) fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
         .any(|item| matches!(item.as_str(), "text/html" | "application/xhtml+xml" | "*/*" | "text/*"))
 }
 
-/// True when `If-None-Match` has `*` or the tag (weak comparison: a `W/` prefix is ignored).
-fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
-    let Some(condition) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
+/// True when an `If-None-Match` header has `*` or the tag (weak comparison: a `W/` prefix is ignored). Each header line
+/// and each value of its list counts (RFC 9110: the lines of one field are one list; review of Task 14, item 8); a line
+/// that is not text is ignored.
+pub(crate) fn matches_etag(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     let Ok(etag) = etag.to_str() else {
         return false;
     };
-    condition.split(',').map(str::trim).any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag)
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|condition| condition.split(','))
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag)
 }
 
 #[cfg(test)]

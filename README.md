@@ -235,7 +235,7 @@ The line is a log line at the level `warn` (`serve` writes it to its log).
 
 When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error ends with `; React Compiler was still compiling <files>`. To fix it, put `"use no memo"` at the top of that file: the compiler then does not read the file. A `"use no memo"` in the function does not help, because the compiler compiles the function and then drops the result. Or turn the compiler off.
 
-**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 110 files), by the code: 57 files equal, 26 unchanged by both, 1 equal after the reviewed normalisation, and 26 known differences; by the report: 80 equal and 30 known differences (`differences.json`). The known differences:
+**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 117 files), by the code: 59 files equal, 30 unchanged by both, 1 equal after the reviewed normalisation, and 27 known differences; by the report: 87 equal and 30 known differences (`differences.json`). The known differences:
 
 - A function in which a `catch` parameter is used: the plugin compiles some of them, and the build compiles none (see "Known limits"). Where the plugin's output reads the parameter in a memo block that it tests on the first render only, that output is wrong (a later error shows the first one); else the build loses the memoization only.
 - A function that reads the implicit `arguments` object: the plugin compiles it and memoizes `Array.from(arguments)` on the first render only (a later render with other arguments shows the first ones); the build does not compile it.
@@ -391,7 +391,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused`, `app_dir_unreadable`, `ios_link_set_missing`, `ios_link_set_invalid` and `ota_patch_missing` (the app's installed One does not have the launcher patch: run `ferrobase ota patch --app <dir>`). `ferrobase ota embed` can also give `ota_bundle_invalid` (the bundle does not verify against its `native.json`), `ota_no_fingerprint` (the bundle was built without `--fingerprint`), `io_error` (the record file cannot be written), `ios_link_set_mismatch`: the set of One feature groups that the Release pod compiled is not the set of `ios/one-link-set.json`, or not the set of the embedded bundle (run `pod install` again, then build the binary again); and `ota_fingerprint_mismatch`: the bundle's fingerprint is not the fingerprint of the binary (release, or debug with `--debug`), so build the bundle with `build-native --fingerprint <the binary's value>`. `ferrobase ota patch` can give `patch_conflict` (the workspace's `patchedDependencies`, in `pnpm-workspace.yaml` or in `package.json`, has another patch for this One), `workspace_invalid` (the workspace's `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it) and `patch_outside_app` (the app's `patches` is a link out of the app).
 
 Warning codes:
 
@@ -473,6 +473,8 @@ CI builds the Hermes compiler with the script on Linux x64, Linux arm64 and macO
 
 Result of the first full run: the bytecode is byte-equal on the three targets. The compiler binaries are different on each target, but `bundle.hbc` has the same SHA-256 on Linux x64, Linux arm64 and macOS arm64, for iOS and for Android.
 
+The same job also runs `cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture` on the native e2e fixture (`e2e-native/fixture`, a real app with One, Reanimated and op-sqlite). It prints the fingerprint of each platform, its input lines, and the bundle id, the SHA-256 of `bundle.hbc`, the SHA-256 of the file list and the update id of a bytecode build with that fingerprint. The job `fixture-id-agree` fails when a fingerprint or a bundle id is not the same on the three targets. It prints whether the bytecode, the files and the update id are equal, and does not fail on them: then each phone downloads the bundle one time after an install. Result on two hosts (macOS arm64 and Linux x64, 2026-12-10): the fingerprints are equal, and the bytecode of the fixture is byte-equal (`docs/plans/2026-12-07-build-5c-ota-facts.md`, N4 and N5). The fingerprint changed after that run, and the newer values were computed on the Mac only. The three CI targets give their result on the pull request.
+
 ### The fingerprint
 
 ```bash
@@ -485,6 +487,7 @@ Result of the first full run: the bytecode is byte-equal on the three targets. T
 |---|---|
 | `--app <dir>` | The app directory. |
 | `--platform <ios\|android>` | The platform. Another name is a usage error (exit `2`). |
+| `--configuration <release\|debug>` | The build configuration of the binary. Default `release`. A debug iOS binary links every One feature group, so it has another value than a release binary, and the command reads no `ios/one-link-set.json` for it. Give the value of the configuration that the binary is built with (`ota embed --debug` takes the debug value). |
 | `--json` | Print one JSON object: `fingerprint`, `platform`, `bytecodeVersion`, `inputs` (the input lines, sorted) and `packages` (`name`, `version`, `nativeFiles`). |
 
 Exit `0`: done. Exit `1`: failed, for example with the code `fingerprint`, `native_app_name` for a `ferrobase.nativeAppName` of a wrong form, or `file_refused` for a listed file that the read rule refuses. Exit `2`: a usage error.
@@ -502,6 +505,8 @@ The inputs, one line each:
 Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
 
 ### Styles on native
+
+A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
 
 With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
 
@@ -522,6 +527,10 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 
 `nativeFiles` lists, for each platform, files that are inputs of the fingerprint. A path is a file or a directory in the app. A listed directory adds each file below it. Use this key for native config that One's config cannot express (for example Android's network security config). A listed path that does not exist is the error `fingerprint`.
 
+### A change of the update server
+
+`@ferrobase/client/updates` runs the update that its server names. A link never changes the server by itself: anyone can send a link. `parseConnectLink(url)` of a link `<scheme>:///?server=<url>&channel=<name>` gives only a pending request (`{ kind: 'connect-request', server, channel }`). The app must show the server to the user, ask the user to confirm the change, and only then call `connectUpdates(confirmConnect(request))`. `connectUpdates` does not take the request itself (a type error, and a `TypeError` at run time): only `confirmConnect`, which the app calls after the user agreed, gives the options. A test app (as `e2e-native/fixture`) can confirm with no UI. `confirmConnect` is a rule for the app's own code, not a security boundary: the app's own code can always call `connectUpdates` with any URL. It keeps a link from changing the server with no question to the user. `disconnectUpdates()` removes the server, and the module's state is `no-server` (the screens stay closed). At the next start the launcher has no server, so it starts the bundle that the binary embeds and forgets the update that it selected before. `connectUpdates` refuses a host with a punycode label (`xn--`, which can look like another name) unless the app gives `allowPunycode: true`. Plain `http:` is allowed only to `localhost`, a `.local` name, or a private or link-local address, for development on a local network.
+
 ### Native e2e (local)
 
 `e2e-native/` proves the bundle of `build-native` in a release binary on the iOS simulator and the Android emulator, with Maestro flows. It is a local command on macOS, not a CI job.
@@ -535,14 +544,16 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 ```
 
 - `build-binaries.sh` builds the fixture's release binary with Xcode or Gradle. It embeds the bundle of `build-native`, not a Metro bundle. It needs about 18 GB of free disk.
-- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
+- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. The fixture uses `@ferrobase/client/updates`: a binary with no data has no update server and keeps its screens closed, so `run.sh` starts `ferrobase serve --app example --prebuilt-native <the run's bundle>` (it needs `pnpm install --frozen-lockfile` in `example/`) and each flow opens the app with the start link `ferrobasefixture:///?server=<url>`. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
+- `run.sh ios ota` (the flow `ota` must be the only flow of its run) proves the OTA updates against `ferrobase serve` and the `ferrobase ota` commands: three servers (one with update A, one with C, one with A in another channel only, so that it has no update for the app's channel), seven bundles (E, which the copy of the binary embeds; A, B, C; T, which throws before the root layout; H, which hangs; V, with bytecode version 98), and 19 steps: the first update, a newer one, a release rollback, another server and back, the same update again, the server down, a damaged launch file, a refusal (426), the embedded bundle named by the server, a bundle that throws, the same refused bundle again, a bundle that hangs and is killed, a wrong bytecode version, a channel, a server with no update (404), `disconnectUpdates` with the restart onto the embedded bundle, and a connect to the first server again (the embedded bundle, then a download of A). Each step checks the app's log and the server's request log (`RUST_LOG=info,ota=debug`). A step that expects no request from the app (after `disconnectUpdates`) also sends one request of its own to the server and counts it, so that the check reads a live log. The header of `e2e-native/lib/ota.sh` gives each step.
+- No check waits for a time. Two guards against a hang have a time: Maestro's `extendedWaitUntil … timeout` (the only form of a wait for a text on the screen) and `HANG_GUARD` (120 s) of `e2e-native/lib/ota.sh` (the wait for the line `[fixture] hang` on the live device log). Each one only fails a run that hangs; it is not an assertion on time.
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
 - The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
-- The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for that local `ws://` server. This is for the fixture only: a product app uses `wss://` and must not copy the file.
+- The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for the local `ws://` and `http://` servers of `run.sh`. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 
-Result: a whole run is 28 steps and 244 checks (with the flows `sqlite` and `queue`). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
+Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `queue`, and the two runner checks of the updates module: `ota patch --check` and the default server). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). The flow `ota` (18 steps, 144 checks and the line of the whole run) passed three times on each platform on 2026-12-11 (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`): `ios: 145 checks ok, 0 failed` and `android: 145 checks ok, 0 failed`, three times each. After the merge of parts 2c and 5d and the fixes of review 20 (2026-12-11, binaries built again): `ios: 247 checks ok, 0 failed` and `android: 247 checks ok, 0 failed` (the whole run of 28 steps), and `ios: 156 checks ok, 0 failed` and `android: 156 checks ok, 0 failed` (the flow `ota`: 19 steps and 155 checks). Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);
@@ -550,6 +561,191 @@ Result: a whole run is 28 steps and 244 checks (with the flows `sqlite` and `que
 - the stale check with a real stale binary;
 - the Android path that finds an app that died by a crash (the ActivityManager death line, `FATAL EXCEPTION`): only an app that `am force-stop` stopped was tried;
 - a crash during a flow that a restart hides: the app can crash and start again before the step's mark line, and then the step can pass.
+
+## Serve updates to native apps
+
+A Ferrobase server gives each native app binary the JavaScript bundle that fits it, as a One.Updates update. The app runs the update that its server names: a newer one, an older one (a release rollback, another server), or the bundle in the binary. The design is `docs/specs/2026-12-07-build-5c-ota-design.md`.
+
+```bash
+./target/release/ferrobase serve --app example --data data --insecure-dev-auth --native ios --native android
+```
+
+### The flags of `serve`
+
+| Flag | Meaning |
+|---|---|
+| `--native <ios\|android>` | Build the native bundle of the app for this platform at start, with the Hermes compiler of the binary, and release it. Any number of times. Default: none. |
+| `--native-channel <name>` | The channel of these releases: `[a-z][a-z0-9-]{0,31}`. Default `production`. |
+| `--prebuilt-native <dir>` | Release this bundle (an output of `build-native --fingerprint`) at start, and build none for its platform. Any number of times. A directory that does not verify stops the start. |
+
+- The build runs at start, after the web build and before the database opens. No request starts a build. A start with no change runs no Hermes step: it takes the bytecode of the bundle with the same bundle id from the store.
+- A failed native build stops the start (exit 1), as a failed web build does. A binary with no Hermes compiler stops with exit 2. A damaged store does not stop the start: the web app and sync start, and each request below `/ota/v1` is 503 `ota_unavailable`.
+- An iOS bundle is released only when the store has the link-set record of its fingerprint (`ota register`). Else the start stops with `ios_link_set_missing`.
+- The ready line gets `"updates": {"ios": {"fingerprint", "updateId", "bundleId"}, "android": {…}}`: for each released platform, the current release of its line. Without the flags it is `{}` when the store has a line (the server serves the store as it is), and it is not in the ready line when the store has no line.
+- A release of `serve` never undoes a release rollback: it moves `current` only when the update is not in the list yet. It sets its own line active again (one warning when the line was inactive). It never sets another line inactive.
+- With `--native` or `--prebuilt-native`, or when the store has a line at start (or does not load), the path `/ota/v1` and each path below it are reserved for updates, as `/ws` is for sync: an app route below `/ota/v1` is not served. Else the server serves no updates, and a path below `/ota/v1` is the web app's.
+
+### The `ferrobase ota` commands
+
+Each command takes `--data <dir>` (except `patch` and `embed`, which take `--app <dir>`) and `--json`. It never asks a question, and it works beside a running server: it takes only the lock `<data>/ota/lock`, not the lock of the data directory. A running server sees each change at its next request below `/ota/v1`, with no restart. A server that started with no native flag and no line in the store serves no updates: it needs a restart after the first publish.
+
+| Command | Does | Output (text) |
+|---|---|---|
+| `ota publish (--bundle <dir> \| --id <update id>) [--channel <name>]` | Imports the bundle (or takes an update of the store) and makes it the current release of its channel, platform and fingerprint. `--id` moves an update from one channel to another. | `<channel> <platform> <fingerprint>: current is <update id>`, and ` (no change)` when nothing changed; one `warning:` line on stderr for each line that it retired. `--json`: `channel`, `platform`, `fingerprint`, `updateId`, `changed`, `copied`, `retired` |
+| `ota rollback --platform <p> [--channel <name>] [--fingerprint <f>] [--to <update id>]` | A release rollback: the release before the current one, or the one of `--to`, becomes current. `--fingerprint` is necessary only when the platform has more than one active fingerprint. | `<channel> <platform> <fingerprint>: rolled back to <update id>` |
+| `ota retire --platform <p> --fingerprint <f> [--channel <name>]` | Sets the line inactive: its binaries get 426. | `<channel> <platform> <fingerprint>: inactive` |
+| `ota status` | Prints each line (channel, platform, fingerprint, `active` or `inactive`) and its releases, with `*` at the current one. A damaged release marks its line `damaged`, with a warning line. | `production ios <fingerprint> active`, then `  * <update id> <time> publish` |
+| `ota register --fingerprint <f> --record <file> [--replace]` | Keeps the link-set record of an iOS binary (the file of `ota embed --record-out`) under its fingerprint. Another record for a fingerprint that has one is refused; with `--replace` it replaces it, with a warning and a line in `<data>/ota/audit.log`. The same record again is a change of the store (a new generation): run it again after a register that stopped. The record `"all"` (a debug binary) is one warning, with or without `--replace`. | `ios <fingerprint>: the record <record>` |
+| `ota patch --app <dir> [--check]` | Writes the launcher patch of One into `<app>/patches/` and prints the `patchedDependencies` lines. `--check` writes nothing. | `patchedDependencies:` and the line, then `add these lines to pnpm-workspace.yaml and run pnpm install`; with `--check`: `ok` |
+| `ota embed --app <dir> --bundle <dir> [--record-out <file>] [--debug]` | Prints the embedded manifest of the bundle for the binary build. An iOS bundle needs `--record-out`: the binary's link-set record (what the Release pod compiled; `"all"` with `--debug`). | `{"id","createdAt","runtimeVersion"}` and a line feed, with and without `--json` |
+
+- Exit `0`: done. Exit `1`: failed; stderr has `error: <message>`, and with `--json` stdout has `{"error": {"code", "message"}}`. Exit `2`: a usage error.
+- `ota patch` and `ota embed` print the warning `worklets_reload_crash` on stderr when the app's `react-native-worklets` is below 0.14.0. The exit code does not change.
+- **A new line of `ota publish` retires the other lines of its channel and platform.** When a publish makes a line for a new fingerprint, each other line of that channel and platform becomes inactive, and its binaries get 426. The command names each one (`warning:` on stderr; `retired` with `--json`). An operator who knows that an old binary still fits publishes to its line again (`ota publish --id` of its current update), which sets it active.
+- **Who can publish.** Only a process that can write the data directory: the server itself (`serve --native`, from its app directory) and the `ferrobase ota` commands on the server's machine. No HTTP request changes the store. A person who can write `<data>/ota` can give code to each phone.
+- **Who can read.** Everyone who can reach the server. A bundle holds only what the web bundle holds: no secret (only `FERROBASE_PUBLIC_` values).
+- **A release rollback moves only the client bundle.** The server code and the schema stay. The operator must know that the earlier bundle works with the present schema.
+
+### The store
+
+```
+<data>/ota/
+    lock                          an exclusive lock, held only during a change (a read takes it shared)
+    index.json                    the releases of each channel, platform and fingerprint; replaced by a rename
+    generation                    one line, `<number> <nonce>`: the generation of the index
+    updates/<update id>/          a copy of a bundle, never changed: native.json, bundle.hbc, the assets, manifest.json
+    binaries/ios/<fingerprint>.json   the link-set record of an iOS binary
+    audit.log                     a line for each `ota register --replace`
+```
+
+- `generation`: one line, `<number> <nonce>` (16 hex characters), and a line end. Each change adds one to the number of `index.json` and writes a new random nonce there, renames the index, and then writes the same pair to this file. A server reads only this file at each request below `/ota/v1`, and loads the index again when the pair is another one, in either direction (also a backup that was put back). A load that fails leaves no index: the requests are 503 until a load succeeds. Each `ota` command and each server start write the file again when it is not the index's pair (a change that stopped between the two renames).
+- A line keeps at most 10 releases. A release beyond that removes the oldest one that is not current. An update directory that no list names is deleted in the same change. At most 16 channels.
+- An import verifies each file against `native.json` and syncs the copy before the rename, so a power loss leaves an update complete or absent. A plain JavaScript bundle is refused (`plain_js_refused`).
+
+### The wire format
+
+The app writes `<server>/ota/v1/<channel>/hbc-<n>` as its update URL. `<n>` is the bytecode version of its Hermes runtime. One's launcher adds the rest.
+
+| Request | Answer |
+|---|---|
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/manifest.json` | 200 and the manifest, or a refusal |
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/assets/<hash>` | 200 and the bytes, 404, 503 or 500 |
+
+- An asset answer is 503 `ota_unavailable` when the store does not load, or when the file changed on the disk after its verification and its bytes no longer have their hash (the server checks the size, the modification time and the inode of the file before each answer, and hashes a changed file again). It is 500 when the file cannot be read, and 404 when the line does not list the hash or the file is gone.
+- `HEAD` works for both; another method is 405. A path part that does not match its pattern is 400 `invalid_request`. The server looks each part up in memory; it never joins a part to a directory.
+- The manifest is One.Updates' form. Its `id` is the update id: a hash of the runtime version and of each file's path and SHA-256. The launcher computes it again and refuses another id, so one id always names the same bytes. `runtimeVersion` is the fingerprint. `createdAt` is a constant. `metadata` has `bundleId`, `bytecodeVersion` and `format`.
+- The manifest has `Cache-Control: no-cache` and a strong `ETag`. An asset has `Cache-Control: public, max-age=31536000, immutable`. No auth: the launcher sends no header.
+
+A refusal is a JSON object `{"error", "message"}` of at most 1024 bytes:
+
+| Status | `error` | When | What the app does |
+|---|---|---|---|
+| 426 | `update_app` | The channel has a release for the platform, but none for this fingerprint and bytecode version (or the line is retired). The body also has `fingerprint` and `bytecodeVersion`. | Shows "Update the app". Keeps its bundle. |
+| 404 | `no_update` | The channel does not exist, or has no release for the platform. | Shows "This server has no app for this device". |
+| 400 | `invalid_request` | A path part does not match. | Shows the server error screen. |
+| 503 | `ota_unavailable` | The store does not load, or the current release of this line does not verify, is damaged, or does not fit the link-set record of its fingerprint. The server offers no update that it cannot prove. | Keeps its bundle: `offline`. |
+
+The server logs the first 426 of each platform and fingerprint at `warn`, for at most 256 pairs (`MAX_REFUSAL_LOG`) from its start; then one `warn` line says that no more are logged. It logs each request below `/ota/v1` at `debug` with the path, the status and the length (`RUST_LOG=info,ota=debug`).
+
+### The binary
+
+The app project builds its binary with its own tools. For updates it must do this (`e2e-native/build-binaries.sh` does it for the fixture):
+
+1. Apply the launcher patch of One: `ferrobase ota patch --app <dir>`, add the `patchedDependencies` line to `pnpm-workspace.yaml`, and run `pnpm install`. `ferrobase fingerprint` and `ota embed` refuse an app without it (`ota_patch_missing`).
+2. Set One's `updates: { runtimeVersion }` to the output of `ferrobase fingerprint`. Set no `url`: the app writes it at run time.
+3. Build the bundle with `build-native --fingerprint <value>` and put it into the binary as the launch bundle, with its assets.
+4. Write the output of `ferrobase ota embed --app <dir> --bundle <dir>` as `one-updates-embedded.json`: `{"id": <update id>, "createdAt": "1970-01-01T00:00:00.000Z", "runtimeVersion": <fingerprint>}`. A server with the same bundle names that id, and the app downloads nothing.
+5. iOS: commit `ios/one-link-set.json`, and put the binary's link-set record (the file of `ota embed --record-out`) into the app. Register that record in the store of each server that serves the binary (`ota register`).
+
+An app with OTA updates must use `react-native-worklets` 0.14 or later (and so `react-native-reanimated` 4.8 or later). With 0.13, an in-session reload (an update's reload, or the rollback after a fatal error) can crash the app on iOS: worklets 0.13 frees a JSI value on Hermes's finalizer thread while the old runtime is destroyed. `ota patch` and `ota embed` give the warning `worklets_reload_crash` for such an app.
+
+### The client module
+
+`@ferrobase/client/updates` (`client/src/updates.native.ts`; on the web each function answers `disabled`) calls One's `Updates` object and writes the update URL to a file that the launcher reads at each start.
+
+| State | Meaning |
+|---|---|
+| `disabled` | The web, or a debug binary. |
+| `no-server` | No server is connected. Show the "connect to server" screen. |
+| `current` (`updateId`) | The server names the running update. |
+| `staged` (`updateId`) | An update was downloaded at run time; it runs at the next start, or at `applyUpdate()`. |
+| `offline` (`code`, `usable`) | The check failed (no network, a slow server, a hash that failed). `usable` is true only when the server and the running update are the last pair that was `current`. |
+| `refused` (`reason`, `message`, `httpStatus`) | `update_app` (426), `no_update` (404), `server_error` (400), or `bad_update` (the update failed on this device, and the running update is not the last pair that was `current`). |
+
+- Open the app's screens only for `current`, and for `offline` with `usable: true`. For each other state show a screen with the message and a way to change the server (`opensScreens(state)`). So a bundle of one server never works on the data of another server.
+- At start, call `startGate()`: it gives the state of the check, or after `CHECK_GATE_MS` (3000) the state `offline` with the code `E_UPDATES_GATE` (the check goes on). A check that gives a new update fetches it and reloads one time. The module reloads at most one time for one update id: when the launcher did not start it, the state is `offline` with `E_UPDATES_NOT_APPLIED`.
+- At run time, `watchForeground()` checks again when the app comes to the foreground and the last check is older than 15 minutes (a failed check: 60 seconds). A new update is fetched and `staged`; the module never reloads a running app by itself.
+- When the sync connection stops with `unsupported_protocol`, call `checkUpdates()` at once; it reloads when an update was fetched.
+- A change of server: delete the session and the local data of the old server first, then call `connectUpdates({ server, channel })`. A link gives only a pending request: `connectUpdates(confirmConnect(request))` after the user agreed (see "A change of the update server"). `confirmConnect` is a rule for the app's own code, not a security boundary.
+- Give `bundleId: running.updateId` to `connect` of `@ferrobase/client`: the server logs the bundle that each client runs.
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Releases of one line | 10 |
+| Channels | 16; a name is `[a-z][a-z0-9-]{0,31}` |
+| Files of one update | at most 10 000; one file at most 256 MiB |
+| Refusal body | at most 1024 bytes; the launcher reads at most 4096 bytes |
+| Manifest body | at most 8 MiB |
+| Refused updates on a phone | 16, each for 24 hours |
+| Updates on a phone | 3: the running, the selected and the previous one |
+| `index.json` | read up to 64 MiB |
+| `CHECK_GATE_MS`, `CHECK_INTERVAL_MS`, `RETRY_MS` | 3000, 900 000, 60 000 |
+
+The manifest answer comes from memory: no build and no database read. Update files are read from disk for each request.
+
+### Not proved
+
+- A real phone (iPhone or Android phone) with the product binary and `ferrobase serve` behind HTTPS. The owner's checklist is `docs/plans/2026-12-07-build-5c-ota-phone-checklist.md`; it is no gate.
+- A native crash before the launch proof as a test step: it has the code path of the step that kills the app before the proof, and one iOS run had such a crash (the worklets crash) with the right fallback.
+- `serve --native` on a device: the device runs use `--prebuilt-native` and `ota publish`; `serve --native` is proved by the Rust tests on the host.
+- An upgrade of One: the patch, its lock and the vectors are for One 2.24.0 only (`ota patch` refuses another version).
+
+### Error codes of updates
+
+| Code | Where | Meaning |
+|---|---|---|
+| `update_app` | HTTP 426 body | No release for this fingerprint and bytecode version (or the line is retired). |
+| `no_update` | HTTP 404 body | The channel has no release for the platform. |
+| `invalid_request` | HTTP 400 body | A path part does not match its pattern. |
+| `ota_unavailable` | HTTP 503 body | The store does not load, or the current release of the line does not verify or does not fit its record. |
+| `ota_record_conflict` | `ota register`, `ota rollback` | A current release of an active iOS line (or the rollback target) uses a group or framework that the record does not hold. The message names each release. |
+| `ota_bundle_invalid` | `ota publish`, `ota embed`, `serve --prebuilt-native` | The directory does not verify against its `native.json`. |
+| `ota_no_fingerprint` | import, `ota embed` | The bundle was built without `--fingerprint`. |
+| `plain_js_refused` | import | A plain JavaScript bundle. |
+| `ota_unknown_update` | `publish --id`, `rollback --to` | The store has no such update. |
+| `no_earlier_release` | `rollback` | The list has no release before the current one. |
+| `ota_ambiguous_fingerprint` | `rollback` | More than one active fingerprint and no `--fingerprint`. |
+| `ota_unknown_line` | `retire`, `rollback --fingerprint` | No line of that channel, platform and fingerprint. |
+| `line_retired` | `rollback` | The line is retired: publish to it first. |
+| `ota_limit` | import, `publish` | A limit of "Limits". |
+| `ota_store_invalid` | each command; `error` lines of `serve` | `index.json` does not read, is missing in a store that had a change or holds updates, or an update does not verify. |
+| `io_error` | each `ota` command, `ota patch`, `ota embed` | A file operation failed. The message names the action and the path. |
+| `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the launcher patch. The message names the file and `ferrobase ota patch --app <dir>`. |
+| `unsupported_version` | `ota patch` | The installed One is not 2.24.0. |
+| `package_missing` | `ota patch` | The app has no installed One. |
+| `patch_conflict` | `ota patch` | The workspace has another patch for this One (`one` or a `one@<range>` key that includes it) in `pnpm-workspace.yaml` or `package.json`. Nothing is written. |
+| `workspace_invalid` | `ota patch` | `pnpm-workspace.yaml` or the root `package.json` does not read, or its `patchedDependencies` is not a map of texts. Nothing is written. |
+| `patch_outside_app` | `ota patch` | The app's `patches` is a link to a directory out of the app. Nothing is written. |
+| `ota_fingerprint_mismatch` | `ota embed` | The bundle's fingerprint is not the binary's (`fingerprint`, or `fingerprint --configuration debug` with `--debug`). The message names both values. |
+| `worklets_reload_crash` | `ota patch`, `ota embed` (a warning) | `react-native-worklets` below 0.14.0. The exit code does not change. |
+| `ios_group_not_linked` | `ota publish`, `serve --native`, `serve --prebuilt-native` | The update uses a One feature group or SDK framework that the record of its fingerprint does not hold. |
+| `ios_link_set_invalid` | `fingerprint`, `build-native`, `ota embed`, `ota register`, the store | A link-set file or record does not read or has another form, or the store has another record for the fingerprint (`ota register` without `--replace`). |
+| `ios_link_set_missing` | `fingerprint`, `ota embed`, the store | No `ios/one-link-set.json`, no compiled `One.release.xcconfig` (run `pod install`), or no record for the fingerprint of an iOS update. |
+| `ios_link_set_mismatch` | `ota embed` | The set that the Release pod compiled is not the set of `ios/one-link-set.json`, or the bundle's set is not the compiled set. |
+| `fingerprint_mismatch` | `build-native --platform ios --fingerprint` | The value is not the fingerprint of the app with the bundle's link set: the bundle uses a group that the binary of that fingerprint does not link. |
+| `E_UPDATES_REFUSED` | launcher, to JavaScript | The manifest answer was not 2xx: `{"status", "body"}`. The module reads the refusal; another body (a proxy's 502) is `offline`. |
+| `E_UPDATES_BAD_UPDATE` | launcher, to JavaScript | The update failed before its first screen on this device, or its files on the device did not pass the launcher's checks at a start. No download for 24 hours. With the last `current` pair the state is `offline` with `usable: true` (the app opens on the update that runs); else `refused` with `bad_update`. |
+| `E_UPDATES_CHECK`, `E_UPDATES_FETCH` | launcher, to JavaScript | The check or the download failed, or the manifest is not usable (another id, another `runtimeVersion`, another bytecode version, the server changed during the download). State `offline`. |
+| `E_UPDATES_DISABLED` | launcher, to JavaScript | No update URL. |
+| `E_UPDATES_NOT_APPLIED` | client module | The launcher did not start the update of the last reload. State `offline`, `usable: false`. |
+| `E_UPDATES_GATE` | client module | The check did not end in `CHECK_GATE_MS`; the check goes on. |
+| `E_UPDATES_NOT_CHECKED` | client module | The state before the first check. |
+| `E_UPDATES_UNKNOWN` | client module | A rejection with no code (not One's native object). State `offline`, with the pair rule. |
+| `invalid_server_url`, `invalid_channel` | `connectUpdates` (`UpdatesError`) | The server URL or the channel is refused before a request. |
+| `server_error` | client module (a reason of `refused`) | The server answered 400 `invalid_request`: the app and the server do not agree on the form of a request. |
+| `bad_update` | client module (a reason of `refused`) | `E_UPDATES_BAD_UPDATE` when the running update is not the last pair that was `current`. |
 
 ## Change the schema
 

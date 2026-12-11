@@ -1,8 +1,8 @@
 # Q6 step 1: start the app (clean state) and open the uniwind screen; the device is light.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-q6"
 - extendedWaitUntil:

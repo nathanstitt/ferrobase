@@ -809,7 +809,11 @@ pub enum ManifestError {
 
 /// Parses `text` as JSON only to find an object with a key twice (`serde_json` would keep the last one,
 /// and another reader might keep the first).
-fn no_duplicate_keys(text: &str) -> Result<(), serde_json::Error> {
+///
+/// # Errors
+///
+/// The text is no JSON, or an object has a key twice.
+pub fn no_duplicate_keys(text: &str) -> Result<(), serde_json::Error> {
     use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
     struct Check;
@@ -941,7 +945,7 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     if !manifest.files.contains_key("index.html") {
         return Err(ManifestError::NotListed { manifest: MANIFEST_NAME, path: "index.html".into(), role: "the index".into() });
     }
-    reader.verify(&manifest.files)?;
+    reader.verify(&manifest.files, &[])?;
     Ok(manifest)
 }
 
@@ -1018,12 +1022,16 @@ impl ManifestReader<'_> {
     }
 
     /// Checks every listed file against the disk, and that the directory holds no other file than
-    /// these and the manifest.
-    pub(crate) fn verify(&self, files: &BTreeMap<String, FileEntry>) -> Result<(), ManifestError> {
+    /// these, the manifest, and the regular files `extra` (names directly in the directory), and no directory that
+    /// holds no listed file (an empty one too).
+    pub(crate) fn verify(&self, files: &BTreeMap<String, FileEntry>, extra: &[&str]) -> Result<(), ManifestError> {
         let dir = self.dir;
         for (path, entry) in files {
             verify_file(self.name, dir, path, entry)?;
         }
+        // The directories that a listed file is in.
+        let listed_dirs: std::collections::BTreeSet<&str> =
+            files.keys().flat_map(|path| path.match_indices('/').map(move |(at, _)| &path[..at])).collect();
         for found in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1) {
             let found = found.map_err(|e| {
                 let file = e.path().and_then(|p| p.strip_prefix(dir).ok()).map_or_else(String::new, |p| p.to_string_lossy().into_owned());
@@ -1032,14 +1040,31 @@ impl ManifestReader<'_> {
                     source: e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")),
                 }
             })?;
-            let relative = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy().replace('\\', "/");
-            if found.file_type().is_dir() || relative == self.name {
+            let raw = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy();
+            // A name with a backslash would read as a path of two parts below.
+            if found.file_name().to_string_lossy().contains('\\') {
+                return Err(ManifestError::Unlisted { manifest: self.name, file: raw.into_owned() });
+            }
+            let relative = raw.replace('\\', "/");
+            if relative == self.name {
                 continue;
+            }
+            // A directory of an extra name is no file: it is refused below. A directory with no listed file in it is
+            // no part of the output: the walk names what is in it, or the directory itself when it is empty.
+            if found.file_type().is_dir() && !extra.contains(&relative.as_str()) {
+                let empty = std::fs::read_dir(found.path())
+                    .map_err(|source| ManifestError::Read { file: relative.clone(), source })?
+                    .next()
+                    .is_none();
+                if listed_dirs.contains(relative.as_str()) || !empty {
+                    continue;
+                }
+                return Err(ManifestError::Unlisted { manifest: self.name, file: format!("{relative}/") });
             }
             if !found.file_type().is_file() {
                 return Err(ManifestError::NotAFile { file: relative });
             }
-            if !files.contains_key(&relative) {
+            if !files.contains_key(&relative) && !extra.contains(&relative.as_str()) {
                 return Err(ManifestError::Unlisted { manifest: self.name, file: relative });
             }
         }

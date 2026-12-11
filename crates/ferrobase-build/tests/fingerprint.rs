@@ -1,7 +1,10 @@
 //! The runtime fingerprint of an app binary, one for each platform: what changes it and what does not.
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BYTECODE_VERSION, BuildError, Fingerprint, Platform, fingerprint};
+use ferrobase_build::{
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, FINGERPRINT_MAX_DEPTH, Fingerprint, IosLinkSet, NativeFingerprint, NativeOptions,
+    Platform, build_native, debug_fingerprint, fingerprint, update_fingerprint,
+};
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
@@ -250,20 +253,209 @@ fn build_directories_are_not_inputs() {
         "android/.gradle/cache.bin",
         "android/.cxx/obj.o",
         "android/node_modules/x/index.js",
-        "android/src/A.kt.vxrn.original",
+        // A copy of One's prebuild is no input of its own (beside a file it is that file's input:
+        // a_prebuild_patch_of_a_native_file_does_not_change_it).
+        "android/src/Gone.kt.vxrn.original",
         "ios/build/out.txt",
         "cpp/build/a.o",
-        "nitrogen/generated/build/x",
+        "build/x.o",
+        "ReactAndroid/build/x.o",
+        "apple/build/x.o",
+        "android/src/main/node_modules/x/index.js",
     ] {
         write(&app.join("node_modules/pkg-a"), name, "build output\n");
     }
     let after = both(&app);
     assert_eq!(after, before);
+    // A source directory named `build` below that level is no build output (React Native's
+    // `ReactAndroid/src/main/java/com/facebook/react/common/build/`): a hand edit in it is an input.
+    for (file, ios, android) in [
+        ("ReactAndroid/src/main/java/com/facebook/react/common/build/ReactBuildConfig.kt", false, true),
+        ("android/src/main/java/com/x/build/Util.kt", false, true),
+        ("nitrogen/generated/build/x.hpp", true, true),
+        ("cpp/core/build/x.cpp", true, true),
+    ] {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
     // A file in a hashed directory that is not build output is an input.
     write(&app.join("node_modules/pkg-a"), "nitrogen/generated/Spec.kt", "// spec\n");
     let (ios, android) = both(&app);
     assert_ne!(ios.value, before.0.value);
     assert_ne!(android.value, before.1.value);
+}
+
+/// The native file that One 2.24.0's prebuild patches in place (its built-in dependency patch of `react-native`).
+const TURBO_MODULE: &str = "ReactCommon/react/nativemodule/core/platform/ios/ReactCommon/RCTTurboModule.mm";
+
+/// The table of published files that the fingerprint trusts (`src/depfix/one-dep-patches-published.lock`).
+const PUBLISHED: &str = include_str!("../src/depfix/one-dep-patches-published.lock");
+
+/// The bytes of `RCTTurboModule.mm` as react-native 0.88.0 publishes it: from the clean install of the native
+/// fixture, under the lock of its `node_modules`.
+fn published_turbo_module() -> Vec<u8> {
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
+    std::fs::read(fixture.join("node_modules/react-native").join(TURBO_MODULE)).unwrap()
+}
+
+/// The path of the `.vxrn.original` copy of `file`.
+fn original_of(file: &Path) -> PathBuf {
+    let mut original = file.as_os_str().to_owned();
+    original.push(".vxrn.original");
+    PathBuf::from(original)
+}
+
+/// The stand-in app with One 2.24.0 and react-native's `RCTTurboModule.mm` as published; returns the path of that
+/// file.
+fn with_turbo_module(app: &Path) -> PathBuf {
+    one_version(app, "2.24.0");
+    let file = app.join("node_modules/react-native").join(TURBO_MODULE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, published_turbo_module()).unwrap();
+    file
+}
+
+/// A stand-in One of this version in the app's `node_modules`, with no bundled native package.
+fn one_version(app: &Path, version: &str) {
+    package(app, "one", version, &[("react-native-config.cjs", "const bundledNativePackages = []\nmodule.exports = {}\n")]);
+}
+
+/// vxrn's built-in patch of `RCTTurboModule.mm` in One 2.24.0 (`vxrn/src/patches/builtInDepPatches.ts`, the entry
+/// of `react-native`): the same replacement, so that the test has the bytes that One's prebuild writes.
+fn vxrn_patch(original: &[u8]) -> Vec<u8> {
+    let text = std::str::from_utf8(original).unwrap();
+    let from = "    @try {
+      [inv invokeWithTarget:strongModule];
+    } @catch (NSException *exception) {
+      // Void methods are always async, re-throw instead of converting to
+      // JSError, same as the async branch in performMethodInvocation.
+      @throw addModuleIdentityToException(exception, std::string{moduleName}, methodNameStr);
+    } @finally {";
+    let to = "    @try {
+      [inv invokeWithTarget:strongModule];
+    } @catch (NSException *exception) {
+      RCTLogError(@\"Exception in %s.%s: %@\", moduleName, methodNameStr.c_str(), exception.reason);
+    } @finally {";
+    assert!(text.contains(from), "the published file has the text that vxrn replaces");
+    text.replace(from, to).into_bytes()
+}
+
+/// The SHA-256 of `bytes`, in lower-case hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One's prebuild patches native files of the installed packages in place and keeps each original as
+/// `<file>.vxrn.original` (React Native's `RCTTurboModule.mm` in One 2.24.0). When the original has the bytes of the
+/// published file and the file has the bytes of vxrn's patch of it (the table of `one-dep-patches-published.lock`),
+/// the value is that of the clean install, so a fingerprint after the prebuild (`ota embed`, after the binary build)
+/// equals the binary's runtimeVersion, which the build computed before the prebuild.
+#[test]
+fn a_prebuild_patch_of_a_published_native_file_does_not_change_it() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let before = both(&app);
+    let published = published_turbo_module();
+    std::fs::write(original_of(&file), &published).unwrap();
+    std::fs::write(&file, vxrn_patch(&published)).unwrap();
+    assert_eq!(both(&app), before, "the patched file with its published original gives the value of the clean install");
+}
+
+/// Review 20, item 1, probe V1: a published original next to a file that is not vxrn's patch of it (an edit by hand)
+/// is not trusted: the file counts with its own bytes.
+#[test]
+fn a_published_original_does_not_hide_an_edit_that_is_not_the_patch() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let clean = both(&app);
+    std::fs::write(&file, "int evil(void) { return 1; }\n").unwrap();
+    let edited = both(&app);
+    assert_ne!(edited.0.value, clean.0.value);
+    std::fs::write(original_of(&file), published_turbo_module()).unwrap();
+    assert_eq!(both(&app), edited, "the file is not vxrn's patch: the original is not trusted");
+}
+
+/// Review 20, item 1, probe V2: an original that is a symlink (here to a file outside the package with the published
+/// bytes) is not trusted, also when the file is vxrn's patch.
+#[test]
+fn a_symlink_original_is_not_trusted() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let clean = both(&app);
+    let published = published_turbo_module();
+    std::fs::write(&file, vxrn_patch(&published)).unwrap();
+    let patched = both(&app);
+    assert_ne!(patched.0.value, clean.0.value);
+    let outside = work.path().join("outside/RCTTurboModule.mm");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, &published).unwrap();
+    std::os::unix::fs::symlink(&outside, original_of(&file)).unwrap();
+    let found = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap();
+    assert_eq!(found.value, patched.0.value, "a symlink original is not trusted: the file counts with its own bytes");
+}
+
+/// A published original and vxrn's patch, but another One version than the table's: not trusted.
+#[test]
+fn an_original_of_another_one_version_is_not_trusted() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    one_version(&app, "2.25.0");
+    let published = published_turbo_module();
+    std::fs::write(&file, vxrn_patch(&published)).unwrap();
+    let patched = both(&app);
+    std::fs::write(original_of(&file), &published).unwrap();
+    assert_eq!(both(&app), patched, "the table has no line for One 2.25.0");
+}
+
+/// Review of Task 20, ruling 1: a `.vxrn.original` is trusted only when its bytes equal the published file. A package
+/// with no entry in the table has no known published bytes, so a hand-made original next to an edited native file
+/// does not hide the edit: the value is that of the edited file, as if no original were there.
+#[test]
+fn a_hand_made_original_does_not_hide_an_edit() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let clean = both(&app);
+    let pkg = app.join("node_modules/pkg-a");
+    write(&pkg, "ios/A.m", "// ios, edited by hand\n");
+    let edited = both(&app);
+    assert_ne!(edited.0.value, clean.0.value);
+    // The original has the bytes of the clean install, but pkg-a has no published entry.
+    write(&pkg, "ios/A.m.vxrn.original", "// ios\n");
+    assert_eq!(both(&app), edited, "the original of a package with no published entry is not trusted");
+}
+
+/// Review of Task 20, ruling 1: an original with other bytes than the published file is not trusted; the native file
+/// counts as edited, so the value is that of the file as it is.
+#[test]
+fn a_hand_made_original_with_other_bytes_changes_the_fingerprint() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let clean = both(&app);
+    std::fs::write(&file, "// edited by hand\n").unwrap();
+    let edited = both(&app);
+    assert_ne!(edited.0.value, clean.0.value);
+    std::fs::write(original_of(&file), "// a hand-made original\n").unwrap();
+    let found = both(&app);
+    assert_ne!(found.0.value, clean.0.value, "a hand-made original must change the value");
+    assert_eq!(found, edited, "the native file counts as edited: its own bytes are the input");
+}
+
+/// The table: a line `one <version>`, then for each patched file of that One version its package, version, path, the
+/// SHA-256 of the published file and the SHA-256 of vxrn's patch of it. The react-native line must have the bytes of
+/// the fixture's clean install (pnpm checked the tarball against the integrity of the lockfile) and of the patch.
+#[test]
+fn the_published_table_has_the_bytes_of_the_clean_install_and_of_the_patch() {
+    let lines: Vec<&str> = PUBLISHED.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], "one 2.24.0");
+    let fields: Vec<&str> = lines[1].split('\t').collect();
+    let published = published_turbo_module();
+    assert_eq!(fields, ["react-native", "0.88.0", TURBO_MODULE, &sha256_hex(&published), &sha256_hex(&vxrn_patch(&published))]);
 }
 
 #[test]
@@ -331,8 +523,10 @@ fn example_app_lists_react_native() {
         example.join("node_modules/react-native/package.json").is_file(),
         "example/node_modules is not installed; run `pnpm install --frozen-lockfile` in example/"
     );
+    // The example has no iOS binary and so no ios/one-link-set.json: its iOS value is that of an update with no group.
+    assert_eq!(fingerprint(example, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "ios_link_set_missing");
     for platform in [Platform::Ios, Platform::Android] {
-        let found = fingerprint(example, platform, BYTECODE_VERSION).unwrap();
+        let found = update_fingerprint(example, platform, BYTECODE_VERSION, &IosLinkSet::default()).unwrap();
         println!("{platform}: {} ({} packages)", found.value, found.packages.len());
         for line in &found.inputs {
             println!("  {line}");
@@ -723,9 +917,24 @@ fn patches_of_the_workspace_file_count_and_a_missing_patch_is_an_error() {
     assert_eq!(error.code(), "fingerprint", "{error}");
     assert!(error.to_string().contains("patches/missing.patch"), "{error}");
 
-    // A form the parser does not know is an error, not an empty list.
-    write(&app, "pnpm-workspace.yaml", "patchedDependencies: { pkg-a: x.patch }\n");
-    assert_eq!(fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "fingerprint");
+    // Ruling after Task 18: the file is read with the YAML reader of `ota patch`, so a flow map gives the same inputs
+    // as the block form.
+    for yaml in [
+        "patchedDependencies: { pkg-a@1.0.0: patches/pkg-a@1.0.0.patch }\n",
+        "patchedDependencies: {\n  \"pkg-a@1.0.0\": patches/pkg-a@1.0.0.patch\n}\n",
+        "\"patchedDependencies\": {pkg-a@1.0.0: patches/pkg-a@1.0.0.patch} # the patches\n",
+    ] {
+        write(&app, "pnpm-workspace.yaml", yaml);
+        let (ios3, android3) = both(&app);
+        assert_eq!((&ios3.value, &android3.value), (&ios2.value, &android2.value), "{yaml}");
+    }
+    // A file that is not YAML, or a map that is not of texts, is an error, not an empty list.
+    for yaml in ["patchedDependencies: { pkg-a: x.patch\n", "patchedDependencies:\n  - pkg-a\n", "patchedDependencies:\n  pkg-a: [a]\n"] {
+        write(&app, "pnpm-workspace.yaml", yaml);
+        let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+        assert_eq!(error.code(), "fingerprint", "{yaml}");
+        assert!(error.to_string().contains("pnpm-workspace.yaml"), "{error}");
+    }
 }
 
 #[test]
@@ -742,8 +951,9 @@ fn root_build_files_of_a_package_are_inputs_of_their_platform() {
         ("CMakeLists.txt", true, true),
         ("flags.cmake", true, true),
         ("schema.json", true, true),
-        ("tsconfig.json", false, false),
-        ("tsconfig.build.json", false, false),
+        // Not on the deny list: when in doubt, a file is an input.
+        ("tsconfig.json", true, true),
+        ("tsconfig.build.json", true, true),
         ("README.md", false, false),
     ] {
         write(&pkg, file, "x\n");
@@ -756,6 +966,209 @@ fn root_build_files_of_a_package_are_inputs_of_their_platform() {
     let text = std::fs::read_to_string(pkg.join("package.json")).unwrap();
     std::fs::write(pkg.join("package.json"), text.replace('}', ",\"description\":\"x\"}")).unwrap();
     assert_eq!(both(&app), last);
+}
+
+/// react-native-worklets and react-native-reanimated keep their shared C++ in `Common/`. On a file system that
+/// ignores case (macOS) a lookup of `common` finds it, on Linux it does not: the fingerprint of one app was not
+/// equal on the two hosts (fact N4). A native directory is found by its name in any case, and its files are
+/// named with the name on the disk, on each host.
+#[test]
+fn a_native_directory_is_found_in_any_case_with_its_name_on_the_disk() {
+    let work = tempfile::tempdir().unwrap();
+    let upper = app(&work.path().join("upper"));
+    let lower = app(&work.path().join("lower"));
+    write(&upper.join("node_modules/pkg-a"), "Common/shared.cpp", "// shared\n");
+    write(&lower.join("node_modules/pkg-a"), "common/shared.cpp", "// shared\n");
+    let (ios, android) = both(&upper);
+    for found in [&ios, &android] {
+        assert!(found.packages.iter().any(|p| p.name == "pkg-a" && p.native_files == 4), "{:?}", found.packages);
+    }
+    // The name on the disk is part of the hash: `Common` and `common` are two inputs on each host.
+    let (lower_ios, lower_android) = both(&lower);
+    assert_ne!(ios.value, lower_ios.value);
+    assert_ne!(android.value, lower_android.value);
+    write(&upper.join("node_modules/pkg-a"), "Common/shared.cpp", "// changed\n");
+    let (ios2, android2) = both(&upper);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+}
+
+/// Writes `file` in pkg-a, then changes it by hand: whether each change moves the iOS and the Android value.
+fn hand_edit(app: &Path, file: &str) -> (bool, bool) {
+    let pkg = app.join("node_modules/pkg-a");
+    write(&pkg, file, "// first\n");
+    let before = both(app);
+    write(&pkg, file, "// edited by hand\n");
+    let after = both(app);
+    (after.0.value != before.0.value, after.1.value != before.1.value)
+}
+
+/// Each native source directory that the packages of the fixture and of the example use (their podspecs'
+/// `source_files`, their Gradle and CMake files): a hand edit of a file in it changes the value of the platforms
+/// that compile it.
+#[test]
+fn a_hand_edit_in_each_native_directory_changes_its_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    // (file, iOS changes, Android changes)
+    for (file, ios, android) in [
+        ("ios/Extra.m", true, false),
+        // react-native-worklets, react-native-reanimated, react-native-gesture-handler.
+        ("apple/worklets/Extra.mm", true, false),
+        // React Native's own `React/`, `ReactApple/` and `Libraries/`: see
+        // `react_native_directories_are_ios_directories_only_in_react_native`.
+        ("React/Base/Extra.mm", true, false),
+        ("android/src/main/Extra.kt", false, true),
+        ("ReactAndroid/src/main/Extra.java", false, true),
+        ("cpp/extra.cpp", true, true),
+        ("common/cpp/extra.cpp", true, true),
+        ("shared/extra.cpp", true, true),
+        ("nitrogen/generated/shared/extra.hpp", true, true),
+        ("ReactCommon/extra.cpp", true, true),
+    ] {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+/// Writes pkg-a's `package.json` with this `codegenConfig` (`None`: without one).
+fn set_codegen(app: &Path, config: Option<serde_json::Value>) {
+    let mut json = serde_json::json!({ "name": "pkg-a", "version": "1.0.0" });
+    if let Some(config) = config {
+        json["codegenConfig"] = config;
+    }
+    write(&app.join("node_modules/pkg-a"), "package.json", &serde_json::to_string(&json).unwrap());
+}
+
+/// React Native's codegen writes native code (iOS and Android) from the specs below `codegenConfig.jsSrcsDir`:
+/// a hand edit of a spec changes both values; a file outside that directory does not.
+#[test]
+fn the_codegen_specs_of_a_package_are_inputs_of_both_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+    let without = both(&app);
+    set_codegen(&app, Some(serde_json::json!({ "name": "ASpec", "type": "modules", "jsSrcsDir": "./src/specs" })));
+    let with = both(&app);
+    assert_ne!(with.0.value, without.0.value);
+    assert_ne!(with.1.value, without.1.value);
+    let a = with.0.packages.iter().find(|p| p.name == "pkg-a").unwrap();
+    // The podspec, ios/A.m, cpp/a.cpp, and the spec.
+    assert_eq!(a.native_files, 4, "{:?}", with.0.packages);
+    for (file, ios, android) in
+        [("src/specs/NativeA.ts", true, true), ("src/specs/sub/NativeB.ts", true, true), ("src/other.ts", false, false)]
+    {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+#[test]
+fn a_codegen_directory_that_is_not_in_the_package_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+    for (dir, wanted) in [
+        ("src/missing", "src/missing, which does not exist"),
+        // The case of each name must match the disk (macOS would open it).
+        ("src/Specs", "src/Specs, which does not exist"),
+        ("../outside", "is not a path in the package"),
+        ("src/../../outside", "is not a path in the package"),
+        ("/abs", "is not a path in the package"),
+        ("", "is not a path in the package"),
+    ] {
+        set_codegen(&app, Some(serde_json::json!({ "jsSrcsDir": dir })));
+        let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+        assert!(error.to_string().contains(wanted), "{dir:?}: {error}");
+    }
+    set_codegen(&app, Some(serde_json::json!({ "jsSrcsDir": 7 })));
+    let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("codegenConfig.jsSrcsDir"), "{error}");
+}
+
+/// The parts of `jsSrcsDir` are normalized as codegen reads the path: `.` (the package root), `./`, `src/./specs`
+/// and `src//specs` name the specs too.
+#[test]
+fn the_codegen_directory_is_read_with_normalized_parts() {
+    for (dir, spec) in [
+        (".", "NativeRoot.ts"),
+        ("./", "NativeRoot.ts"),
+        ("src/./specs", "src/specs/NativeA.ts"),
+        ("src//specs", "src/specs/NativeA.ts"),
+        ("src/specs", "src/specs/NativeA.ts"),
+        ("src/../src/specs", "src/specs/NativeA.ts"),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+        write(&app.join("node_modules/pkg-a"), "NativeRoot.ts", "export interface Spec {}\n");
+        set_codegen(&app, Some(serde_json::json!({ "name": "A", "type": "modules", "jsSrcsDir": dir })));
+        assert_eq!(hand_edit(&app, spec), (true, true), "{dir:?}: {spec}");
+    }
+}
+
+/// Build files at any depth of a package: CocoaPods loads `scripts/*.rb` (`require_relative` in the podspecs of
+/// worklets and gesture-handler), Gradle and CMake include files from other directories.
+#[test]
+fn a_hand_edit_of_a_build_file_at_any_depth_changes_its_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    for (file, ios, android) in [
+        ("scripts/worklets_utils.rb", true, false),
+        ("third-party-podspecs/extra.podspec", true, false),
+        ("gradle/extra.gradle", false, true),
+        ("gradle/extra.gradle.kts", false, true),
+        ("native-core/rn-core.cmake", true, true),
+        ("native-core/CMakeLists.txt", true, true),
+        // In android/: an Android input only (android/ is the Android tree).
+        ("android/CMakeLists.txt", false, true),
+        // JavaScript and JSON below the root are no build files.
+        ("src/index.js", false, false),
+        ("lib/module/package.json", false, false),
+    ] {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+/// Each fixed name is looked up with the case of the name on the disk, so that a file system that ignores case
+/// (macOS) gives the value of one that does not (Linux). Each part of this test fails on a file system that ignores
+/// case when a lookup is not exact.
+#[test]
+fn each_name_lookup_is_exact_on_each_file_system() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let before = both(&app);
+
+    // `Android/build.gradle` is no `android/build.gradle`: no native code for Android.
+    package(&app, "pkg-c", "1.0.0", &[("Android/build.gradle", "// gradle\n")]);
+    set_key(&app, "devDependencies", Some(serde_json::json!({ "pkg-c": "1.0.0" })));
+    let (ios, android) = both(&app);
+    assert!(!android.packages.iter().any(|p| p.name == "pkg-c"), "{:?}", android.packages);
+    assert_eq!((ios.value.as_str(), android.value.as_str()), (before.0.value.as_str(), before.1.value.as_str()));
+
+    // A dependency `pkg-d` whose directory is `Pkg-D` is not installed.
+    package(&app, "Pkg-D", "1.0.0", &[("pkg-d.podspec", "Pod::Spec.new\n"), ("android/build.gradle", "// gradle\n")]);
+    set_key(&app, "devDependencies", Some(serde_json::json!({ "pkg-d": "1.0.0" })));
+    let (ios, android) = both(&app);
+    for found in [&ios, &android] {
+        assert!(!found.packages.iter().any(|p| p.name.eq_ignore_ascii_case("pkg-d")), "{:?}", found.packages);
+    }
+
+    // `Vite.config.ts` is no Vite config file.
+    std::fs::rename(app.join("vite.config.ts"), app.join("Vite.config.ts")).unwrap();
+    let (ios, _) = both(&app);
+    assert!(lines(&ios, "app-config ").is_empty(), "{:?}", ios.inputs);
+    std::fs::rename(app.join("Vite.config.ts"), app.join("vite.config.ts")).unwrap();
+
+    // A listed native file in another case does not exist.
+    set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "ios": ["IOS-extra/Extra.plist"] } })));
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("IOS-extra/Extra.plist, which does not exist"), "{error}");
+    set_key(&app, "ferrobase", None);
+
+    // React Native's Hermes version file in another case does not exist.
+    let sdks = app.join("node_modules/react-native/sdks");
+    std::fs::rename(sdks.join("hermes-engine"), sdks.join("Hermes-engine")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("sdks/hermes-engine/version.properties"), "{error}");
 }
 
 #[test]
@@ -912,4 +1325,679 @@ fn native_app_name_is_an_input_of_both_platforms() {
     set_key(&app, "ferrobase", Some(config));
     let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
     assert_eq!(error.code(), "native_app_name", "{error}");
+}
+
+/// Writes `file` in pkg-a and gives whether the write moved the iOS and the Android value.
+fn added(app: &Path, file: &str) -> (bool, bool) {
+    let before = both(app);
+    write(&app.join("node_modules/pkg-a"), file, "added\n");
+    let after = both(app);
+    (after.0.value != before.0.value, after.1.value != before.1.value)
+}
+
+/// The value does not depend on the order in which a directory read gives the files (APFS sorts the names, ext4
+/// and tmpfs do not): two apps whose native files were made in other orders have one value.
+#[test]
+fn the_order_of_a_directory_read_does_not_change_it() {
+    let work = tempfile::tempdir().unwrap();
+    let first = app(&work.path().join("first"));
+    let second = app(&work.path().join("second"));
+    let files: Vec<String> = (0..40).map(|i| format!("Core/f{i:02}.cpp")).collect();
+    for file in &files {
+        write(&first.join("node_modules/pkg-a"), file, file);
+    }
+    for file in files.iter().rev() {
+        write(&second.join("node_modules/pkg-a"), file, file);
+    }
+    assert_eq!(both(&first), both(&second));
+}
+
+/// The files of editors and IDEs are no inputs, at any depth, as in the app's own trees.
+#[test]
+fn editor_and_ide_files_are_not_inputs() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    for file in [
+        "android/.project",
+        "android/.classpath",
+        "android/.settings/org.eclipse.buildship.core.prefs",
+        "android/pkg-a.iml",
+        "android/.externalNativeBuild/cmake/x.cpp",
+        "ios/A.m~",
+        "ios/.A.m.swp",
+        "cpp/.cache/a.cpp",
+        ".vscode/settings.json",
+    ] {
+        assert_eq!(added(&app, file), (false, false), "{file}");
+    }
+}
+
+/// Every file of a native package is an input wherever it is, unless the deny list names it: JavaScript and
+/// TypeScript sources and their maps (not codegen specs), `package.json`, Markdown and licence text. A file of an
+/// iOS-only or Android-only kind is an input of that platform only; any other file outside a platform directory is
+/// an input of both.
+#[test]
+fn every_file_of_a_native_package_is_an_input_unless_the_deny_list_names_it() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    for (file, ios, android) in [
+        ("Core/MMKV.cpp", true, true),
+        ("Core/MMKV.h", true, true),
+        ("Core/aes/aes.c", true, true),
+        ("Core/aes/aes.cc", true, true),
+        ("Core/MMKV.hpp", true, true),
+        ("Core/config.json", true, true),
+        ("Core/flags.properties", true, true),
+        ("Sources/Thing.swift", true, false),
+        ("Sources/Thing.m", true, false),
+        ("Sources/Thing.mm", true, false),
+        ("Podfile", true, false),
+        ("java/Thing.kt", false, true),
+        ("java/Thing.java", false, true),
+        // A file that a build script reads by name (react-native-worklets' `staticFlags.json`).
+        ("src/featureFlags/staticFlags.json", true, true),
+        ("docs/notes.json", true, true),
+        ("docs/notes.properties", true, true),
+        ("Libraries/Image/Image.ios.js", false, false),
+        ("Libraries/Image/Image.d.ts", false, false),
+        ("lib/index.mjs", false, false),
+        ("lib/index.cjs", false, false),
+        ("lib/index.jsx", false, false),
+        ("lib/index.tsx", false, false),
+        ("lib/index.js.map", false, false),
+        ("lib/index.js.flow", false, false),
+        ("lib/module/package.json", false, false),
+        ("README.md", false, false),
+        ("docs/guide.markdown", false, false),
+        ("LICENSE", false, false),
+        ("LICENSE.txt", false, false),
+        ("LICENCE.md", false, false),
+        ("COPYING", false, false),
+    ] {
+        assert_eq!(added(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+/// The review of the fingerprint round (probe `probe_files`): native inputs that a list of extensions missed. Each
+/// is an input of the platforms that build it; build output, JavaScript and editor copies are not.
+#[test]
+fn native_inputs_of_each_kind_are_inputs_of_their_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let mut wrong = vec![];
+    for (file, want) in [
+        ("android/src/main/AndroidManifest.xml", (false, true)),
+        ("android/src/main/res/values/strings.xml", (false, true)),
+        ("android/src/main/res/xml/file_paths.xml", (false, true)),
+        ("android/proguard-rules.pro", (false, true)),
+        ("android/consumer-rules.pro", (false, true)),
+        ("android/libs/x.aar", (false, true)),
+        ("android/libs/x.jar", (false, true)),
+        ("android/src/main/jniLibs/arm64-v8a/libx.so", (false, true)),
+        ("android/src/main/aidl/x/I.aidl", (false, true)),
+        ("ios/PrivacyInfo.xcprivacy", (true, false)),
+        ("ios/Info.plist", (true, false)),
+        ("ios/X.xcframework/ios-arm64/X.framework/X", (true, false)),
+        ("ios/libx.a", (true, false)),
+        ("ios/View.xib", (true, false)),
+        ("ios/module.modulemap", (true, false)),
+        ("ios/Shaders.metal", (true, false)),
+        ("ios/X.xcodeproj/project.pbxproj", (true, false)),
+        ("cpp/x.hh", (true, true)),
+        ("cpp/x.hxx", (true, true)),
+        ("cpp/x.inl", (true, true)),
+        ("cpp/x.ipp", (true, true)),
+        ("cpp/x.cxx", (true, true)),
+        ("cpp/x.S", (true, true)),
+        ("cpp/x.inc", (true, true)),
+        ("cpp/x.CPP", (true, true)),
+        ("Libraries/shared.cpp", (true, true)),
+        ("React/shared.cpp", (true, true)),
+        ("Libraries/Foo.js", (false, false)),
+        ("ReactAndroid/hermes-engine/build/gen/x.cpp", (false, false)),
+        ("android/app/build/generated/x.java", (false, false)),
+        ("ios/DerivedData/x.o", (false, false)),
+        ("DerivedData/x.o", (false, false)),
+        ("ios/A.m.orig", (false, false)),
+        ("ios/A.m.bak", (false, false)),
+        ("ios/A.m.rej", (false, false)),
+        ("android/.idea/x.xml", (false, false)),
+        ("expo-module.config.json", (true, true)),
+    ] {
+        let got = added(&app, file);
+        if got != want {
+            wrong.push(format!("{file}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `Libraries/`, `React/` and `ReactApple/` are iOS directories in React Native itself only: in another package such
+/// a directory holds code of both platforms.
+#[test]
+fn react_native_directories_are_ios_directories_only_in_react_native() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/react-native"), "android/build.gradle", "// gradle\n");
+    let rn = app.join("node_modules/react-native");
+    for file in ["Libraries/Image/Extra.mm", "React/Base/Extra.cpp", "ReactApple/Extra.cpp"] {
+        let before = both(&app);
+        write(&rn, file, "// added\n");
+        let after = both(&app);
+        assert_eq!((after.0.value != before.0.value, after.1.value != before.1.value), (true, false), "{file}");
+    }
+    for file in ["Libraries/Extra.cpp", "React/Extra.cpp", "ReactApple/Extra.cpp"] {
+        assert_eq!(added(&app, file), (true, true), "pkg-a {file}");
+    }
+}
+
+/// A symlink in a package is followed: its target's content is hashed under the link's path.
+#[test]
+fn a_symlink_in_a_package_is_followed() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app, "shared-src/Real.mm", "// real\n");
+    let before = both(&app);
+    std::os::unix::fs::symlink(app.join("shared-src/Real.mm"), app.join("node_modules/pkg-a/ios/Linked.mm")).unwrap();
+    let linked = both(&app);
+    assert_ne!(linked.0.value, before.0.value, "a new link is an input");
+    write(&app, "shared-src/Real.mm", "// real, changed\n");
+    let changed = both(&app);
+    assert_ne!(changed.0.value, linked.0.value, "a change of the link's target is an input");
+    // A linked directory too.
+    write(&app, "shared-dir/Extra.mm", "// extra\n");
+    std::os::unix::fs::symlink(app.join("shared-dir"), app.join("node_modules/pkg-a/ios/Shared")).unwrap();
+    let with_dir = both(&app);
+    assert_ne!(with_dir.0.value, changed.0.value, "a linked directory is an input");
+}
+
+#[test]
+fn a_symlink_out_of_the_workspace_or_a_loop_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(work.path(), "outside/Secret.mm", "// secret\n");
+    let link = app.join("node_modules/pkg-a/ios/Secret.mm");
+    std::os::unix::fs::symlink(work.path().join("outside/Secret.mm"), &link).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "fingerprint", "{error}");
+    assert!(error.to_string().contains("outside the workspace"), "{error}");
+    std::fs::remove_file(&link).unwrap();
+    // A loop through directories outside the package: the walk enters `shared/` again by `shared/back`.
+    write(&app, "shared/Extra.mm", "// extra\n");
+    std::os::unix::fs::symlink(app.join("shared"), app.join("shared/back")).unwrap();
+    std::os::unix::fs::symlink(app.join("shared"), app.join("node_modules/pkg-a/ios/shared")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("symlink loop"), "{error}");
+}
+
+/// The link probes of the reviews: a dangling link is an error only where its file would be an input; the files of a
+/// linked directory are read under the link's path; a loop is an error that names the link, and a fan of links is an
+/// error that names the fan; a link out of the workspace is no error where no input is read.
+#[test]
+fn symlinks_in_a_package_are_read_once_and_a_dangling_input_is_an_error() {
+    use std::os::unix::fs::symlink;
+    let pkg = |app: &Path| app.join("node_modules/pkg-a");
+    let files = |app: &Path| {
+        let (ios, android) = both(app);
+        let count = |found: &Fingerprint| found.packages.iter().find(|p| p.name == "pkg-a").map(|p| p.native_files);
+        (count(&ios), count(&android), ios.value, android.value)
+    };
+
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let base = files(&app);
+    symlink("nope.m", pkg(&app).join("ios/Gone.m")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("ios/Gone.m") && error.to_string().contains("does not exist"), "{error}");
+    std::fs::remove_file(pkg(&app).join("ios/Gone.m")).unwrap();
+
+    std::fs::create_dir_all(pkg(&app).join("docs")).unwrap();
+    symlink("nope", pkg(&app).join("docs/x.md")).unwrap();
+    write(work.path(), "out/readme.md", "x");
+    symlink(work.path().join("out/readme.md"), pkg(&app).join("docs/y.md")).unwrap();
+    assert_eq!(files(&app), base, "a link that is no input is not read");
+
+    // A link to a directory of the package: its files are read under the link's path too.
+    symlink("cpp", pkg(&app).join("cpp2")).unwrap();
+    let linked = files(&app);
+    assert_eq!((linked.0, linked.1), (base.0.map(|n| n + 1), base.1.map(|n| n + 1)), "cpp2/a.cpp is an input");
+    write(&pkg(&app), "cpp/a.cpp", "// changed through cpp2 too\n");
+    let edited = files(&app);
+    assert_ne!((&edited.2, &edited.3), (&linked.2, &linked.3));
+    std::fs::remove_file(pkg(&app).join("cpp2")).unwrap();
+
+    // A link back to a directory that the walk is in: an error that names the link.
+    symlink(".", pkg(&app).join("ios/self")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("ios/self") && error.to_string().contains("symlink loop"), "{error}");
+    std::fs::remove_file(pkg(&app).join("ios/self")).unwrap();
+    std::fs::create_dir_all(pkg(&app).join("A")).unwrap();
+    std::fs::create_dir_all(pkg(&app).join("B")).unwrap();
+    symlink("../B", pkg(&app).join("A/b")).unwrap();
+    symlink("../A", pkg(&app).join("B/a")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("A/b/a") && error.to_string().contains("symlink loop"), "{error}");
+    std::fs::remove_dir_all(pkg(&app).join("A")).unwrap();
+    std::fs::remove_dir_all(pkg(&app).join("B")).unwrap();
+
+    // A fan of links that doubles at each level: the error says so, not only that the package is large.
+    write(&pkg(&app), "d0/x.cpp", "x");
+    for i in 1..=24 {
+        std::fs::create_dir_all(pkg(&app).join(format!("d{i}"))).unwrap();
+        symlink(format!("../d{}", i - 1), pkg(&app).join(format!("d{i}/a"))).unwrap();
+        symlink(format!("../d{}", i - 1), pkg(&app).join(format!("d{i}/b"))).unwrap();
+    }
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("fan of symlinks") && error.to_string().contains("d0"), "{error}");
+}
+
+/// The review probe `probe_admitted_files`: for each file added to pkg-a, whether the iOS and the Android value move.
+#[test]
+fn each_kind_of_file_is_admitted_or_denied_as_the_rules_say() {
+    let mut wrong = vec![];
+    for (file, want) in [
+        ("README", (false, false)),
+        ("CHANGELOG", (false, false)),
+        ("src/data.json", (true, true)),
+        ("tsconfig.json", (true, true)),
+        ("src/__tests__/__snapshots__/a.test.tsx.snap", (true, true)),
+        ("src/__tests__/a.test.ts", (false, false)),
+        ("src/types.d.ts", (false, false)),
+        ("yarn.lock", (true, true)),
+        ("src/logo.png", (true, true)),
+        ("docs/guide.mdx", (false, false)),
+        ("example/App.tsx", (false, false)),
+        ("example/ios/Podfile", (true, false)),
+        ("android/src/test/java/a/ATest.kt", (false, true)),
+        ("ios/Tests/ATests.swift", (true, false)),
+        ("CMakeLists.txt", (true, true)),
+        ("scripts/gen.sh", (true, true)),
+        ("ios/en.lproj/Localizable.strings", (true, false)),
+        ("ios/Assets.xcassets/Contents.json", (true, false)),
+        ("fonts/A.ttf", (true, true)),
+        ("Package.swift", (true, false)),
+        ("gradle.properties", (true, true)),
+        ("src/nested/package.json", (false, false)),
+        ("app.plugin.js", (false, false)),
+        ("react-native.config.js", (false, false)),
+        ("LICENSE-THIRD-PARTY.txt", (false, false)),
+        ("Gemfile", (true, true)),
+        (".npmignore", (false, false)),
+        // `build` below a native source root (`cpp`, `jni`, `vendor`, `java`, `kotlin`) is a source directory.
+        ("android/src/main/cpp/build/gen.cpp", (false, true)),
+        ("android/src/main/cpp/Pods/x.h", (false, true)),
+        ("android/src/main/jni/build/x.cpp", (false, true)),
+        ("ios/vendor/build/lib.a", (true, false)),
+        ("android/src/main/kotlin/a/build/B.kt", (false, true)),
+        ("android/src/main/java/a/build/B.java", (false, true)),
+        ("common/cpp/build/x.cpp", (true, true)),
+        // At the root or one level below it, `build` is build output.
+        ("cpp/build/x.cpp", (false, false)),
+        ("src/build/x.cpp", (false, false)),
+        ("android/build/generated/x.java", (false, false)),
+        ("android/app/build/generated/x.java", (false, false)),
+        ("android/app/build.gradle", (false, true)),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        let got = added(&app, file);
+        if got != want {
+            wrong.push(format!("{file}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The review probe `probe_false_equal`: an edit behind a link or in a codegen source moves the value.
+#[test]
+fn an_edit_behind_a_link_or_in_a_codegen_source_changes_the_value() {
+    use std::os::unix::fs::symlink;
+    let edit = |setup: &dyn Fn(&Path), file: &str| {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        let pkg = app.join("node_modules/pkg-a");
+        setup(&pkg);
+        let before = both(&app);
+        write(&pkg, file, "edited\n");
+        let after = both(&app);
+        (after.0.value != before.0.value, after.1.value != before.1.value)
+    };
+    // The files of a linked directory are read under the link's path, whatever the real path of the target is.
+    let hidden = |pkg: &Path| {
+        write(pkg, ".prebuilt/X.xcframework/ios-arm64/X.framework/X", "v1");
+        symlink("../.prebuilt", pkg.join("ios/Frameworks")).unwrap();
+    };
+    assert_eq!(edit(&hidden, ".prebuilt/X.xcframework/ios-arm64/X.framework/X"), (true, false), "a link to a hidden directory");
+    let build = |pkg: &Path| {
+        write(pkg, "build/native/X.m", "v1");
+        symlink("../build/native", pkg.join("ios/Gen")).unwrap();
+    };
+    assert_eq!(edit(&build, "build/native/X.m"), (true, false), "a link to a build directory");
+    let modules = |pkg: &Path| {
+        write(pkg, "node_modules/dep/ios/D.m", "v1");
+        symlink("../node_modules/dep/ios", pkg.join("ios/Dep")).unwrap();
+    };
+    assert_eq!(edit(&modules, "node_modules/dep/ios/D.m"), (true, false), "a link into node_modules");
+    let file_link = |pkg: &Path| {
+        write(pkg, "shared/Real.kt", "v1");
+        symlink("../shared/Real.kt", pkg.join("android/Real.kt")).unwrap();
+    };
+    assert_eq!(edit(&file_link, "shared/Real.kt"), (false, true), "a link to a file");
+    // `jsSrcsDir` that is a link.
+    let linked_specs = |pkg: &Path| {
+        write(pkg, "src/specs/NativeA.ts", "export interface Spec { a(): void }\n");
+        symlink("src/specs", pkg.join("spec")).unwrap();
+        write(
+            pkg,
+            "package.json",
+            r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"name":"A","type":"modules","jsSrcsDir":"spec"}}"#,
+        );
+    };
+    assert_eq!(edit(&linked_specs, "src/specs/NativeA.ts"), (true, true), "jsSrcsDir is a link");
+    // `codegenConfig` with no `jsSrcsDir`: codegen reads the specs below the package root (`ReactPlugin.kt`).
+    let root_specs = |pkg: &Path| {
+        write(pkg, "src/NativeA.ts", "export interface Spec { a(): void }\n");
+        write(pkg, "package.json", r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"name":"A","type":"modules"}}"#);
+    };
+    assert_eq!(edit(&root_specs, "src/NativeA.ts"), (true, true), "codegen with no jsSrcsDir");
+    // Only scripts become inputs there: documents stay denied.
+    assert_eq!(edit(&root_specs, "README.md"), (false, false), "codegen with no jsSrcsDir, a document");
+    // The form of React Native itself: `codegenConfig.libraries[].jsSrcsDir`. Only those directories are codegen
+    // sources.
+    let libraries = |pkg: &Path| {
+        write(pkg, "src/NativeA.ts", "export interface Spec { a(): void }\n");
+        write(pkg, "lib/other.js", "export const x = 1\n");
+        write(
+            pkg,
+            "package.json",
+            r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"libraries":[{"name":"A","type":"all","jsSrcsDir":"src"}]}}"#,
+        );
+    };
+    assert_eq!(edit(&libraries, "src/NativeA.ts"), (true, true), "libraries[].jsSrcsDir");
+    assert_eq!(edit(&libraries, "lib/other.js"), (false, false), "a script outside libraries[].jsSrcsDir");
+}
+
+/// The review probe `probe_caps_and_links`: the limits, a link out of the workspace, a loop and a fan through
+/// directories outside the package.
+#[test]
+fn the_limits_and_links_outside_the_package_give_clear_errors() {
+    use std::os::unix::fs::symlink;
+    let error = |setup: &dyn Fn(&Path, &Path)| {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        setup(work.path(), &app);
+        fingerprint(&app, Platform::Ios, BYTECODE_VERSION).map(|found| found.value).map_err(|e| e.to_string())
+    };
+    let depth = |dirs: usize| {
+        move |_: &Path, app: &Path| {
+            let deep: String = (0..dirs).map(|i| format!("d{i}/")).collect();
+            write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
+        }
+    };
+    assert!(error(&depth(FINGERPRINT_MAX_DEPTH - 1)).is_ok());
+    assert!(error(&depth(FINGERPRINT_MAX_DEPTH)).unwrap_err().contains("deeper than"));
+    let outside = error(&|work, app| {
+        write(work, "ext/a/x.cpp", "x");
+        symlink(work.join("ext/a"), app.join("node_modules/pkg-a/ext")).unwrap();
+    });
+    assert!(outside.unwrap_err().contains("outside the workspace"));
+    let looped = error(&|_, app| {
+        write(app, "pnpm-workspace.yaml", "packages: []\n");
+        write(app, "other/x.cpp", "x");
+        symlink(app.join("other"), app.join("other/loop")).unwrap();
+        symlink(app.join("other"), app.join("node_modules/pkg-a/o")).unwrap();
+    })
+    .unwrap_err();
+    assert!(looped.contains("o/loop") && looped.contains("symlink loop"), "{looped}");
+    let fan = error(&|_, app| {
+        write(app, "pnpm-workspace.yaml", "packages: []\n");
+        write(app, "fan/d0/x.cpp", "x");
+        for i in 1..=20 {
+            std::fs::create_dir_all(app.join(format!("fan/d{i}"))).unwrap();
+            symlink(app.join(format!("fan/d{}", i - 1)), app.join(format!("fan/d{i}/a"))).unwrap();
+            symlink(app.join(format!("fan/d{}", i - 1)), app.join(format!("fan/d{i}/b"))).unwrap();
+        }
+        symlink(app.join("fan/d20"), app.join("node_modules/pkg-a/fan")).unwrap();
+    })
+    .unwrap_err();
+    assert!(fan.contains("fan of symlinks") && fan.contains("d0"), "{fan}");
+}
+
+/// A package outside the workspace (the pnpm store of another directory, a `link:` dependency) may have links into
+/// its own tree.
+#[test]
+fn a_package_outside_the_workspace_may_link_inside_itself() {
+    use std::os::unix::fs::symlink;
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app, "pnpm-workspace.yaml", "packages: []\n");
+    let pkg = app.join("node_modules/pkg-a");
+    let real = work.path().join("store/pkg-a");
+    std::fs::create_dir_all(work.path().join("store")).unwrap();
+    std::fs::rename(&pkg, &real).unwrap();
+    symlink(&real, &pkg).unwrap();
+    let before = both(&app);
+    symlink("A.m", real.join("ios/L.m")).unwrap();
+    let after = both(&app);
+    assert_ne!(after.0.value, before.0.value);
+    // A link out of that package and out of the workspace is still an error.
+    write(work.path(), "elsewhere/Secret.mm", "// secret\n");
+    symlink(work.path().join("elsewhere/Secret.mm"), real.join("ios/Secret.mm")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("outside the workspace"), "{error}");
+}
+
+/// A package deeper than the limit, or with more files than the limit, is an error that says so.
+#[test]
+fn a_package_past_the_depth_or_file_limit_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let deep: String = (0..ferrobase_build::FINGERPRINT_MAX_DEPTH).map(|i| format!("d{i}/")).collect();
+    write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("deeper than"), "{error}");
+    std::fs::remove_dir_all(app.join("node_modules/pkg-a/d0")).unwrap();
+    let many = app.join("node_modules/pkg-a/many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..=ferrobase_build::FINGERPRINT_MAX_FILES {
+        std::fs::write(many.join(format!("f{i}.cpp")), "").unwrap();
+    }
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("more than"), "{error}");
+}
+
+/// The whole `codegenConfig` object of a package is an input of both platforms (codegen reads its name, type and
+/// options).
+#[test]
+fn the_codegen_config_of_a_package_is_an_input() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+    set_codegen(&app, Some(serde_json::json!({ "name": "ASpec", "type": "modules", "jsSrcsDir": "src/specs" })));
+    let first = both(&app);
+    set_codegen(&app, Some(serde_json::json!({ "name": "BSpec", "type": "modules", "jsSrcsDir": "src/specs" })));
+    let second = both(&app);
+    assert_ne!(first.0.value, second.0.value);
+    assert_ne!(first.1.value, second.1.value);
+    // The same object with its keys in another order is the same input.
+    set_codegen(&app, Some(serde_json::json!({ "jsSrcsDir": "src/specs", "type": "modules", "name": "BSpec" })));
+    assert_eq!(both(&app), second);
+}
+
+/// The app's own `react-native.config.*` (React Native's autolinking reads it) is an input of both platforms.
+#[test]
+fn the_react_native_config_of_the_app_is_an_input() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    for name in ["react-native.config.js", "react-native.config.cjs", "react-native.config.mjs", "react-native.config.ts"] {
+        let before = both(&app);
+        write(&app, name, "module.exports = {}\n");
+        let after = both(&app);
+        assert_ne!(after.0.value, before.0.value, "{name}");
+        assert_ne!(after.1.value, before.1.value, "{name}");
+        assert!(after.0.inputs.iter().any(|l| l.starts_with(&format!("app-config {name} "))), "{:?}", after.0.inputs);
+    }
+}
+
+/// More fixed names that are looked up with the case of the disk: each part fails on a file system that ignores
+/// case when its lookup is not exact.
+#[test]
+fn more_name_lookups_are_exact_on_each_file_system() {
+    let work = tempfile::tempdir().unwrap();
+
+    // A listed patch file in another case does not exist.
+    let app_dir = app(&work.path().join("patch"));
+    write(&app_dir, "patches/react-native.patch", "--- a/x\n+++ b/x\n");
+    set_key(&app_dir, "pnpm", Some(serde_json::json!({ "patchedDependencies": { "react-native@0.88.0": "patches/React-native.patch" } })));
+    let error = fingerprint(&app_dir, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("which does not exist"), "{error}");
+
+    // `PNPM-workspace.yaml` is no workspace file: its patch is not read.
+    let root = work.path().join("mono");
+    let app_dir = workspace(&root, "patchedDependencies:\n  react-native@0.88.0: patches/rn.patch\n");
+    write(&root, "patches/rn.patch", "--- a/x\n+++ b/x\n");
+    assert_eq!(lines(&both(&app_dir).0, "patch ").len(), 1);
+    std::fs::rename(root.join("pnpm-workspace.yaml"), root.join("PNPM-workspace.yaml")).unwrap();
+    assert!(lines(&both(&app_dir).0, "patch ").is_empty());
+    std::fs::rename(root.join("PNPM-workspace.yaml"), root.join("pnpm-workspace.yaml")).unwrap();
+
+    // The workspace root's `Package.json` is no `package.json`: its patch is not read.
+    write(&root, "pnpm-workspace.yaml", "packages: []\n");
+    write(&root, "package.json", r#"{"name":"monorepo","pnpm":{"patchedDependencies":{"react-native@0.88.0":"patches/rn.patch"}}}"#);
+    assert_eq!(lines(&both(&app_dir).0, "patch ").len(), 1);
+    std::fs::rename(root.join("package.json"), root.join("Package.json")).unwrap();
+    assert!(lines(&both(&app_dir).0, "patch ").is_empty());
+
+    // `C_sources` is no `c_sources`.
+    let app_dir = app(&work.path().join("tokenizers"));
+    set_key(&app_dir, "op-sqlite", Some(serde_json::json!({ "tokenizers": ["t"] })));
+    write(&app_dir, "C_sources/t.cpp", "// t\n");
+    let error = fingerprint(&app_dir, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("no directory c_sources/"), "{error}");
+
+    // One's `React-native-config.cjs` is no `react-native-config.cjs`.
+    let app_dir = app(&work.path().join("one"));
+    let text = std::fs::read_to_string(app_dir.join("package.json")).unwrap();
+    std::fs::write(app_dir.join("package.json"), text.replace("\"js-only\": \"1.0.0\"", "\"js-only\": \"1.0.0\", \"one\": \"2.24.0\""))
+        .unwrap();
+    package(
+        &app_dir,
+        "one",
+        "2.24.0",
+        &[("One.podspec", "Pod::Spec.new\n"), ("React-native-config.cjs", "const bundledNativePackages = []\n")],
+    );
+    let error = fingerprint(&app_dir, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("react-native-config.cjs"), "{error}");
+}
+
+/// Debug and release binaries of the fixture (review of Task 20a, finding 3): they link other groups, so they have
+/// other iOS values and each gets its own record.
+#[test]
+fn a_debug_binary_has_its_own_ios_value_and_the_android_value_of_release() {
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
+    let release = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
+    let debug = debug_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
+    // A debug pod compiles every group (One's `compiledGroups`): its line says so, and only that line differs.
+    assert!(debug.inputs.iter().any(|line| line == "ios-link-set all"), "{:?}", debug.inputs);
+    assert_ne!(debug.value, release.value);
+    let without_link_set =
+        |found: &Fingerprint| found.inputs.iter().filter(|i| !i.starts_with("ios-link-set ")).cloned().collect::<Vec<_>>();
+    assert_eq!(without_link_set(&debug), without_link_set(&release));
+    // No update has the debug value: an update's line always lists its groups, also when it uses many of them.
+    let many = IosLinkSet::new(["maps".to_string(), "media".to_string(), "web".to_string()], Vec::new());
+    for set in [IosLinkSet::default(), many] {
+        assert_ne!(update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap().value, debug.value);
+    }
+    // A debug value reads no ios/one-link-set.json (the example app has none).
+    let example = Path::new(EXAMPLE);
+    assert_eq!(fingerprint(example, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "ios_link_set_missing");
+    assert!(debug_fingerprint(example, Platform::Ios, BYTECODE_VERSION).unwrap().inputs.iter().any(|line| line == "ios-link-set all"));
+    // Android has no link set: debug and release binaries have one value.
+    assert_eq!(
+        debug_fingerprint(&fixture, Platform::Android, BYTECODE_VERSION).unwrap(),
+        fingerprint(&fixture, Platform::Android, BYTECODE_VERSION).unwrap()
+    );
+}
+
+/// The native e2e fixture with its committed `ios/one-link-set.json` (what `one prebuild` wrote from One's analysis of
+/// the fixture's production bundle): the binary's value (`ferrobase fingerprint`) is the value of a `--fingerprint`
+/// build of the same source, so the port finds the set that One found.
+#[tokio::test]
+async fn the_binary_and_its_bundle_have_one_fingerprint() {
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
+    let binary = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
+    let line = binary.inputs.iter().find(|i| i.starts_with("ios-link-set ")).expect("the iOS value has the link set");
+    assert_eq!(line, "ios-link-set groups=[\"maps\"] frameworks=[]");
+    let out = tempfile::tempdir().unwrap();
+    let options = NativeOptions {
+        platform: Platform::Ios,
+        minify: true,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: Some(NativeFingerprint::Given(binary.value.clone())),
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
+    };
+    let output = build_native(&fixture, &out.path().join("native"), &options).await.unwrap();
+    let set = output.manifest.ios_link_set.expect("an iOS build records its link set");
+    assert_eq!((set.groups.as_slice(), set.frameworks.as_slice()), (["maps".to_string()].as_slice(), [].as_slice()));
+    assert_eq!(update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap(), binary);
+}
+
+/// `serve --native` (Task 15): the build computes the fingerprint of the app itself, after the bundle, so that the
+/// iOS value has the bundle's own link set (no `ios/one-link-set.json` is read). The value and the bundle id are those
+/// of a build that is given that value.
+#[tokio::test]
+async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
+    let out = tempfile::tempdir().unwrap();
+    let options = |platform, fingerprint| NativeOptions {
+        platform,
+        minify: true,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: Some(fingerprint),
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
+    };
+    for platform in [Platform::Ios, Platform::Android] {
+        let computed = build_native(&fixture, &out.path().join("computed"), &options(platform, NativeFingerprint::OfApp)).await.unwrap();
+        let value = computed.manifest.fingerprint.clone().expect("the build wrote the value that it computed");
+        let expected = match platform {
+            Platform::Ios => {
+                let set = computed.manifest.ios_link_set.clone().expect("an iOS build records its link set");
+                update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap().value
+            }
+            _ => fingerprint(&fixture, platform, BYTECODE_VERSION).unwrap().value,
+        };
+        assert_eq!(value, expected, "{platform}");
+        // The binary of the fixture links the bundle's set: the value is the binary's.
+        assert_eq!(value, fingerprint(&fixture, platform, BYTECODE_VERSION).unwrap().value, "{platform}");
+        let given = build_native(&fixture, &out.path().join("given"), &options(platform, NativeFingerprint::Given(value))).await.unwrap();
+        assert_eq!(given.manifest, computed.manifest, "{platform}: a computed value is a given value");
+    }
+}
+
+/// `installed_package`: the root and the version of a package as Node finds it from the app (also in an ancestor's
+/// `node_modules`); `None` when no ancestor has it; an error for a `package.json` with no version.
+#[test]
+fn installed_package_finds_the_package_as_node_does() {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("workspace/app");
+    std::fs::create_dir_all(&app).unwrap();
+    package(&work.path().join("workspace"), "hoisted", "1.2.3", &[]);
+    package(&app, "own", "0.14.1", &[]);
+    let own = ferrobase_build::installed_package(&app, "own").unwrap().unwrap();
+    assert_eq!((own.root, own.version.as_str()), (app.join("node_modules/own").canonicalize().unwrap(), "0.14.1"));
+    let hoisted = ferrobase_build::installed_package(&app, "hoisted").unwrap().unwrap();
+    assert_eq!(hoisted.version, "1.2.3");
+    assert_eq!(ferrobase_build::installed_package(&app, "absent").unwrap(), None);
+    write(&app, "node_modules/bad/package.json", r#"{"name":"bad"}"#);
+    assert!(ferrobase_build::installed_package(&app, "bad").is_err());
 }

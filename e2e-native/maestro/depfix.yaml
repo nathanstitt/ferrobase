@@ -2,8 +2,8 @@
 # build: a URL parse runs the patched line.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-depfix"
 - assertVisible: "url:/%C3%A9:1"

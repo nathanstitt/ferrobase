@@ -9,7 +9,11 @@
     "exports": {
         ".": "./src/index.ts",
         "./schema": "./src/schema.ts",
-        "./sqlite-queue": "./src/sqlite-queue.ts"
+        "./sqlite-queue": "./src/sqlite-queue.ts",
+        "./updates": {
+            "react-native": "./src/updates.native.ts",
+            "default": "./src/updates.ts"
+        }
     },
     "scripts": {
         "test": "vitest run",
