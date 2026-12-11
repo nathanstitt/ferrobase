@@ -934,6 +934,12 @@ Expected: PASS, since the product code exists. That is why this task has Step 3.
 
 ---
 
+## Corrections
+
+Changes to this plan that the build or a ruling made. Each one binds the merge or the task that it names.
+
+- **The merge with part 1c (the settings).** Task 6 made the 25 flags of server code with no other source. At the merge with 1c, the settings resolver of 1c fills the same values from its other sources with these names: the key section `serverCode.*` (for example `serverCode.writeRuntimes`) and the environment variables `FERROBASE_SERVER_CODE_*` (for example `FERROBASE_SERVER_CODE_WRITE_RUNTIMES`). The resolver fills the `Option` values of `ServerCodeFlags` before `ServerCodeFlags::settings()` makes the derived defaults and the checks (the ruling after review 5 of 3a, 2026-12-11).
+
 ## After the last task
 
 1. Run the whole proof one time and keep the output: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_BUILD_WARNINGS=deny CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; in `client/`: `pnpm exec vitest run` and `pnpm exec tsc --noEmit`; in `example/`: `pnpm exec tsc --noEmit`; `target/release/ferrobase migrate check --app example`; in `e2e/`: `FERROBASE_E2E_PORT=4300 pnpm exec playwright test`, and the prebuilt config.
