@@ -1148,6 +1148,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "ipnet",
+ "miniz_oxide",
  "nix",
  "rusqlite",
  "serde",

@@ -39,6 +39,8 @@ tokio.workspace = true
 # The password hash (spec 13), and NFKC of names and passwords (spec 5.3).
 argon2.workspace = true
 unicode-normalization.workspace = true
+# The embedded list of common passwords is zlib data (spec 13; NOTICE has its source).
+miniz_oxide.workspace = true
 tempfile = { workspace = true, optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 

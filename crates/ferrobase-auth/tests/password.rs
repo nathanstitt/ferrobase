@@ -13,6 +13,7 @@ use ferrobase_auth::{
     settings::{AuthSettings, Sources},
 };
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 /// The settings with the given flags.
 fn settings_with(flags: &[(&str, &str)]) -> AuthSettings {
@@ -200,8 +201,8 @@ fn password_rules() {
     assert!(weak(&hasher, &"x".repeat(MAX_PASSWORD_BYTES + 1), &user).contains("256"));
     // 86 three-byte characters are 258 bytes and 86 characters.
     assert!(weak(&hasher, &"\u{20AC}".repeat(86), &user).contains("256"));
-    // The list: its entries of 12 characters or more, in any case.
-    for listed in ["unbelievable", "UNBELIEVABLE", "Masturbation", "contortionist"] {
+    // The list: its entries of 12 characters or more, in any case (ruling after Task 8: the larger list).
+    for listed in ["Password1234!", "PASSWORD1234!", "qwerty123456", "1QAZ2WSX3EDC", "FinalFantasy", "unbelievable", "Masturbation"] {
         assert!(weak(&hasher, listed, &user).contains("common"), "{listed}");
     }
     // The names of the user, in their normal form.
@@ -222,14 +223,20 @@ fn password_rules() {
     assert!(weak(&eight, "seven77", &user).contains('8'));
 }
 
-/// The common list is embedded, lower case, sorted by bytes, with no repeated entry.
+/// The common list is embedded, in the normal form (NFKC, lower case), sorted by bytes, with no repeated entry. It has
+/// the 100 000 most common passwords and each longer entry of the top million (ruling after Task 8).
 #[test]
 fn common_list_is_loaded() {
     let list = common_passwords();
-    assert!(list.len() > 9_000, "{}", list.len());
+    assert!(list.len() > 120_000, "{}", list.len());
     assert!(list.windows(2).all(|pair| pair[0] < pair[1]), "sorted, no repeat");
-    assert!(list.iter().all(|entry| !entry.is_empty() && *entry == entry.to_lowercase() && !entry.starts_with("# ")));
-    for entry in ["password", "123456", "unbelievable"] {
+    assert!(list.iter().all(|entry| {
+        let form: String = entry.nfkc().collect::<String>().to_lowercase();
+        !entry.is_empty() && *entry == form && !entry.contains(['\n', '\r'])
+    }));
+    let long = list.iter().filter(|entry| entry.chars().count() >= 12).count();
+    assert!(long > 25_000, "entries of 12 characters or more: {long}");
+    for entry in ["password", "123456", "unbelievable", "password1234!", "qwerty123456"] {
         assert!(list.binary_search(&entry).is_ok(), "{entry}");
     }
 }

@@ -73,6 +73,9 @@ ipnet = "2.12"
 url = "2.5"
 # NFKC of the sign-in names and the passwords of the auth crate (part 1c, spec sections 5.3 and 13).
 unicode-normalization = "0.1"
+# The inflate of the embedded list of common passwords of the auth crate (part 1c, spec section 13): zlib data, pure
+# Rust. The workspace has it already through other crates.
+miniz_oxide = "0.9"
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock
 # has them.

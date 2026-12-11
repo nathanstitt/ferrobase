@@ -41,14 +41,27 @@ const MAX_LANES: u32 = 16;
 /// The fixed text that the dummy hash hashes. It is no secret: no account has it.
 const DUMMY_TEXT: &[u8] = b"ferrobase dummy password, for the same work in each case";
 
-/// The common list: the file has a header of `#` lines, an empty line, then one password on each line.
-static COMMON: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let text = include_str!("common_passwords.txt");
-    let body = text.split_once("\n\n").map_or("", |(_, body)| body);
-    body.lines().filter(|line| !line.is_empty()).collect()
+/// The common list as zlib data: one password on each line, in the normal form (NFKC, lower case), sorted by bytes.
+/// `crates/ferrobase-auth/NOTICE` names its source, its version, how it was made, and its licence.
+static COMMON_ZLIB: &[u8] = include_bytes!("common_passwords.zlib");
+
+/// The most bytes of the inflated list. The list has about 1.2 MB; more is a damaged file.
+const COMMON_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The inflated text of the common list, or `None` when the embedded data does not inflate to UTF-8 text.
+static COMMON_TEXT: LazyLock<Option<String>> = LazyLock::new(|| {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(COMMON_ZLIB, COMMON_MAX_BYTES)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 });
 
-/// The embedded list of about 10 000 common passwords, in lower case, sorted by bytes (spec 13).
+/// The entries of the common list; empty when it does not load ([`Hasher::new`] then refuses to start).
+static COMMON: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    LazyLock::force(&COMMON_TEXT).as_deref().map_or_else(Vec::new, |text| text.lines().filter(|line| !line.is_empty()).collect())
+});
+
+/// The embedded list of common passwords, in the normal form (NFKC, lower case), sorted by bytes (spec 13): the
+/// 100 000 most common passwords of a public list, and each entry of 12 or more characters of its top million.
 #[must_use]
 pub fn common_passwords() -> &'static [&'static str] {
     &COMMON
@@ -115,8 +128,12 @@ impl Hasher {
     ///
     /// # Errors
     ///
-    /// `storage` when the parameters are not valid or the system gives no random bytes.
+    /// `storage` when the parameters are not valid, the system gives no random bytes, or the embedded list of common
+    /// passwords does not load (the rules never run without it).
     pub fn new(settings: &AuthSettings) -> AuthResult<Hasher> {
+        if COMMON.is_empty() {
+            return Err(AuthError::storage("the embedded list of common passwords does not load: the binary is damaged"));
+        }
         let params = Params::new(settings.argon2_memory_kib, settings.argon2_iterations, settings.argon2_lanes, Some(OUTPUT_BYTES))
             .map_err(|error| AuthError::storage(format!("the Argon2 parameters are not valid: {error}")))?;
         let dummy = hash_now(&params, DUMMY_TEXT)?;
