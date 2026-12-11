@@ -744,8 +744,37 @@ async fn a_held_native_task_holds_no_web_work() {
     h.send_one(change_home(&h, "MARKER_HELD"));
     tokio::time::timeout(HANG_GUARD, held).await.expect("the iOS task was not held").unwrap();
     built_of(&mut h, ClientPlatform::Web).await;
+    let chunks = h.kept.lazy_chunks();
     let (status, text) = h.lazy("app/second.tsx?rolldown-lazy=1", &page.client).await;
-    assert!(status < 500, "{status} {text:.300}");
+    // Review 16, item 6: the lazy compile ran while the native task was held: a chunk of the route, and one more chunk.
+    assert_eq!(status, 200, "{text:.300}");
+    assert!(text.contains("MARKER_SECOND"), "{text:.300}");
+    assert_eq!(h.kept.lazy_chunks(), chunks + 1);
+    release.send(()).unwrap();
+    built_of(&mut h, ClientPlatform::Ios).await;
+    h.stop().await;
+}
+
+/// Review 16, item 1: a `delivered` frame of a phone while a native task of its engine runs does not hold the loop: a
+/// lazy request and the web task of the next batch complete.
+#[tokio::test]
+async fn a_delivered_frame_during_a_native_task_holds_no_web_work() {
+    let mut h = ios().await;
+    let (page, _) = h.socket().await;
+    let (mut phone, _, first) = h.phone("ios").await;
+    assert_eq!(first["t"], "ready", "{first}");
+    let (held, release) = h.native_hooks.hold_native_task(Platform::Ios);
+    h.send_one(change_home(&h, "MARKER_HELD_D"));
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the iOS task was not held").unwrap();
+    built_of(&mut h, ClientPlatform::Web).await;
+    phone.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    let (status, text) = tokio::time::timeout(HANG_GUARD, h.lazy("app/second.tsx?rolldown-lazy=1", &page.client))
+        .await
+        .expect("the lazy request got no answer while the native task was held");
+    assert_eq!(status, 200, "{text:.300}");
+    let second = h.read("app/second.tsx");
+    h.send_one(h.write("app/second.tsx", &second.replace("MARKER_SECOND", "MARKER_SECOND_D")));
+    built_of(&mut h, ClientPlatform::Web).await;
     release.send(()).unwrap();
     built_of(&mut h, ClientPlatform::Ios).await;
     h.stop().await;

@@ -2061,7 +2061,7 @@ impl DevSession {
                 self.native_client(client, platform, NativeState::Gone, None);
             }
             ClientEvent::Delivered { file, platform, .. } if platform != ClientPlatform::Web => {
-                self.native_delivered(platform, &file).await;
+                self.native_delivered(platform, file);
             }
             ClientEvent::Log { client, platform, level, message } => self.emit(Event::Log { client, platform, level, message }),
             ClientEvent::Joined { client, .. } => {

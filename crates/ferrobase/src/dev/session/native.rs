@@ -443,10 +443,19 @@ pub(super) struct NativeJob {
     numbers: BTreeMap<ClientPlatform, u64>,
 }
 
+/// What the loop gives the native worker, in order.
+pub(super) enum NativeMessage {
+    /// The work of a batch.
+    Job(NativeJob),
+    /// A patch ran on a client of `platform` (a `delivered` frame). The worker records it with the engine (Review 16,
+    /// item 1): the loop never waits for the lock of an engine, which a task of the worker holds.
+    Delivered { platform: ClientPlatform, file: String },
+}
+
 /// The session's side of the native engines: the queue of the worker, and what the loop reads.
 #[derive(Default)]
 pub(super) struct NativeSide {
-    jobs: Option<mpsc::UnboundedSender<NativeJob>>,
+    jobs: Option<mpsc::UnboundedSender<NativeMessage>>,
     worker: Option<tokio::task::JoinHandle<()>>,
     /// The native engines of the `ready` event (after their first builds).
     ready: Vec<NativeReady>,
@@ -478,11 +487,26 @@ impl NativeWorker {
         let _ = self.events.send(event);
     }
 
-    /// Runs the jobs of `jobs` one at a time, until the session drops the sender.
-    async fn run(mut self, mut jobs: mpsc::UnboundedReceiver<NativeJob>) {
-        while let Some(job) = jobs.recv().await {
-            let work = self.native_work(&job.classified, job.classes, &job.numbers).await;
-            self.native_results(&job.changed, job.classes, work, job.schema_changed, job.started).await;
+    /// Runs the messages of `jobs` one at a time, until the session drops the sender.
+    async fn run(mut self, mut jobs: mpsc::UnboundedReceiver<NativeMessage>) {
+        while let Some(message) = jobs.recv().await {
+            match message {
+                NativeMessage::Job(job) => {
+                    let work = self.native_work(&job.classified, job.classes, &job.numbers).await;
+                    self.native_results(&job.changed, job.classes, work, job.schema_changed, job.started).await;
+                }
+                NativeMessage::Delivered { platform, file } => self.delivered(platform, &file).await,
+            }
+        }
+    }
+
+    /// A patch ran on a native client of `platform`: its engine records it. No task runs now (the worker runs one
+    /// message at a time), so the lock of the engine is free.
+    async fn delivered(&self, platform: ClientPlatform, file: &str) {
+        let Some(engine) = self.natives.get(&platform) else { return };
+        let state = engine.gate.state.read().await;
+        if let Some(dev) = &state.engine {
+            dev.delivered(file).await;
         }
     }
 
@@ -888,7 +912,7 @@ impl DevSession {
             }
         }
         // A worker that ended (a panic) takes no job; its engines stay at their last build.
-        if jobs.send(NativeJob { classified, classes, changed, schema_changed, started, numbers }).is_err() {
+        if jobs.send(NativeMessage::Job(NativeJob { classified, classes, changed, schema_changed, started, numbers })).is_err() {
             tracing::error!("the native engines stopped: a change is not built for a phone");
         }
     }
@@ -898,12 +922,13 @@ impl DevSession {
         self.emit(Event::Native { client, platform, state, fingerprint, warning: None });
     }
 
-    /// A patch ran on a native client: its engine records it.
-    pub(super) async fn native_delivered(&mut self, platform: ClientPlatform, file: &str) {
-        let Some(gate) = self.shared.native.gates.get(&platform).cloned() else { return };
-        let state = gate.state.read().await;
-        if let Some(dev) = &state.engine {
-            dev.delivered(file).await;
+    /// A patch ran on a native client: the worker gives it to the engine after the task that runs (Review 16, item 1).
+    /// The loop does not wait: a task holds the lock of its engine.
+    pub(super) fn native_delivered(&self, platform: ClientPlatform, file: String) {
+        let Some(jobs) = &self.natives.jobs else { return };
+        // A worker that ended (a panic) records nothing; its engines run no task again.
+        if jobs.send(NativeMessage::Delivered { platform, file }).is_err() {
+            tracing::warn!("the native engines stopped: a delivered patch is not recorded");
         }
     }
 
