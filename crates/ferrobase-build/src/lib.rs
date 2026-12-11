@@ -15,6 +15,7 @@ pub mod fixture_lock;
 pub mod module_order;
 mod native;
 mod output;
+mod pnpm_patches;
 mod public;
 mod quickjs;
 mod react_compiler;
@@ -39,6 +40,7 @@ pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
     no_duplicate_keys, read_manifest,
 };
+pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};

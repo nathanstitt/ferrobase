@@ -31,8 +31,6 @@ sha2.workspace = true
 thiserror.workspace = true
 # `build-native` writes the embedded Hermes compiler to a temporary directory for the command.
 tempfile.workspace = true
-# `ota patch` reads `patchedDependencies` of `pnpm-workspace.yaml` in each YAML form that pnpm reads (`ota::patch`).
-yaml-rust2.workspace = true
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only.

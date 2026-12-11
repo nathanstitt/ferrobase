@@ -141,30 +141,6 @@ fn workspace_root(app: &Path) -> PathBuf {
     app.ancestors().find(|dir| dir.join("pnpm-workspace.yaml").is_file()).unwrap_or(app).to_path_buf()
 }
 
-/// The entries of the top-level `patchedDependencies` of a `pnpm-workspace.yaml`, read with a YAML parser, so that each
-/// form that pnpm reads (block or flow map, quoted keys, comments) is seen. No such key, or a null value: no entries.
-fn workspace_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
-    use yaml_rust2::Yaml;
-    let documents = yaml_rust2::YamlLoader::load_from_str(text).map_err(|error| format!("it is not YAML: {error}"))?;
-    let map = match documents.into_iter().next() {
-        None | Some(Yaml::Null) => return Ok(vec![]),
-        Some(Yaml::Hash(map)) => map,
-        Some(_) => return Err("its top level is not a map".to_string()),
-    };
-    let wrong = || "patchedDependencies must map package names to patch files".to_string();
-    match map.get(&Yaml::String("patchedDependencies".to_string())) {
-        None | Some(Yaml::Null) => Ok(vec![]),
-        Some(Yaml::Hash(entries)) => entries
-            .iter()
-            .map(|(key, value)| match (key, value) {
-                (Yaml::String(key), Yaml::String(value)) => Ok((key.clone(), value.clone())),
-                _ => Err(wrong()),
-            })
-            .collect(),
-        Some(_) => Err(wrong()),
-    }
-}
-
 /// The entries of `pnpm.patchedDependencies` of a `package.json`. No such key: no entries.
 fn package_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
     let package: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("it is not JSON: {error}"))?;
@@ -206,11 +182,11 @@ fn resolved(path: &Path) -> PathBuf {
 
 /// Refuses another patch of this One in the workspace's `patchedDependencies`: of `pnpm-workspace.yaml` and of
 /// `pnpm.patchedDependencies` of `package.json`, both of the workspace root (pnpm reads both there). An entry is
-/// compared by the file that it names relative to the root (`ours`), not by its text.
+/// compared by the file that it names relative to the root (`ours`), not by its text. A key is of this One when it has
+/// no version, or a version or npm range that includes `ONE_VERSION` (`one@^2`; ruling after Task 18).
 fn check_no_other_patch(root: &Path, entry: &str, ours: &Path) -> Result<(), PatchError> {
-    let keys = [format!("one@{ONE_VERSION}"), "one".to_string()];
     let sources: [(&str, ReadEntries); 2] =
-        [("pnpm-workspace.yaml", workspace_patched_dependencies), ("package.json", package_patched_dependencies)];
+        [("pnpm-workspace.yaml", ferrobase_build::workspace_patched_dependencies), ("package.json", package_patched_dependencies)];
     for (name, read) in sources {
         let path = root.join(name);
         let text = match std::fs::read_to_string(&path) {
@@ -220,8 +196,12 @@ fn check_no_other_patch(root: &Path, entry: &str, ours: &Path) -> Result<(), Pat
         };
         let entries = read(&text).map_err(|reason| PatchError::Workspace { path: path.clone(), reason })?;
         let other = |value: &str| value != entry && resolved(&root.join(value)) != ours;
-        if let Some((key, existing)) = entries.into_iter().find(|(key, value)| keys.contains(key) && other(value)) {
-            return Err(PatchError::Conflict { workspace: path, key, existing, wanted: entry.to_string() });
+        for (key, existing) in entries {
+            let this_one = ferrobase_build::patch_key_includes(&key, "one", ONE_VERSION)
+                .map_err(|reason| PatchError::Workspace { path: path.clone(), reason })?;
+            if this_one && other(&existing) {
+                return Err(PatchError::Conflict { workspace: path, key, existing, wanted: entry.to_string() });
+            }
         }
     }
     Ok(())

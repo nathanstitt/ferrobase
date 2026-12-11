@@ -377,6 +377,65 @@ fn another_patch_of_the_same_one_in_each_yaml_form_is_patch_conflict() {
     }
 }
 
+/// Ruling after Task 18: a key with a version range (npm's range grammar, as pnpm reads it) that includes the installed
+/// One is a patch of this One (`patch_conflict`); a range that does not include it is a patch of another One. A key whose
+/// version part is no range cannot be read (`workspace_invalid`).
+#[test]
+fn a_patch_key_with_a_range_that_includes_this_one_is_patch_conflict() {
+    let including = [
+        "one@^2",
+        "one@^2.24.0",
+        "one@~2.24.0",
+        "one@~2.24",
+        "one@2.x",
+        "one@2.24.X",
+        "one@2",
+        "one@*",
+        "one@>=2.0.0 <3",
+        "one@>= 2.24.0",
+        "one@=2.24.0",
+        "one@v2.24.0",
+        "one@1.0.0 - 2.24.0",
+        "one@2.24 - 3",
+        "one@^1 || ^2",
+        "one@<3.0.0-0",
+        "one@>2.24.0-rc.1",
+        "one@",
+    ];
+    let excluding =
+        ["one@^3", "one@~2.23.0", "one@<2.24.0", "one@2.23.0", "one@>2.24.0", "one@1.0.0 - 2.23.9", "one@^1 || ^3", "one@^0.2.24"];
+    let write_entry = |app: &Path, key: &str| {
+        std::fs::write(app.join("pnpm-workspace.yaml"), format!("patchedDependencies:\n  '{key}': patches/mine.patch\n")).unwrap();
+    };
+    for key in including {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("app");
+        stand_in_app(&app, &[("one", "2.24.0")]);
+        write_entry(&app, key);
+        let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+        assert_eq!(error_code(&output), "patch_conflict", "{key}");
+        assert!(!app.join("patches").exists(), "{key}: a refused patch wrote a file");
+    }
+    for key in excluding {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("app");
+        stand_in_app(&app, &[("one", "2.24.0")]);
+        write_entry(&app, key);
+        let output = run(&["ota", "patch", "--app", text(&app)]);
+        assert_eq!(output.status.code(), Some(0), "{key}: {}", stderr(&output));
+    }
+    for key in ["one@not-a-range", "one@^2.24.0.1", "one@2 ||| 3", "one@>=2 <"] {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("app");
+        stand_in_app(&app, &[("one", "2.24.0")]);
+        write_entry(&app, key);
+        let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+        assert_eq!(error_code(&output), "workspace_invalid", "{key}");
+        let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains(key), "{message}");
+    }
+}
+
 /// Ruling after Task 17: `pnpm.patchedDependencies` of the root `package.json` (the workspace root, else the app) is
 /// read too: another patch of this One there is `patch_conflict`; the entry of this patch is no conflict.
 #[test]

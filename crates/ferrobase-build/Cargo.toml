@@ -24,6 +24,9 @@ oxc = { workspace = true, features = ["ast_visit"] }
 serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
+# `patchedDependencies` of `pnpm-workspace.yaml` in each YAML form that pnpm reads: the fingerprint and `ota patch`
+# read it with one reader (`pnpm_patches`).
+yaml-rust2.workspace = true
 sha2.workspace = true
 icu_normalizer.workspace = true
 sha1.workspace = true

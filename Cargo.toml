@@ -55,7 +55,7 @@ sha2 = "0.10"
 icu_normalizer = "2.4"
 # The source hash of Hermes bytecode (already in the lock).
 sha1 = "0.10"
-# A YAML 1.2 parser for `pnpm-workspace.yaml` (`ota patch`). No `encoding` feature: the file is read as UTF-8 text.
+# A YAML 1.2 parser for `pnpm-workspace.yaml` (the fingerprint and `ota patch`). No `encoding` feature: the file is read as UTF-8 text.
 yaml-rust2 = { version = "0.13", default-features = false }
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock

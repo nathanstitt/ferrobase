@@ -736,13 +736,13 @@ fn patches(app: &Path, package: &serde_json::Value) -> Result<Vec<Patch>, BuildE
         let workspace = app.join("pnpm-workspace.yaml");
         let (_, bytes) = read_app_file(app, "pnpm-workspace.yaml", &workspace)?;
         let text = String::from_utf8(bytes).map_err(|_| fail("pnpm-workspace.yaml is not UTF-8"))?;
-        found.extend(workspace_patches(&text)?.into_iter().map(|(key, file)| (key, file, None)));
+        found.extend(workspace_patches("pnpm-workspace.yaml", &text)?.into_iter().map(|(key, file)| (key, file, None)));
     } else if let Some(root) = root {
         // Exactly these two files of the root are read; nothing else outside the app.
         let yaml = root.join("pnpm-workspace.yaml");
         let shown = sources::display(app, &yaml);
         let text = String::from_utf8(read(app, &yaml)?).map_err(|_| fail(format!("{shown} is not UTF-8")))?;
-        found.extend(workspace_patches(&text)?.into_iter().map(|(key, file)| (key, file, Some(root.clone()))));
+        found.extend(workspace_patches(&shown, &text)?.into_iter().map(|(key, file)| (key, file, Some(root.clone()))));
         let manifest = root.join("package.json");
         if entry_exists(app, &manifest)? && exact(app, &root, Path::new("package.json"))? {
             for (key, file) in package_patches(&read_json(app, &manifest)?)? {
@@ -794,76 +794,15 @@ fn patched_name(key: &str) -> Option<&str> {
     (sources::package_name(name) == Some(name)).then_some(name)
 }
 
-/// The entries of the top-level map `patchedDependencies` of a `pnpm-workspace.yaml`, read with an exact
-/// parser of the one form pnpm writes: the key alone on its line, then one `key: value` line for each
-/// entry, indented, with plain or quoted scalars. Blank lines and comment lines are allowed. Any other
-/// form inside the map is an error.
-fn workspace_patches(text: &str) -> Result<Vec<(String, String)>, BuildError> {
-    let wrong = |line: &str| {
-        fail(format!(
-            "pnpm-workspace.yaml: cannot read the patchedDependencies line {:?}; write one `name@version: path` line for each patch",
-            line.trim()
-        ))
-    };
-    let mut found = vec![];
-    let mut inside = false;
-    for line in text.lines() {
-        let content = line.trim();
-        if content.is_empty() || content.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with([' ', '\t']) {
-            inside = false;
-            let key = ["patchedDependencies:", "\"patchedDependencies\":", "'patchedDependencies':"]
-                .iter()
-                .find_map(|key| line.strip_prefix(key));
-            if let Some(rest) = key {
-                let rest = rest.trim();
-                if !(rest.is_empty() || rest.starts_with('#') || rest == "{}") {
-                    return Err(wrong(line));
-                }
-                inside = rest.is_empty() || rest.starts_with('#');
-            }
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        if line.starts_with('\t') {
-            return Err(wrong(line));
-        }
-        let (key, rest) = yaml_scalar(content).ok_or_else(|| wrong(line))?;
-        let value = rest.trim_start().strip_prefix(':').ok_or_else(|| wrong(line))?.trim();
-        let (file, tail) = yaml_scalar(value).ok_or_else(|| wrong(line))?;
-        if file.is_empty() || !tail.trim().is_empty() {
-            return Err(wrong(line));
-        }
-        found.push((key, file));
+/// The entries of the top-level map `patchedDependencies` of the `pnpm-workspace.yaml` `shown`, read with the
+/// YAML reader of `ota patch` (each form that pnpm reads: block or flow map, quoted keys, comments; ruling after
+/// Task 18). A file that is not YAML, a map that is not of texts, or an empty patch file is an error.
+fn workspace_patches(shown: &str, text: &str) -> Result<Vec<(String, String)>, BuildError> {
+    let entries = crate::workspace_patched_dependencies(text).map_err(|reason| fail(format!("{shown}: {reason}")))?;
+    if let Some((key, _)) = entries.iter().find(|(_, file)| file.is_empty()) {
+        return Err(fail(format!("{shown}: patchedDependencies gives no patch file for {key:?}")));
     }
-    Ok(found)
-}
-
-/// One YAML scalar at the start of `text`: quoted ('…' or "…" with no escape), or plain up to `: ` or the
-/// end. Returns the scalar and the rest.
-fn yaml_scalar(text: &str) -> Option<(String, &str)> {
-    let first = text.chars().next()?;
-    if first == '\'' || first == '"' {
-        let end = text[1..].find(first)? + 1;
-        let inner = &text[1..end];
-        if first == '"' && inner.contains('\\') {
-            return None;
-        }
-        return Some((inner.to_string(), &text[end + 1..]));
-    }
-    if "{[&*!|>%@`".contains(first) {
-        return None;
-    }
-    let end = text.find(": ").or_else(|| text.ends_with(':').then(|| text.len() - 1)).unwrap_or(text.len());
-    let plain = text[..end].trim_end();
-    if plain.contains(" #") {
-        return None;
-    }
-    Some((plain.to_string(), &text[end..]))
+    Ok(entries)
 }
 
 /// The candidate packages that are installed, by name, with their canonical roots: the app's

@@ -741,9 +741,24 @@ fn patches_of_the_workspace_file_count_and_a_missing_patch_is_an_error() {
     assert_eq!(error.code(), "fingerprint", "{error}");
     assert!(error.to_string().contains("patches/missing.patch"), "{error}");
 
-    // A form the parser does not know is an error, not an empty list.
-    write(&app, "pnpm-workspace.yaml", "patchedDependencies: { pkg-a: x.patch }\n");
-    assert_eq!(fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "fingerprint");
+    // Ruling after Task 18: the file is read with the YAML reader of `ota patch`, so a flow map gives the same inputs
+    // as the block form.
+    for yaml in [
+        "patchedDependencies: { pkg-a@1.0.0: patches/pkg-a@1.0.0.patch }\n",
+        "patchedDependencies: {\n  \"pkg-a@1.0.0\": patches/pkg-a@1.0.0.patch\n}\n",
+        "\"patchedDependencies\": {pkg-a@1.0.0: patches/pkg-a@1.0.0.patch} # the patches\n",
+    ] {
+        write(&app, "pnpm-workspace.yaml", yaml);
+        let (ios3, android3) = both(&app);
+        assert_eq!((&ios3.value, &android3.value), (&ios2.value, &android2.value), "{yaml}");
+    }
+    // A file that is not YAML, or a map that is not of texts, is an error, not an empty list.
+    for yaml in ["patchedDependencies: { pkg-a: x.patch\n", "patchedDependencies:\n  - pkg-a\n", "patchedDependencies:\n  pkg-a: [a]\n"] {
+        write(&app, "pnpm-workspace.yaml", yaml);
+        let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+        assert_eq!(error.code(), "fingerprint", "{yaml}");
+        assert!(error.to_string().contains("pnpm-workspace.yaml"), "{error}");
+    }
 }
 
 #[test]
