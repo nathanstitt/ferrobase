@@ -246,12 +246,18 @@ fi
 [ "$BINARY_RV" = "$RV" ] \
     || fail_setup "the release binary is stale: its runtime version is $BINARY_RV, the fingerprint of the sources is $RV; run e2e-native/build-binaries.sh $PLATFORM"
 record ok "the binary record equals this build's (fingerprint $RV$([ "$PLATFORM" = android ] && echo ", $(grep -c '^asset ' "$RUN/binary.record") assets"))"
-# The embedded manifest of each copy: the output of `ota embed` (on iOS it also checks the bundle's link set against
-# what the Release pod compiled).
-EMBEDDED=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle" 2> "$RUN/embed.err") \
+# The embedded manifest of each copy: the output of `ota embed`. On iOS it also checks the bundle's link set against
+# what the Release pod compiled, and needs a file for the link-set record (the binary keeps its own).
+RECORD_OUT=()
+RECORD_OUT_OFF=()
+if [ "$PLATFORM" = ios ]; then
+    RECORD_OUT=(--record-out "$RUN/link-set.json")
+    RECORD_OUT_OFF=(--record-out "$RUN/link-set-off.json")
+fi
+EMBEDDED=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle" ${RECORD_OUT[@]+"${RECORD_OUT[@]}"} 2> "$RUN/embed.err") \
     || fail_setup "ferrobase ota embed failed: $(tail -3 "$RUN/embed.err")"
-EMBEDDED_OFF=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle-off" 2> "$RUN/embed-off.err") \
-    || fail_setup "ferrobase ota embed (compiler off) failed: $(tail -3 "$RUN/embed-off.err")"
+EMBEDDED_OFF=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle-off" ${RECORD_OUT_OFF[@]+"${RECORD_OUT_OFF[@]}"} \
+    2> "$RUN/embed-off.err") || fail_setup "ferrobase ota embed (compiler off) failed: $(tail -3 "$RUN/embed-off.err")"
 # prepare_binary checks each of its steps itself: in a `||` or `!` context, `set -e` does not act inside a function.
 if ! prepare_binary "$RUN/bundle" "$EMBEDDED" "$RUN/copy" > "$RUN/prepare.log" 2>&1; then
     fail_setup "the copy of the binary failed: $(tail -3 "$RUN/prepare.log" | tr '\n' ' ') (see $RUN/prepare.log)"
