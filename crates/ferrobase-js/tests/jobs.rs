@@ -226,10 +226,11 @@ impl Server {
     }
 }
 
-/// The job `always-fails` counts its runs in a row (with its attempt), then throws. A run again writes other values at
-/// write 0: a divergence of the job write keys, so the row is a new write with a random id (spec 11.4).
+/// The job `always-fails` counts its runs in a row (with its attempt), then throws. Each attempt writes with its own
+/// key (spec 11.4), so each run makes a new row; with no key, a run again would diverge and update the row of the run
+/// before (create-as-update).
 const FAILS_ALWAYS: &str = "jobs.define('always-fails', async ({ job }) => {
-    await db.create('notes/results', { name: 'always-fails', attempt: job.attempt })
+    await db.create('notes/results', { name: 'always-fails', attempt: job.attempt }, { key: `always-fails-attempt-${job.attempt}` })
     throw new Error('the job fails')
 })
 ";
@@ -302,7 +303,7 @@ async fn the_attempts_of_jobs_define_replace_the_default() {
     let server = server_with_jobs(
         SCHEMA,
         "jobs.define('two', async ({ job }) => {
-    await db.create('notes/results', { name: 'two', attempt: job.attempt })
+    await db.create('notes/results', { name: 'two', attempt: job.attempt }, { key: `two-of-attempt-${job.attempt}` })
     throw new Error('the job fails')
 }, { attempts: 2 })
 ",
@@ -654,6 +655,10 @@ async fn q1_a_retry_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
     server.idle().await;
     let row = |id: &str| server.job_rows().into_iter().find(|row| row.id == id);
     assert_eq!(row(&first).map(|row| row.state), Some("replaced".to_string()));
+    // The row keeps the error of its own attempt, and names its twin.
+    let error = row(&first).and_then(|row| row.error).unwrap_or_default();
+    assert!(error.starts_with("the first fails\n"), "{error}");
+    assert!(error.ends_with(&format!("\nreplaced_by: {twin}")), "{error}");
     let replaced = server.events.named("job_replaced");
     assert_eq!(replaced.len(), 1, "{:?}", server.events.all());
     assert_eq!((replaced[0].field("job_id"), replaced[0].field("by")), (Some(first.as_str()), Some(twin.as_str())));
@@ -692,6 +697,11 @@ async fn q1_a_recovery_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
     server.idle().await;
     let rows = server.job_rows();
     assert_eq!(rows.iter().map(|row| (row.id.as_str(), row.state.as_str())).collect::<Vec<_>>(), [(cut.as_str(), "replaced")]);
+    assert_eq!(
+        rows[0].error.as_deref(),
+        Some(format!("server_stopped: the server stopped during the attempt\nreplaced_by: {twin}").as_str()),
+        "the row keeps the error of its own attempt (the stop), and names its twin"
+    );
     assert_eq!(server.runs(), 1, "the twin did not run");
 }
 
@@ -772,9 +782,11 @@ jobs.define('ids', async ({ payload, job }) => {
     }
 }
 
-/// A claim that fails (a trigger refuses it) makes the runner wait on the job clock: 1 s, then 2 s, with one
-/// `job_claim_failed` event for each step. When the claim works again, the job runs. Mutation: no backoff (the runner
-/// waits for the next event, and the due job is that event) → the second failure comes with no move of the clock.
+/// A claim that fails (a trigger refuses it) makes the runner wait on the job clock: 1 s, doubled at each failure, at
+/// most 60 s, with one `job_claim_failed` event for each step. When the claim works again, the job runs, and the next
+/// failure waits 1 s again. Mutations: no backoff (the runner waits for the next event, and the due job is that event)
+/// → the second failure comes with no move of the clock; no cap → the seventh wait is 64 s, so the eighth failure does
+/// not come at 60 s (its hang guard fails the test); no reset after a claim that worked → the last step is 60000.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_claim_waits_with_a_backoff_on_the_clock() {
     let server = server_with_jobs(SCHEMA, RECORDS);
@@ -786,17 +798,29 @@ async fn a_failed_claim_waits_with_a_backoff_on_the_clock() {
         let wait = server.jobs.claims_failed_for_tests(count);
         async move { tokio::time::timeout(HANG_GUARD, wait).await.unwrap_or_else(|_| panic!("{count} claims did not fail")) }
     };
-    failures(1).await;
-    server.advance(ms(1_000));
-    failures(2).await;
-    let failed = server.events.named("job_claim_failed");
-    let steps: Vec<Option<&str>> = failed.iter().map(|event| event.field("backoff_ms")).collect();
-    assert_eq!(steps, [Some("1000"), Some("2000")]);
+    // The wait doubles from 1 s and stops at 60 s: each failure comes only after the test moves the clock by the wait
+    // before it.
+    let doubling = [1_000_u64, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
+    for (count, wait) in (1..).zip(doubling) {
+        failures(count).await;
+        server.advance(ms(wait));
+    }
+    failures(9).await;
+    let steps = |events: Vec<ferrobase_testlog::Event>| -> Vec<String> {
+        events.iter().map(|event| event.field("backoff_ms").unwrap_or("none").to_string()).collect()
+    };
+    let expected: Vec<String> = doubling.iter().chain([60_000].iter()).map(ToString::to_string).collect();
+    assert_eq!(steps(server.events.named("job_claim_failed")), expected, "the wait doubles and stops at 60 s");
     server.db.with_writer(|conn| conn.execute_batch("DROP TRIGGER refuse_claim")).unwrap().unwrap();
-    server.advance(ms(2_000));
+    server.advance(ms(60_000));
     server.idle().await;
     assert_eq!(server.attempts_of("record"), [1]);
-    assert_eq!(server.events.named("job_claim_failed").len(), 2);
+    // After a claim that worked, the next failure waits 1 s again.
+    server.db.with_writer(move |conn| conn.execute_batch(refuse)).unwrap().unwrap();
+    server.enqueue("record", "{}");
+    failures(10).await;
+    let last = steps(server.events.named("job_claim_failed")).pop();
+    assert_eq!(last.as_deref(), Some("1000"), "the wait starts again at 1 s after a claim that worked");
 }
 
 /// Q5 (review of Task 3): a job whose promise nothing can resolve is a failed attempt.
@@ -807,4 +831,120 @@ async fn q5_never_ends_is_a_failed_attempt() {
     server.idle().await;
     let row = server.job_row("n");
     assert_eq!((row.state.as_str(), row.error.as_deref()), ("failed", Some("error: never_ends")));
+}
+
+impl Server {
+    /// The rows of `notes/results` as (id, name, text), sorted by id.
+    fn rows_with_ids(&self) -> Vec<(String, String, Option<String>)> {
+        let mut rows: Vec<(String, String, Option<String>)> = self
+            .db
+            .find_records(&Authority::Full, &results(), None, &[], None)
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let text = |name: &str| match row.get(name) {
+                    Some(Value::Text(text)) => Some(text.clone()),
+                    _ => None,
+                };
+                (text("id").unwrap_or_default(), text("name").unwrap_or_default(), text("text"))
+            })
+            .collect();
+        rows.sort();
+        rows
+    }
+}
+
+/// Q6 (review of the job fixes; the ruling of 2026-12-10 that the owner accepted): a create whose id is a `newId()` of
+/// the run diverges in the rerun (other values); the first run made the row, so the create becomes an update of that
+/// row with the new values, and the job ends. Mutation: no create-as-update (the create goes out as a create) → each
+/// rerun fails with `conflict`, and the job ends `failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q6_a_rerun_create_of_an_id_of_the_run_updates_the_row_of_the_first_run() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "import { newId } from 'ferrobase:server'
+jobs.define('d', async ({ job }) => {
+    const a = newId()
+    await db.create('notes/results', { id: a, name: 'v' + job.attempt })
+    if (job.attempt === 1) throw new Error('fail after the write')
+}, { attempts: 3 })
+",
+    );
+    let job = server.enqueue("d", "{}");
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+    let id = ferrobase_data::job_ulid(&job, "n:0:0").unwrap();
+    assert_eq!(server.rows_with_ids(), [(id, "v2".to_string(), None)], "one row with the latest values");
+    let events = server.events.named("job_create_as_update");
+    assert_eq!(events.len(), 1, "{:?}", server.events.all());
+    assert_eq!((events[0].field("job_id"), events[0].field("collection")), (Some(job.as_str()), Some("notes/results")));
+}
+
+/// The twin of Q6: a create with an id that the app gave (not an id of the run) stays a create in the rerun: it fails
+/// with `conflict`, and no create becomes an update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rerun_create_of_an_id_that_the_app_gave_stays_a_create() {
+    let given = test_id("given");
+    let server = server_with_jobs(
+        SCHEMA,
+        &format!(
+            "jobs.define('d', async ({{ job }}) => {{
+    await db.create('notes/results', {{ id: '{given}', name: 'v' + job.attempt }})
+    if (job.attempt === 1) throw new Error('fail after the write')
+}}, {{ attempts: 2 }})
+"
+        ),
+    );
+    server.enqueue("d", "{}");
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    let row = server.job_row("d");
+    assert_eq!(row.state, "failed");
+    assert!(row.error.as_deref().is_some_and(|error| error.contains("exists already")), "{row:?}");
+    assert_eq!(server.rows_with_ids(), [(given, "v1".to_string(), None)]);
+    assert!(server.events.named("job_create_as_update").is_empty());
+}
+
+/// Q8 (review of the job fixes): the rerun changes at its second write. The writes before it replay (A keeps its id);
+/// C and D were sent before the answer that reports the divergence, so they keep the ids of the run, and the rows of
+/// the first run with those ids (B and B2) are updated (create-as-update); E comes after that answer and gets a random
+/// id. One divergence event, two create-as-update events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q8_the_ids_of_the_run_after_the_first_differing_write() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('x', async ({ job }) => {
+    await db.create('notes/results', { name: 'A', text: job.id })
+    if (job.attempt === 1) { await db.create('notes/results', { name: 'B', text: job.id }); await db.create('notes/results', { name: 'B2', text: job.id }); throw new Error('f') }
+    await Promise.all([db.create('notes/results', { name: 'C', text: job.id }), db.create('notes/results', { name: 'D', text: job.id })])
+    await db.create('notes/results', { name: 'E', text: job.id })
+})
+",
+    );
+    let job = server.enqueue("x", "{}");
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    assert!(server.job_rows().is_empty(), "{:?}", server.job_rows());
+    let rows = server.rows_with_ids();
+    let id = |label: &str| ferrobase_data::job_ulid(&job, label).unwrap();
+    let of = |name: &str| rows.iter().filter(|row| row.1 == name).map(|row| row.0.clone()).collect::<Vec<_>>();
+    assert_eq!(of("A"), [id("w:0:0")], "{rows:?}");
+    assert!(of("B").is_empty() && of("B2").is_empty(), "{rows:?}");
+    let mut sent_before = [of("C"), of("D")].concat();
+    sent_before.sort();
+    let mut fixed = vec![id("w:1:0"), id("w:2:0")];
+    fixed.sort();
+    assert_eq!(sent_before, fixed, "{rows:?}");
+    let e = of("E");
+    assert_eq!(e.len(), 1);
+    assert!(e[0] != id("w:3:0") && e[0][..10] != job[..10], "E kept a fixed id: {rows:?}");
+    let diverged = server.events.named("job_replay_diverged");
+    assert_eq!(diverged.len(), 1);
+    // The event of a primitive of the run is in the span of the run (the blocking work carries its context).
+    assert_eq!(diverged[0].spans.last().map(|(name, _)| name.as_str()), Some("ferrobase.job"), "{diverged:?}");
+    assert_eq!(server.events.named("job_create_as_update").len(), 2);
 }

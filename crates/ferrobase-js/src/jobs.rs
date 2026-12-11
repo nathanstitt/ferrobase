@@ -214,7 +214,9 @@ fn attempts_limit(registrations: &Registrations, settings: &JobSettings, name: &
 
 /// Runs `work` on tokio's blocking pool; the error is its text. A panic of the work is an error too.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    match tokio::task::spawn_blocking(work).await {
+    // The work runs in the context of its caller (the span of a run, the subscriber of the runner).
+    let context = crate::TraceContext::capture();
+    match tokio::task::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(error) => Err(format!("a database call of the job runner failed: {error}")),
     }

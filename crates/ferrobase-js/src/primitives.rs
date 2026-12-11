@@ -423,7 +423,9 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest
 
 /// Runs `work` on tokio's blocking pool. A panic of the work is a server error.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
-    match tokio::task::spawn_blocking(work).await {
+    // The work runs in the context of its call (its span and its subscriber), as the writer does.
+    let context = crate::TraceContext::capture();
+    match tokio::task::spawn_blocking(move || context.run(work)).await {
         Ok(result) => result,
         Err(cause) => Err(error("server_error", format!("a database call of server code failed: {cause}"))),
     }
@@ -700,28 +702,39 @@ struct Target {
     key: Option<JobWriteKey>,
     /// The job run of the call, for a write with a key.
     run: Option<JobRun>,
-    /// The places of the create ops whose id the run made (`makeId`).
+    /// The places of the create ops whose id the run made (`makeId`, also through `newId()`).
     generated: Vec<usize>,
 }
 
-/// Gives each create op at a place of `generated` a new random id.
-fn give_random_ids(ops: &mut [Op], generated: &[usize]) {
-    for place in generated {
-        if let Some(Op::Insert { row, .. }) = ops.get_mut(*place) {
-            row.insert("id".to_string(), RowValue::Text(random_id()));
+/// After a divergence of the job run `run` (spec 11.4; the ruling of 2026-12-10): each create op at a place of
+/// `generated` (an id that the run made) whose row exists (an earlier run made it) becomes an update of that row with
+/// the values of the create, and the `warn` event `job_create_as_update` says so. The update rule of the authority of
+/// the write applies. A create whose row does not exist keeps its id and stays a create.
+///
+/// # Errors
+///
+/// The read of a row failed.
+fn creates_as_updates(database: &Database, run: &JobRun, ops: &mut [Op], generated: &[usize]) -> Result<(), DbError> {
+    for &place in generated {
+        let Some(Op::Insert { collection, row }) = ops.get(place) else { continue };
+        let Some(RowValue::Text(id)) = row.get("id") else { continue };
+        let id = RowId::from(id.clone());
+        // The run reads its own row, whatever the authority of the write: only the update below is checked by rules.
+        if database.get_record(&Authority::Full, collection, &id).map_err(|cause| DbError::from(&cause))?.is_none() {
+            continue;
         }
+        tracing::warn!(
+            job_id = %run.id,
+            collection = %collection,
+            place,
+            "job_create_as_update: a create of a run again has an id of the run whose row an earlier run made; it updates that row"
+        );
+        let mut set = row.clone();
+        set.remove("id");
+        let collection = collection.clone();
+        ops[place] = Op::Update { collection, id, set };
     }
-}
-
-/// A new random ULID of the time now.
-fn random_id() -> String {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
-    let mut random = [0_u8; 10];
-    // With no random source the id still differs by its time and from the fixed ids of the run.
-    let _ = getrandom::fill(&mut random);
-    ferrobase_data::new_ulid(now_ms, random)
+    Ok(())
 }
 
 /// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
@@ -749,10 +762,10 @@ fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, c
         (Some(Ok(_)), key, _) => (key, true),
         (None, key, _) => (key, false),
     };
-    // A run that diverged gains nothing from fixed ids: an id that the run made gets a random one, so that this new
-    // write does not meet the row of the earlier run (spec 11.4).
-    if run.as_ref().is_some_and(JobRun::has_diverged) {
-        give_random_ids(&mut ops, &generated);
+    // After a divergence a create with an id of the run meets the row that an earlier run made with it: it updates that
+    // row, so the run ends with the values of this run and no `conflict` (spec 11.4).
+    if let Some(run) = run.as_ref().filter(|run| run.has_diverged()) {
+        creates_as_updates(database, run, &mut ops, &generated)?;
     }
     let mut session = if replayed { None } else { pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))? };
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {

@@ -398,68 +398,81 @@ fn capped(write: usize, cap: usize) -> (Arc<Pool>, Arc<TestTimer>) {
     (pool_at(GATED, settings, &timer), timer)
 }
 
+/// The orders of a give-up and a drop of the held server session, each forced (the reviewer's probe 1 had them race,
+/// and the give-up never came first): the give-up first (the waiter gets `Busy`, then the drop frees the cap); the
+/// drop first (the waiter gets the session before its end); and both at one wake of the waiter (the timer is past the
+/// end and the cap is free: the session goes to the waiter, which was in the line). After each order the cap and the
+/// counts are whole.
 #[test]
 fn a_drop_of_a_server_session_that_races_a_give_up_keeps_the_cap_and_the_counts() {
     let (pool, timer) = capped(2, 1);
-    let wait = Duration::from_micros(200);
-    for _ in 0..300 {
+    let wait = Duration::from_millis(1);
+    let mut answers = Vec::new();
+    for order in ["give-up first", "drop first", "one wake"] {
         let held = pool.server_session(SessionFor::Transaction, far()).unwrap().unwrap();
         let waiter = pool.clone();
         let until = timer.now() + wait;
         let answer = on_thread(move || waiter.server_session(SessionFor::Transaction, until).map(|lease| lease.is_some()));
         pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
-        // The give-up and the drop race: one thread fires the end of the wait (the timer and its wake) while this one
-        // drops the held session.
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        let (firer, start, clock) = (pool.clone(), barrier.clone(), timer.clone());
-        let fired = on_thread(move || {
-            start.wait();
-            clock.advance(wait);
-            firer.wake_limits_for_tests();
-        });
-        barrier.wait();
-        assert!(pool.counts().server_sessions <= 1);
-        drop(held);
-        within_guard(&fired, "the end of the wait");
+        match order {
+            "give-up first" => {
+                timer.advance(wait);
+                pool.wake_limits_for_tests();
+                pool.wait_for_counts(|counts| counts.waiting_server_sessions == 0);
+                assert_eq!(pool.counts().server_sessions, 1, "{order}: the held session keeps the cap");
+                drop(held);
+            }
+            "drop first" => drop(held),
+            // The timer moves with no wake: the waiter reads it only at the wake that the drop sends.
+            _ => {
+                timer.advance(wait);
+                drop(held);
+            }
+        }
         let answer = within_guard(&answer, "the answer of the racing server session");
+        answers.push((order, answer.is_ok_and(|got| got)));
         let counts = pool.counts();
         assert_eq!(
             (counts.server_sessions, counts.waiting_server_sessions, counts.waiting_sessions, counts.free_write),
             (0, 0, 0, 2),
-            "{answer:?} {counts:?}"
+            "{order}: {counts:?}"
         );
     }
+    assert_eq!(answers, [("give-up first", false), ("drop first", true), ("one wake", true)], "each order happened");
 }
 
 #[test]
 fn the_cap_holds_while_many_server_sessions_come_and_go() {
     let (pool, timer) = capped(4, 2);
     let most = Arc::new(std::sync::Mutex::new(0_usize));
-    // The odd threads give their wait up when the held timer passes its end: a firer thread moves the timer and wakes
-    // the waits until the workers end, so the give-ups race the grants and the drops.
-    let working = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let firer = {
-        let (pool, timer, working) = (pool.clone(), timer.clone(), working.clone());
-        on_thread(move || {
-            while working.load(std::sync::atomic::Ordering::SeqCst) {
-                timer.advance(Duration::from_micros(50));
-                pool.wake_limits_for_tests();
-                std::thread::yield_now();
-            }
-        })
-    };
+    let give_ups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The odd threads give their wait up when the held timer passes its end. Each odd thread fires the end of its own
+    // wait: before it waits, it moves the timer past the end of the wait of the odd thread before it and wakes the
+    // waits, so the give-ups race the grants and the drops of the other threads (an event of each round, not a loop).
     let ends: Vec<Receiver<()>> = (0..16)
         .map(|thread| {
-            let (pool, timer, most) = (pool.clone(), timer.clone(), most.clone());
+            let (pool, timer, most, give_ups) = (pool.clone(), timer.clone(), most.clone(), give_ups.clone());
             on_thread(move || {
                 for _ in 0..200 {
-                    let until = if thread % 2 == 0 { far() } else { timer.now() + Duration::from_micros(50) };
-                    if let Ok(Some(lease)) = pool.server_session(SessionFor::Transaction, until) {
-                        let held = pool.counts().server_sessions;
-                        let mut most = most.lock().unwrap();
-                        *most = (*most).max(held);
-                        drop(most);
-                        drop(lease);
+                    let until = if thread % 2 == 0 {
+                        far()
+                    } else {
+                        timer.advance(Duration::from_micros(50));
+                        pool.wake_limits_for_tests();
+                        timer.now() + Duration::from_micros(50)
+                    };
+                    match pool.server_session(SessionFor::Transaction, until) {
+                        Ok(Some(lease)) => {
+                            let held = pool.counts().server_sessions;
+                            let mut most = most.lock().unwrap();
+                            *most = (*most).max(held);
+                            drop(most);
+                            drop(lease);
+                        }
+                        Ok(None) => panic!("the bundle has hooks: a transaction needs a server session"),
+                        Err(_) => {
+                            give_ups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             })
@@ -468,10 +481,9 @@ fn the_cap_holds_while_many_server_sessions_come_and_go() {
     for end in &ends {
         within_guard(end, "the end of a thread of server sessions");
     }
-    working.store(false, std::sync::atomic::Ordering::SeqCst);
-    within_guard(&firer, "the end of the firer");
     assert!(*most.lock().unwrap() <= 2, "most {}", most.lock().unwrap());
     assert!(*most.lock().unwrap() >= 1, "no server session was held");
+    assert!(give_ups.load(std::sync::atomic::Ordering::SeqCst) >= 1, "no wait was given up");
     let counts = pool.counts();
     assert_eq!((counts.server_sessions, counts.waiting_server_sessions, counts.free_write), (0, 0, 4), "{counts:?}");
 }

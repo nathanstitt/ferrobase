@@ -73,3 +73,14 @@ pub struct Entered<'a> {
     _span: tracing::span::Entered<'a>,
     _default: Option<tracing::dispatcher::DefaultGuard>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TraceContext;
+
+    #[test]
+    fn a_thread_with_no_subscriber_gives_no_dispatcher() {
+        let context = std::thread::spawn(TraceContext::capture).join().unwrap();
+        assert!(context.dispatch.is_none(), "{:?}", context.dispatch);
+    }
+}

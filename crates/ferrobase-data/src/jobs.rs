@@ -159,6 +159,9 @@ const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1
 /// The error that a recovered row at its limit gets: the stop of the server cut its last run.
 const STOPPED_AT_LIMIT: &str = "server_stopped: the server stopped during the last attempt";
 
+/// The error of an attempt that a stop of the server cut, which a recovered row that its twin replaces keeps.
+const STOPPED: &str = "server_stopped: the server stopped during the attempt";
+
 /// Serves one command of the job runner on the writer's connection, at the writer's time `now_ms`, in its own small
 /// transaction.
 pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> Result<JobAnswer, WriteError> {
@@ -179,7 +182,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                 JobEnd::Done => tx.execute("DELETE FROM _jobs WHERE id = ?1", [&id]),
                 JobEnd::Retry { run_at_ms, error } => match waiting_twin(&tx, &id).map_err(write_storage)? {
                     Some(twin) => {
-                        let changed = replace(&tx, &id, &twin, now_ms);
+                        let changed = replace(&tx, &id, (&error, &twin), now_ms);
                         replaced_by = Some(twin);
                         changed
                     }
@@ -208,7 +211,7 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
                     match waiting_twin(&tx, &id).map_err(write_storage)? {
                         Some(twin) => {
                             log_replaced(&id, &twin);
-                            replace(&tx, &id, &twin, now_ms)
+                            replace(&tx, &id, (STOPPED, &twin), now_ms)
                         }
                         None => tx.execute(
                             "UPDATE _jobs SET state = 'waiting', run_at = ?2, updated_at = ?2 WHERE id = ?1 AND state = 'running'",
@@ -238,11 +241,14 @@ fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>>
     .optional()
 }
 
-/// Ends the row `id` as `replaced` by its waiting twin `twin` (a final state).
-fn replace(conn: &Connection, id: &str, twin: &str, now_ms: i64) -> rusqlite::Result<usize> {
+/// Ends the row `id` as `replaced` by its waiting twin `twin` (a final state). Its error is the error of its own last
+/// attempt (`own`), cut so that the whole fits [`MAX_JOB_ERROR`], and a line `replaced_by: <twin>`.
+fn replace(conn: &Connection, id: &str, (own, twin): (&str, &str), now_ms: i64) -> rusqlite::Result<usize> {
+    let by = format!("\nreplaced_by: {twin}");
+    let own = cut_to(own, MAX_JOB_ERROR.saturating_sub(by.len()));
     conn.execute(
         "UPDATE _jobs SET state = 'replaced', error = ?2, updated_at = ?3 WHERE id = ?1",
-        params![id, format!("replaced_by: {twin}"), now_ms],
+        params![id, format!("{own}{by}"), now_ms],
     )
 }
 
@@ -270,14 +276,19 @@ pub(crate) fn trim_failed(conn: &Connection, before_ms: i64) -> rusqlite::Result
 
 /// The first [`MAX_JOB_ERROR`] bytes of `error` at most, cut at a character boundary.
 fn capped(error: &str) -> &str {
-    if error.len() <= MAX_JOB_ERROR {
-        return error;
+    cut_to(error, MAX_JOB_ERROR)
+}
+
+/// The first `limit` bytes of `text` at most, cut at a character boundary.
+fn cut_to(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
     }
-    let mut end = MAX_JOB_ERROR;
-    while !error.is_char_boundary(end) {
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    &error[..end]
+    &text[..end]
 }
 
 /// True when the transaction commits: it has a net change of its records, or it added a job (spec 10.4; plan 2, E10).

@@ -590,10 +590,11 @@ fn a_transaction_at_the_place_of_a_record_write_stops_the_replay() {
     assert_eq!(server.job_keys().len(), 1);
 }
 
-/// P7 (the ruling after Task 3): after a divergence the ids of the run are random again. Run 2 creates a note with no id
-/// and other values than run 1 at write 0: the write diverges, its id is a new random one (no `conflict` with the row
-/// of run 1), and a later `newId()` is random too (its time part is not the one of the job id). Mutation: the ids stay
-/// fixed after a divergence → run 2 throws `conflict`.
+/// P7 (the ruling after Task 3, and the create-as-update ruling of 2026-12-10): run 2 creates a note with no id and
+/// other values than run 1 at write 0: the write diverges; its id is the id of the run, whose row run 1 made, so the
+/// create becomes an update of that row (no `conflict`, one note, with the values of run 2); a later `newId()` is
+/// random (its time part is not the one of the job id). Mutation: the ids stay fixed after a divergence and the create
+/// stays a create → run 2 throws `conflict`.
 #[test]
 fn after_a_divergence_the_ids_of_the_run_are_random() {
     let (owner, first) = (id("alice"), ferrobase_data::job_ulid(JOB, "w:0:0").unwrap());
@@ -609,8 +610,8 @@ jobs.define('one', async ({{ payload }}) => {{
     let run1 = ids(server.run("one", "{\"title\":\"a\"}"));
     assert_eq!(run1[0], first);
     let run2 = ids(server.run("one", "{\"title\":\"b\"}"));
-    assert_eq!(server.count(&notes()), 2);
-    for id in &run2 {
-        assert!(ferrobase_data::is_ulid(id) && id[..10] != JOB[..10], "an id of the run after the divergence is fixed: {run2:?}");
-    }
+    assert_eq!(server.count(&notes()), 1);
+    assert_eq!(run2[0], first, "the create of the run became an update of the row of run 1");
+    let later = &run2[1];
+    assert!(ferrobase_data::is_ulid(later) && later[..10] != JOB[..10], "a newId() after the divergence is fixed: {run2:?}");
 }

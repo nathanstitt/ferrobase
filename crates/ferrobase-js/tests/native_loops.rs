@@ -143,6 +143,7 @@ const FILLS_MEMORY: &[&str] = &[
     "Array.from (sparse)",
     "Array.prototype.fill (array-like)",
     "Array.prototype.fill (sparse)",
+    "Iterator.prototype.join (endless iterator)",
     "Iterator.prototype.toArray (endless iterator)",
     "Iterator.prototype.toArray (sparse array iterator)",
     "JSON.stringify (nested sparse)",

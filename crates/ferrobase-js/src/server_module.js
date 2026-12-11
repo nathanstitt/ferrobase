@@ -418,10 +418,16 @@ let newIdCount = 0
 let txScope = null
 let txIndex = 0
 
+// The ids that this job run made from its job id (`makeId` with a label), so that a create with such an id says so
+// (`generated`): after a divergence Rust turns the create into an update of the row that an earlier run made with it.
+let runIds = new MapConstructor()
+
 /** A new id: the id of `label` in a job run, else a random ULID that Rust makes. */
 function makeId(label) {
     if (jobRunId === null || label === null) return native.newId()
-    return native.jobId(jobRunId, label)
+    const id = native.jobId(jobRunId, label)
+    MapSet(runIds, id, true)
+    return id
 }
 
 /**
@@ -437,13 +443,18 @@ function writeScope(view, key) {
 
 /**
  * Gives each create op of `ops` with no id its id: from `scope` and its index in the write, or in a transaction from
- * its label. In a job run the op says so (`generated`), so that Rust can give it a random id when the write diverges.
+ * its label. In a job run a create whose id the run made (here, or by `newId()`) says so (`generated`): after a
+ * divergence Rust turns it into an update of the row that an earlier run made with that id (spec 11.4).
  */
 function assignIds(view, ops, scope) {
     let index = 0
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i]
-        if (op.create === undefined || op.record.id !== undefined) continue
+        if (op.create === undefined) continue
+        if (op.record.id !== undefined) {
+            if (jobRun && MapGet(runIds, op.record.id) === true) defineValue(op, 'generated', true)
+            continue
+        }
         let label = null
         if (view === 'tx') label = txScope === null ? null : `${txScope}:${txIndex++}`
         else if (scope !== null) label = `${scope}:${index++}`
@@ -878,6 +889,7 @@ async function runCall(kind, index, input) {
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
+    runIds = new MapConstructor()
     nextOrder = 0
     newIdCount = 0
     txScope = null

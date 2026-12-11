@@ -633,28 +633,41 @@ jobs.define('never', () => new Promise(() => {}))
 /// The limit of a `limit-wait` call of the stress test: the test moves the held timer past it.
 const CHURN_LIMIT: Duration = Duration::from_millis(5);
 
+/// The drops of callers of the churn test: in `place` (no place yet) and in `run`.
+#[derive(Default)]
+struct DropsSeen {
+    in_place: std::sync::atomic::AtomicUsize,
+    in_run: std::sync::atomic::AtomicUsize,
+}
+
 /// Runs the call `name` of `class` on `runtime`; `outer`, when given, drops the future of the caller when the test
-/// sends on it (in `place` or in `run`, as the order of the tasks makes it).
+/// sends on it (in `place` or in `run`, as the order of the tasks makes it), and counts where the drop came.
 fn churn(
     runtime: &tokio::runtime::Runtime,
     pool: &Arc<Pool>,
     name: &str,
     limit: Duration,
     class: Class,
-    outer: Option<tokio::sync::oneshot::Receiver<()>>,
+    outer: Option<(tokio::sync::oneshot::Receiver<()>, Arc<DropsSeen>)>,
 ) -> tokio::task::JoinHandle<()> {
     let (pool, call) = (pool.clone(), job_call(pool, name, limit));
+    let placed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_place = placed.clone();
     runtime.spawn(async move {
         let work = async move {
             if let Some(place) = pool.place(class).await {
+                has_place.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = place.run(call).await;
             }
         };
         match outer {
-            Some(outer) => {
+            Some((outer, seen)) => {
                 tokio::select! {
                     () = work => {}
-                    _ = outer => {}
+                    _ = outer => {
+                        let at = if placed.load(std::sync::atomic::Ordering::SeqCst) { &seen.in_run } else { &seen.in_place };
+                        at.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
             }
             None => work.await,
@@ -672,6 +685,7 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
     let settings = PoolSettings { after_calls: 2, ..shared_settings(1, 4) };
     let (pool, timer) = support::pool_timed(&format!("{WAITERS}{ENDS}"), settings);
     let rounds = 150;
+    let drops_seen = Arc::new(DropsSeen::default());
     let mut handles = Vec::new();
     for round in 0..rounds {
         let class = if round % 2 == 0 { Class::After } else { Class::Job };
@@ -680,7 +694,7 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
         handles.push(churn(&runtime, &pool, "limit-wait", CHURN_LIMIT, class, None));
         let (drop_caller, dropped) = tokio::sync::oneshot::channel();
         drops.push(drop_caller);
-        handles.push(churn(&runtime, &pool, "never-wait", HOUR, class, Some(dropped)));
+        handles.push(churn(&runtime, &pool, "never-wait", HOUR, class, Some((dropped, drops_seen.clone()))));
         // A caller that panics while its call waits.
         let (panicking, call) = (pool.clone(), job_call(&pool, "never-wait", HOUR));
         let (panic_now, panics) = tokio::sync::oneshot::channel();
@@ -715,15 +729,26 @@ fn each_end_of_a_call_frees_its_place_and_its_runtime() {
         let _ = runtime.block_on(handle);
     }
     wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 0);
-    // Each runtime of the engine is free: four calls wait at their gate, and a fifth waits in the pool.
+    // Each runtime of the engine is free: four calls wait at their gate, and a fifth waits in the pool. The caller of
+    // one holder and the caller of the fifth are dropped: each end path of the test (a drop in `run`, a drop in
+    // `place`) then happened at least one time, whatever the order of the rounds made.
     let made = pool.requests_for_tests().iter().filter(|text| *text == "wait:never").count();
-    let holders: Vec<_> = (0..4).map(|_| churn(&runtime, &pool, "never-wait", HOUR, Class::Job, None)).collect();
+    let (drop_holder, holder_dropped) = tokio::sync::oneshot::channel();
+    let holders: Vec<_> = (0..3).map(|_| churn(&runtime, &pool, "never-wait", HOUR, Class::Job, None)).collect();
+    let dropped_holder = churn(&runtime, &pool, "never-wait", HOUR, Class::Job, Some((holder_dropped, drops_seen.clone())));
     pool.wait_for_requests_for_tests("wait:never", made + 4);
-    let fifth = churn(&runtime, &pool, "never-wait", HOUR, Class::Job, None);
+    let (drop_fifth, fifth_dropped) = tokio::sync::oneshot::channel();
+    let fifth = churn(&runtime, &pool, "never-wait", HOUR, Class::Job, Some((fifth_dropped, drops_seen.clone())));
     wait_for(&pool, |counts| counts.shared_calls == 4 && counts.waiting_calls == 1);
+    let _ = drop_fifth.send(());
+    let _ = runtime.block_on(fifth);
+    let _ = drop_holder.send(());
+    let _ = runtime.block_on(dropped_holder);
     for holder in holders {
         holder.abort();
     }
-    fifth.abort();
     wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 0);
+    let (in_place, in_run) =
+        (drops_seen.in_place.load(std::sync::atomic::Ordering::SeqCst), drops_seen.in_run.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(in_place >= 1 && in_run >= 1, "each end path happened: {in_place} drops in place, {in_run} in run");
 }

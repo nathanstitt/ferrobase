@@ -557,10 +557,14 @@ fn a_floating_request_of_a_job_is_not_served() {
 "
     ));
     server.seed(vec![insert(note("n0", "alice", false, "seeded"))]);
-    assert_eq!(server.run("float", "null"), Ok("\"done\"".to_string()));
+    // The call logs in the context of its caller (spec 12.2, item 4): the caller runs on a runtime whose threads send
+    // their events to this capture (this binary also has a global subscriber, `events::start`).
+    let runtime = support::tokio_runtime_with(&events);
+    let result = within_guard(&server.job(&runtime, "float", "null"), "the end of the job float");
+    assert_eq!(result, Ok("\"done\"".to_string()));
     // The job's end is the proof that its runtime is gone: no JS of it runs again, and no request of it is open.
     assert_eq!(server.title("n0"), Some(text("seeded")));
-    assert_eq!(events.named("floating_promise").len(), 1);
+    assert_eq!(events.named("floating_promise").len(), 1, "{:?}", events.all());
 }
 
 /// Spec 6.2: a record that the database returned has `_version`, and a write ignores it. Mutation: `_version` kept in
