@@ -209,6 +209,11 @@ export function newWriteKey(): string {
 export interface ConnectOptions {
     url: string
     userId: string
+    /**
+     * The id of the bundle that the app runs, sent in `hello` (the server logs it). A native app gives
+     * `running.updateId` of `@ferrobase/client/updates`. Left out: `hello` has no `bundleId`.
+     */
+    bundleId?: string
     /** How long a write waits for the reconnect ({@link MAX_WRITE_WAIT_MS}). A test seam. */
     maxWriteWaitMs?: number
     /**
@@ -1067,11 +1072,13 @@ export function connect(options: ConnectOptions): Connection {
         ws.addEventListener('open', () => {
             if (socket === ws) {
                 armKeepalive(ws)
-                send(
-                    lastSession === null
-                        ? { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId }
-                        : { t: 'hello', protocol: PROTOCOL_VERSION, userId: options.userId, resume: lastSession }
-                )
+                send({
+                    t: 'hello',
+                    protocol: PROTOCOL_VERSION,
+                    userId: options.userId,
+                    ...(options.bundleId === undefined ? {} : { bundleId: options.bundleId }),
+                    ...(lastSession === null ? {} : { resume: lastSession }),
+                })
             }
         })
         ws.addEventListener('message', (event) => {

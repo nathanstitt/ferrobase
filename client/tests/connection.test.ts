@@ -1180,3 +1180,23 @@ describe('aggregate on a fake socket', () => {
         expect(changes).toEqual([1])
     })
 })
+
+describe('hello', () => {
+    it('hello_carries_the_bundle_id', () => {
+        const hellos: Record<string, unknown>[] = []
+        for (const bundleId of ['abc', undefined]) {
+            const fakes = fakeSockets()
+            const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, bundleId })
+            const socket = fakes.sockets[0]
+            if (!socket) throw new Error('no socket')
+            socket.fireOpen()
+            const first = socket.frames()[0] as Record<string, unknown> | undefined
+            connection.close()
+            if (!first) throw new Error('no frame after open')
+            hellos.push(first)
+        }
+        expect(hellos[0]).toMatchObject({ t: 'hello', bundleId: 'abc' })
+        expect(hellos[1]?.t).toBe('hello')
+        expect(hellos[1]).not.toHaveProperty('bundleId')
+    })
+})

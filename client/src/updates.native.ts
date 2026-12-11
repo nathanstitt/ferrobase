@@ -1,0 +1,86 @@
+// `@ferrobase/client/updates` for React Native: one module of the core (updates-core.ts) with One's `Updates` object,
+// One's file API (the documents directory, as the launcher reads the URL file there), the clock, React Native's
+// AppState for the foreground, and the Hermes bytecode version. The client's tsc does not check this file (it has no
+// `one`); example/tsconfig.updates.json checks it against One's types. The web file is updates.ts.
+import { One } from 'one'
+import { AppState } from 'react-native'
+import { createUpdates, type UpdatesDeps } from './updates-core.ts'
+
+export {
+    CHECK_GATE_MS,
+    CHECK_INTERVAL_MS,
+    DEFAULT_CHANNEL,
+    type Manifest,
+    type NativeUpdates,
+    opensScreens,
+    parseConnectLink,
+    type RefusalReason,
+    type Running,
+    STATE_FILE,
+    type Updates,
+    type UpdatesDeps,
+    UpdatesError,
+    type UpdateState,
+    URL_FILE,
+} from './updates-core.ts'
+
+type HermesGlobal = { HermesInternal?: { getRuntimeProperties?: () => Record<string, unknown> } }
+
+/** The bytecode version of the Hermes engine that runs this bundle; undefined with no Hermes. */
+function hermesBytecodeVersion(): number | undefined {
+    const value = (globalThis as HermesGlobal).HermesInternal?.getRuntimeProperties?.()['Bytecode Version']
+    const version = typeof value === 'string' ? Number(value) : value
+    return typeof version === 'number' && Number.isInteger(version) ? version : undefined
+}
+
+function path(name: string): string {
+    const dir = One.FileSystem.getDirectories().documents
+    return `${dir}${dir.endsWith('/') ? '' : '/'}${name}`
+}
+
+const updatesApi = One.Updates
+
+// A release binary writes only errors to the system log (os_log, logcat), and the device steps read these lines
+// there. A binary with no updates (a debug build) logs at the plain level, so that its dev tools show no error.
+const write = updatesApi.isEnabled ? console.error : console.log
+const log = (line: string) => write(`[ferrobase-updates] ${line}`)
+
+const deps: UpdatesDeps = {
+    native: updatesApi,
+    async readFile(name) {
+        try {
+            const file = new One.FileSystem.File(path(name))
+            return file.exists ? await file.text() : undefined
+        } catch (error) {
+            // As the launcher reads it: a file that cannot be read is no file.
+            log(`read ${name} failed: ${error instanceof Error ? error.message : String(error)}`)
+            return undefined
+        }
+    },
+    writeFile: (name, text) => One.FileSystem.writeFile(path(name), text),
+    bytecodeVersion: hermesBytecodeVersion(),
+    now: () => Date.now(),
+    log,
+    timer(ms, fire) {
+        const handle = setTimeout(fire, ms)
+        return () => clearTimeout(handle)
+    },
+    onForeground(listener) {
+        const subscription = AppState.addEventListener('change', (state) => {
+            if (state === 'active') listener()
+        })
+        return () => subscription.remove()
+    },
+}
+
+const updates = createUpdates(deps)
+
+export const connectUpdates = updates.connectUpdates
+export const checkUpdates = updates.checkUpdates
+export const applyUpdate = updates.applyUpdate
+export const disconnectUpdates = updates.disconnectUpdates
+export const startGate = updates.startGate
+export const subscribe = updates.subscribe
+export const updateState = updates.state
+export const watchForeground = updates.watchForeground
+export const running = updates.running

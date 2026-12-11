@@ -12,5 +12,6 @@
         "allowImportingTsExtensions": true,
         "verbatimModuleSyntax": true
     },
-    "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts", "vitest.updates.config.ts"]
+    "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts", "vitest.updates.config.ts"],
+    "exclude": ["src/updates.native.ts"]
 }

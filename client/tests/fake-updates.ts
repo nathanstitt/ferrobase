@@ -38,6 +38,7 @@ export function fakeUpdates(start: Partial<FakeStart> = {}) {
     const unscripted: string[] = []
     const files = new Map<string, string>(Object.entries(start.files ?? {}))
     const timers = new Set<() => void>()
+    const timerMs: number[] = []
     const foregroundListeners = new Set<() => void>()
     const clock = { now: start.now ?? 1_000_000 }
 
@@ -82,7 +83,8 @@ export function fakeUpdates(start: Partial<FakeStart> = {}) {
         log: (line) => {
             lines.push(line)
         },
-        timer: (_ms, fire) => {
+        timer: (ms, fire) => {
+            timerMs.push(ms)
             timers.add(fire)
             return () => {
                 timers.delete(fire)
@@ -103,6 +105,12 @@ export function fakeUpdates(start: Partial<FakeStart> = {}) {
         lines,
         calls,
         clock,
+        /** The `ms` of each timer that the module started, in order. */
+        timerMs,
+        /** The count of the timers that are not fired and not cancelled. */
+        pendingTimers: () => timers.size,
+        /** The count of the foreground listeners that are not stopped. */
+        foregroundListeners: () => foregroundListeners.size,
         /** Fires each timer that is not cancelled. */
         fireTimer() {
             const pending = [...timers]

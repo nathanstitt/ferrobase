@@ -317,6 +317,10 @@ jobs:
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            # The native file of the updates module (client/src/updates.native.ts) against One's and React Native's
+            # types: the client has no `one`, so its own tsc leaves the file out.
+            - run: pnpm exec tsc --noEmit -p tsconfig.updates.json
+              working-directory: example
             - run: pnpm exec vitest run
               working-directory: client
             # The frame log of each failing seed of the keys property, and the junit results.

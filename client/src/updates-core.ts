@@ -51,10 +51,23 @@ export interface Running {
 }
 export interface Updates {
     connectUpdates(options: { server: string; channel?: string }): Promise<UpdateState>
+    /**
+     * The steps "At start": a fetched update is started at once (`reload()`). During a check that is in flight it gives
+     * that check's result; a check at run time stages a fetched update (`staged`), and the shell calls `applyUpdate`.
+     */
     checkUpdates(): Promise<UpdateState>
+    /** `reload()` onto the update when the state is `staged`; else nothing. */
     applyUpdate(): Promise<void>
     disconnectUpdates(): Promise<void>
     readonly running: Running
+    /** The state for the app shell at start: the result of the check, or after CHECK_GATE_MS the state `offline` (code `E_UPDATES_GATE`); the check goes on. */
+    startGate(): Promise<UpdateState>
+    /** The last state (`offline` with the code `E_UPDATES_NOT_CHECKED` before the first check). */
+    state(): UpdateState
+    /** Calls `listener` at each change of the state; the result stops it. */
+    subscribe(listener: (state: UpdateState) => void): () => void
+    /** Starts the checks at the foreground; the result stops them. */
+    watchForeground(): () => void
 }
 
 export class UpdatesError extends Error {
@@ -223,6 +236,28 @@ export function stateOfError(error: unknown, usable: boolean): UpdateState {
     return { status: 'offline', code, usable }
 }
 
+/** `server` and `channel` of a link `<scheme>:///?server=<url>&channel=<name>`; undefined with no `server`. */
+export function parseConnectLink(url: string | null | undefined): { server: string; channel?: string } | undefined {
+    if (!url) return undefined
+    const query = /\?([^#]*)/.exec(url)?.[1]
+    if (query === undefined) return undefined
+    const params = new Map<string, string>()
+    for (const part of query.split('&')) {
+        const equals = part.indexOf('=')
+        if (equals === -1) continue
+        try {
+            const name = decodeURIComponent(part.slice(0, equals))
+            if (!params.has(name)) params.set(name, decodeURIComponent(part.slice(equals + 1)))
+        } catch {
+            // A part that is not valid percent-encoding gives no value.
+        }
+    }
+    const server = params.get('server')
+    if (!server) return undefined
+    const channel = params.get('channel')
+    return channel ? { server, channel } : { server }
+}
+
 /** May the app open its screens? True for `current`, and for `offline` with `usable`. */
 export function opensScreens(state: UpdateState): boolean {
     return state.status === 'current' || (state.status === 'offline' && state.usable)
@@ -273,27 +308,67 @@ function stateLine(state: UpdateState): string {
     }
 }
 
+/**
+ * How one check ends. `reload`: a fetched update is started at once (the steps "At start" before the gate fired);
+ * else it is `staged`. `background`: a check at run time, whose failure changes the state only when it is a refusal.
+ */
+interface Mode {
+    reload: boolean
+    background: boolean
+}
+
+/** The state before the first check of a binary that has updates. */
+const NOT_CHECKED: UpdateState = { status: 'offline', code: 'E_UPDATES_NOT_CHECKED', usable: false }
+
 export function createUpdates(deps: UpdatesDeps): Updates {
     const { native } = deps
     const runningId = native.updateId ?? ''
-    let inFlight: Promise<UpdateState> | undefined
-    let last: UpdateState | undefined
+    let flight: { promise: Promise<UpdateState>; mode: Mode } | undefined
+    let last: UpdateState = native.isEnabled ? NOT_CHECKED : { status: 'disabled' }
+    // The count of the calls of setState: the gate sets its state only when no other state came while it read files.
+    let changes = 0
+    // The time at which the last check that did not fail ended; a check at the foreground waits for the interval.
+    let lastChecked: number | undefined
+    const listeners = new Set<(state: UpdateState) => void>()
 
     const readStored = async () => parseStored(await deps.readFile(STATE_FILE))
     const writeStored = (stored: Stored) => deps.writeFile(STATE_FILE, JSON.stringify(stored))
+    const readUrl = async () => trimUrl((await deps.readFile(URL_FILE)) ?? '')
 
-    const finish = (state: UpdateState): UpdateState => {
+    const setState = (state: UpdateState): UpdateState => {
         deps.log(stateLine(state))
+        const changed = JSON.stringify(state) !== JSON.stringify(last)
         last = state
+        changes += 1
+        if (changed) {
+            for (const listener of [...listeners]) {
+                try {
+                    listener(state)
+                } catch (error) {
+                    // One listener that throws must not keep the state from the others.
+                    deps.log(`listener error message=${errorMessage(error)}`)
+                }
+            }
+        }
         return state
     }
 
     const current = async (url: string): Promise<UpdateState> => {
         await writeStored({ url, updateId: runningId, reloadedFor: null })
-        return finish({ status: 'current', updateId: runningId })
+        lastChecked = deps.now()
+        return setState({ status: 'current', updateId: runningId })
     }
 
-    const failed = async (error: unknown, url: string, stored: Stored): Promise<UpdateState> => {
+    /** Decision 6: the id is stored before each reload, so that the module never reloads for it in a loop. */
+    const reloadFor = async (url: string, stored: Stored, id: string) => {
+        // The pair stays only for the same URL; a pair of another server is no pair of this one.
+        const pair = stored.url === url ? stored.updateId : null
+        await writeStored({ url, updateId: pair, reloadedFor: id })
+        deps.log('reload')
+        await native.reload()
+    }
+
+    const failed = async (error: unknown, url: string, stored: Stored, mode: Mode): Promise<UpdateState> => {
         const code = errorCode(error)
         const message = errorMessage(error)
         deps.log(`error code=${code} message=${message}`)
@@ -304,14 +379,17 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             await writeStored({ ...stored, reloadedFor: null })
         }
         const usable = stored.url === url && stored.updateId === runningId
-        return finish(stateOfError(error, usable))
+        const state = stateOfError(error, usable)
+        // At run time the app is open: only a refusal of the server changes what the shell shows.
+        if (mode.background && state.status !== 'refused') return last
+        return setState(state)
     }
 
-    const run = async (): Promise<UpdateState> => {
-        if (!native.isEnabled) return finish({ status: 'disabled' })
-        const url = trimUrl((await deps.readFile(URL_FILE)) ?? '')
+    const run = async (mode: Mode): Promise<UpdateState> => {
+        if (!native.isEnabled) return setState({ status: 'disabled' })
+        const url = await readUrl()
         deps.log(`url ${url === '' ? 'none' : url}`)
-        if (url === '') return finish({ status: 'no-server' })
+        if (url === '') return setState({ status: 'no-server' })
         const stored = await readStored()
         try {
             const checked = await native.check()
@@ -323,7 +401,9 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             deps.log(`check available id=${id}`)
             if (stored.reloadedFor === id && stored.url === url) {
                 // Decision 6: the launcher did not start the update of the last reload; never reload in a loop.
-                return finish({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
+                lastChecked = deps.now()
+                if (mode.background) return last
+                return setState({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
             }
             const result = await native.fetch()
             if (result.type === 'none') {
@@ -331,24 +411,63 @@ export function createUpdates(deps: UpdatesDeps): Updates {
                 return await current(url)
             }
             deps.log(`fetch fetched id=${result.manifest.id}`)
-            // The pair stays only for the same URL; a pair of another server is no pair of this one.
-            const pair = stored.url === url ? stored.updateId : null
-            await writeStored({ url, updateId: pair, reloadedFor: result.manifest.id })
-            deps.log('reload')
-            await native.reload()
-            return finish({ status: 'staged', updateId: result.manifest.id })
+            lastChecked = deps.now()
+            // After the gate and at run time the app is open: the update runs at the next start, or at applyUpdate.
+            if (!mode.reload) return setState({ status: 'staged', updateId: result.manifest.id })
+            await reloadFor(url, stored, result.manifest.id)
+            return setState({ status: 'staged', updateId: result.manifest.id })
         } catch (error) {
-            return await failed(error, url, stored)
+            return await failed(error, url, stored, mode)
         }
     }
 
-    const checkUpdates = (): Promise<UpdateState> => {
-        if (!inFlight) {
-            inFlight = run().finally(() => {
-                inFlight = undefined
+    /** The check in flight, or a new one of `mode`: one check at a time. */
+    const startFlight = (mode: Mode) => {
+        if (!flight) {
+            const started = { promise: run(mode), mode }
+            flight = started
+            started.promise = started.promise.finally(() => {
+                if (flight === started) flight = undefined
             })
         }
-        return inFlight
+        return flight
+    }
+
+    const checkUpdates = (): Promise<UpdateState> => startFlight({ reload: true, background: false }).promise
+
+    const startGate = (): Promise<UpdateState> => {
+        const started = startFlight({ reload: true, background: false })
+        return new Promise((resolve, reject) => {
+            let settled = false
+            const cancel = deps.timer(CHECK_GATE_MS, () => {
+                if (settled) return
+                settled = true
+                // The shell opens now: the check goes on, and a fetched update is staged, not started.
+                started.mode.reload = false
+                const before = changes
+                deps.log('gate')
+                Promise.all([readUrl(), readStored()]).then(([url, stored]) => {
+                    // A state that came while the files were read is newer than the gate's.
+                    if (changes !== before) return resolve(last)
+                    const usable = url !== '' && stored.url === url && stored.updateId === runningId
+                    resolve(setState({ status: 'offline', code: 'E_UPDATES_GATE', usable }))
+                }, reject)
+            })
+            started.promise.then(
+                (state) => {
+                    if (settled) return
+                    settled = true
+                    cancel()
+                    resolve(state)
+                },
+                (error: unknown) => {
+                    if (settled) return
+                    settled = true
+                    cancel()
+                    reject(error)
+                }
+            )
+        })
     }
 
     return {
@@ -358,16 +477,43 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             return checkUpdates()
         },
         checkUpdates,
+        startGate,
+        state: () => last,
+        subscribe(listener) {
+            listeners.add(listener)
+            return () => {
+                listeners.delete(listener)
+            }
+        },
+        watchForeground() {
+            return deps.onForeground(() => {
+                if (flight) {
+                    deps.log('foreground skip check-in-flight')
+                    return
+                }
+                const now = deps.now()
+                if (lastChecked !== undefined && now - lastChecked <= CHECK_INTERVAL_MS) {
+                    deps.log(`foreground skip lastCheck=${now - lastChecked}ms`)
+                    return
+                }
+                deps.log('foreground check')
+                startFlight({ reload: false, background: true }).promise.catch((error: unknown) => {
+                    deps.log(`error code=${errorCode(error)} message=${errorMessage(error)}`)
+                })
+            })
+        },
         async applyUpdate() {
-            if (last?.status !== 'staged') return
-            deps.log('reload')
-            await native.reload()
+            if (last.status !== 'staged') return
+            const id = last.updateId
+            const url = await readUrl()
+            await reloadFor(url, await readStored(), id)
         },
         async disconnectUpdates() {
             // Decision 5: an empty URL file is "no URL" for the launcher and the module.
             await deps.writeFile(URL_FILE, '')
             await deps.writeFile(STATE_FILE, '')
-            last = { status: 'no-server' }
+            lastChecked = undefined
+            setState({ status: 'no-server' })
         },
         running: {
             updateId: runningId,

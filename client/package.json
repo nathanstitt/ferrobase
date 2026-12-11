@@ -5,7 +5,11 @@
     "type": "module",
     "exports": {
         ".": "./src/index.ts",
-        "./schema": "./src/schema.ts"
+        "./schema": "./src/schema.ts",
+        "./updates": {
+            "react-native": "./src/updates.native.ts",
+            "default": "./src/updates.ts"
+        }
     },
     "scripts": {
         "test": "vitest run",

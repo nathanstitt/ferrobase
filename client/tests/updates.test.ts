@@ -10,9 +10,11 @@ import {
     createUpdates,
     DEFAULT_CHANNEL,
     opensScreens,
+    parseConnectLink,
     parseRefusal,
     STATE_FILE,
     stateOfError,
+    type Updates,
     type UpdateState,
     URL_FILE,
     UpdatesError,
@@ -464,6 +466,279 @@ describe('connectUpdates and disconnectUpdates', () => {
         expect(fake.files.get(STATE_FILE)).toBe('')
         expect(await updates.checkUpdates()).toEqual({ status: 'no-server' })
         expect(fake.calls).toEqual([])
+    })
+})
+
+/** A promise of the first state that `updates` gives to a listener with the status `status`. */
+function nextState(updates: Updates, status: UpdateState['status']): Promise<UpdateState> {
+    return new Promise((resolve) => {
+        const stop = updates.subscribe((state) => {
+            if (state.status !== status) return
+            stop()
+            resolve(state)
+        })
+    })
+}
+
+/** A step of `check` that the test ends: the promise, and the function that resolves it. */
+function held<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+    let resolve: (value: T) => void = () => {}
+    const promise = new Promise<T>((r) => {
+        resolve = r
+    })
+    return { promise, resolve }
+}
+
+describe('the start gate', () => {
+    it('the_gate_gives_the_check_when_it_ends_first', async () => {
+        const fake = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        const seen: UpdateState[] = []
+        updates.subscribe((state) => seen.push(state))
+        expect(await updates.startGate()).toEqual({ status: 'current', updateId: 'u1' })
+        expect(fake.timerMs).toEqual([CHECK_GATE_MS])
+        // The timer is cancelled: firing the timers after it changes nothing.
+        expect(fake.pendingTimers()).toBe(0)
+        fake.fireTimer()
+        expect(updates.state()).toEqual({ status: 'current', updateId: 'u1' })
+        expect(seen).toEqual([{ status: 'current', updateId: 'u1' }])
+        expect(fake.lines.some((line) => line.includes('E_UPDATES_GATE'))).toBe(false)
+    })
+
+    it('the_gate_gives_offline_when_the_timer_fires_first', async () => {
+        for (const [stored, usable] of [
+            [stateText(URL, 'running-id', null), true],
+            [stateText(URL, 'other-id', null), false],
+            [undefined, false],
+        ] as const) {
+            const files: Record<string, string> = { [URL_FILE]: URL }
+            if (stored !== undefined) files[STATE_FILE] = stored
+            const fake = fakeUpdates({ files })
+            const check = held<{ type: 'none' }>()
+            fake.native.script.check = [check.promise]
+            const updates = createUpdates(fake.deps)
+            const gate = updates.startGate()
+            fake.fireTimer()
+            const state = await gate
+            expect(state, String(stored)).toEqual({ status: 'offline', code: 'E_UPDATES_GATE', usable })
+            expect(updates.state()).toEqual(state)
+            expect(opensScreens(state)).toBe(usable)
+            expect(fake.lines).toContain(`state offline code=E_UPDATES_GATE usable=${usable}`)
+            // The check goes on, and its end sets the state.
+            const current = nextState(updates, 'current')
+            check.resolve({ type: 'none' })
+            expect(await current).toEqual({ status: 'current', updateId: 'running-id' })
+        }
+    })
+
+    it('a_fetch_that_ends_after_the_gate_is_staged_and_does_not_reload', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        const check = held<{ type: 'available'; manifest: { id: string } }>()
+        const fetch = held<{ type: 'fetched'; manifest: { id: string } }>()
+        fake.native.script.check = [check.promise]
+        fake.native.script.fetch = [fetch.promise]
+        const updates = createUpdates(fake.deps)
+        const gate = updates.startGate()
+        fake.fireTimer()
+        expect((await gate).status).toBe('offline')
+        const staged = nextState(updates, 'staged')
+        check.resolve(available('n1'))
+        fetch.resolve(fetched('n1'))
+        expect(await staged).toEqual({ status: 'staged', updateId: 'n1' })
+        expect(updates.state()).toEqual({ status: 'staged', updateId: 'n1' })
+        expect(fake.calls).toEqual(['check', 'fetch'])
+        // No reload, so the state file has no reload id: the guard of Decision 6 is for a reload only.
+        expect(storedState(fake.files).reloadedFor ?? null).toBe(null)
+    })
+
+    it('a_failure_after_the_gate_sets_its_state', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        const check = held<never>()
+        fake.native.script.check = [check.promise.then(() => Promise.reject(nativeError('E_UPDATES_CHECK', 'no network')))]
+        const updates = createUpdates(fake.deps)
+        const gate = updates.startGate()
+        fake.fireTimer()
+        await gate
+        const failed = new Promise<UpdateState>((resolve) => {
+            updates.subscribe((state) => {
+                if (state.status === 'offline' && state.code === 'E_UPDATES_CHECK') resolve(state)
+            })
+        })
+        check.resolve(undefined as never)
+        expect(await failed).toEqual({ status: 'offline', code: 'E_UPDATES_CHECK', usable: false })
+    })
+
+    it('apply_update_reloads_only_when_staged', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        await updates.applyUpdate()
+        expect(fake.calls).toEqual([])
+        await updates.checkUpdates()
+        await updates.applyUpdate()
+        expect(fake.calls).toEqual(['check'])
+
+        const check = held<{ type: 'available'; manifest: { id: string } }>()
+        fake.native.script.check = [check.promise]
+        fake.native.script.fetch = [fetched('n1')]
+        const gate = updates.startGate()
+        fake.fireTimer()
+        await gate
+        await updates.applyUpdate()
+        expect(fake.calls).toEqual(['check', 'check'])
+        const staged = nextState(updates, 'staged')
+        check.resolve(available('n1'))
+        await staged
+        await updates.applyUpdate()
+        expect(fake.calls).toEqual(['check', 'check', 'fetch', 'reload'])
+        // Decision 6: the id is stored before the reload.
+        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'running-id', reloadedFor: 'n1' })
+    })
+
+    it('each_state_change_calls_each_listener_one_time', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }, { type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        const first: UpdateState[] = []
+        const second: UpdateState[] = []
+        updates.subscribe((state) => first.push(state))
+        const stop = updates.subscribe((state) => second.push(state))
+        await updates.checkUpdates()
+        await updates.checkUpdates()
+        expect(first).toEqual([{ status: 'current', updateId: 'running-id' }])
+        expect(second).toEqual(first)
+        stop()
+        await updates.disconnectUpdates()
+        expect(first).toEqual([{ status: 'current', updateId: 'running-id' }, { status: 'no-server' }])
+        expect(second).toHaveLength(1)
+    })
+})
+
+describe('at run time', () => {
+    /** A module whose first check gave `current` at the time 1 000 000, with the foreground checks on. */
+    async function started() {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [{ type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        expect(await updates.startGate()).toEqual({ status: 'current', updateId: 'running-id' })
+        const stop = updates.watchForeground()
+        return { fake, updates, stop }
+    }
+
+    it('a_foreground_after_15_minutes_checks_and_stages', async () => {
+        const { fake, updates } = await started()
+        fake.clock.now += CHECK_INTERVAL_MS + 1
+        fake.native.script.check = [available('n1')]
+        fake.native.script.fetch = [fetched('n1')]
+        const staged = nextState(updates, 'staged')
+        fake.foreground()
+        expect(await staged).toEqual({ status: 'staged', updateId: 'n1' })
+        expect(fake.calls).toEqual(['check', 'check', 'fetch'])
+    })
+
+    it('a_foreground_before_15_minutes_does_nothing', async () => {
+        const { fake, updates } = await started()
+        fake.clock.now += CHECK_INTERVAL_MS
+        fake.foreground()
+        expect(fake.lines.at(-1)).toBe(`foreground skip lastCheck=${CHECK_INTERVAL_MS}ms`)
+        // A check of the module now is a new check, not one that the foreground started.
+        fake.native.script.check = [{ type: 'none' }]
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check'])
+    })
+
+    it('the_module_never_reloads_at_run_time', async () => {
+        const { fake, updates } = await started()
+        for (const id of ['n1', 'n2', 'n3']) {
+            fake.clock.now += CHECK_INTERVAL_MS + 1
+            fake.native.script.check = [available(id)]
+            fake.native.script.fetch = [fetched(id)]
+            fake.foreground()
+            // The check that the foreground started is in flight: this call gives its result.
+            expect(await updates.checkUpdates()).toEqual({ status: 'staged', updateId: id })
+        }
+        expect(fake.calls).toEqual(['check', 'check', 'fetch', 'check', 'fetch', 'check', 'fetch'])
+    })
+
+    it('a_failed_check_at_run_time_is_logged_and_tried_again_at_the_next_foreground', async () => {
+        const { fake, updates } = await started()
+        const seen: UpdateState[] = []
+        updates.subscribe((state) => seen.push(state))
+        fake.clock.now += CHECK_INTERVAL_MS + 1
+        fake.native.script.check = [nativeError('E_UPDATES_CHECK', 'no network')]
+        fake.foreground()
+        expect(await updates.checkUpdates()).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(fake.lines).toContain('error code=E_UPDATES_CHECK message=no network')
+        expect(updates.state()).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(seen).toEqual([])
+        // The next foreground, at once, checks again.
+        fake.native.script.check = [{ type: 'none' }]
+        fake.foreground()
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check', 'check'])
+    })
+
+    it('a_refusal_at_run_time_changes_the_state', async () => {
+        const { fake, updates } = await started()
+        fake.clock.now += CHECK_INTERVAL_MS + 1
+        fake.native.script.check = [nativeError('E_UPDATES_REFUSED', MESSAGE_426)]
+        const refused = nextState(updates, 'refused')
+        fake.foreground()
+        expect(await refused).toMatchObject({ status: 'refused', reason: 'update_app', httpStatus: 426 })
+    })
+
+    it('an_update_that_the_launcher_did_not_start_keeps_the_state_at_run_time', async () => {
+        const { fake, updates } = await started()
+        fake.files.set(STATE_FILE, stateText(URL, 'running-id', 'x'))
+        fake.clock.now += CHECK_INTERVAL_MS + 1
+        fake.native.script.check = [available('x')]
+        fake.foreground()
+        expect(await updates.checkUpdates()).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(fake.calls).toEqual(['check', 'check'])
+    })
+
+    it('stopping_the_watch_stops_the_checks', async () => {
+        const { fake, stop } = await started()
+        expect(fake.foregroundListeners()).toBe(1)
+        stop()
+        expect(fake.foregroundListeners()).toBe(0)
+    })
+})
+
+describe('parseConnectLink', () => {
+    it('parse_connect_link_reads_server_and_channel', () => {
+        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example&channel=staging')).toEqual({
+            server: 'https://a.example',
+            channel: 'staging',
+        })
+        expect(parseConnectLink('app:///?server=https%3A%2F%2Fa.example')).toEqual({ server: 'https://a.example' })
+        expect(parseConnectLink('app:///?channel=staging')).toBeUndefined()
+        expect(parseConnectLink('app:///?server=')).toBeUndefined()
+        expect(parseConnectLink('app:///?server=%E0%A4%A')).toBeUndefined()
+        expect(parseConnectLink('app:///')).toBeUndefined()
+        expect(parseConnectLink(null)).toBeUndefined()
+        expect(parseConnectLink(undefined)).toBeUndefined()
+        expect(parseConnectLink('app:///?x=1&server=http%3A%2F%2Fbox.local%3A8080#top')).toEqual({ server: 'http://box.local:8080' })
+    })
+})
+
+describe('the web file', () => {
+    it('the_web_file_is_disabled', async () => {
+        const web = await import('../src/updates.ts')
+        expect(await web.checkUpdates()).toEqual({ status: 'disabled' })
+        expect(await web.startGate()).toEqual({ status: 'disabled' })
+        expect(await web.connectUpdates({ server: 'https://a.example' })).toEqual({ status: 'disabled' })
+        expect(web.updateState()).toEqual({ status: 'disabled' })
+        expect(web.running).toEqual({ updateId: '', embedded: false, fingerprint: '', bytecodeVersion: 0 })
+        expect(web.opensScreens({ status: 'current', updateId: 'u1' })).toBe(true)
+        expect(web.parseConnectLink('app:///?server=https%3A%2F%2Fa.example')).toEqual({ server: 'https://a.example' })
+        expect(web.CHECK_GATE_MS).toBe(3000)
+        const stop = web.watchForeground()
+        stop()
+        web.subscribe(() => {})()
+        await web.applyUpdate()
+        await web.disconnectUpdates()
     })
 })
 
