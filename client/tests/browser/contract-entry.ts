@@ -163,14 +163,15 @@ export async function pendingCount(name: string): Promise<number> {
     return (snapshot.pending ?? []).filter((each) => each.name === name).length
 }
 
-// Each lock request of the page by lock name, counted by a wrapper of `navigator.locks.request` (the renewals of the
-// IndexedDB adapter make NEW requests: the tests count them).
+// Each lock request of the page by lock name, counted by a wrapper of `request` (the renewals of the IndexedDB adapter
+// make NEW requests: the tests count them). The wrapper is on `LockManager.prototype`, not on the object that
+// `navigator.locks` gives: WebKit collects that object when no script holds it, and the next `navigator.locks` is a
+// new object without a property that was set on the old one.
 const requested = new Map<string, number>()
 const requestWaiters: { name: string; count: number; resolve: (count: number) => void }[] = []
-if (typeof navigator !== 'undefined' && navigator.locks !== undefined) {
-    const locks = navigator.locks
-    const original = locks.request
-    Object.defineProperty(locks, 'request', {
+if (typeof LockManager !== 'undefined') {
+    const original = LockManager.prototype.request
+    Object.defineProperty(LockManager.prototype, 'request', {
         configurable: true,
         value(this: LockManager, ...args: unknown[]): unknown {
             const name = args[0]

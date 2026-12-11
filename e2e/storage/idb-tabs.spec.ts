@@ -341,9 +341,18 @@ test.describe('the renewal of a request for the lock of an owner in the back/for
         page.evaluate(([s, t, o]) => ferrobaseQueue.tellOwner(s, 'alice', t, o), [server, type, owner] as const)
     const pendingCount = (page: Page, name: string) => page.evaluate((lock) => ferrobaseQueue.pendingCount(lock), name)
 
+    /**
+     * Fake timers that fire only at `runFor`. With `install` alone the fake time goes on with the real time: under load
+     * the renewal after 100 ms came before the test read the count (4 requests, not 3).
+     */
+    async function stoppedClock(context: BrowserContext): Promise<void> {
+        await context.clock.install({ time: 0 })
+        await context.clock.pauseAt(1_000)
+    }
+
     /** Page B waits in `clearOlder` for the older entry of living page A, and A's page went into the cache (B renews). */
     async function renewing(context: BrowserContext) {
-        await context.clock.install()
+        await stoppedClock(context)
         const s = serverOf()
         const a = await openPage(context)
         const b = await openPage(context, '/other')
@@ -397,8 +406,44 @@ test.describe('the renewal of a request for the lock of an owner in the back/for
         expect(await requestCount(b, lock)).toBe(stopped)
     })
 
+    // The tests count the requests that the store makes. WebKit collects the JS object of `navigator.locks` when no
+    // script holds it (at a garbage collection, which a test cannot start), and the next `navigator.locks` is a new
+    // object without the properties of the old one: a count kept on the old object stopped, and a wait for a count
+    // never ended (CI on macOS, at `untilRequests` of the test below). Here each read of `navigator.locks` gives a new
+    // object, as after each collection, and the page opens a store.
+    test('the count of the lock requests of a page goes on when navigator.locks gives a new object', async ({ context }) => {
+        const page = await context.newPage()
+        await page.addInitScript(() => {
+            const getter = Object.getOwnPropertyDescriptor(Navigator.prototype, 'locks')?.get
+            if (getter === undefined) throw new Error('Navigator.prototype has no getter of locks')
+            Object.defineProperty(Navigator.prototype, 'locks', {
+                configurable: true,
+                get(this: Navigator) {
+                    const manager: LockManager = Reflect.apply(getter, this, [])
+                    const own = new Map<string | symbol, unknown>()
+                    return new Proxy(manager, {
+                        get(target, key) {
+                            if (own.has(key)) return own.get(key)
+                            const value: unknown = Reflect.get(target, key, target)
+                            return typeof value === 'function' ? value.bind(target) : value
+                        },
+                        defineProperty(_target, key, descriptor) {
+                            own.set(key, descriptor.value)
+                            return true
+                        },
+                    })
+                },
+            })
+        })
+        await page.goto(`${server.url}/`)
+        expect(await page.evaluate(() => navigator.locks === navigator.locks), 'each read gives a new object').toBe(false)
+        const s = serverOf()
+        await openStore(page, s, 'a')
+        expect(await requestCount(page, ownerLock(s, USER, 'a'))).toBe(1)
+    })
+
     test('the renewals for an owner end when it holds no entry older than the call any more, while the call waits for another owner', async ({ context }) => {
-        await context.clock.install()
+        await stoppedClock(context)
         const s = serverOf()
         const a = await openPage(context)
         const c = await openPage(context)
