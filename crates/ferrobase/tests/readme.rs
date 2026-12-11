@@ -459,13 +459,30 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// The documents of the repository: each `.md` file outside the plans and the specs (which keep their history), and
+/// outside what no commit holds (build output, installed packages, the notes of a working copy). A walk of the tree, not
+/// `git ls-files`: a copy of the repository with no `.git` (the build machine of the lanes) is checked too.
+fn documents() -> Vec<String> {
+    let root = Path::new(ROOT).canonicalize().unwrap();
+    walkdir::WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+            !matches!(name.as_ref(), "target" | "node_modules" | ".git" | ".superpowers")
+                && !matches!(relative.as_str(), "docs/plans" | "docs/specs")
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "md"))
+        .map(|entry| entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_string_lossy().into_owned())
+        .collect()
+}
+
 #[test]
 fn no_document_names_the_thin_slices_hooks() {
-    let listed = Command::new("git").args(["ls-files", "*.md"]).current_dir(ROOT).output().unwrap();
-    let listed = String::from_utf8(listed.stdout).unwrap();
     let mut seen = 0;
-    for file in listed.lines().filter(|file| !file.starts_with("docs/plans/") && !file.starts_with("docs/specs/")) {
-        let text = std::fs::read_to_string(Path::new(ROOT).join(file)).unwrap();
+    for file in documents() {
+        let text = std::fs::read_to_string(Path::new(ROOT).join(&file)).unwrap();
         seen += 1;
         for word in
             ["defineHooks", "packages/<name>/server.ts", "packages/*/server.ts", "hook_rejected", "example/packages/notes/server.ts"]
@@ -473,5 +490,5 @@ fn no_document_names_the_thin_slices_hooks() {
             assert!(!text.contains(word), "{file} names {word}, which the thin slice had and part 3a removed");
         }
     }
-    assert!(seen > 0, "git lists no document");
+    assert!(seen > 0, "the repository has no document");
 }

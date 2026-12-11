@@ -33,9 +33,8 @@ pub(crate) struct BackendInputs {
 }
 
 impl BackendInputs {
-    /// Evaluates the schemas, writes the generated types of the server code (as `serve` does before its build, spec 6.9
-    /// of part 3), builds the server module and loads it once in a scratch pool (the check of `build`), and reads the
-    /// migration files. The path of `dev`; `serve` takes its server module from its build ([`BackendInputs::of_build`]).
+    /// Evaluates the schemas, builds the server module with the checks of `build` for the generated types (it writes
+    /// nothing in the app), loads it once in a scratch pool (the check of `build`), and reads the migration files. The path of `dev`; `serve` takes its server module from its build ([`BackendInputs::of_build`]).
     ///
     /// # Errors
     ///
@@ -458,19 +457,20 @@ fn after_open(
 /// The build id of a server module that `dev` built: the pool names its generation by it.
 const DEV_BUILD_ID: &str = "dev";
 
-/// Writes the generated types of the server code (a failure is one warning, as in `serve`), builds the server module
-/// with the check of `server/ferrobase-fields.ts`, and loads it once in a scratch pool ([`check_load`]), so that an
-/// import, a throw at load or a registration for a collection that the schema does not have fail here, before a
-/// database opens. `read` gets the files that the module read, also when it fails.
+/// Builds the server module with the checks of `build` for the generated types (spec 6.9 of part 3): a stale declaration
+/// file is one warning, and a stale `server/ferrobase-fields.ts` that server code imports is the error
+/// `server_fields_stale`. As `build`, it writes nothing in the app: no file appears in the app directory of `dev`
+/// (spec 5d). Then it loads the module once in a scratch pool ([`check_load`]), so that an import, a throw at load or a
+/// registration for a collection that the schema does not have fail here, before a database opens. `read` gets the
+/// files that the module read, also when it fails.
 ///
 /// # Errors
 ///
 /// The server code does not build or load.
 pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<Bundle> {
     let generated = types_command::generated_types(app)?;
-    if let types_command::ServeTypes::NotWritten(error) = types_command::write_types_for_serve(app) {
-        let command = types_command::types_command_line(&app.dir);
-        tracing::warn!("the generated types of the server code could not be written ({error:#}); run `{command}`");
+    if let Some(warning) = types_command::stale_declaration_warning(&app.dir, &generated.env, &app.dir) {
+        tracing::warn!(code = %ferrobase_build::printable(&warning.code), "warning: {}", ferrobase_build::printable(&warning.to_string()));
     }
     let app_argument = app.dir.to_string_lossy();
     let inputs = ferrobase_build::ServerModuleInputs { fields_module: Some(&generated.fields), app_argument: &app_argument };
@@ -594,6 +594,12 @@ mod tests {
         copy_dir(&example.join("server"), &app.join("server"));
         std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
         (dir, app)
+    }
+
+    /// `ferrobase types` on the copy: the load writes nothing in the app, and the server code of the example imports
+    /// the field module, so a change of the fields of a schema needs it.
+    async fn write_types(app: &Path) {
+        crate::types_command::write_types(&App::load(app).await.unwrap()).unwrap();
     }
 
     fn replace(file: &Path, from: &str, to: &str) {
@@ -766,7 +772,7 @@ mod tests {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
         let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
-        backend.database.panic_writer();
+        backend.database.kill_writer_for_tests();
         match backend.stop_until(Stop::Restart, std::future::pending()).await {
             Err(error @ StopError::Panicked) => assert!(error.to_string().contains("panicked"), "{error}"),
             other => panic!("not StopError::Panicked: {other:?}"),
@@ -793,7 +799,7 @@ mod tests {
         assert!(shutdown_within(database, now).is_ok());
 
         let (database, _dir) = open();
-        database.panic_writer();
+        database.kill_writer_for_tests();
         assert!(matches!(shutdown_within(database, now), Err(StopError::Panicked)));
 
         let (database, _dir) = open();
@@ -869,9 +875,11 @@ mod tests {
         let schema = app.join("packages/notes/schema.ts");
         let before = std::fs::read_to_string(&schema).unwrap();
         replace(&schema, "private: bool({ required: true }),", "private: bool({ required: true }),\n            tag: text(),");
+        write_types(&app).await;
         let changed = BackendInputs::load(&app).await.unwrap();
         assert!(matches!(start_backend(&changed, data.path(), &[user()], &crate::Settings::default()), Err(StartFailure::Shape(_))));
         std::fs::write(&schema, before).unwrap();
+        write_types(&app).await;
         started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(Stop::Restart, std::future::pending()).await.unwrap();
     }
 
@@ -920,6 +928,7 @@ mod tests {
             "private: bool({ required: true }),",
             "private: bool({ required: true }),\n            tag: text(),",
         );
+        write_types(&app).await;
         let inputs = BackendInputs::load(&app).await.unwrap();
         match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
             Err(StartFailure::Shape(text)) => {

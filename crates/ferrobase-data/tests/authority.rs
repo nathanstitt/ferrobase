@@ -437,6 +437,26 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::drop", Bound::NoRows),
     ("database::Database::trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
     ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
+    // Part 1d (the merge of 2026-12-11): the search reads take the user, as the other reads of a client do.
+    ("database::search_read::Database::search", Bound::User),
+    ("database::search_read::Database::search_window", Bound::User),
+    ("database::search_read::Database::search_window_ids", Bound::User),
+    ("database::Database::writer_watch", Bound::NoRows),
+    ("database::Database::now_ms", Bound::NoRows),
+    ("database::Database::open_connections", Bound::NoRows),
+    ("database::Database::shutdown", Bound::NoRows),
+    (
+        "connection::open",
+        Bound::Unruled("opens a raw connection for the migration commands and the writer and readers; not for serving clients"),
+    ),
+    ("connection::open_with_flags", Bound::Unruled("opens a raw connection (read only for the shape checks); not for serving clients")),
+    ("connection::open_in_memory", Bound::Unruled("opens a scratch connection that holds no row of the app")),
+    ("search::indexed_tables", Bound::NoRows),
+    (
+        "search::rebuild_index",
+        Bound::Unruled("`ferrobase data reindex` and migrations: fills an index from its own table, on a raw connection"),
+    ),
+    ("search::index_is_intact", Bound::Unruled("the integrity check of an index, on a raw connection; it returns no row")),
 ];
 
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an

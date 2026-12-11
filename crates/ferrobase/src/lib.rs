@@ -201,11 +201,8 @@ async fn build_web(
     };
     let output = match ferrobase_build::build_web(app, out, &options).await {
         Err(error @ ferrobase_build::BuildError::CacheDir { .. }) => {
-            tracing::warn!(
-                code = %error.code(),
-                reason = %build_command::printable(&error.to_string()),
-                "the React Compiler cache is not used: the build runs with no cache"
-            );
+            // The text log format quotes and escapes each text field (`log_format.rs`).
+            tracing::warn!(code = %error.code(), reason = %error, "the React Compiler cache is not used: the build runs with no cache");
             options.cache = None;
             ferrobase_build::build_web(app, out, &options).await
         }
@@ -213,7 +210,7 @@ async fn build_web(
     }
     .with_context(|| format!("the web build of {} failed", app.display()))?;
     for warning in output.warnings {
-        tracing::warn!(diagnostic = %build_command::printable(&warning.to_string()), code = %warning.code, "web build warning");
+        tracing::warn!(diagnostic = %warning, code = %warning.code, "web build warning");
     }
     let report = &output.react_compiler;
     tracing::info!(
@@ -647,13 +644,9 @@ async fn start(
         }
     };
     let LoadedBuild { site, build_id, server } = loaded;
-    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory.
-    tracing::info!(
-        build_id = %build_command::printable(&build_id),
-        files = site.len(),
-        source = %build_command::printable(&source),
-        "web files ready"
-    );
+    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory. The text log
+    // format quotes and escapes each text field (`log_format.rs`): an escape here again would double each backslash.
+    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes = server.code.len();
     let inputs = BackendInputs::of_build(app, server)?;
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
@@ -661,7 +654,7 @@ async fn start(
     let pool = backend::start_pool(inputs.bundle.clone(), inputs.app.schema.clone(), settings.server_code.pool(), timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", inputs.app.dir.display()))?;
-    tracing::info!(build_id = %build_command::printable(&build_id), code_bytes, "server code loaded");
+    tracing::info!(%build_id, code_bytes, "server code loaded");
 
     // The start sequence of `dev` (the backend of spec 15 of part 5d), with the hold of a test between its steps.
     let opened = backend::open_backend(&inputs, data, &settings, pool, timer).map_err(StartFailure::into_error)?;

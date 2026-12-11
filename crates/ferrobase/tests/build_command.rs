@@ -423,18 +423,20 @@ fn the_readme_tells_that_the_server_bundle_is_not_for_a_static_host() {
     }
 }
 
-/// A diagnostic with a line end (here the message of an error that the server code throws at its load) keeps its line
-/// end on stderr: each line is escaped, and the text `\n` does not take the place of the line end.
+/// The text that server code throws at its load is escaped where the pool reads it (review 4 of part 3a, item 4): a line
+/// end of the text is the two characters `\n` on stderr, a backslash of the text is `\\`, and a control character is
+/// `\u{..}`. So the text cannot make a line of stderr of its own, and the error is one `error:` line.
 #[test]
-fn a_diagnostic_with_more_than_one_line_keeps_its_line_ends_on_stderr() {
+fn a_thrown_text_with_a_line_end_is_one_escaped_line_on_stderr() {
     let app = example_copy();
-    write(app.path(), "server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline')\n");
+    write(app.path(), "server/index.ts", "throw new Error('first line\\nsecond \\u001b[31mline \\\\n')\n");
     let out = tempfile::tempdir().unwrap();
     let output = build(app.path(), &out.path().join("web"), &[]);
     assert_eq!(output.status.code(), Some(1));
     let text = stderr(&output);
-    assert!(text.contains("first line\nsecond \\u{1b}[31mline"), "{text}");
-    assert!(!text.contains("first line\\n"), "{text}");
+    let errors: Vec<&str> = text.lines().filter(|line| line.contains("first line")).collect();
+    assert_eq!(errors.len(), 1, "{text}");
+    assert!(errors[0].starts_with("error: ") && errors[0].contains(r"first line\nsecond \u{1b}[31mline \\n"), "{text}");
     assert!(!text.contains('\u{1b}'), "{text}");
 }
 
@@ -710,7 +712,8 @@ fn a_limit_ends_the_process_promptly() {
         }
     }
     assert!(
-        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close")),
+        // The text log of part 3a quotes each field: the close of a span is `message="close"`.
+        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("message=\"close\"")),
         "the bundle of the schema ended before the hold:\n{}",
         seen.join("\n")
     );

@@ -1308,7 +1308,8 @@ fn serve_fills_the_cache_of_its_data_directory() {
     assert_eq!(files_below(&cache.join("react-compiler")).len(), 4, "{log}");
     assert!(cache.join("CACHEDIR.TAG").is_file());
     let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
-    for field in ["state=on", "compiled_files=3", "skipped_functions=1", "cache_hits=0", "cache_misses=4"] {
+    // The text log format quotes each text field (`log_format.rs`); a number stays bare.
+    for field in ["state=\"on\"", "compiled_files=3", "skipped_functions=1", "cache_hits=0", "cache_misses=4"] {
         assert!(line.contains(field), "{field} is not in: {line}");
     }
     let again = log_of_a_start(app.path(), data.path());
@@ -1332,9 +1333,9 @@ fn warnings_of(log: &str) -> Vec<&str> {
 fn assert_one_cache_warning(log: &str, reason: &str) {
     let warnings = warnings_of(log);
     assert_eq!(warnings.len(), 1, "{log}");
-    assert!(warnings[0].contains("code=cache_dir_invalid") && warnings[0].contains(reason), "{log}");
+    assert!(warnings[0].contains("code=\"cache_dir_invalid\"") && warnings[0].contains(reason), "{log}");
     let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
-    for field in ["state=on", "compiled_files=3", "cache_hits=0", "cache_misses=0"] {
+    for field in ["state=\"on\"", "compiled_files=3", "cache_hits=0", "cache_misses=0"] {
         assert!(line.contains(field), "{field} is not in: {line}");
     }
 }

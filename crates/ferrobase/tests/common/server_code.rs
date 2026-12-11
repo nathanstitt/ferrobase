@@ -83,10 +83,23 @@ pub fn fixture_copy(fixture: &str) -> tempfile::TempDir {
     fixture_copy_of(&fixture_dir(fixture))
 }
 
-/// A copy of the fixture app in the directory `dir`, as `fixture_copy`.
+/// A copy of the fixture app in the directory `dir`, as `fixture_copy`. The fixture's own `node_modules` stays out (CI
+/// installs the packages of the boards fixture, and its links are relative): the copy links the example's, which has
+/// the same packages.
 pub fn fixture_copy_of(dir: &Path) -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
-    copy_dir(dir, app.path());
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "node_modules" {
+            continue;
+        }
+        let target = app.path().join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
     app

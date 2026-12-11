@@ -155,21 +155,25 @@ fn generate_writes_the_next_migration_and_prints_its_path() {
     assert_eq!(migration_files(app.path()), [&RELEASED[..], &["0006_add_pinned.sql", "0007_add_stars.sql"]].concat());
 }
 
-/// The example's `notes` has a search, made by its migration `0004_search.sql`. Without that file, the command
-/// writes the index, its triggers and its fill again (as the next file, after `0005_author_note_count.sql`), and names
-/// the fill. The note is on stderr with the other warnings of `generate`: stdout holds only the path.
+/// The example's `notes` has a search, made by its migration `0004_search.sql`. Without that file (and the file after
+/// it, so that the numbers have no gap), the command writes the index, its triggers and its fill again, and names the
+/// fill. The note is on stderr with the other warnings of `generate`: stdout holds only the path.
 #[test]
 fn generate_writes_the_search_index_and_names_its_fill() {
     let fill = "fills the search index of notes_notes: it reads every row of the table";
-    let with_search = |app: &Path| std::fs::remove_file(app.join(MIGRATIONS).join("0004_search.sql")).unwrap();
+    let with_search = |app: &Path| {
+        for file in ["0004_search.sql", "0005_author_note_count.sql"] {
+            std::fs::remove_file(app.join(MIGRATIONS).join(file)).unwrap();
+        }
+    };
 
     let app = example_copy();
     with_search(app.path());
     let plain = generate(app.path(), &["--name", "search"]);
     plain.assert_code(0);
-    assert_eq!(plain.stdout, "packages/notes/migrations/0006_search.sql\n");
+    assert_eq!(plain.stdout, "packages/notes/migrations/0004_search.sql\n");
     assert!(plain.stderr.lines().any(|line| line.ends_with(fill)), "{}", plain.stderr);
-    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0006_search.sql")).unwrap();
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0004_search.sql")).unwrap();
     assert!(file.contains("CREATE VIRTUAL TABLE \"_notes_notes:fts\""), "{file}");
     migrate("check", app.path(), &[]).assert_code(0);
 
@@ -562,7 +566,8 @@ fn the_connection_of_down_has_recursive_triggers_on() {
     let conn = ferrobase_data::connection::open(&file).unwrap();
     let values: Vec<i64> =
         conn.prepare("SELECT value FROM probe").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-    assert_eq!(values, [1], "one reversed migration, with recursive triggers on");
+    // 0005_author_note_count.sql, then 0004_search.sql (whose down drops the index).
+    assert_eq!(values, [1, 1], "two reversed migrations, each with recursive triggers on");
 }
 
 #[test]

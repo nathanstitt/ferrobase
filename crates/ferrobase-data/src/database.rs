@@ -5495,12 +5495,6 @@ impl Database {
         lock_or_inner(&self.readers).clear();
         writer
     }
-
-    /// Makes the writer thread panic, outside the guard of a closure. A test hook for a writer thread that panicked.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn panic_writer(&self) {
-        self.kill_writer_for_tests();
-    }
 }
 
 impl Drop for Database {
@@ -5639,7 +5633,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":5,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
-        db.panic_writer();
+        db.kill_writer_for_tests();
         assert!(matches!(db.shutdown(), Err(WriterPanicked)));
         assert!(db.shutdown().is_ok(), "the second call");
         let dir = tempfile::tempdir().unwrap();

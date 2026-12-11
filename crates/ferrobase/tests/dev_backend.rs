@@ -175,12 +175,38 @@ async fn a_rule_change_gives_a_new_schema_version_and_reload() {
     assert_eq!(frame["reason"], "schema version", "{frame}");
 }
 
+/// `ferrobase types --app <app>` on the copy: dev mode writes nothing in the app (spec 5d), so after a change of the
+/// fields of a schema the user runs the command, and the server code of the example imports its field module.
+async fn types(h: &Harness) {
+    let outcome = ferrobase::types_command::run(&h.app).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+}
+
+/// The merge of 3a and 5d: dev mode writes nothing in the app, so after a change of the fields of a schema, server code
+/// that imports the field module of `ferrobase types` fails to load with `server_fields_stale`, and the running backend
+/// stays. After the command, the next batch loads.
+#[tokio::test]
+async fn a_field_change_needs_ferrobase_types_and_the_old_backend_runs_until_then() {
+    let mut h = start().await;
+    let (mut client, _) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    assert!(message.as_deref().is_some_and(|m| m.contains("ferrobase types")), "{message:?}");
+    assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true, "the old backend runs");
+    types(&h).await;
+    h.send_one(FileChange { path: h.path("server/ferrobase-fields.ts"), kind: ChangeKind::Update });
+    assert_eq!(backend(&mut h).await.0, BackendState::Pending);
+}
+
 #[tokio::test]
 async fn a_new_field_with_no_migration_is_pending() {
     let mut h = start().await;
     let mut page = page(&mut h).await;
     let (mut client, _) = alice(&h).await;
-    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),")));
+    let change = replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),"));
+    types(&h).await;
+    h.send_one(change);
     // The web build imports the schema: the batch's `built`, then its `backend`.
     let (build, _) = built(&mut h).await;
     let (state, _, message) = backend(&mut h).await;
@@ -240,7 +266,9 @@ async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers(
     assert_eq!(frame["kind"], "backend", "{frame}");
     assert_eq!(ws_refusal(&h).await, Some(503));
     // An applied migration cannot go back: the schema declares the column.
-    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let change = replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),"));
+    types(&h).await;
+    h.send_one(change);
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Restarted, "{message:?}");
     let _client = Client::connect(h.port, &test_id("alice")).await;
@@ -258,6 +286,8 @@ async fn a_package_directory_that_is_added_restarts_and_reloads() {
     let outcome = ferrobase::migrate::generate(&generate_args(&h, "tags", "init")).await.unwrap();
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     let migration = FileChange { path: h.path("packages/tags/migrations/0001_init.sql"), kind: ChangeKind::Create };
+    // A new package changes the field module that the server code imports.
+    types(&h).await;
     // The watcher names the files of a new directory, not the directory.
     h.send(vec![vec![schema, migration]]);
     let build = built(&mut h).await.0;
@@ -373,7 +403,9 @@ async fn the_fix_of_a_shape_failure_reloads_for_the_schema_version() {
     let mut page = page(&mut h).await;
     let (_client, ready) = alice(&h).await;
     a_shape_failure(&mut h, &mut page).await;
-    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let change = replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),"));
+    types(&h).await;
+    h.send_one(change);
     let (build, _) = built(&mut h).await;
     let (state, version, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Restarted, "{message:?}");

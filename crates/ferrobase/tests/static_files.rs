@@ -182,7 +182,7 @@ fn the_ready_line_has_the_build_id() {
 
 /// The build id of a prebuilt directory is text of `build.json`, which the check of the directory does not compute
 /// again. The ready line and the log escape the characters that move the cursor or hide text: the ready line as JSON
-/// escapes (a parser reads the same value), the log line as Rust writes them.
+/// escapes (a parser reads the same value), the log line as a quoted field with the escapes that Rust writes.
 #[test]
 fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log() {
     let dir = prebuilt_copy();
@@ -203,7 +203,8 @@ fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log
     }
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
     assert_eq!(ready["buildId"], hostile);
-    assert!(stderr.contains(r"build_id=id\u{1b}[31m\u{202e}\u{9b}"), "{stderr}");
+    // The text log format of part 3a quotes and escapes each text field one time (`log_format.rs`).
+    assert!(stderr.contains(r#"build_id="id\u{1b}[31m\u{202e}\u{9b}""#), "{stderr}");
 }
 
 #[test]

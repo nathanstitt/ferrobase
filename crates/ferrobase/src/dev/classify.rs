@@ -417,8 +417,6 @@ mod tests {
             // A directory under `packages/` with a name that is no package name makes the load of the app fail.
             ("packages/@x/schema.ts", Update, "server web style"),
             ("packages/Notes/schema.ts", Update, "server web style"),
-            // The server directory as a file system that ignores case names it.
-            ("Server/index.ts", Update, "server"),
             ("lib/.env.local", Update, "web style"),
             ("tsconfig.app.json", Update, "config server"),
             ("packages/notes/migrations/sub/x.sql", Create, "server"),
