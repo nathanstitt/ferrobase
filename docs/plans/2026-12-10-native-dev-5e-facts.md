@@ -12,9 +12,19 @@ Consequence: if false, STOP.
 
 ## N2: a Rolldown dev build of the native entry runs on Hermes after the lowering step
 
-State: Not proved (Task 2; the device half in Task 3)
-Evidence: none yet. The task also records if the build script can make the `hermes` VM for the host, the line that the run-time test of `import()` and `React.lazy` printed, and if the patch half of that test ran in Task 2 or in Task 5.
-Consequence: if false, STOP.
+State: Refuted as written (Task 2, 2026-12-10): Rolldown's dev engine does not build the IIFE form. STOP: the plan waits for the owner.
+Evidence:
+- The IIFE form is refused before the first build. All 9 tests of `crates/ferrobase-build/tests/native_dev_facts.rs` fail at `DevNative::start` with `INVALID_OPTION`: `Invalid value "iife" for option "output.format" - "experimental.devMode" only supports the "esm" format. Set "output.format" to "esm" when using dev mode.` The check is `rolldown-1.3.2/src/utils/prepare_build_context.rs:78` (message: `rolldown_error-1.3.2/src/build_diagnostic/events/invalid_option.rs:49`).
+- One does the same: its native dev engine uses `format: 'esm'` (`e2e-native/fixture/node_modules/vxrn/src/utils/createNativeDevEngine.ts:598`; production uses `iife`, `:1521`). Then it post-processes the text for Hermes (`postProcessNativeBundle`, `:826-848`): it removes the `export` statements, replaces `typeof import.meta` with `"object"`, removes `if (import.meta.hot)` lines, and wraps the module scope in a function (`wrapNativeBundleModuleScope`, `:880-905`: "production uses rolldown's iife format; the dev engine needs this wrapper"). It also lowers the class fields of the runtime (`:907-940`) and uses `minify: 'dce-only'` (`:609`).
+- A probe with `format: Some(OutputFormat::Esm)` in the dev options (one line; reverted, not in the tree). With the same tests: 5 passed, 4 failed.
+  - Passed: `n2_a_changed_file_gives_a_lowered_patch` (a lowered patch with `registerFactory(` and the new marker, seq 1, for `spike`), `n2_a_lowered_patch_has_no_block_scoped_loop_binding`, `n2_a_syntax_error_then_the_fix` (`syntax_error`, `app/index.tsx`, line 1; then the fix as a patch), `n2_a_dynamic_import_of_app_code_is_in_the_chunk`, `n2_react_lazy_of_app_code_is_in_the_chunk`. The chunk has each route marker and no `export` statement; the ESM chunk is 12 MB.
+  - `n2_the_lowered_chunk_compiles_with_hermes`: hermesc gives one error, `Invalid expression encountered` at `return import(\`/@vite/lazy?id=...\`)`: the method `loadLazyChunk` of Rolldown's own class `DevRuntime` has a dynamic `import()`, which Hermes does not parse. Our runtime overrides the method, but the text of the base class stays.
+  - `n2_the_plain_fixture_runs_in_the_hermes_vm`: the VM stops at the same `import(` before it runs (no line printed).
+  - `n2_the_chunk_has_development_values`: the chunk has `react.production` (8 times): with `minify: false` there is no dead-code step, so both branches of React's `index.js` stay.
+  - `n2_the_first_dev_build_is_one_chunk_with_each_route`: a false positive of the test (React's error text holds `import('./MyComponent')`); the check is now for a relative `.js` file only.
+  - The prelude notice is two times at the top (the intro keeps its comment, and `post_banner` adds it again); not a test, a fact for the fix.
+- The Hermes VM: `tools/build-hermesc.sh` can make the `hermes` target with no new dependency (the configure step of Hermes finds ICU for both targets, `CMakeLists.txt:625-680` of the tag). The script now builds it into `target/hermesc/hermes` (92 s on the Mac with the compiler). The patch half of the run-time test waits for `applyJs` (Task 5): the base has no 5d Task 28.
+Consequence: STOP (the N2 rule). The question for the owner is in `.superpowers/sdd/2026-12-10-native-dev-5e/task-2-report.md`. The likely change ("Changed", as One does it): the native dev build uses the ESM format of the dev engine, and `DevNative` makes the text that Hermes runs, in the lowering step at a bundle request: no `export` statement, the `import()` of Rolldown's runtime replaced, the module scope in a function (the prelude and the head line stay at script scope), and a dead-code step (`dce-only`) for `react.production`. This changes spec 3, 5, 8 (the format row and the head line) and the line count of the maps of stage 3 (N6).
 
 ## N3: a lowered patch that runs with eval keeps the state of a component on a device
 
