@@ -462,7 +462,10 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
     drop(env);
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     let database = open_database(data, &settings.manager_roles)?;
-    ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer).map_err(|error| anyhow::anyhow!(error.message))?;
+    // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
+    if let Err(error) = ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
+        return Ok(failure(error.code, &error.message));
+    }
     Ok(json!({"ok": true, "result": {}}))
 }
 

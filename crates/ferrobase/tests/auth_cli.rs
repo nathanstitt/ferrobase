@@ -535,9 +535,27 @@ fn cli_reset_secrets_needs_a_stopped_server() {
     let output = auth(data.path(), &["reset-secrets", "--json"], "");
     assert_eq!(failed(&output), "invalid_request");
     assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("--yes"), "{output:?}");
-    assert_eq!((key_file(data.path()), database_bytes(data.path())), (old.clone(), before), "nothing changed");
+    assert_eq!((key_file(data.path()), database_bytes(data.path())), (old.clone(), before.clone()), "nothing changed");
+    // Review 12, item 8 (probe D4): the key file fits the check value, so the key is not lost: refused, no change.
+    let output = auth(data.path(), &["reset-secrets", "--yes", "--json"], "");
+    assert_eq!(failed(&output), "invalid_request");
+    assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("fits"), "{output:?}");
+    assert_eq!(key_file(data.path()), old, "the key file did not change");
+    let resets: i64 = read_db(data.path())
+        .query_row("SELECT count(*) FROM _auth_events WHERE event = 'secrets.reset'", [], |row| row.get(0))
+        .expect("a count");
+    assert_eq!(resets, 0, "no reset");
+    // The key is lost: the file holds another key.
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::remove_file(data.path().join("secret.key")).expect("remove");
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(data.path().join("secret.key")).expect("a key file");
+        file.write_all(&[3_u8; 32]).expect("another key");
+    }
     ok(&auth(data.path(), &["reset-secrets", "--yes", "--json"], ""));
     assert_ne!(key_file(data.path()), old, "a new master key");
+    assert_ne!(key_file(data.path()), vec![3_u8; 32], "a new master key");
     let server = start_app(Path::new(EXAMPLE), data.path());
     let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
     assert_eq!(status, 200, "{body}");

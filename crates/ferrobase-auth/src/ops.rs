@@ -594,8 +594,16 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
 ///
 /// # Errors
 ///
-/// `storage` when the database or a file cannot be written; nothing changes then.
+/// `invalid_request` when `secret.key` holds a key that fits the check value (review 12, item 8: the key is not lost);
+/// `storage` when the database or a file cannot be written. Nothing changes then.
 pub fn reset_secrets(data: &Path, db: &Database, clock: &dyn Clock) -> AuthResult<()> {
+    if crate::secrets::key_file_fits(data, db)? {
+        return Err(invalid_request(
+            "the master key in secret.key fits this database: it is not lost, and a reset would only delete the TOTP \
+             enrolments, recovery codes and provider secrets and end each session. Nothing was changed; to replace a key \
+             that is fine, use rotate-master-key",
+        ));
+    }
     let bytes = Zeroizing::new(random::bytes::<32>()?);
     let new = Arc::new(MasterKey::from_bytes(&bytes)?);
     crate::secrets::write_new_key_file(data, &bytes)?;

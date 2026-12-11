@@ -202,6 +202,21 @@ pub(crate) fn key_file_holds(data: &Path, master: &MasterKey) -> AuthResult<bool
     }
 }
 
+/// True when `<data>/secret.key` holds a key whose check value is the one that `db` stores (review 12, item 8): that
+/// key is not lost. A missing or unreadable file, the marker, or a database with no check value is false.
+///
+/// # Errors
+///
+/// `storage` when the check value cannot be read.
+pub(crate) fn key_file_fits(data: &Path, db: &Database) -> AuthResult<bool> {
+    let stored: Option<Vec<u8>> = db
+        .auth_read(|conn| conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional())
+        .map_err(|error| AuthError::storage(format!("the key check cannot be read: {error}")))?;
+    let Some(stored) = stored else { return Ok(false) };
+    let Ok(KeyFile::Key(key)) = read_key_or_marker(&data.join(SECRET_KEY_FILE)) else { return Ok(false) };
+    Ok(bool::from(MasterKey::from_bytes(&key)?.check.ct_eq(&stored)))
+}
+
 /// The length of the nonce of a wrapped value.
 const NONCE_BYTES: usize = 24;
 

@@ -414,6 +414,22 @@ async fn reset_secrets_offline() {
     let old_kid = auth.auth().keys().signer_kid();
     let stopped = auth.stop().await;
     {
+        // Review 12, item 8 (probe D4): a key file that fits the check value is not lost; the reset is refused and
+        // changes nothing.
+        let (db, clock) = stopped.open_database();
+        let before = files(stopped.data_dir());
+        let refused = ops::reset_secrets(stopped.data_dir(), &db, &clock).expect_err("the key fits");
+        assert_eq!(refused.code, "invalid_request");
+        assert!(refused.message.contains("fits"), "{}", refused.message);
+        assert_eq!(files(stopped.data_dir()), before, "nothing changed");
+        let ended: i64 = db
+            .auth_read(|conn| conn.query_row("SELECT count(*) FROM _sessions WHERE ended_at IS NOT NULL", [], |row| row.get(0)))
+            .expect("a count");
+        assert_eq!(ended, 0);
+    }
+    // The key is lost: the file holds another key.
+    write_key(&stopped.data_dir().join("secret.key"), &[3_u8; 32]);
+    {
         let (db, clock) = stopped.open_database();
         ops::reset_secrets(stopped.data_dir(), &db, &clock).expect("the reset");
         let count = |sql: &'static str| -> i64 { db.auth_read(move |conn| conn.query_row(sql, [], |row| row.get(0))).expect("a count") };
