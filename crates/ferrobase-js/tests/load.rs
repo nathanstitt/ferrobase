@@ -6,7 +6,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ferrobase_data::{CollectionName, HookTimer, Operation, PackageName, Schema};
 use ferrobase_js::{Bundle, LoadError, MAX_REGISTRATIONS, RawRegistration, Registrations, RuntimeSettings, RuntimeThread};
 use ferrobase_testlog::Event;
-use tracing_subscriber::layer::SubscriberExt;
 
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
 /// `ferrobase-js` does not depend on `ferrobase-sync`).
@@ -847,51 +846,23 @@ fn the_log_of_one_load_is_bounded_per_call_and_in_total() {
     assert_eq!(spent[0].level, tracing::Level::WARN);
 }
 
-/// A `MakeWriter` that keeps what the formatter writes.
-#[derive(Clone, Default)]
-struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Buffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
-    type Writer = Buffer;
-
-    fn make_writer(&'a self) -> Buffer {
-        self.clone()
-    }
-}
-
+/// Review 6 of 3a, item 5: the event of a log call keeps the text of server code as it is. The text format of the
+/// binary quotes and escapes it one time (`ferrobase::log_format`), and the JSON format writes the original text. Before
+/// the fix the native escaped it too, so the text log escaped it two times and JSON had `\n` for a line feed. Mutation:
+/// the native escapes the text again → the message is `msg\\n…`.
 #[test]
-fn a_log_text_with_control_characters_gives_one_line_for_each_call() {
-    ferrobase_testlog::keep_call_sites_open();
-    let buffer = Buffer::default();
-    // The fmt layer that the binary uses (`init_tracing`), on a registry as in `events_of_load`.
-    let subscriber = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_writer(buffer.clone()).with_ansi(false));
-    let started = tracing::subscriber::with_default(subscriber, || {
-        start(
-            "import { log } from 'ferrobase:server'\n\
-             log.info('ctx\\nINFO forged', 'msg\\n2026-12-06T00:00:00Z  INFO ferrobase: forged line \\x1b[31mRED\\u2028\\r\\x85', { a: '\\n' })\n\
-             console.log('c\\nINFO forged2\\u2029\\x7f')\n",
-        )
-        .map(|_| ())
-    });
-    started.unwrap();
-    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-    let lines: Vec<&str> = text.lines().filter(|line| line.contains("ferrobase::server_code")).collect();
-    assert_eq!(text.lines().count(), 2, "{text}");
-    assert_eq!(lines.len(), 2, "{text}");
-    assert!(lines[0].contains(r"msg\n2026-12-06T00:00:00Z") && lines[0].contains(r"\u{1b}[31mRED\u{2028}\u{d}\u{85}"), "{text}");
-    assert!(lines[1].contains(r"c\nINFO forged2\u{2029}\u{7f}"), "{text}");
-    assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
+fn a_log_text_with_control_characters_keeps_its_characters_in_the_event() {
+    let events = events_of_load(
+        "import { log } from 'ferrobase:server'\n\
+         log.info('ctx\\nINFO forged', 'msg\\n2026-12-06T00:00:00Z  INFO ferrobase: forged line \\x1b[31mRED\\u2028\\r\\x85 \\\\n', { a: '\\n' })\n\
+         console.log('c\\nINFO forged2\\u2029\\x7f')\n",
+    );
+    let events = server_code(&events);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].field("context"), Some("ctx\nINFO forged"));
+    assert_eq!(events[0].message, "msg\n2026-12-06T00:00:00Z  INFO ferrobase: forged line \u{1b}[31mRED\u{2028}\r\u{85} \\n");
+    assert_eq!(events[0].field("extra"), Some(r#"{"a":"\n"}"#));
+    assert_eq!(events[1].message, "c\nINFO forged2\u{2029}\u{7f}");
 }
 
 #[test]

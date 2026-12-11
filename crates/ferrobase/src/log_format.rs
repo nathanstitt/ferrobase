@@ -182,6 +182,18 @@ mod tests {
         assert!(!text.contains(" ok request_id"), "{text}");
     }
 
+    /// Review 6 of 3a, item 5: the text of server code reaches the formatter as it is, and the text format escapes it
+    /// one time: each control character and each line separator of `context` and `message` is one escape, and one call
+    /// is one line.
+    #[test]
+    fn the_text_format_escapes_the_characters_of_server_code_one_time() {
+        let (context, message) = ("ctx\nINFO forged", "msg\n2026 INFO forged \u{1b}[31mRED\u{2028}\r\u{85} \\n");
+        let text = lines(|| tracing::info!(target: "ferrobase::server_code", context, message));
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains(r#"context="ctx\nINFO forged""#), "{text}");
+        assert!(text.contains(r#"message="msg\n2026 INFO forged \u{1b}[31mRED\u{2028}\r\u{85} \\n""#), "{text}");
+    }
+
     /// The JSON format writes its own fields: the message of server code is the field `message` with its text, as
     /// before the fix.
     #[test]

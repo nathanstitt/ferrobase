@@ -19,7 +19,7 @@ use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime,
 
 use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
-use crate::error::{Thrown, cut, escape_control, escape_cut};
+use crate::error::{Thrown, cut, escape_control};
 use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
 use crate::{Bundle, LoadError, RawRegistration, RegistrationKind, StackMap};
 
@@ -981,16 +981,12 @@ impl State {
     }
 
     /// The native `log`: one event with the target `ferrobase::server_code`, inside the log budget of the call. Each
-    /// text is cut at a character border, and its control characters are escaped, so that one call gives one line of
-    /// the log. `flags` comes from `server_module.js`: 1 when it cut `extra`, 2 when JSON could not write it. An `extra`
+    /// text is cut at a character border and stays as server code gave it: the text format of the binary quotes and
+    /// escapes each field one time, so one call gives one line, and the JSON format keeps the text (review 6 of 3a,
+    /// item 5). `flags` comes from `server_module.js`: 1 when it cut `extra`, 2 when JSON could not write it. An `extra`
     /// that either side cut gets the field `extra_cut = true`; one that JSON could not write gets `extra_invalid = true`.
     fn log(&self, level: &str, (context, message, extra): (&Value<'_>, &Value<'_>, &Value<'_>), flags: i32) -> rquickjs::Result<()> {
-        let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> {
-            Ok(log_text(value, MAX_LOG_TEXT_BYTES)?.map(|(text, cut)| {
-                let (escaped, escape_cut) = escape_cut(&text, MAX_LOG_TEXT_BYTES);
-                (escaped, cut || escape_cut)
-            }))
-        };
+        let field = |value: &Value<'_>| -> rquickjs::Result<Option<(String, bool)>> { log_text(value, MAX_LOG_TEXT_BYTES) };
         let context = field(context)?.map(|(text, _)| text).unwrap_or_default();
         let message = field(message)?.map(|(text, _)| text).unwrap_or_default();
         let extra = field(extra)?;
