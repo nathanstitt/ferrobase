@@ -17,11 +17,11 @@ Part 5e has five stages. Each stage is complete and can ship alone.
 |---|---|---|
 | 1 | Native dev on the loopback address with full reload: the stock endpoints, the native dev bundle, the native shell, the protocol additions, LogBox errors, the console in the terminal, styles by reload, the backend procedure for phones, `ferrobase dev device`, the debug binaries, the device lock, the device runner | N1, N2, N5; 5d stage 1 |
 | 2 | Fast Refresh on native, and the hot style module | N3, N4; 5d stage 2 merged |
-| 3 | Source maps of the native dev bundle and of patches, and `/symbolicate` | N6 |
+| 3 | Source maps of the native dev bundle and of patches, and `/symbolicate` | N6; stage 2, or the record that stage 2 is not built |
 | 4 | The LAN listener: `--lan`, `--device`, the guard for phones, the Android debug network config | Stage 1 |
 | 5 | Dev TLS: the CA, `dev --tls`, `dev trust` | Stage 4 |
 
-Stages 3, 4 and 5 do not depend on stage 2. When stage 2 of part 5d is not merged at the end of stage 1, the lane builds stages 3, 4 and 5 first.
+The stages are built in the order 1, 2, 3, 4, 5. Stage 3 comes after stage 2, because its device step and its patch maps use stage 2; when N3 or N4 is refuted, stage 2 is not built and stage 3 follows stage 1. When stage 2 of part 5d is not merged at the end of stage 1, the lane does not start stage 3. It builds first only the tasks of stages 4 and 5 that share no file with a task of stage 2; the plan names them for each task.
 
 ## 2. Not in part 5e
 
@@ -68,9 +68,9 @@ Each fact is a task in part A of the plan, before the task that depends on it. T
 | # | Fact | Spike | If it is false |
 |---|---|---|---|
 | N1 | A debug binary of the fixture loads a plain JavaScript bundle from `ferrobase` on the iOS simulator and on the Android emulator, through `/status` and the bundle request of fact P4. The task also records: the exact query of `/message` and `/hot`; the JSON form that the native red screen shows for a failed bundle; what the binary does with `bytecode=hermes` in the query | A scratch server with the two paths and a production-form bundle with development values; one device run for each platform | **STOP.** Part 5e has no base |
-| N2 | A Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, IIFE) of the native entry, with the native plugin of the product, runs on Hermes after the lowering step. `import()` and `React.lazy` in app code work in the one chunk | A kept facts test; the bundle runs in the `hermes` VM on the host when the build script can make it, else on the device run of N1 | **STOP.** The alternative is a full production-form build for each change, which the owner must accept |
-| N3 | A patch that is lowered and run with `eval` and a source URL keeps the state of a component on a device | The runtime of 5d stage 2 with a scratch shell; one device run for each platform | Stage 2 does not exist. Stage 1 (full reload) is the result. No stop |
-| N4 | The native preamble runs `injectIntoGlobalHook(globalThis)` before React Native's renderer starts, as the first import of the native entry, and React Native's own set-up then finds the same hook. One copy of `react-refresh` is in the bundle | The same run as N3; a facts test of the chunk order | As N3 |
+| N2 | A Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, IIFE) of the native entry, with the native plugin of the product, runs on Hermes after the lowering step. `import()` and `React.lazy` in app code work in the one chunk, at run time and not only as text. The bundle runs with development values (`__DEV__` true, `NODE_ENV` `development`) in the prelude too | A kept facts test; the bundle runs in the `hermes` VM on the host when the build script can make it (else in QuickJS, and on the device run of N1), and the test awaits a dynamic import and a `React.lazy` loader | **STOP.** The alternative is a full production-form build for each change, which the owner must accept |
+| N3 | A patch that is lowered and run with `eval` and a source URL keeps the state of a component on a device | The runtime of 5d stage 2 with a stand-in shell that has the 5d contract: the spike calls `applyJs({url, seq, changedIds})`, and the shell's `load` fetches and evaluates the patch. One device run for each platform. "Refuted" is only: the patch ran and the state reset, or the device refused the eval. A patch that did not run is a defect of the spike | Stage 2 does not exist. Stage 1 (full reload) is the result. No stop |
+| N4 | The native preamble runs `injectIntoGlobalHook(globalThis)` before React Native's renderer starts, as the first import of the native entry, and React Native's own set-up then finds the same hook. One copy of `react-refresh` is in the bundle | The same run as N3: the preamble keeps the hook that it made, and the screen logs `same=<the kept hook is `__REACT_DEVTOOLS_GLOBAL_HOOK__`>` and `renderers=<n>`; false is `same=false` or `renderers=0`. A facts test of the run order (each module adds a marker when it runs), not of the text position | As N3 |
 | N5 | The time and the resident size of the first native dev build of the app of 300 routes, the time of the lowering step for its bundle, the size of the bundle, and the time from the bundle request to the first screen on a device | Measurement tests (`#[ignore]`), and one device run | The numbers go to the owner (section 28, question 2). They decide if B6 stays (`Always` and the lowering step at a bundle request) and if bytecode or lazy routes move in |
 | N6 | The source map of a native dev bundle and of a patch gives the right source line through codegen, Flow strip, worklets, React Compiler and the lowering step | A kept facts test with one `throw` in a compiled component, one in a worklet file and one in a Flow file | Stage 3 is not built: no map, `/symbolicate` answers 404, LogBox shows positions in the bundle. Build errors still have positions (they come from the server). No stop |
 
@@ -190,6 +190,7 @@ The socket is `GET /__ferrobase/dev/ws` of 5d spec 13. The frames of part 5d do 
 - **What the secret does not cover:** `/status`, the bundle request, `/assets`, `/symbolicate`, `/message` and `/hot` come from the stock binary, which cannot carry a value. The peer list of section 13 covers them on the LAN.
 - `log` frames: the shell keeps at most 256 frames before the socket is open and drops the oldest. The server writes one line to stderr for each frame (`<platform> <first 8 characters of the client id> <level> <message>`) and the `log` event. It writes each control character of the message as an escape (`\x1b`), so text from a phone cannot move the cursor or change the title of the terminal.
 - A native client counts in the limit of 32 dev sockets.
+- **State by engine.** The session has one engine for each of `web`, `ios` and `android`, each with its own engine number and its own build number. The site keeps the payloads by engine: 64 patches for each engine, and a new engine of one platform (a Config change) replaces only the payloads of that platform. The server checks the `build` of a `hello` against the build of the engine of the client's platform, never against the web build. So a phone whose engine has another build number than the web page gets `ready`; it gets `reload` only when its own engine has a newer build, and the bundle that it then loads has that build.
 
 ## 10. Fast Refresh on native (stage 2)
 
@@ -305,6 +306,7 @@ Decision D4: part 5e builds the base. A debug binary still loads its bundle over
   - each running Android emulator: `adb -s <serial> push ca.pem /sdcard/Download/ferrobase-dev-ca.pem`, and it prints the steps in the Settings app (a stock image installs a user CA only through its UI).
 - `--remove` takes the certificate out of the host store and of each booted simulator, and deletes the CA directory.
 - Output and exit codes as `dev device`.
+- The host install changes the trust settings of the user and opens a dialog of the system. So no automated test runs it (section 21): it is a line of the owner's checklist.
 
 ## 15. The native network config of a debug binary
 
@@ -403,7 +405,11 @@ The device flows:
 
 **The device lock.** One device run at a time on a machine. `e2e-native/run.sh`, `e2e-native/run-dev.sh` and `e2e-native/build-binaries.sh` take one lock before their first device or build step: the file `${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}/device.lock`, held with the `lockf` program of macOS (`lockf -k -t 0`, a `flock` lock) for the whole run. A run that finds the lock held stops at once with the exit code 75 and a message that names the lock file; it does not wait. The file is outside the repository, so each worktree uses the same lock. The lock ends with the process, also after a crash.
 
-**A real phone.** A checklist with the owner (`docs/checklists/5e-real-phones.md`), for one iPhone and one Android phone: the LAN with `--device`; a second device that is refused; the local network prompt of iOS; the CA install on each; a browser sign-in on the phone over TLS (after 1c).
+**A device run cannot wait for ever.** Each blocking read of a runner ends on its event line, and also when the server exits, when a `failed` event comes in place of a good build, and when the process of the app exits or crashes. The runner watches the process (its pid on the host for a simulator, an `adb` event line for Android), not the time. A crash fails the run and releases the lock.
+
+**Trust in tests.** No unattended test changes the keychain or the trust settings of the user. The unit tests verify a chain with rustls and webpki, with the CA as the only root. The simulator check adds the root with `xcrun simctl keychain <udid> add-root-cert`, which opens no prompt, and resets that keychain at its end. The Android emulator check adds a user CA through `adb`, only on the emulator of the run. The host half of `ferrobase dev trust` on macOS is on the owner's checklist.
+
+**A real phone.** A checklist with the owner (`docs/checklists/5e-real-phones.md`), for one iPhone and one Android phone: the LAN with `--device`; a second device that is refused; the local network prompt of iOS; the host install with `ferrobase dev trust` on the Mac, and `--remove`; the CA install on each; a browser sign-in on the phone over TLS (after 1c); a release app beside a running dev server (section 20).
 
 **CI** runs layers (a) and (b). Device flows are local, as in part 5b.
 
@@ -439,7 +445,7 @@ The other proofs:
 
 - **The stock endpoints (Rust):** `/status` with and without `--native`; the plain bundle; the multipart bundle with one progress part that a hook fires; the JSON error for a failed first build, a bad platform and a platform with no engine; a request that waits for a task; `/message` gets `reload` only when the platform has no dev socket; `/hot` gets no frame.
 - **The engine facts (Rust, `crates/ferrobase-build/tests/native_dev_facts.rs`):** N2, N4 (the chunk order), N6; the stub of `HMRClient`; one copy of `react-refresh`.
-- **The session (Rust, the channel source):** a change gives one `built` for each engine with its `platform`; a native client gets `reload` in stage 1 and `update` in stage 2; a syntax error gives `failed` for each engine and an `error` frame with the code frame; a new route file gives a full build and `reload`; a Style path makes the native style module again; a Config change makes each engine new; a build error at start, then the fix, gives `reload` by `/message`.
+- **The session (Rust, the channel source):** a change gives one `built` for each engine with its `platform`; a native client gets `reload` in stage 1 and `update` in stage 2; a syntax error gives `failed` for each engine and an `error` frame with the code frame; a new route file gives a full build and `reload`; a Style path makes the native style module again; a Config change makes each engine new; a build error at start, then the fix, gives `reload` by `/message`; a web patch and a native patch both stay served, and a new engine of one platform keeps the payloads of the others; a phone whose engine has another build number than the web page gets `ready` and no loop of reloads.
 - **The shell (QuickJS):** the queue before the socket; `hello` with the platform and the secret; `log` frames and the limit of 256; the LogBox form of a build error and its clear; `reload`; a patch that runs with a source URL; a reconnect with the same client id.
 - **The backend (Rust and the client's tests):** the sync origins of the dev addresses; the old-schema store of section 18.
 - **Devices:** the 8 flows of section 21, on the iOS simulator and the Android emulator.
@@ -520,7 +526,7 @@ Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot
 | E1 to E3 | Stock parts only; `/symbolicate`; no debugger | Owner |
 | F1 to F3 | The 5d restart procedure; no `--insecure-dev-auth` with `--lan`; no OTA from dev, a fingerprint warning | Owner |
 | G1, G2 | Three test layers, at most 8 flows, a device lock, a checklist; the later list | Owner |
-| R1 | Five stages; stages 3 to 5 do not wait for stage 2 | Ruling |
+| R1 | Five stages, built in the order 1 to 5. Stage 3 comes after stage 2. A task of stage 4 or 5 goes before stage 2 only when it shares no file with stage 2 (changed after the pre-flight review of the plan) | Ruling |
 | R2 | The secret and the client id are in a head line that the server writes for each bundle answer, so the kept bundle text holds no secret | Ruling |
 | R3 | The secret is required for a native client on the loopback listener too (one rule) | Ruling |
 | R4 | The shell has two phases, because Rolldown's runtime runs before React Native | Ruling |
@@ -534,15 +540,18 @@ Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot
 | R12 | The iOS bundle id of `dev device` is a flag or a `package.json` key | Ruling |
 | R13 | `reload` goes to `/message` only when the platform has no dev socket | Ruling |
 | R14 | On Linux, `dev trust` prints the host commands and runs none | Ruling |
+| R15 | The site keeps payloads and the build number by engine, and a `hello` is checked against the build of the client's platform | Ruling |
+| R16 | No automated test changes the user's trust settings; the host install of `dev trust` is on the owner's checklist | Ruling |
+| R17 | The 4 GB limit of fact N5 is for the whole process with the three engines | Ruling |
 
 ## 27. The stages in order
 
-Part 5e builds on the branch `web-dev-5d` until part 5d is merged. The first task merges that branch into `native-dev-5e`. At each clean point the lane merges the new head of `web-dev-5d` (no rebase). After part 5d is merged into `main`, the lane merges `origin/main` and uses only `main`. No pull request of part 5e opens before part 5d is merged.
+Part 5e builds on the branch `web-dev-5d` until part 5d is merged. Precondition: `web-dev-5d` contains the 2c merge of `main` (`a74dff4c`); the 5d lane merges `origin/main` into it first. The first task then merges that branch into `native-dev-5e`. At each clean point the lane merges the new head of `web-dev-5d` (no rebase). After part 5d is merged into `main`, the lane merges `origin/main` and uses only `main`. No pull request of part 5e opens before part 5d is merged.
 
-1. **Part A:** the base (the 5d merge, the device lock, the debug binaries), then N2, N1, N4, N3, N5, N6. The stop gate of section 5.
+1. **Part A:** the base (the 5d merge, the device lock, the debug binaries), then N2 (with the development values of the prelude), N1, N4, N3, N5, N6. N3 needs `applyJs` of 5d stage 2; when the base does not have it, N3 is the first task of stage 2. The stop gate of section 5.
 2. **Stage 1.** It needs stage 1 of 5d, which is built.
-3. **Stage 2.** It starts only after stage 2 of 5d is merged into the lane's base, and only when N3 and N4 are proved. Else the lane goes to step 4 and comes back.
-4. **Stage 3** (when N6 is proved).
+3. **Stage 2.** It starts only after stage 2 of 5d is merged into the lane's base, and only when N3 and N4 are proved. While it waits for 5d, the lane does only the tasks of stages 4 and 5 that share no file with stage 2 (the values of `--lan` and `--device`; the CA), and then comes back.
+4. **Stage 3** (when N6 is proved), after stage 2 or after the record that stage 2 is not built.
 5. **Stage 4.** The command refuses `--lan` until part 1c is merged.
 6. **Stage 5.**
 7. **After other parts:** the auth task after part 1c is merged; the fingerprint comparison after part 5c is merged; the checklist on real phones with the owner.

@@ -6,7 +6,7 @@
 
 **Architecture:** `crates/ferrobase-build` gets a native dev build (`native/dev.rs`, `DevNative`): the native plugin of part 5b in a dev mode, run by one `rolldown_dev::DevEngine` for each platform, with the chunk in memory and the lowering step at a bundle request. The dev session of part 5d (`crates/ferrobase/src/dev/session.rs`) gets one native engine for each `--native` platform beside the web engine: the same loop, change source, classes, events and backend procedure. New router paths answer the stock React Native requests (`/status`, `*.bundle`, `/assets`, `/message`, `/hot`, `/symbolicate`). A native shell in the bundle (two plain JavaScript parts) connects the runtime of 5d to the 5d dev socket through React Native's `WebSocket`, `DevSettings` and LogBox. The guard of 5d takes its lists from the listener; a LAN listener adds a peer list, and a session secret in the bundle protects the dev socket and the patches.
 
-**Tech Stack:** Rust 1.100.1, `rolldown` =1.3.2, `rolldown_dev` =1.3.2 (feature `testing`), Oxc 0.158.0, the SWC crates of part 5b, `rquickjs` =0.15.0, axum 0.8, tokio 1, `rustls` =0.23.48 (provider `ring`), `tokio-rustls` =0.26.6, `rcgen` (pinned in Task 31), One 2.24.0, React 19.3.0, React Native 0.88.0, `react-refresh` 0.14.2 (from the app), Hermes `hermes-v260318099.0.4`, Maestro, Xcode, the Android SDK, pnpm 12, Node 26 (a test tool only).
+**Tech Stack:** Rust 1.100.1, `rolldown` =1.3.2, `rolldown_dev` =1.3.2 (feature `testing`), Oxc 0.158.0, the SWC crates of part 5b, `rquickjs` =0.15.0, axum 0.8, tokio 1, `rustls` =0.23.48 (provider `ring`), `tokio-rustls` =0.26.6, `rcgen` =0.14.12, `rustls-webpki` =0.103.17, `x509-parser` =0.18.1 (no lock file of the base has a TLS crate: Task 31 Step 1 puts each of them into the vendored registry before `cargo add`), One 2.24.0, React 19.3.0, React Native 0.88.0, `react-refresh` 0.14.2 (from the app), Hermes `hermes-v260318099.0.4`, Maestro, Xcode, the Android SDK, pnpm 12, Node 26 (a test tool only).
 
 **Spec:** `docs/specs/2026-12-10-native-dev-5e-design.md` (binding; "spec N" below is its section N). The owner decisions: `.superpowers/sdd/5e-decisions/decisions.md`. Facts file of this plan: `docs/plans/2026-12-10-native-dev-5e-facts.md`. The 5d spec and plan: `docs/specs/2026-12-07-build-5d-web-dev-design.md` and `docs/plans/2026-12-07-build-5d-web-dev.md` (in the tree after Task 1; "5d spec N", "5d Task N").
 
@@ -17,7 +17,7 @@ Spec 28 has six questions with a recommendation each. The plan uses each recomme
 | # | Assumed | Tasks that change |
 |---|---|---|
 | 1 | `--lan` is refused with `--insecure-dev-auth`, so no LAN listener starts in the command before part 1c | Task 28 (the refusal and its test), Task 35 |
-| 2 | N5 stops only above 20 s or 4 GB for the app of 300 routes on the Mac | Task 6 |
+| 2 | N5 stops only above 20 s for the first build, or above 4 GB for the whole process (the web engine and both native engines), for the app of 300 routes on the Mac | Task 6 |
 | 3 | The rule "a native sign-in over HTTP from loopback or `--device`" is built in `dev` only, after 1c | Task 35 |
 | 4 | The checklist on real phones is after stage 4 and part 1c | Task 34, Task 35 |
 | 5 | One device lock for the machine, in `~/Library/Caches/ferrobase/` | Task 1 |
@@ -26,13 +26,21 @@ Spec 28 has six questions with a recommendation each. The plan uses each recomme
 ## Global Constraints
 
 - Work in the worktree `/Users/nas/code/ferrobase-5e`, branch `native-dev-5e`. Use absolute paths in each command: the working directory of the shell resets to another project. READ other worktrees (`/Users/nas/code/ferrobase-5d`, `-5c`, `-1c`); never write in them, in `/Users/nas/code/ferrobase`, or in `/Users/nas/code/tinycld`. Ignore the `CLAUDE.md` of TinyCld.
-- **Part 5e builds on the branch `web-dev-5d` until part 5d is merged.** Task 1 merges it. At the start of each part (B to F) the lane merges the new head of `web-dev-5d` (`git merge web-dev-5d`, no rebase). After part 5d is merged into `main`: `git fetch origin && git merge origin/main`, and `web-dev-5d` is not used again. A merge with a conflict in a file that this plan does not own is aborted (`git merge --abort`) and reported; the 5d lane resolves it. No pull request of part 5e opens before part 5d is merged. An agent does not push.
+- **Part 5e builds on the branch `web-dev-5d` until part 5d is merged.** Precondition of Task 1: `web-dev-5d` contains the 2c merge of `main` (`a74dff4c`). The 5d lane merges `origin/main` into `web-dev-5d` before this lane starts; this lane does not do that merge. Task 1 then merges `web-dev-5d`. At the start of each part (B to F) the lane merges the new head of `web-dev-5d` (`git merge web-dev-5d`, no rebase) and writes the merged commit id into the section `## Base` of the facts file. After part 5d is merged into `main`: `git fetch origin && git merge origin/main`, and `web-dev-5d` is not used again. No pull request of part 5e opens before part 5d is merged. An agent does not push.
+- **A merge conflict with part 5d.** Both lanes change these files: `crates/ferrobase-build/src/dev.rs`, `crates/ferrobase-build/src/dev/runtime.js`, `crates/ferrobase-build/src/native/prelude.js`, `crates/ferrobase/src/dev/session.rs`, `clients.rs`, `site.rs`, `frames.rs`, `events.rs`, `guard.rs`, `mod.rs`, `crates/ferrobase/src/main.rs`, `crates/ferrobase/src/test_hooks.rs`, `tools/dev-client/types.d.ts`, `README.md`, `.github/workflows/ci.yml`, `Cargo.toml`, `Cargo.lock`. The rule for each conflict hunk:
+  1. The hunk is inside a function, a match arm, a field, a test or a document section that part 5e added: the 5e lane resolves it and keeps both sides.
+  2. The hunk is in one of the 5d lines that this plan changes by design (the call of `guard::check` and the serve call, Task 14; the parameters of `Clients::upgrade`, Task 14; `DevSite::{set_engine, add_patch, respond}`, Task 14; `Clients::set_state` and the build check of `hello`, Task 15; the two value lines of `prelude.js`, Task 2): the 5e lane resolves it, with the new logic of 5d and the parameters of 5e.
+  3. `Cargo.lock`: take the side of 5d, then `$CARGO build $M --offline -p ferrobase` writes the entries of 5e again.
+  4. Each other hunk (a line of 5d's logic that this plan does not change, or a file that is not in the list): `git merge --abort`, then **STOP** and report the file and the hunk. The 5d lane resolves it.
+  After a merge that the lane resolved, the lane runs the tests of both parts for each file that had a hunk (`dev_session`, `dev_socket`, `dev_backend`, `dev_command`, `dev_engine`, `dev_runtime` of 5d, and the tests of 5e that exist), before the first task of the part.
 - **Full suites run on the Mac, because this lane needs devices.** No `buri-run`. The commands:
   - `CARGO="env CARGO_HOME=$HOME/code/vendor/cargo CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo"` and `M="--manifest-path /Users/nas/code/ferrobase-5e/Cargo.toml"`. Do not set `RUSTFLAGS`.
   - During a task, run only the tests that the task names. The full suites (`$CARGO test $M -p ferrobase-build`, `-p ferrobase`, `-p ferrobase-sync`) run one time at the end of each part.
   - Linux and Windows proofs come from CI, after the pull request opens.
 - **Clean-up after every build unit** (a task, a fix round, a review). Delete `/Users/nas/code/ferrobase-5e/target/*/incremental` and each scratch `CARGO_TARGET_DIR`. When `target` is over 30 GB, delete `target/debug`. When the volume has less than 40 GB free, stop and report. After a binary build of the fixture, delete `e2e-native/fixture/ios/build/dd` and `e2e-native/fixture/android/app/build` when the binary is in `e2e-native/bin/`. Stop each simulator and emulator that the task started.
-- **Device runs go one at a time, behind the lock.** Each command that uses a simulator, an emulator or a binary build goes through a script that calls `device_lock` (Task 1). A run that gets the exit code 75 did not run: report it and do not start it again in a loop. No agent starts a device command outside those scripts.
+- **Device runs go one at a time, behind the lock.** Each command that uses a simulator, an emulator or a binary build goes through a script that calls `device_lock` (Task 1). A run that gets the exit code 75 did not run: report it and do not start it again in a loop. No agent starts a device command outside those scripts. Each of those scripts uses the `CARGO_HOME` of its caller and stops with a setup failure when the variable is not set: run each as `env CARGO_HOME=$HOME/code/vendor/cargo <script> …`.
+- **A device runner cannot wait for ever.** Each blocking read of a runner (the read of an event line, of the `served` line, of a mark line of the device log) ends on its line, and also on each of these: the stream of the server ends (the server exited); a `failed` event comes while the read waits for a good build; the process of the app ends (an exit or a crash). The runner watches the process and not the time: after each start of the app it reads the pid of the app and starts the watcher of `e2e-native/lib/wait.sh` (Task 3), which blocks on the end of that process (a kernel event of the host for a simulator app; an `adb` event line for an Android app) and then writes one line into the stream that the reads use. A read that ends for one of these reasons fails the run: the runner records the failure with the line, stops the server and the device that it started, and exits non-zero, which releases the lock. When the runner itself stops or starts the app again, it stops the watcher first. No runner uses a deadline, a sleep or a poll for this.
+- **No unattended test changes the keychain or the trust settings of the user.** No task and no script runs `security add-trusted-cert`, `security remove-trusted-cert` or a command that opens a system dialog. A certificate chain is verified in a unit test with rustls and webpki, with the CA as the only root. The simulator gets a root certificate with `xcrun simctl keychain <udid> add-root-cert`, which opens no prompt. The Android emulator gets a user CA through `adb`, only on the emulator that the run started. The host install (`ferrobase dev trust` on macOS) is a line of the owner's checklist (Task 34).
 - **Tests wait on events and hooks, never on time.** No sleep. No poll with a deadline. No assertion on an upper bound of elapsed time. The seams: the change source (`ChannelSource`), the event stream (the JSON lines of spec 6), the frames of the dev socket, the hooks of the feature `test-support`, the server's lines in a device run. A device flow makes its wait on an event line of the server before it changes a file. Maestro's own wait for an element is the tool's; a runner adds no sleep and no deadline of its own. A test of a hang uses `HANG_GUARD` of `ferrobase_sync::test_support`, which is a failure, not a wait.
 - A check that passes because a step did not run is a failed check. Each test of a hot update also asserts that the app did not reload (a value that the test put on `globalThis` is still there; in a device flow, the start line of the app is in the log one time). Each test of a build asserts a text or a count that only the build gives.
 - Numbers (time, resident size, bundle size) are printed by `#[ignore]` measurement tests. No test asserts a number of this kind.
@@ -82,8 +90,8 @@ Each line names an input or a failure that can hurt a user and that the proof li
 | `crates/ferrobase/src/dev/frames.rs`, `events.rs`, `clients.rs`, `session.rs`, `site.rs`, `rules.rs`, `mod.rs`, `crates/ferrobase/src/main.rs` | The additions to the files of 5d |
 | `crates/ferrobase/tests/dev_native.rs`, `dev_native_socket.rs`, `dev_symbolicate.rs`, `dev_lan.rs`, `dev_tls.rs`, `dev_auth.rs` | The tests of the session and the binary |
 | `client/src/dev-server.ts`, `dev-server.native.ts`, `client/tests/dev-restart.test.ts` | `devServerUrl()`; the old-schema store test |
-| `e2e-native/lib/lock.sh`, `lock-test.sh`, `run-dev.sh`, `maestro/dev-*.yaml`, `fixture/app/dev.tsx`, `fixture/lib/dev-helper.ts`, `fixture/packages/notes/` | The device lock, the dev runner, its flows and the dev lab screen |
-| `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/dev-spike.sh` | The scratch server of part A and its runner; Task 21 deletes both |
+| `e2e-native/lib/lock.sh`, `lock-test.sh`, `lib/wait.sh`, `wait-pid.py`, `wait-test.sh`, `run-dev.sh`, `trust-check.sh`, `maestro/dev-*.yaml`, `fixture/app/dev.tsx`, `fixture/lib/dev-helper.ts`, `fixture/packages/notes/` | The device lock, the reads that end with the app's process, the dev runner, the trust check, its flows and the dev lab screen |
+| `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/dev-spike.sh` | The scratch server of part A and its runner; Task 21 deletes both (Task 22, when Task 5 moved to part C) |
 | `docs/checklists/5e-real-phones.md` | The checklist of spec 21 |
 
 ---
@@ -103,7 +111,7 @@ Then the task changes the row of the fact in spec 5 to the same state, with the 
 
 **The stop gate.** **STOP** means: commit the facts file, write the question for the owner in the task report, and do no later task until the owner answers. N1 and N2 stop the plan when they are false. N3, N4 and N6 have a fallback that removes a stage: the task records "Refuted", names the tasks that are not built, and the plan goes on. N5 stops only for the limit of question 2.
 
-**The order.** Task 1 is the base. N2 (Task 2) is first, because N1 uses its bundle. N3 and N4 (Tasks 4 and 5) need the function `applyJs` of 5d Task 28 in `crates/ferrobase-build/src/dev/runtime.js`. When the base does not have it at the end of Task 3, Tasks 4 and 5 move to the start of part C, and part B does not wait for them: their false state does not change stage 1.
+**The order.** Task 1 is the base. N2 (Task 2) is first, because N1 uses its bundle. Task 2 also sets the development values of the prelude (`__DEV__`, `NODE_ENV`), because the bundles of N1, N2 and N3 run with them. Task 4 (N4, the build half) needs only `dev::preamble` of 5d Task 27, which the base has: it runs in part A. Task 5 (N3, and the device half of N4) needs the function `applyJs` of 5d Task 28 in `crates/ferrobase-build/src/dev/runtime.js`. When the base does not have it at the end of Task 4, Task 5 moves to the start of part C, and part B does not wait for it: its false state does not change stage 1.
 
 ### Task 1: The base: the 5d branch, the device lock, the debug binaries
 
@@ -118,7 +126,7 @@ Then the task changes the row of the fact in spec 5 to the same state, with the 
   - `e2e-native/build-binaries.sh <ios|android> [release|debug]` (default `release`). `debug` gives `e2e-native/bin/Fixture-debug.app` (simulator) and `e2e-native/bin/fixture-debug.apk`, each with a record file `<binary>.record`. The debug binary has no embedded bundle of Ferrobase and keeps the stock dev port 8081.
   - `DEBUG_BINARY` in `lib/ios.sh` and `lib/android.sh`.
 
-- [ ] **Step 1: Merge the 5d branch.** `git -C /Users/nas/code/ferrobase-5e merge --no-edit web-dev-5d`. A conflict: `git merge --abort`, then **STOP** and report (the 5d lane must merge `origin/main` first). Then `$CARGO build $M -p ferrobase` must pass. Read `crates/ferrobase/src/dev/mod.rs` and `crates/ferrobase-build/src/dev.rs`, and record in the task report which of 5d Tasks 27 to 31 the base has (`grep -n applyJs crates/ferrobase-build/src/dev/runtime.js`).
+- [ ] **Step 1: Check the precondition, then merge the 5d branch.** First `git -C /Users/nas/code/ferrobase-5e merge-base --is-ancestor a74dff4c web-dev-5d` and `git -C /Users/nas/code/ferrobase-5e merge-base --is-ancestor origin/main web-dev-5d` (after `git fetch origin`). When one of them is false: **STOP** before the merge and report "the 5d lane must merge `origin/main` into `web-dev-5d`"; do not merge `main` into `web-dev-5d` from this lane. (Tasks 17 and 30 need files that only `main` has: `client/src/sqlite-queue.ts`, `e2e-native/lib/android-network-config.py`.) Then `git -C /Users/nas/code/ferrobase-5e merge --no-edit web-dev-5d`. A conflict follows the rule of Global Constraints. Then `$CARGO build $M -p ferrobase` must pass. Read `crates/ferrobase/src/dev/mod.rs` and `crates/ferrobase-build/src/dev.rs`, and record in the task report which of 5d Tasks 27 to 31 the base has (`grep -n applyJs crates/ferrobase-build/src/dev/runtime.js`).
 - [ ] **Step 2: Write the lock test (it fails: `lock.sh` does not exist).** `e2e-native/lib/lock-test.sh` uses a temporary `FERROBASE_DEVICE_LOCK_DIR` and two FIFOs, and no sleep:
   1. Holder A: a script that calls `device_lock`, writes `locked` to FIFO 1, then reads one line from FIFO 2.
   2. The test reads `locked` from FIFO 1 (A holds the lock).
@@ -160,23 +168,33 @@ device_lock() {
 
 **Files:**
 - Create: `crates/ferrobase-build/src/native/dev.rs`, `crates/ferrobase-build/src/native/dev_stubs.rs`, `crates/ferrobase-build/tests/native_dev_facts.rs`, `crates/ferrobase-build/tests/fixture-native-dev-plain/` (`index.js`, `loop.js`, `lazy.js`, `klass.js`)
-- Modify: `crates/ferrobase-build/src/native/mod.rs` (`pub mod dev;`, a mode in the plugin and in `bundler_options`), `crates/ferrobase-build/src/dev.rs` (only visibility: the items that `native/dev.rs` uses become `pub(crate)`), `tools/build-hermesc.sh` (the VM target, when the build can make it)
+- Modify: `crates/ferrobase-build/src/native/mod.rs` (`pub mod dev;`, a mode in the plugin and in `bundler_options`), `crates/ferrobase-build/src/native/prelude.js` (the two development values become tokens), `crates/ferrobase-build/src/lib.rs` (the re-exports: `mod native` is private), `crates/ferrobase-build/src/dev.rs` (only visibility: the items that `native/dev.rs` uses, and `fast_refresh_state`, become `pub(crate)`), `tools/build-hermesc.sh` (the VM target, when the build can make it)
 
 **Interfaces:**
-- Consumes: `native::bundler_options(inputs, shim)` and the native plugin (`native/mod.rs`); `native::swc::lower_block_scoping(code: &str, minify: bool) -> Result<String, BuildError>`; of `dev.rs`: `FileChange`, `ChangeKind`, `ClientUpdate`, `Patch`, `PageChange`, `OBSERVER`, `DEV_RUNTIME`; `rolldown_dev::DevEngine` as 5d Task 1 names it; `native::hermes::HermesCompiler`.
+- Consumes: `native::bundler_options(inputs, shim)` and the native plugin (`native/mod.rs`); `native::swc::lower_block_scoping(code: &str, minify: bool) -> Result<String, BuildError>`; of `dev.rs`: `FileChange`, `ChangeKind`, `ClientUpdate`, `Patch`, `PageChange`, `OBSERVER`, `DEV_RUNTIME`, `CompileWatch`; `env::client_defines(ClientTarget::Native(platform), app_name, public, EnvMode::Development)` (`env.rs`, `pub(crate)`: it gives `__DEV__`, `process.env.NODE_ENV` and the native values for both modes already); `rolldown_dev::DevEngine` as 5d Task 1 names it; `native::hermes::HermesCompiler`.
 - Produces (the names are final; Task 9 adds methods and removes `#[doc(hidden)]`):
 
 ```rust
 // crates/ferrobase-build/src/native/dev.rs
 /// The options of the native dev build.
 #[derive(Debug, Clone)]
-pub struct NativeDevOptions { pub platform: Platform, pub env: BuildEnv, pub fast_refresh: bool, pub react_compiler: ReactCompiler, pub cache: Option<PathBuf>, pub maps: bool }
+pub struct NativeDevOptions {
+    pub platform: Platform, pub env: BuildEnv, pub fast_refresh: bool, pub react_compiler: ReactCompiler,
+    pub cache: Option<PathBuf>, pub maps: bool,
+    /// The React Compiler compiles that run now (as `DevOptions::watch` of 5d).
+    pub watch: CompileWatch,
+    /// The number of this engine in the dev session (as `DevOptions::engine` of 5d). It is in the URL of each payload
+    /// of this engine (`payload_url(engine, file)`).
+    pub engine: u64,
+}
 /// What one task of a native engine gave.
 pub struct NativeTask {
     /// The chunk of the whole app (not lowered), or the errors of the task.
     pub build: Result<NativeDevOutput, Vec<Diagnostic>>,
     /// One update for each registered client. The code of a patch is lowered.
     pub updates: Vec<ClientUpdate>,
+    /// What a client of this engine gets (the rule of 5d spec 10 for the observer and each client).
+    pub page_change: PageChange,
     pub warnings: Vec<Diagnostic>,
     pub react_compiler: ReactCompilerReport,
     /// The modules for which the plugin's `transform` hook ran, relative to the app, sorted.
@@ -189,7 +207,8 @@ impl DevNative {
     /// Starts the engine for `app` and runs the first build. `Err` is a failure of the setup; a build error of the
     /// app is `Ok` with `NativeTask::build` an `Err`.
     pub async fn start(app: &Path, options: NativeDevOptions) -> Result<(DevNative, NativeTask), BuildError>;
-    /// As `start`, for a directory of plain modules with the entry `entry` (no React Native): the facts tests.
+    /// As `start`, for a directory of plain modules with the entry `entry` (no React Native): the facts tests. With
+    /// `fast_refresh`, the entry gets the native preamble as its first import, by the function that `entry_module` uses.
     #[doc(hidden)]
     pub async fn start_plain_for_tests(dir: &Path, entry: &str, options: NativeDevOptions) -> Result<(DevNative, NativeTask), BuildError>;
     pub async fn change(&self, changes: &[FileChange]) -> NativeTask;
@@ -199,52 +218,98 @@ impl DevNative {
 }
 /// The lowering step for a whole chunk or a patch: `native::swc::lower_block_scoping(code, false)`.
 pub fn lower(code: &str) -> Result<String, BuildError>;
+// crates/ferrobase-build/src/lib.rs (`mod native` stays private; a test imports from the crate root)
+#[doc(hidden)]
+pub use native::dev::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, lower};
 ```
 
-In this task the `implement` text is the 5d runtime (`DEV_RUNTIME`) and the prelude sets a stand-in shell: `globalThis.__ferrobase_dev__ = { client: "facts", send() {}, reload() {}, load() { return Promise.resolve() } };`.
+  - **The prelude.** `native/prelude.js` line 10 becomes `globalThis.__DEV__ = __DEV_VALUE__;` and line 49 becomes `process.env.NODE_ENV = "__NODE_ENV_VALUE__";`. The code that replaces `__PLATFORM__` replaces both: `false` and `production` in a production build (the same bytes as today), `true` and `development` in `NativeMode::Dev`. So each bundle of part A runs with development values at run time, not only in the defines.
+  - **The stand-in shell.** In this task the `implement` text is the 5d runtime (`DEV_RUNTIME`), and the prelude of `NativeMode::Dev` sets a stand-in shell, which Task 11 replaces. It has each member of the 5d shell contract (`tools/dev-client/types.d.ts`: `client`, `build`, `send`, `load`, `reload`, `showError`), and its `load` is real: it fetches the URL and evaluates the text.
 
-- [ ] **Step 1: Write the facts tests (they fail: `ferrobase_build::native::dev` does not exist).** `tests/native_dev_facts.rs`, on a copy of `e2e-native/fixture` (the helper `copy_app` of `tests/dev_facts.rs`; `node_modules` as a link) for `Platform::Ios` and `Platform::Android`:
+```js
+globalThis.__ferrobase_dev__ = {
+    client: globalThis.__FERROBASE_DEV__.client,
+    build: 1,
+    send() {}, reload() {}, showError() {},
+    load(url) {
+        const full = (globalThis.__FERROBASE_DEV__.origin || '') + url
+        return fetch(full)
+            .then((answer) => { if (!answer.ok) throw new Error('load ' + answer.status + ' ' + full); return answer.text() })
+            .then((text) => globalThis.globalEvalWithSourceUrl
+                ? globalThis.globalEvalWithSourceUrl(text, full)
+                : (0, eval)(text + '\n//# sourceURL=' + full))
+    },
+}
+```
+
+  - **The one client id of part A is `spike`.** Each bundle of a facts test and of the scratch server starts with the head line `var __FERROBASE_DEV__={"client":"spike","origin":"<origin, or an empty text in a VM>"};`. The stand-in reads the id from it, and the runtime gets that id. Each test and the scratch server call `register_client("spike")` before the first `change`. No other id is in part A.
+
+- [ ] **Step 1: Write the facts tests (they fail: the crate root has no `DevNative`).** `tests/native_dev_facts.rs`, on a copy of `e2e-native/fixture` (the helper `copy_app` of `tests/dev_facts.rs`; `node_modules` as a link) for `Platform::Ios` and `Platform::Android`:
   - `n2_the_first_dev_build_is_one_chunk_with_each_route`: `build` is `Ok`; `chunk` holds `registerModule(`, the marker text of each of the 12 route files of `e2e-native/fixture/app` (one `MARKER_` constant for each; add the markers to the fixture's route files as a string in each component when a file has none), and no `import(` that names a second file.
-  - `n2_the_chunk_has_development_values`: the chunk holds `__DEV__ = true` (the prelude) and `react.development` (a path of React's development build in a module id), and none of `react.production`.
-  - `n2_a_changed_file_gives_a_lowered_patch`: register `c1`; change the marker of `app/index.tsx`; `updates == [Patch { client: "c1", seq: 1, .. }]`; the code holds `registerFactory(` and the new marker.
-  - `n2_a_dynamic_import_of_app_code_is_in_the_chunk`: `app/index.tsx` of the fixture has a dynamic import; the text of the imported module is in the chunk.
+  - `n2_the_chunk_has_development_values`: the chunk holds `globalThis.__DEV__ = true;` and `process.env.NODE_ENV = "development";` (the two prelude lines), `react.development` (a path of React's development build in a module id), and none of `__DEV_VALUE__`, `__NODE_ENV_VALUE__`, `react.production`.
+  - `n2_a_changed_file_gives_a_lowered_patch`: register `spike`; change the marker of `app/index.tsx`; `updates` is one `ClientUpdate::Patch { client, patch: Patch { seq, .. } }` (the form of 5d, `dev.rs`) with `client == "spike"` and `seq == 1`; the code holds `registerFactory(` and the new marker.
+  - `n2_a_dynamic_import_of_app_code_is_in_the_chunk`: `app/index.tsx` of the fixture has a dynamic import; the text of the imported module is in the chunk. (The run-time proof is Step 5 and Task 3.)
   - `n2_react_lazy_of_app_code_is_in_the_chunk`: the test adds `lib/lazy-part.tsx` and `React.lazy(() => import('../lib/lazy-part'))` to `app/second.tsx` of the copy; the marker of `lazy-part` is in the chunk.
   - `n2_the_lowered_chunk_compiles_with_hermes`: `lower(&chunk)` is `Ok`, and `HermesCompiler` compiles the text to bytecode with no error (the compiler of the build, as `tests/native_hermes.rs` finds it).
   - `n2_a_lowered_patch_has_no_block_scoped_loop_binding`: a module of the copy with `for (let i = 0; i < 3; i++) fns.push(() => i)`; the lowered patch holds no `let i`.
   - `n2_a_syntax_error_then_the_fix`: as `u4_r5` of 5d: `Err` with `syntax_error`, the file relative to the app and line 1; the fix gives a patch.
-- [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --test native_dev_facts`. Expected: `error[E0432]: unresolved import ferrobase_build::native::dev`.
+- [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --test native_dev_facts`. Expected: `error[E0432]: unresolved import ferrobase_build::DevNative`.
 - [ ] **Step 3: Implement.**
-  - `native/mod.rs`: `pub(crate) enum NativeMode { Production, Dev { fast_refresh: bool } }` in `NativeInputs` and the plugin. `bundler_options` in `Dev`: `minify: false`, `keep_names: true`, no `post_banner` change, `experimental: Some(ExperimentalOptions { incremental_build: Some(true), dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.into()), lazy: Some(false), ..Default::default() }), ..Default::default() })`, `code_splitting` stays off, the development defines (Task 8 moves them to `env.rs`; in this task a local list: `__DEV__` `true`, `process.env.NODE_ENV` `"development"`). In `Dev`, `render_chunk` does NOT lower: `DevNative` lowers.
+  - `native/mod.rs`: `pub(crate) enum NativeMode { Production, Dev { fast_refresh: bool } }` in `NativeInputs` and the plugin. `bundler_options` in `Dev`: `minify: false`, `keep_names: true`, no `post_banner` change, `experimental: Some(ExperimentalOptions { incremental_build: Some(true), dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.into()), lazy: Some(false), ..Default::default() }), ..Default::default() })`, `code_splitting` stays off, and the defines of `client_defines(ClientTarget::Native(platform), .., EnvMode::Development)` (no local list of defines). In `Dev`, `render_chunk` does NOT lower: `DevNative` lowers.
+  - `native/prelude.js` and its replace code: the two tokens.
   - `native/dev.rs`: as `DevWeb::start` of 5d (`dev.rs`), with the native plugin and the native options: `DevEngine::new(BundlerConfig::new(options, plugins), rolldown_dev::DevOptions { on_hmr_updates, on_output, on_additional_assets, rebuild_strategy: Some(RebuildStrategy::Always), watch: Some(DevWatchOptions { enabled: Some(false), skip_write: true, ..Default::default() }), hot_update: None })`; the callbacks fill one `Pending`; a `turn` mutex; `take_task` maps the output (exactly one chunk: more is the error `BuildError::NativeTransform { step: "dev", .. }` with "the native dev build gave <n> chunks") and lowers each patch.
   - `dev_stubs.rs`: only the constants `SHELL: &str = "virtual:ferrobase-dev-native-shell"` and its resolved id; Task 9 and Task 11 fill the file.
-- [ ] **Step 4: Run.** Expected: `8 passed` for each platform loop inside the tests (one test body runs both platforms).
-- [ ] **Step 5: The Hermes VM on the host.** Read `tools/build-hermesc.sh`. When its CMake build can also make the target `hermes` (the VM) for the host with no new dependency, add the target and a function `hermes_vm() -> Option<PathBuf>` to the test support (`tests/support`), and write `n2_the_plain_fixture_runs_in_the_hermes_vm`: `start_plain_for_tests` on `tests/fixture-native-dev-plain` (the entry writes one line with `print`: the three values of the loop closures, the value of the dynamic import, the name of the class), lowered, with a prelude stand-in for the shell; the VM prints `0,1,2 lazy Klass`; then a patch of `loop.js` runs through the runtime in the same VM and prints the new values. When the build script cannot make the VM: record "the VM is not built: <reason>" in the facts file, write the same test against QuickJS (`rquickjs`), and the device run of Task 3 is the Hermes proof. Do not write a test that skips itself.
-- [ ] **Step 6: Facts file and spec 5.** If the engine cannot build the native entry with `dev_mode` (no chunk, more than one chunk that `code_splitting: false` does not stop, a runtime that the IIFE form breaks): **STOP.** If only `import()` of app code fails with `lazy` off: record "Changed" with the plugin change that made it pass (the native plugin turns a dynamic import of app code into `Promise.resolve().then(() => require-form)` as part 5b does in production); no stop.
+  - `lib.rs`: the hidden re-exports.
+- [ ] **Step 4: Run.** Expected: `8 passed` (one test body runs both platforms). Then `$CARGO test $M -p ferrobase-build --test native`: the recorded bundle ids of the production fixture do not change (the production prelude has the same bytes).
+- [ ] **Step 5: `import()` and `React.lazy` at run time, on the host.** Read `tools/build-hermesc.sh`. When its CMake build can also make the target `hermes` (the VM) for the host with no new dependency, add the target and a function `hermes_vm() -> Option<PathBuf>` to the test support (`tests/support`). Write `n2_the_plain_fixture_runs_in_the_hermes_vm`: `start_plain_for_tests` on `tests/fixture-native-dev-plain` (the directory gets a `node_modules` link to the fixture's, for the real `react`), lowered, after the head line of `spike` and a stand-in `fetch` that answers from a map of the test. The entry does this at run time and writes one line with `print`:
+  - the three values of the loop closures;
+  - the value that `await import('./lazy.js')` gives;
+  - the name of the class;
+  - the default export through `React.lazy`: `const part = React.lazy(() => import('./lazy.js'))`; the entry calls `part._init(part._payload)` in a `try`, awaits the thenable that the call throws, and calls it again.
+
+  The VM prints `0,1,2 lazy Klass lazy-default`. Then, when the base has `applyJs` (Task 1 recorded it): the test puts the lowered patch of a change of `loop.js` into the `fetch` map and calls `globalThis.__ferrobase_dev__.applyJs({ url, seq, changedIds })` with the values of the `ClientUpdate::Patch`; the VM prints the new values. When the base has no `applyJs`, that second half is the first step of Task 5, and the facts file says so. When the build script cannot make the VM: record "the VM is not built: <reason>" in the facts file, write the same test against QuickJS (`rquickjs`), and the device run of Task 3 is the Hermes proof. Do not write a test that skips itself.
+- [ ] **Step 6: Facts file and spec 5.** If the engine cannot build the native entry with `dev_mode` (no chunk, more than one chunk that `code_splitting: false` does not stop, a runtime that the IIFE form breaks): **STOP.** If only `import()` or `React.lazy` of app code fails with `lazy` off (in the chunk text, or at run time in Step 5): record "Changed" with the plugin change that made it pass (the native plugin turns a dynamic import of app code into `Promise.resolve().then(() => require-form)` as part 5b does in production); no stop.
 - [ ] **Step 7: All checks, then commit.** `git commit -m "Build: fact N2, a Rolldown dev build of the native entry and its lowered text"`.
 
 ### Task 3: Fact N1, a debug binary loads the bundle from ferrobase
 
 **Files:**
-- Create: `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/dev-spike.sh`, `e2e-native/maestro/dev-spike.yaml`
-- Modify: the facts file, spec 5 and spec 7
+- Create: `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/dev-spike.sh`, `e2e-native/maestro/dev-spike.yaml`, `e2e-native/lib/wait.sh`, `e2e-native/lib/wait-pid.py`, `e2e-native/lib/wait-test.sh`
+- Modify: `e2e-native/lib/ios.sh`, `e2e-native/lib/android.sh` (a function `app_pid` in each, from the pid code that each file has), `e2e-native/fixture/app/index.tsx` (one log line for the dynamic import, when it has none), the facts file, spec 5 and spec 7
 
 **Interfaces:**
-- Consumes: `DevNative::start`, `lower` (Task 2); the debug binaries and `device_lock` (Task 1); `lib/ios.sh`, `lib/android.sh` (device start, install, log reading with markers, as `run.sh` uses them).
-- Produces: the scratch server `target/release/examples/native_dev_spike --app <dir> --platform <p> --port 8081 [--fail]`. It answers `GET /status` and each `*.bundle` (plain and multipart, in the form of spec 7), accepts the upgrades of `/message` and `/hot`, and prints one JSON line on stdout for each request (`{"request": "<method> <path and query>", "accept", "origin", "host", "userAgent"}`), for each frame of a socket (`{"socket": "/message", "frame": "<text>"}`), and for each bundle answer that ended (`{"served": "<platform>", "bytes": <n>}`). With `--fail` each bundle answer is the JSON error of spec 7 with status 500. Not a product path; Task 21 deletes it.
+- Consumes: `DevNative::start`, `lower` (Task 2); the debug binaries and `device_lock` (Task 1); `lib/ios.sh`, `lib/android.sh` (device start, install, log reading with markers, `APP_END_PATTERN`, as `run.sh` uses them); `python3` (a tool of `run.sh` already).
+- Produces:
+  - The scratch server `target/release/examples/native_dev_spike --app <dir> --platform <p> --port 8081 [--fail]`. It answers `GET /status` and each `*.bundle` (plain and multipart, in the form of spec 7), accepts the upgrades of `/message` and `/hot`, and prints one JSON line on stdout for each request (`{"request": "<method> <path and query>", "accept", "origin", "host", "userAgent"}`), for each frame of a socket (`{"socket": "/message", "frame": "<text>"}`), and for each bundle answer that ended (`{"served": "<platform>", "bytes": <n>}`). With `--fail` each bundle answer is the JSON error of spec 7 with status 500. Not a product path; Task 21 deletes it.
+  - `e2e-native/lib/wait.sh` (sourced; `run-dev.sh` of Task 21 and `trust-check.sh` of Task 33 use it too):
+    - `stream_open <fifo>`: makes the FIFO into which the server's stdout (through `tee` to `server.jsonl`) and the watcher write, and opens it for reading.
+    - `app_watch <ios|android>`: reads the pid of the app with `app_pid` and starts the watcher in the background. The watcher blocks until that process ends, then writes `{"runner":"app-ended","pid":<n>,"detail":"<text>"}` into the FIFO. No pid (the app is not running): it writes the line at once.
+      - iOS: a simulator app is a process of the host. `lib/wait-pid.py <pid>` blocks on the kernel event of the end of that process (`select.kqueue`, `EVFILT_PROC` with `NOTE_EXIT`) and exits.
+      - Android: a blocking `adb logcat -b events -b main -T 1` stream that ends at the first line of `am_proc_died` or `am_kill` with the pid, or of `APP_END_PATTERN`.
+    - `app_unwatch`: stops the watcher. The runner calls it before it stops or starts the app again itself.
+    - `wait_event <jq filter> [<jq filter of a failure>]`: reads lines until one matches the first filter (return 0). It returns 1, with the line in `WAIT_FAILURE`, on a line that matches the failure filter, on the `app-ended` line, and at the end of the stream (the server exited). It has no deadline.
 
-- [ ] **Step 1: Write the runner (it fails: the example does not exist).** `e2e-native/spike/dev-spike.sh <ios|android>`: `device_lock`; build the example (`$CARGO build $M --release -p ferrobase --example native_dev_spike`); start the device as `run.sh` does; install the debug binary clean; iOS: `xcrun simctl spawn <udid> defaults write org.ferrobase.e2e.fixture RCT_jsLocation localhost:8081`; Android: `adb reverse tcp:8081 tcp:8081`; start the server with `FERROBASE_PUBLIC_E2E_NONCE=<new>` and its stdout in `out/spike-dev-<platform>/server.jsonl`; start the app; read lines of `server.jsonl` until the `served` line (a blocking read of the file through a FIFO that the server writes: `mkfifo` and `tee`); then Maestro `dev-spike.yaml` (`assertVisible` of the home text); write the end marker and read the device log as `run.sh` does; the checks: the start line of the app has the nonce of this run (so the app runs this bundle, not an embedded one), the log has no line of `ERRORS`. Then the second run with `--fail`: Maestro takes a screenshot (`takeScreenshot`) of the red screen into `out/spike-dev-<platform>/red.png`. The script stops the server and the device that it started.
-- [ ] **Step 2: Run; expect the failure.** `e2e-native/spike/dev-spike.sh ios`. Expected: cargo cannot find the example `native_dev_spike`.
-- [ ] **Step 3: Write the example.** axum on `127.0.0.1:8081`. The bundle text: the head line `var __FERROBASE_DEV__={"client":"spike"};`, then `lower(&chunk)` of `DevNative::start` (the stand-in shell of Task 2 in the prelude). The multipart form: exactly the bytes of spec 7, with no progress part.
-- [ ] **Step 4: Run on each platform, one after the other.** `e2e-native/spike/dev-spike.sh ios`, then `android`. Expected for each: `<platform>: 2 checks ok, 0 failed`, and `red.png`.
-- [ ] **Step 5: When the app does not start with the dev-engine bundle.** Serve instead the production-form chunk of part 5b with the development defines (`bundle_native` with `NativeMode::Dev` values and no `dev_mode`), to separate N1 from N2. If that bundle starts: N1 is proved and N2's device half is refuted: **STOP** (the N2 rule). If no bundle starts: **STOP** (the N1 rule). Record the last 40 lines of the device log in the facts file.
-- [ ] **Step 6: Record what the binary asked.** From `server.jsonl` of each platform, into the facts file: the path and the full query of the bundle request; if `Accept` has `multipart/mixed`; if a query has `bytecode=hermes`; the `Origin` and `Host` of each request and upgrade; the path and query of the `/message` and `/hot` upgrades and each frame that the binary sent; what the red screen shows of the JSON error (read `red.png`: which of `message`, `errors[].description`, `filename`, `lineNumber` are visible). Then correct spec 7 ("The JSON error", the `/message` row) and spec 16 (the `/message` rule) to what was seen, in the same commit.
-- [ ] **Step 7: Commit.** `git commit -m "Dev: fact N1, a debug binary loads its bundle from ferrobase on the simulator and the emulator"`.
+- [ ] **Step 1: The reads first (the test fails: `wait.sh` does not exist).** `e2e-native/lib/wait-test.sh` uses no device: a stand-in server (a script that writes the JSON lines that the test gives it through a FIFO) and a stand-in app (a `python3` process that reads its stdin; its pid goes to the watcher through `wait-pid.py`). Checks: (1) a line that matches ends the read with 0; (2) a line of the failure filter ends it with 1; (3) `kill -9` of the stand-in app ends it with 1 and `app-ended`; (4) the end of the stand-in server ends it with 1; (5) a script that holds `device_lock` and whose read failed exits non-zero, and the next `device_lock` run gets the lock. It prints `wait-test: 5 checks ok`. Run it (expect `wait.sh: No such file or directory`), write `wait.sh` and `wait-pid.py`, run it again.
+- [ ] **Step 2: Write the runner (it fails: the example does not exist).** `e2e-native/spike/dev-spike.sh <ios|android>`: `device_lock`; build the example (`cargo build --release -p ferrobase --example native_dev_spike`, with the caller's `CARGO_HOME`); start the device as `run.sh` does; install the debug binary clean; iOS: `xcrun simctl spawn <udid> defaults write org.ferrobase.e2e.fixture RCT_jsLocation localhost:8081`; Android: `adb reverse tcp:8081 tcp:8081`; `stream_open`; start the server with `FERROBASE_PUBLIC_E2E_NONCE=<new>` and its stdout in `out/spike-dev-<platform>/server.jsonl`; start the app; `app_watch`; `wait_event` for the `served` line; then Maestro `dev-spike.yaml` (`assertVisible` of the home text); write the end marker and read the device log as `run.sh` does. The checks:
+  1. the start line of the app has the nonce of this run (so the app runs this bundle, not an embedded one);
+  2. the log has no line of `ERRORS`;
+  3. the log has the line `[fixture] dynamic-import <value>` that `app/index.tsx` writes after its dynamic import (`import()` works on the device);
+  4. the watcher: the runner starts a `wait_event` for a line that the server never writes, then ends the app (`xcrun simctl terminate`, `adb shell am force-stop`); the read must end with `app-ended`. The runner then starts the app and the watcher again.
+
+  Then the second run with `--fail`: Maestro takes a screenshot (`takeScreenshot`) of the red screen into `out/spike-dev-<platform>/red.png`. The script stops the watcher, the server and the device that it started, in an exit trap, so a failed read also ends there.
+- [ ] **Step 3: Run; expect the failure.** `env CARGO_HOME=$HOME/code/vendor/cargo e2e-native/spike/dev-spike.sh ios`. Expected: cargo cannot find the example `native_dev_spike`.
+- [ ] **Step 4: Write the example.** axum on `127.0.0.1:8081`. The bundle text: the head line `var __FERROBASE_DEV__={"client":"spike","origin":"http://localhost:8081"};`, then `lower(&chunk)` of `DevNative::start` (the stand-in shell of Task 2 in the prelude). The multipart form: exactly the bytes of spec 7, with no progress part.
+- [ ] **Step 5: Run on each platform, one after the other.** `dev-spike.sh ios`, then `android`. Expected for each: `<platform>: 4 checks ok, 0 failed`, and `red.png`.
+- [ ] **Step 6: When the app does not start with the dev-engine bundle.** The read of `served` or the check of the start line then fails with a line (the app ended, or the log has an error): it does not wait. Serve instead the production-form chunk of part 5b with the development values (`bundle_native` with the `NativeMode::Dev` defines and prelude values, and no `dev_mode`), to separate N1 from N2. If that bundle starts: N1 is proved and N2's device half is refuted: **STOP** (the N2 rule). If no bundle starts: **STOP** (the N1 rule). Record the last 40 lines of the device log in the facts file.
+- [ ] **Step 7: Record what the binary asked.** From `server.jsonl` of each platform, into the facts file: the path and the full query of the bundle request; if `Accept` has `multipart/mixed`; if a query has `bytecode=hermes`; the `Origin` and `Host` of each request and upgrade; the path and query of the `/message` and `/hot` upgrades and each frame that the binary sent; what the red screen shows of the JSON error (read `red.png`: which of `message`, `errors[].description`, `filename`, `lineNumber` are visible); the line that the Android watcher saw at the forced stop. Then correct spec 7 ("The JSON error", the `/message` row) and spec 16 (the `/message` rule) to what was seen, in the same commit.
+- [ ] **Step 8: Commit.** `git commit -m "Dev: fact N1, a debug binary loads its bundle from ferrobase on the simulator and the emulator"`.
 
 ### Task 4: Fact N4, the native preamble runs before React Native's renderer
 
-*Precondition: `runtime.js` of the base has `applyJs` (5d Task 28). Else this task and Task 5 are the first tasks of part C.*
+*This task needs only `dev::preamble` of 5d Task 27 (`refresh_runtime`, `FOOTER`, the JSX options), which the base has. It does not need `applyJs`, and it runs in part A.*
 
 **Files:**
+- Create: `crates/ferrobase-build/tests/fixture-native-dev-order/` (`index.js`, and stand-in packages `node_modules/react-native/index.js` and `node_modules/react-refresh/runtime.js`, `cjs/react-refresh-runtime.development.js`)
 - Modify: `crates/ferrobase-build/src/native/dev_stubs.rs`, `native/entry.rs`, `native/mod.rs`, `crates/ferrobase-build/tests/native_dev_facts.rs`, the facts file, spec 5
 
 **Interfaces:**
@@ -258,40 +323,67 @@ pub(crate) const NATIVE_PREAMBLE: &str = "virtual:ferrobase-native-preamble";
 pub(crate) const NATIVE_PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-native-preamble";
 /// `react-refresh/runtime` beside `react-native` (the copy that React Native's own set-up loads), or `None`.
 pub(crate) fn native_refresh_runtime(app: &Path) -> Result<Option<PathBuf>, BuildError>;
-/// The text of the native preamble: imports the runtime at `runtime`, calls `injectIntoGlobalHook(globalThis)`, sets
+/// The text of the native preamble: imports the runtime at `runtime`, calls `injectIntoGlobalHook(globalThis)`, keeps
+/// the hook that the call made in `globalThis.__ferrobase_refresh_hook` (for the check of fact N4), sets
 /// `globalThis.$RefreshSig$` and `globalThis.$RefreshReg$`, and calls `__rolldown_runtime__.setRefresh(runtime)`.
 pub(crate) fn native_preamble_module(runtime: &Path) -> String;
+/// The import line of the preamble, which `entry_module` and `start_plain_for_tests` put first.
+pub(crate) fn preamble_import() -> &'static str;
 /// The number of modules of the engine's graph whose file is `react-refresh/cjs/react-refresh-runtime.development.js`.
 pub(crate) fn refresh_copies(module_files: &BTreeSet<PathBuf>) -> usize;
 ```
 
 - [ ] **Step 1: Tests (they fail to compile).**
-  - `n4_the_preamble_is_the_first_import_of_the_native_entry`: with `fast_refresh: true`, the index of the preamble's `injectIntoGlobalHook(` call in the chunk is less than the index of the first `registerModule(` of a module under `node_modules/react-native/`.
-  - `n4_the_bundle_has_one_copy_of_react_refresh`: `refresh_copies` of the engine's module files is 1.
+  - `n4_the_preamble_runs_before_react_natives_module`: a run-order test, not a text-position test (the position of a factory in the chunk is not the order in which the factories run). `start_plain_for_tests` on `tests/fixture-native-dev-order` with `fast_refresh: true`: each module of the directory adds its name to `globalThis.__order` when it runs (the stand-in `react-refresh` adds `inject` inside `injectIntoGlobalHook`; the stand-in `react-native` adds `react-native`; `index.js` imports `react-native` and adds `entry`). The lowered chunk runs in QuickJS after the head line. `__order` is exactly `["inject", "react-native", "entry"]`, and `globalThis.__ferrobase_refresh_hook === globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__`.
+  - `n4_the_preamble_is_the_first_import_of_the_native_entry`: the text of `entry_module(routes)` in dev mode with `fast_refresh` starts with `preamble_import()`.
+  - `n4_the_bundle_has_one_copy_of_react_refresh`: on the fixture copy, `refresh_copies` of the engine's module files is 1.
   - `n4_the_footer_is_only_in_app_and_package_source`: `ferrobaseEnd()` is in the factory of `app/index.tsx` and in no module of `node_modules`.
   - `n4_with_fast_refresh_off_the_chunk_has_no_refresh_code`: no `$RefreshReg$(` call, no `ferrobaseEnd`, no preamble.
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --test native_dev_facts n4_`.
 - [ ] **Step 3: Implement.** In `NativeMode::Dev { fast_refresh: true }`: `jsx: JsxOptions { runtime: automatic, development: true, refresh: true }`; the plugin adds `FOOTER` to each module that `react_compiler::is_source` names, after the compiler step, with `map: null` (5d fact U9); `entry_module` gets the preamble as its first import; `resolve_id` and `load` serve the preamble.
-- [ ] **Step 4: Run.** Expected: `4 passed`. The device half is in Task 5.
-- [ ] **Step 5: Facts file.** Two copies of `react-refresh` that no resolve rule can join: record "Refuted" for stage 2 (Tasks 22 to 25 are not built). No stop.
-- [ ] **Step 6: Commit.** `git commit -m "Build: fact N4, the native preamble is before React Native in the dev chunk"`.
+- [ ] **Step 4: Run.** Expected: `5 passed`. The device half is in Task 5.
+- [ ] **Step 5: Facts file.** The build half of N4 has two clear false outcomes: `__order` does not start with `inject` (the preamble does not run first), or two copies of `react-refresh` that no resolve rule can join. For each: record "Refuted" for stage 2 (Tasks 22 to 25 are not built). No stop. Else record "Proved (the build half; the device half is Task 5)".
+- [ ] **Step 6: Commit.** `git commit -m "Build: fact N4, the native preamble runs before React Native in the dev chunk"`.
 
 ### Task 5: Fact N3, a lowered patch keeps the state of a component on a device
 
-*Precondition: as Task 4.*
+*Precondition: `runtime.js` of the base has `applyJs` (5d Task 28: `grep -n applyJs crates/ferrobase-build/src/dev/runtime.js`). Else this task is the first task of part C.*
 
 **Files:**
-- Modify: `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/dev-spike.sh`, `e2e-native/fixture/app/dev.tsx` (create: the dev lab screen), `e2e-native/maestro/dev-spike-refresh.yaml` (create), the facts file, spec 5
+- Create: `e2e-native/fixture/app/dev.tsx` (the dev lab screen), `e2e-native/maestro/dev-spike-refresh.yaml`
+- Modify: `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/dev-spike.sh`, `crates/ferrobase-build/tests/native_dev_facts.rs` (the second half of Task 2 Step 5, when it moved here), the facts file, spec 5
 
 **Interfaces:**
-- Consumes: `DevNative::change`, `register_client`, `delivered`; the runtime's `applyJs` (5d Task 28); `ClientUpdate::Patch`.
-- Produces: `e2e-native/fixture/app/dev.tsx`: a screen `Dev lab` with a `Counter` component (a `Pressable` with the test id `dev-count` and the text `count:<n>`), the text `DEV_LAB_TEXT_A` (test id `dev-text`), and a line `console.error('[fixture] dev-lab mounted <mount number>')` in an effect with no dependency list change (it runs one time for each mount). The scratch server gets `POST /spike/change?file=<path relative to the app>` whose body is the new text of the file: it writes the file into the app copy, runs `DevNative::change`, keeps the patch at `/spike/patch/<file>`, and answers the patch URL; and a scratch shell in the prelude that opens no socket: `globalThis.__spikeApply = (url) => fetch(url).then(r => r.text()).then(code => __rolldown_runtime__.applyJs({ url, seq, changedIds }, code))`, called from a button `dev-apply` of the lab screen that asks `GET /spike/next` for the next update.
+- Consumes: `DevNative::change`, `register_client`, `delivered`; `ClientUpdate::Patch`; the stand-in shell of Task 2, with its real `load`; `wait.sh` (Task 3). The contract of 5d for a hot update, as `tools/dev-client/types.d.ts` has it: the runtime sets the function on the shell, and it takes ONE argument:
 
-- [ ] **Step 1: The flow (it fails: the screen does not exist).** `dev-spike-refresh.yaml`: open the lab screen; tap `dev-count` three times; `assertVisible: "count:3"`. The runner then posts the changed `app/dev.tsx` (`DEV_LAB_TEXT_A` to `DEV_LAB_TEXT_B`) and reads the `changed` line of the server; the flow taps `dev-apply`; `assertVisible: "DEV_LAB_TEXT_B"`; `assertVisible: "count:3"`.
+```ts
+applyJs?: (js: { url: string; seq: number; changedIds: string[] }) => Promise<'refresh' | 'none' | 'reload'>
+```
+
+  The runtime loads the patch itself through `shell.load(js.url)`. The spike calls `globalThis.__ferrobase_dev__.applyJs(...)` and nothing of `__rolldown_runtime__`. Read `runtime.js` first; when the signature there is not this one, use the one of `runtime.js` and record the difference in the facts file.
+- Produces:
+  - `e2e-native/fixture/app/dev.tsx`: a screen `Dev lab` with a `Counter` component (a `Pressable` with the test id `dev-count` and the text `count:<n>`), the text `DEV_LAB_TEXT_A` (test id `dev-text`), a line `console.error('[fixture] dev-lab mounted <mount number>')` in an effect with an empty dependency list (it runs one time for each mount), and a line `console.error('[fixture] refresh-hook same=' + (globalThis.__ferrobase_refresh_hook === globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__) + ' renderers=' + globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__.renderers.size)` in the same effect.
+  - The scratch server: `register_client("spike")` at its start. `POST /spike/change?file=<path relative to the app>`, whose body is the new text of the file: it writes the file into the app copy, runs `DevNative::change`, keeps the lowered patch at its payload URL, and prints `{"changed": "<file>", "url": "<payload URL>", "seq": <n>}`. `GET /spike/next` answers the last update as JSON: `{"url", "seq", "changedIds"}` (the three values of `ClientUpdate::Patch`). `GET <payload URL>` answers the patch text and prints `{"patch": "<url>"}`.
+  - The lab screen's button `dev-apply`: `fetch(origin + '/spike/next').then((r) => r.json()).then((js) => globalThis.__ferrobase_dev__.applyJs({ url: js.url, seq: js.seq, changedIds: js.changedIds })).then((result) => console.error('[fixture] spike-apply ' + result), (error) => console.error('[fixture] spike-apply-failed ' + error.message))`, with `origin` from `globalThis.__FERROBASE_DEV__.origin`.
+
+- [ ] **Step 1: The flow (it fails: the screen does not exist).** `dev-spike-refresh.yaml`: open the lab screen; tap `dev-count` three times; `assertVisible: "count:3"`. The runner then posts the changed `app/dev.tsx` (`DEV_LAB_TEXT_A` to `DEV_LAB_TEXT_B`) and reads the `changed` line of the server with `wait_event`; the flow taps `dev-apply`; the runner reads the `patch` line (the device asked for the patch); `assertVisible: "DEV_LAB_TEXT_B"`; `assertVisible: "count:3"`.
 - [ ] **Step 2: Run; expect the failure.** `e2e-native/spike/dev-spike.sh ios refresh`.
-- [ ] **Step 3: Implement** the screen, the two paths of the scratch server and the scratch shell.
-- [ ] **Step 4: Run on each platform.** The checks of the runner: the two `assertVisible` passed; the device log has `[fixture] dev-lab mounted 1` and no `mounted 2` (the component did not mount again); the start line of the app is in the log one time (no reload); the hook that React Native's renderer registered with is the preamble's (the lab screen logs `[fixture] refresh-hook <true|false>`: `globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__.renderers.size > 0` and the runtime's `hasUnrecoverableErrors() === false`).
-- [ ] **Step 5: Facts file, for N3 and the device half of N4.** A patch that runs but resets the state, or `eval` that the device refuses: record "Refuted"; Tasks 22 to 25 are not built; stage 1 is the result. No stop. Record which eval function the device has (`globalThis.globalEvalWithSourceUrl` or indirect `eval`).
+- [ ] **Step 3: Implement** the screen and the three paths of the scratch server. No scratch shell is added: the stand-in shell of Task 2 is the shell.
+- [ ] **Step 4: Run on each platform.** The checks of the runner, in this order:
+  1. the server printed the `patch` line, and the log has `[fixture] spike-apply <result>` and no `spike-apply-failed` (the patch was fetched, evaluated, and applied by the runtime);
+  2. the result is `refresh`;
+  3. the two `assertVisible` passed;
+  4. the device log has `[fixture] dev-lab mounted 1` and no `mounted 2` (the component did not mount again);
+  5. the start line of the app is in the log one time (no reload);
+  6. the log has `[fixture] refresh-hook same=true renderers=<n>` with `n` of 1 or more.
+- [ ] **Step 5: Facts file, for N3 and the device half of N4.** Only the runtime on the device can refute N3. Separate these outcomes:
+  - **A defect of the spike (not a fact; fix it and run again):** no `patch` line; `spike-apply-failed` with a message of the spike (`applyJs is not a function` when the base has it, a fetch error, a 404 of the payload, a wrong `seq`); check 1 fails for any reason other than the two below.
+  - **N3 Refuted, "eval refused":** `spike-apply-failed` with the error of the eval call (the device has no `globalThis.globalEvalWithSourceUrl`, and indirect `eval` throws).
+  - **N3 Refuted, "the state reset":** check 1 passes (the patch ran), and the result is `reload`, or the log has `mounted 2`, or the counter shows `count:0`.
+  - **N4 Refuted (the device half):** the log has `refresh-hook same=false`, or `renderers=0`.
+  - **Proved:** the six checks pass on both platforms.
+
+  For a "Refuted": Tasks 22 to 25 are not built, and stage 1 is the result. No stop. Record which eval function the device has (`globalThis.globalEvalWithSourceUrl` or indirect `eval`).
 - [ ] **Step 6: Commit.** `git commit -m "Dev: fact N3, a lowered patch keeps the state of a component on the simulator and the emulator"`.
 
 ### Task 6: Fact N5, the cost of the first native dev build
@@ -301,13 +393,13 @@ pub(crate) fn refresh_copies(module_files: &BTreeSet<PathBuf>) -> usize;
 - Modify: the facts file, spec 5
 
 **Interfaces:**
-- Consumes: the generator of the app of 300 routes that `crates/ferrobase-build/tests/dev_numbers.rs` of 5d uses (read its helper and call it; when it is private to that file, move it to `tests/support/` with no change of its output); `DevNative::start`, `change`, `lower`.
+- Consumes: the generator of the app of 300 routes of 5d, which is in `crates/ferrobase-build/tests/support/generate_app.rs` already (call it; do not move it); `DevNative::start`, `change`, `lower`.
 - Produces: measurement tests only (`#[ignore]`), which print one line each: `n5 <name> <value> <unit>`.
 
-- [ ] **Step 1: Write the measurements.** `n5_the_first_native_dev_build_of_the_app_of_300_routes` (for each platform: the time of `start`, the resident size after it, the bytes of the chunk, the count of modules), `n5_the_lowering_step_of_that_chunk` (the time of `lower`, the bytes after it), `n5_one_change_of_a_shared_component` (the time of `change`, the bytes of the patch, the time of its lowering), `n5_two_native_engines_and_the_web_engine` (the resident size with `DevWeb` and both `DevNative` of the same app after 50 changes). Each runs 3 times and prints the median. No assertion on a number; each asserts only that the build is `Ok`.
+- [ ] **Step 1: Write the measurements.** `n5_the_first_native_dev_build_of_the_app_of_300_routes` (for each platform: the time of `start`, the resident size after it, the bytes of the chunk, the count of modules), `n5_the_lowering_step_of_that_chunk` (the time of `lower`, the bytes after it), `n5_one_change_of_a_shared_component` (the time of `change`, the bytes of the patch, the time of its lowering), `n5_two_native_engines_and_the_web_engine` (the resident size of the whole test process with `DevWeb` and both `DevNative` of the same app, after the three first builds and again after 50 changes; this is the number of the 4 GB limit). Each runs 3 times and prints the median. No assertion on a number; each asserts only that the build is `Ok`.
 - [ ] **Step 2: Run, release build.** `$CARGO test $M --release -p ferrobase-build --test native_dev_numbers -- --ignored --nocapture --test-threads 1`.
 - [ ] **Step 3: The device number.** With the scratch server of Task 3 and the fixture: the time from the `request` line of the bundle to the start line of the app, from the timestamps of `server.jsonl` and of the device log, one run for each platform. It is a recorded number, not a check.
-- [ ] **Step 4: Facts file.** A table of each number, with the machine. **STOP** when the first build of one platform is over 20 s or the resident size of one engine is over 4 GB (question 2 of spec 28); the report names the two later options (bytecode, lazy routes). Else record "Proved" and one line: "decision B6 stays: `Always`, the lowering step at a bundle request".
+- [ ] **Step 4: Facts file.** A table of each number, with the machine. **STOP** when the first build of one platform is over 20 s, or when the resident size of the whole process with the three engines (`n5_two_native_engines_and_the_web_engine`, the larger of its two numbers) is over 4 GB (question 2 of spec 28: "the process holds more than 4 GB"). The limit is not for one engine. The report names the two later options (bytecode, lazy routes). Else record "Proved" and one line: "decision B6 stays: `Always`, the lowering step at a bundle request".
 - [ ] **Step 5: Commit.** `git commit -m "Build: fact N5, the time and the memory of the first native dev build"`.
 
 ### Task 7: Fact N6, source maps through the SWC steps and the lowering step
@@ -362,20 +454,23 @@ pub fn lower_mapped(chunk: &str, chunk_map: Option<&str>) -> Result<(String, Opt
 
 Part B starts only when the facts file has "Proved" or "Changed" for N1 and N2, and N5 did not stop. First step of the part: `git merge web-dev-5d` (Global Constraints).
 
-### Task 8: The dev mode of the native build: values, env files, `Build::NativeDev`
+### Task 8: The dev mode of the native build: env files, `Build::NativeDev`
 
 **Files:**
-- Modify: `crates/ferrobase-build/src/native/mod.rs`, `native/prelude.js`, `crates/ferrobase-build/src/env.rs`, `crates/ferrobase-build/src/react_compiler.rs`, `crates/ferrobase-build/tests/native_dev.rs` (create), `crates/ferrobase-build/tests/native.rs`
+- Modify: `crates/ferrobase-build/src/native/mod.rs`, `crates/ferrobase-build/src/env.rs` (a unit test, and the env files of dev mode), `crates/ferrobase-build/src/react_compiler.rs`, `crates/ferrobase-build/tests/native_dev.rs` (create), `crates/ferrobase-build/tests/native.rs`
 
 **Interfaces:**
-- Consumes: `EnvMode` and the defines by mode of 5d Task 11 (`env.rs`); `react_compiler::Build::{Web, Native, WebDev}`; `NativeMode` (Task 2).
-- Produces: `react_compiler::Build::NativeDev` (the step's cache key has it; `STEP_VERSION` grows by 1); `env::native_defines(mode: EnvMode, platform: Platform) -> Vec<(String, String)>` (the one place of `__DEV__` and `process.env.NODE_ENV` for native); the prelude takes `__DEV__` from a second replaced token `__DEV_VALUE__`.
+- Consumes: `EnvMode` and `client_defines(target, app_name, public, mode)` of 5d Task 11 (`env.rs`, both `pub(crate)`); `react_compiler::Build::{Web, Native, WebDev}`; `NativeMode` and the prelude tokens `__DEV_VALUE__` and `__NODE_ENV_VALUE__` (Task 2).
+- Produces: `react_compiler::Build::NativeDev` (the step's cache key has it; `STEP_VERSION` grows by 1); the native dev build reads the env files of `EnvMode::Development`. No new function for the defines: `client_defines(ClientTarget::Native(platform), .., EnvMode::Development)` is the one place of `__DEV__` and `process.env.NODE_ENV` for native, and Task 2 uses it already. The prelude does not change here (Task 2 did it).
 
-- [ ] **Step 1: Tests (they fail to compile).** `tests/native_dev.rs`: `the_dev_defines_of_a_native_build` (`native_defines(Development, Ios)` has `__DEV__` = `true` and `process.env.NODE_ENV` = `"development"`; `Production` has `false` and `"production"`); `a_dev_build_reads_the_development_env_files` (`.env.development` gives `FERROBASE_PUBLIC_X` in the chunk; `.env.production` does not); `a_secret_of_env_local_is_not_in_the_chunk`; `the_compiler_cache_of_dev_is_not_the_cache_of_production` (a `build-native` run and a `DevNative` start on one cache directory: the second has cache misses for each compiled file). `tests/native.rs`: the recorded bundle ids of the fixture do not change (the test that exists; run it).
+- [ ] **Step 1: Tests.**
+  - A unit test in `env.rs` (`env` and `EnvMode` are `pub(crate)`, so an integration test cannot reach them): `the_defines_of_a_native_target_by_mode` (`client_defines(Native(Ios), .., Development)` has `__DEV__` = `true` and `process.env.NODE_ENV` = `"development"`; `Production` has `false` and `"production"`). This test is a guard: it passes before the code of this task, because the function exists. Record that in the task report; it has no red run.
+  - `tests/native_dev.rs` (they fail to compile: `Build::NativeDev` does not exist): `a_dev_build_reads_the_development_env_files` (`.env.development` gives `FERROBASE_PUBLIC_X` in the chunk; `.env.production` does not); `a_secret_of_env_local_is_not_in_the_chunk`; `the_compiler_cache_of_dev_is_not_the_cache_of_production` (a `build-native` run and a `DevNative` start on one cache directory: the second has cache misses for each compiled file).
+  - `tests/native.rs`: the recorded bundle ids of the fixture do not change (the test that exists; run it).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --test native_dev`.
-- [ ] **Step 3: Implement.** Remove the local define list of Task 2. `prelude.js`: `globalThis.__DEV__ = __DEV_VALUE__;` and each production value that the file sets from a token.
-- [ ] **Step 4: Run.** `$CARGO test $M -p ferrobase-build --test native_dev --test native --test native_dev_facts`. Expected: all pass.
-- [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the development values of the native build and Build::NativeDev"`.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run.** `$CARGO test $M -p ferrobase-build --lib env:: && $CARGO test $M -p ferrobase-build --test native_dev --test native --test native_dev_facts`. Expected: all pass.
+- [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the development env files of the native build and Build::NativeDev"`.
 
 ### Task 9: `DevNative`, the native engine of the product
 
@@ -397,7 +492,7 @@ pub enum BundleError {
     #[error("the native build failed")] NoGoodBuild(Vec<Diagnostic>),
     #[error(transparent)] Lower(#[from] BuildError),
 }
-impl NativeTask { /** What a client of this engine gets (the rule of 5d spec 10 for the observer and each client). */ pub page_change: PageChange }
+// `NativeTask::page_change` is a field of the struct (Task 2); this task fills it by the rule of 5d spec 10.
 impl DevNative {
     pub fn platform(&self) -> Platform;
     /// Reads the routes again and builds everything in the same engine.
@@ -435,7 +530,7 @@ pub(crate) fn hmr_client_stub() -> &'static str;
   - `with_no_client_the_task_says_what_a_client_would_get` (the observer client, as 5d Task 12).
   - `an_asset_of_a_changed_module_is_in_the_output` (`assets` has the key that the module's registration names).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --features test-support --test native_dev`.
-- [ ] **Step 3: Implement.** `bundle()`: a `tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>` keyed by a counter of good builds; the lowering runs inside `tokio::task::spawn_blocking` while the mutex is held, so a second caller waits and then reads the kept value. `resolve.rs`: after the normal resolve, `is_hmr_client(&path)` gives `HMR_CLIENT_STUB`; the plugin's `load` answers it. The observer client is registered at start. Remove `#[doc(hidden)]` from `DevNative`.
+- [ ] **Step 3: Implement.** `bundle()`: a `tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>` keyed by a counter of good builds; the lowering runs inside `tokio::task::spawn_blocking` while the mutex is held, so a second caller waits and then reads the kept value. `resolve.rs`: after the normal resolve, `is_hmr_client(&path)` gives `HMR_CLIENT_STUB`; the plugin's `load` answers it. The observer client is registered at start. Remove `#[doc(hidden)]` from `DevNative` and from the re-exports of `lib.rs`, and add `NativeDevBundle`, `BundleError` and `head_line` to them (and `lower_mapped` of Task 7, when N6 is proved).
 - [ ] **Step 4: Run.** Expected: all tests of `native_dev` and `native_dev_facts` pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: DevNative, the native dev engine with the lowering step at a bundle request"`.
 
@@ -450,7 +545,7 @@ pub(crate) fn hmr_client_stub() -> &'static str;
 
 - [ ] **Step 1: Tests (they fail: the patch has no style module).**
   - `a_new_class_in_a_component_makes_the_style_module_again`: register `c1`; add the class `pt-[37px]` to `app/styled.tsx`; the patch's `changed_ids` has the id of the style module, and the patch code holds `37`.
-  - `a_change_with_no_new_class_does_not_change_the_style_module`: a text change in the same file: `changed_ids` has no style module id (the same text gives no update, 5d fact R4).
+  - `a_change_with_no_new_class_does_not_change_the_style_module`: a text change in the same file: `changed_ids` has no style module id (the same text gives no update, 5d fact R4). This test is a guard: it passes before the code of this task. It has no red run; record that in the task report.
   - `a_css_entry_change_makes_the_style_module_again` (`global.css`: a new theme value is in the next bundle).
   - `a_style_error_is_a_build_error` (a CSS syntax error: `build` is `Err` with the CSS file and line; the fix builds).
   - `uniwind_native.rs`: `the_dev_style_module_is_the_reference_of_uniwinds_metro_dev_mode` (the expected file is made by `tools/uniwind-metro-reference` in dev mode; add the script flag `--dev` and commit the expected file `tests/fixture-uniwind-expected/native-dev.<platform>.js`).
@@ -466,11 +561,11 @@ pub(crate) fn hmr_client_stub() -> &'static str;
 - Modify: `native/dev_stubs.rs`, `native/mod.rs`, `native/entry.rs`, `tools/dev-client/tsconfig.json`, `tools/dev-client/types.d.ts`, `crates/ferrobase-build/tests/native_dev_facts.rs`
 
 **Interfaces:**
-- Consumes: the shell contract of 5d (`tools/dev-client/types.d.ts`: `globalThis.__ferrobase_dev__` with `client`, `send(frame)`, `reload(reason)`, `load(url)`, and the members that the runtime reads); the frames of 5d spec 13; `head_line` (Task 9); `react-native`'s `DevSettings`, `LogBox`, `WebSocket`, `fetch`, and `react-native/Libraries/Core/Devtools/getDevServer`.
+- Consumes: the shell contract of 5d (`tools/dev-client/types.d.ts`, `FerrobaseDevShell`: `client`, `build`, `send(frame)`, `load(url)`, `reload(reason)`, `showError(kind, errors)`, and `applyJs`, which the runtime sets in stage 2); the reconnect of the 5d shell (`crates/ferrobase/src/dev/shell.js`: one fixed delay of 1 s, the same client id); the frames of 5d spec 13; `head_line` (Task 9); `react-native`'s `DevSettings`, `LogBox`, `WebSocket`, `fetch`, and `react-native/Libraries/Core/Devtools/getDevServer`.
 - Produces:
-  - `dev_shell_head.js` (phase 1, added to the prelude after its own text; no import, no React Native): reads `globalThis.__FERROBASE_DEV__`, makes `globalThis.__ferrobase_dev__ = { client, session, build, platform, queue: [], send, reload, load, connect: null }`. `send` pushes to `queue` (at most 256 `log` frames: the oldest `log` frame is dropped; other frames are never dropped). `reload` and `load` before phase 2 keep the call and run it at `connect`.
-  - `dev_shell.js` (phase 2, the module `virtual:ferrobase-dev-native-shell`): exports nothing; at its top level it calls `globalThis.__ferrobase_dev__.connect = start` and `start({ DevSettings, LogBox, WebSocket: globalThis.WebSocket, fetch: globalThis.fetch, origin: getDevServer().url, console })`. `start` takes its parts as one argument, so a test gives stand-ins.
-  - What `start` does: opens `ws(s)://<origin host>/__ferrobase/dev/ws`; on open sends `hello` (`client`, `session`, `build`, `platform`, `secret`, and `fingerprint` when `readFingerprint()` gives a text), then the queue; wraps `console.log`, `info`, `warn`, `error`, `debug` (the first function still runs; the text of each argument is joined with a space, an object as `JSON.stringify` in a `try`, cut to 4,096 characters); `reload` calls `DevSettings.reload()` one time for one build number; `load(url)` is `fetch(origin + url, { headers: { 'X-Ferrobase-Dev-Secret': secret } })`, then `globalThis.globalEvalWithSourceUrl(text, origin + url)` when it exists, else `(0, eval)(text + '\n//# sourceURL=' + origin + url)`; frames from the server: `ready` (its `error`, when set, as `error`), `reload`, `error`, `clear`, `update` (stage 1: `reload`); a closed socket: a new socket with the same client id (the delay table of the 5d shell); a close with the code 4003 (the secret of this bundle is not the server's: the dev server started again) is `reload('secret')` and no new socket.
+  - `dev_shell_head.js` (phase 1, added to the prelude after its own text; no import, no React Native): reads `globalThis.__FERROBASE_DEV__`, makes `globalThis.__ferrobase_dev__ = { client, session, build, platform, queue: [], send, reload, load, showError, connect: null }`. So the object has each member that `FerrobaseDevShell` requires, before the runtime runs. `send` pushes to `queue` (at most 256 `log` frames: the oldest `log` frame is dropped; other frames are never dropped). `reload`, `load` and `showError` before phase 2 keep the call and run it at `connect`.
+  - `dev_shell.js` (phase 2, the module `virtual:ferrobase-dev-native-shell`): exports nothing; at its top level it calls `globalThis.__ferrobase_dev__.connect = start` and `start({ DevSettings, LogBox, WebSocket: globalThis.WebSocket, fetch: globalThis.fetch, setTimeout: globalThis.setTimeout, origin: getDevServer().url, console })`. `start` takes its parts as one argument, so a test gives stand-ins.
+  - What `start` does: opens `ws(s)://<origin host>/__ferrobase/dev/ws`; on open sends `hello` (`client`, `session`, `build`, `platform`, `secret`, and `fingerprint` when `readFingerprint()` gives a text), then the queue; wraps `console.log`, `info`, `warn`, `error`, `debug` (the first function still runs; the text of each argument is joined with a space, an object as `JSON.stringify` in a `try`, cut to 4,096 characters); `reload` calls `DevSettings.reload()` one time for one build number; `load(url)` is `fetch(origin + url, { headers: { 'X-Ferrobase-Dev-Secret': secret } })`, then `globalThis.globalEvalWithSourceUrl(text, origin + url)` when it exists, else `(0, eval)(text + '\n//# sourceURL=' + origin + url)`; frames from the server: `ready` (its `error`, when set, as `error`), `reload`, `error`, `clear`, `update` (stage 1: `reload`); `showError('update', errors)` (the runtime calls it for a module that throws in an update) is `LogBox.addException({ …, isFatal: false })` with the text of the first error (Task 16 gives the full LogBox form; Task 23 uses it); a closed socket: a new socket with the same client id after one fixed delay, `RECONNECT_MS = 1000`, through the `setTimeout` of the parts (the 5d shell has the same one delay; there is no delay table); a close with the code 4003 (the secret of this bundle is not the server's: the dev server started again) is `reload('secret')` and no new socket.
   - `readFingerprint()`: the runtime version of One's updates module (`require('one').Updates?.runtimeVersion` in a `try`); not a text: `undefined`.
   - `native/dev_stubs.rs`: `pub(crate) const SHELL_HEAD: &str = include_str!("dev_shell_head.js"); pub(crate) const SHELL: &str = include_str!("dev_shell.js");` and the resolved id of the module. `entry_module` in dev mode imports `virtual:ferrobase-dev-native-shell` after the entry's React Native set-up import and before the routes.
 
@@ -486,10 +581,12 @@ pub(crate) fn hmr_client_stub() -> &'static str;
   - `a_reconnect_keeps_the_client_id` (`onclose`, then the next socket's `hello` has the same `client`; the timer stand-in is called by the test).
   - `a_close_with_4003_reloads_one_time` (`onclose` with the code 4003: one `DevSettings.reload()` call and no new socket; a second close with 4003 gives no second call).
   - `an_update_frame_reloads_in_stage_1`.
+  - `the_head_has_each_member_of_the_shell_contract` (after phase 1 only: `client`, `build`, `send`, `load`, `reload` and `showError` have the types of `FerrobaseDevShell`); `show_error_before_phase_2_is_kept_and_runs_at_connect`; `show_error_of_the_kind_update_is_a_logbox_exception_that_is_not_fatal` (one `addException` call with `isFatal: false`, and no `DevSettings.reload()` call).
+  - `a_reconnect_uses_the_one_delay` (the `setTimeout` stand-in got one call with 1000; the test calls its function).
   - `native_dev_facts.rs`: `the_shell_module_is_after_react_natives_setup_and_before_the_routes` (the order of three markers in the chunk), `the_prelude_has_the_shell_head_before_the_runtime` (`__ferrobase_dev__ =` is before `new FerrobaseDevRuntime(`).
   The LogBox tests are in Task 16.
 - [ ] **Step 2: Run; expect the failure.** `$CARGO test $M -p ferrobase-build --test native_dev_shell`.
-- [ ] **Step 3: Write the two files** with JSDoc types and `// @ts-check`; add both to `tools/dev-client/tsconfig.json`; `types.d.ts` gets `FerrobaseDevHead` (`session`, `build`, `platform`, `client`, `secret`) and the parts argument of `start`. No `any`: React Native's parts are typed by small local interfaces.
+- [ ] **Step 3: Write the two files** with JSDoc types and `// @ts-check`; add both to `tools/dev-client/tsconfig.json`; `types.d.ts` gets `FerrobaseDevHead` (`session`, `build`, `platform`, `client`, `secret`), the parts argument of `start`, and the native global as `declare var __ferrobase_dev__: FerrobaseDevShell & FerrobaseNativeShell` (React Native has no `Window`; the `Window` member of 5d stays for the web shell). No `any`: React Native's parts are typed by small local interfaces.
 - [ ] **Step 4: Run the tests and the type check.** Expected: all pass; `tsc` has no error.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the native shell of the dev client"`.
 
@@ -497,7 +594,7 @@ pub(crate) fn hmr_client_stub() -> &'static str;
 
 **Files:**
 - Create: `crates/ferrobase/src/dev/secret.rs`, `crates/ferrobase/src/dev/native_log.rs`
-- Modify: `crates/ferrobase/src/dev/frames.rs`, `events.rs`, `mod.rs`, `crates/ferrobase/Cargo.toml` (`getrandom`, pinned with `=` at the version of `Cargo.lock`; `subtle` is NOT added: the comparison is written here)
+- Modify: `crates/ferrobase/src/dev/frames.rs`, `events.rs`, `mod.rs`. No dependency is added: `getrandom` (`=0.3.4`) and `sha2` are dependencies of `crates/ferrobase` already, and `subtle` is NOT added (the comparison is written here)
 
 **Interfaces:**
 - Consumes: `ClientFrame`, `ServerFrame`, `PageError`, `parse_client_frame`, `MAX_CLIENT_FRAME` (`frames.rs`); `Event` (`events.rs`); `ferrobase_build::Platform`.
@@ -506,9 +603,9 @@ pub(crate) fn hmr_client_stub() -> &'static str;
 ```rust
 // frames.rs
 /// The platform of a dev client. A `hello` with no `platform` is `Web`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ClientPlatform { #[default] Web, Ios, Android }
+pub enum ClientPlatform { #[default] Web, Ios, Android }   // `Ord`: the key of the site's and the clients' maps by engine (Tasks 14, 15)
 impl ClientPlatform { pub fn native(self) -> Option<Platform>; pub fn as_str(self) -> &'static str; }
 // ClientFrame::Hello gains: #[serde(default)] platform: ClientPlatform, #[serde(default)] secret: Option<String>, #[serde(default)] fingerprint: Option<String>
 // New: ClientFrame::Log { level: LogLevel, message: String }
@@ -613,13 +710,13 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 - [ ] **Step 4: Run.** Expected: all pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the answers of the stock React Native dev paths"`.
 
-### Task 14: The guard takes lists; the emulator's Host; the secret for native payloads
+### Task 14: The guard takes lists; the emulator's Host; the site by engine; the secret for native payloads
 
 **Files:**
 - Modify: `crates/ferrobase/src/dev/guard.rs`, `crates/ferrobase/src/dev/site.rs`, `crates/ferrobase/src/dev/clients.rs`, `crates/ferrobase/src/dev/session.rs` (the call sites only)
 
 **Interfaces:**
-- Consumes: `guard::check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode>` and `guard::protect` (5d); `ferrobase_sync::server::origin_allowed`; `DevSite::respond`, `add_patch`, `set_engine`.
+- Consumes: `guard::check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode>` and `guard::protect` (5d); `ferrobase_sync::server::origin_allowed`; `ClientPlatform` and `SessionSecret` (Task 12); of 5d `site.rs`, which holds ONE engine today: `engine: Option<u64>` with one ring of patches, `set_engine(engine)` (it clears all patches), `add_patch(file, code, map)` (no engine), `respond(method, uri, headers)`; `Clients::upgrade(headers, upgrade)` (no peer).
 - Produces:
 
 ```rust
@@ -642,43 +739,68 @@ impl Lists {
 }
 /// The checks of 5d spec 17 with the lists of the listener, and first the peer check.
 pub fn check(headers: &HeaderMap, lists: &Lists, peer: IpAddr) -> Result<(), StatusCode>;
-// site.rs
-/// A patch of a native engine: it is served only to a request with the header `X-Ferrobase-Dev-Secret` (spec 9).
-pub fn add_native_patch(&mut self, engine: u64, file: &str, code: &str);
+// site.rs: the site keeps its payloads and its build state BY ENGINE. One engine for each `ClientPlatform`
+// (`Web`, `Ios`, `Android`); the session gives each engine its own number, so a payload URL names one engine.
+struct EngineSlot {
+    /// The number of the engine that runs for this platform (`payload_url(number, file)`).
+    number: u64,
+    /// The build number of this engine.
+    build: u64,
+    /// The last `KEPT_PATCHES` (64) patches of this engine, the oldest first.
+    patches: VecDeque<Payload>,
+    /// The lazy chunks of this engine (web only).
+    lazy: BTreeMap<String, Payload>,
+}
+// DevSite: `engine: Option<u64>` and its ring become `engines: BTreeMap<ClientPlatform, EngineSlot>`.
+/// A new engine of `platform`: only the payloads of the old engine of THAT platform go. The payloads of each other
+/// platform stay. The number of the engine that runs is no new engine (the rule of 5d).
+pub fn set_engine(&mut self, platform: ClientPlatform, engine: u64);
+/// Keeps a patch of the engine of `platform`. A patch of a native platform is served only to a request with the
+/// header `X-Ferrobase-Dev-Secret` (spec 9).
+pub fn add_patch(&mut self, platform: ClientPlatform, file: &str, code: &str, map: Option<(&str, &str)>);
+/// The build number of the engine of `platform` (`None`: the session has no such engine).
+pub fn build_of(&self, platform: ClientPlatform) -> Option<u64>;
+/// Sets the build number of a native engine (the web number comes from `set_build`, as in 5d).
+pub fn set_native_build(&mut self, platform: ClientPlatform, build: u64);
 pub const SECRET_HEADER: &str = "x-ferrobase-dev-secret";
+// clients.rs
+/// As 5d, and the peer address of the connection for the guard.
+pub async fn upgrade(self: Arc<Self>, headers: HeaderMap, peer: IpAddr, upgrade: WebSocketUpgrade) -> Response;
 ```
 
-`DevSite::respond` gets the `&SessionSecret`; a payload path of an engine that was added as native answers 403 with no header or a wrong one, before it looks for the file (so a wrong secret cannot learn which files exist).
+`DevSite::respond` gets the `&SessionSecret`. It finds the slot of a payload path by the engine number of the URL. A payload path of a native slot answers 403 with no header or a wrong one, before it looks for the file (so a wrong secret cannot learn which files exist). The web call sites of 5d become `set_engine(ClientPlatform::Web, n)` and `add_patch(ClientPlatform::Web, ..)`, with no other change. There is no `add_native_patch`.
 
 - [ ] **Step 1: Tests (they fail to compile).** `guard.rs` (the tests of 5d change only in the call: `Lists::loopback(PORT, false)` and a loopback peer, and they still pass):
   - `the_emulator_host_is_only_for_android_on_loopback`: `Host: 10.0.2.2:4320` passes with `loopback(4320, true)` and gets 403 with `loopback(4320, false)`; `Origin: http://10.0.2.2:4320` the same; `10.0.2.2:1` is 403; `10.0.2.20:4320` is 403; `x.10.0.2.2:4320` is 403.
   - `a_listener_with_a_peer_list_refuses_other_peers_first` (a peer outside the list gets 403 also with a good `Host`; a listed peer with a bad `Host` gets 403; a listed peer with a good `Host` passes); `an_ipv4_mapped_peer_is_compared_as_ipv4` (`::ffff:192.168.1.7` is the listed `192.168.1.7`).
   - `the_sync_origins_of_a_listener`.
-  - `site.rs`: `a_native_payload_needs_the_secret` (no header: 403; a wrong header: 403; the header: 200 and the code; a file that does not exist with no header: 403, not 404); `a_web_payload_needs_no_secret`; `two_secret_headers_are_refused`.
+  - `site.rs` (the tests of 5d change only in the `ClientPlatform::Web` argument, and they still pass): `a_native_payload_needs_the_secret` (no header: 403; a wrong header: 403; the header: 200 and the code; a file that does not exist with no header: 403, not 404); `a_web_payload_needs_no_secret`; `two_secret_headers_are_refused`; `a_web_patch_and_a_native_patch_are_both_served` (engines 1 `Web`, 2 `Ios`, 3 `Android`, one patch each with the same file name `hmr_patch_1.js`: each URL answers its own text); `a_new_native_engine_keeps_the_web_patches` (`set_engine(Ios, 4)`: the iOS URL of engine 2 is 404, and the web and the Android patches still answer 200); `a_new_web_engine_keeps_the_native_patches` (the reverse); `each_engine_has_its_own_ring_of_64` (65 web patches drop the first web patch and no native patch); `the_build_number_is_by_engine` (`set_native_build(Ios, 3)` does not change `build_of(Web)`).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase --lib dev::guard dev::site`.
-- [ ] **Step 3: Implement.** `Host` and `Origin` are parsed as 5d does and then compared with `lists.hosts` (not with `origin_allowed`, whose list is the loopback names only). The router layer of `session.rs` reads the peer from `ConnectInfo<SocketAddr>`: change `axum::serve(listener, router)` in `dev/mod.rs` to `router.into_make_service_with_connect_info::<SocketAddr>()`. The upgrade of `clients.rs` uses the same `check`.
+- [ ] **Step 3: Implement.** `Host` and `Origin` are parsed as 5d does and then compared with `lists.hosts` (not with `origin_allowed`, whose list is the loopback names only). The router layer of `session.rs` reads the peer from `ConnectInfo<SocketAddr>`: change `axum::serve(listener, router)` in `dev/mod.rs` to `router.into_make_service_with_connect_info::<SocketAddr>()`. The upgrade of `clients.rs` uses the same `check`, with the peer that the router gives it.
 - [ ] **Step 4: Run.** `$CARGO test $M -p ferrobase --lib dev:: && $CARGO test $M -p ferrobase --test dev_command --test dev_socket`. Expected: all pass.
-- [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the guard takes the lists of its listener, and a native payload needs the session secret"`.
+- [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the guard takes the lists of its listener, the site keeps payloads by engine, and a native payload needs the session secret"`.
 
 ### Task 15: The session with native engines
 
 **Files:**
-- Modify: `crates/ferrobase/src/dev/session.rs`, `clients.rs`, `rules.rs`, `site.rs`, `crates/ferrobase/src/test_hooks.rs`
+- Modify: `crates/ferrobase/src/dev/session.rs`, `clients.rs`, `rules.rs`, `site.rs`, `frames.rs` (the call sites of `page_errors`' file read), `mod.rs`, `crates/ferrobase/src/test_hooks.rs`, `crates/ferrobase/Cargo.toml` (the dev-dependency `tower = "=0.5.3"` with the feature `util`: the version that `Cargo.lock` has already, so the vendored registry has it), `Cargo.toml`
 - Create: `crates/ferrobase/tests/dev_native.rs`, `crates/ferrobase/tests/dev_native_socket.rs`
 
 **Interfaces:**
-- Consumes: `DevNative` (Task 9), `head_line`; `SessionSecret`, `ClientPlatform`, the new events (Task 12); `native::*`, `multipart::*` (Task 13); `guard::Lists`, `add_native_patch` (Task 14); of 5d: `SessionOptions`, `DevSession::{start, router, events, ready, run, clients, backend_hooks}`, `Clients::{send, ids}`, `rules::{decide, Facts, PageUpdate, Decision}`, `ChannelSource`.
+- Consumes: `DevNative` (Task 9), `head_line`; `SessionSecret`, `ClientPlatform`, the new events (Task 12); `native::*`, `multipart::*` (Task 13); `guard::Lists`, the site by engine (`set_engine`, `add_patch`, `build_of`, `set_native_build`) and `Clients::upgrade` with the peer (Task 14); of 5d `clients.rs`, which holds ONE build today: `PageState { build, error, route_errors }` in one `watch::Sender<PageState>`, `set_state(state)`, and the `hello` check `build != state.build`; of 5d: `SessionOptions`, `DevSession::{start, router, events, ready, run, clients, backend_hooks}`, `Clients::{send, ids}`, `rules::{decide, Facts, PageUpdate, Decision}`, `ChannelSource`.
 - Produces:
   - `SessionOptions` gains `native: Vec<Platform>` (sorted, no duplicate).
   - `DevSession` holds `BTreeMap<Platform, NativeEngine>` (`engine: DevNative`, `build: u64`, `state: BuildState`, `errors: Vec<Diagnostic>`), the `SessionSecret`, and for each native client its platform.
   - The loop: for one batch, the web task, then one task for each native engine in the order `android`, `ios`, then the styles step of web, then the backend procedure. One `built` or `failed` event for each engine with its `platform`. The classes of 5d decide the work of a native engine as of the web engine: Config makes it new (`DevNative::close`, `start`), Routes is `full_build`, Web is `change`; Public and Server are no work for it.
   - What a native client gets, by `rules::decide` with the facts of its engine. In stage 1, `SessionOptions::fast_refresh` is false for native engines (Task 23 changes it), so a patch is `reload`.
   - Router: `GET /status`; each path with `is_bundle_path`; `/assets/*` with a `platform` in the query; `is_refused_path` (404). `/message`, `/hot` and `/symbolicate` are Tasks 16 and 27; until then they answer 404.
-  - The bundle path: takes a lock of the engine that the loop holds while a task of that engine runs (`tokio::sync::RwLock<()>`: the loop writes, a request reads), then `DevNative::bundle()`, then `BundleAnswer::Code { head: head_line(session, build, platform, <a new UUID>, secret), text }`; the `bundle` event when the body ended.
+  - The bundle path: takes a lock of the engine that the loop holds while a task of that engine runs (`tokio::sync::RwLock<()>`: the loop writes, a request reads), then `DevNative::bundle()`, then `BundleAnswer::Code { head: head_line(session, build, platform, <a new client id>, secret), text }`, where `build` is the build number of that engine and the client id is made from 16 bytes of `getrandom` in the form that `is_client_id` accepts (lower case hex with four hyphens; no `uuid` crate); the `bundle` event when the body ended.
+  - `Clients` keeps the page state BY PLATFORM: `watch::Sender<BTreeMap<ClientPlatform, PageState>>`, `set_state(platform: ClientPlatform, state: PageState)` (the web call sites of 5d give `ClientPlatform::Web`). A `hello` is checked against the state of the platform of ITS client: the `build` of a phone is compared with the build of the engine of its platform, never with the web build. So a phone whose engine has build 3 gets `ready` while the web build is 5; it gets `reload` only when its own engine has another build, and the bundle that it then loads has that build, so the next `hello` gets `ready` (no loop). The error of `ready` is the error of that platform's engine. Each native engine sets its state after each of its tasks. A native `hello` for a platform that has no state cannot come from a bundle of this session: the socket closes with 4003.
   - `Clients`: a `hello` with a native platform is checked with `SessionSecret::matches` before the session and the build; a failure closes the socket with `CLOSE_SECRET = 4003` and registers nothing. A good native `hello` registers the client with the engine of its platform, and gives the `native` event (`connected`; `gone` at the close). A `log` frame gives `native_log::terminal_line` on stderr and the `log` event.
-  - `test_hooks.rs` (feature `test-support`): `hold_native_task(platform) -> oneshot::Sender<()>` (the next task of that engine waits for the sender after its build and before the loop lets the lock go) and `bundle_ticks() -> mpsc::Sender<()>` (the progress ticks of the next multipart answer come from this channel, not from the interval).
+  - `test_hooks.rs` (feature `test-support`): `hold_native_task(platform) -> oneshot::Sender<()>` (the next task of that engine waits for the sender after its build and before the loop lets the lock go); `bundle_ticks() -> mpsc::Sender<()>` (the progress ticks of the next multipart answer come from this channel, not from the interval); `file_reads() -> usize`, the count of files that the dev server read from the disk for a request. Each such read goes through one new function, `dev::read_for_request(path) -> std::io::Result<Vec<u8>>` in `dev/mod.rs`, which adds 1 to the counter in a `test-support` build. The read sites that it replaces: the public file of the web site (`site.rs`), the source lines of `frames::page_errors`, and, in Task 27, the source lines of a code frame of `/symbolicate`. The bundle, a payload and an asset come from memory and have no read site. Tasks 27 and 29 use the same counter.
+  - The log has one warning for each platform and each of the query values `dev=false`, `minify=true` and `bytecode=hermes` (spec 7): the session keeps a set of `(platform, value)` that it warned for.
 
-- [ ] **Step 1: Tests (they fail to compile).** `tests/dev_native.rs`, in process, with `ChannelSource`, the event receiver, and an HTTP client on the router (`tower::ServiceExt::oneshot` with `ConnectInfo` set), on a copy of `e2e-native/fixture` with `native: [Ios, Android]`:
+- [ ] **Step 1: Tests (they fail to compile).** `tests/dev_native.rs`, in process, with `ChannelSource`, the event receiver, and an HTTP client on the router (`tower::ServiceExt::oneshot`, from the pinned dev-dependency, with `ConnectInfo` set), on a copy of `e2e-native/fixture` with `native: [Ios, Android]`:
   - `status_answers_the_packager_text`; `with_no_native_engine_status_is_404_and_a_bundle_names_the_flag` (a session with `native: []`).
   - `the_plain_bundle_has_the_head_line_and_the_lowered_text` (line 1 parses as the head; `platform` is the asked one; the body holds `MARKER_HOME`; the `bundle` event has the byte count of the body).
   - `the_multipart_bundle_has_one_progress_part_per_tick` (with `hold_native_task` and `bundle_ticks`: send a change batch, wait for the hook's "held" signal, start the request, send one tick, read the progress part, release the task, read the last part).
@@ -688,10 +810,13 @@ pub const SECRET_HEADER: &str = "x-ferrobase-dev-secret";
   - `a_failed_first_build_answers_the_json_error_with_500` (also in the multipart form: `X-Http-Status: 500`); `a_bad_platform_is_400`.
   - `a_change_gives_one_built_for_each_engine` (three events: `web`, `android`, `ios`, each with its build number).
   - `a_new_route_file_is_a_full_build_of_each_engine_and_reload`; `a_config_change_makes_each_engine_new`; `a_style_path_makes_the_native_style_module_again` (the next bundle holds the new value).
-  - `an_asset_is_served_by_its_path_with_a_platform_query`; `a_bundle_or_asset_request_cannot_read_a_file` (S13: `/assets/../package.json?platform=ios`, `/assets/%2e%2e/package.json?platform=ios`, an asset name that the engine did not make, `/x.bundle?platform=../ios`: each is 404 or 400, and a counter of file reads of the test hook stays 0).
+  - `an_asset_is_served_by_its_path_with_a_platform_query`; `a_bundle_or_asset_request_cannot_read_a_file` (S13: `/assets/../package.json?platform=ios`, `/assets/%2e%2e/package.json?platform=ios`, an asset name that the engine did not make, `/x.bundle?platform=../ios`: each is 404 or 400, and `file_reads()` is the same before and after the requests).
   - `no_ota_path_is_served` (S21); `the_refused_paths_are_404_not_the_page`.
-  - `the_secret_is_only_in_the_head_line` (S7: the test collects every event line, every frame that a web socket and a native socket got, the body of each web file of the site, each error answer, and stderr of the session's log capture: none holds the secret; the head line holds it).
+  - `the_secret_is_only_in_the_head_line` (S7: the test collects every event line, every frame that a web socket and a native socket got, the body of each web file of the site, each error answer, and stderr of the session's log capture: none holds the secret; the head line holds it. Task 26 adds the kept maps of the bundle and of a patch to this test, when stage 3 is built).
   - `the_boundary_is_not_in_the_bundle_text`.
+  - `after_a_failed_later_build_a_phone_gets_the_last_good_bundle_and_ready_has_the_error` (spec 16: a good build, then a failed change; the bundle request is 200 with the text of the good build and the head line of the good build number; the `hello` of that client gets `ready` with the `error` of the failed build).
+  - `a_production_form_query_gives_one_warning_for_each_platform_and_value` (spec 7: `dev=false`, `minify=true` and `bytecode=hermes` for iOS, each two times, then one for Android: the log capture has three warnings for iOS and one for Android, and each answer is the plain development bundle).
+  - `an_asset_request_with_no_platform_goes_to_the_web_site` (spec 7: `/assets/<a file of the web build>` with no `platform` gets the answer of 5d's site, and the same path with `platform=ios` gets the asset of the iOS engine or 404).
   `tests/dev_native_socket.rs` (a WebSocket client of the test on the router):
   - `a_native_hello_with_a_wrong_secret_is_closed` (S5: no secret, a wrong secret, the secret of another session: close code 4003, no frame before it, `Clients::ids()` does not have the client, no `native` event).
   - `a_native_hello_registers_with_the_engine_of_its_platform` (`native` event `connected`; a change gives this client `reload` with the build number of the iOS engine; `applied` from it gives the event with `platform: "ios"`).
@@ -699,6 +824,10 @@ pub const SECRET_HEADER: &str = "x-ferrobase-dev-secret";
   - `a_native_payload_needs_the_secret` (S6, on the router).
   - `a_log_frame_is_an_event_and_a_safe_line`; `a_log_frame_over_the_limit_closes_the_socket`.
   - `a_web_page_is_not_changed_by_a_native_engine` (a web socket of the same session gets its 5d frames, and `built` of `web` is as before).
+  - `a_native_hello_with_the_build_of_its_engine_gets_ready_when_the_web_build_differs` (a unit test of `clients.rs`, with `set_state(Web, build 5)` and `set_state(Ios, build 3)`: an iOS `hello` with build 3 gets `ready`, a web `hello` with build 5 gets `ready`, an iOS `hello` with build 5 gets `reload`, and a web `hello` with build 3 gets `reload`).
+  - `a_phone_on_another_engine_build_gets_no_reload_loop` (in the session: a change that only the web engine builds, a file of the class Public, puts the web build ahead of the iOS build; the test plays a phone three times: bundle request, `hello` with the build of the head line: each time `ready`, never `reload`. Then one iOS change while the phone is away: its `hello` with the old build gets exactly one `reload`; the next bundle request has the new build in its head line, and the `hello` with it gets `ready`).
+  - Stage 1 has no native patch in the site, so the proof that a web patch and a native patch both stay served is in the site tests of Task 14 here, and in the session test of Task 23.
+  - `a_native_client_counts_in_the_limit_of_32_dev_sockets` (spec 9: 31 web sockets and one native socket are open; the next upgrade, web or native, is refused as 5d refuses the 33rd).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase --features test-support --test dev_native --test dev_native_socket`.
 - [ ] **Step 3: Implement,** in the order: options and engines at start (a setup failure of a native engine is a start failure; a build error is `state: failed`); the loop; the router paths; the socket changes. Keep each change of `session.rs` in a new function or a new match arm, so that a merge of `web-dev-5d` has small conflicts.
 - [ ] **Step 4: Run.** Also `$CARGO test $M -p ferrobase --features test-support --test dev_session --test dev_socket --test dev_backend` (5d's tests still pass).
@@ -740,7 +869,7 @@ pub fn code_frame(lines: &[SourceLine], line: u32, column: Option<u32>) -> Strin
   - The shell: `error` of the kinds `build` and `backend` calls `LogBox.addException({ message: text, originalMessage: text, name: 'SyntaxError', componentStack: [], stack: [], id: -1, isFatal: true, isComponentError: false })` with `text` = `SyntaxError: <file>: <message> (<line>:<column>)\n\n<frame>` for the first error, and one more line "and <n> more errors" when there are more; `schema` calls `console.warn` with the message and the command; `clear`, `update` and `reload` call `LogBox.clearAllLogs()` when an error entry of the shell is up.
 
 - [ ] **Step 1: Tests (they fail to compile).**
-  - `native_sockets.rs`: `the_code_frame_marks_the_line_and_the_column`; `the_33rd_message_socket_is_refused_with_503`; `a_frame_over_64_kib_closes_the_socket`.
+  - `native_sockets.rs`: `the_code_frame_marks_the_line_and_the_column`; `the_33rd_message_socket_is_refused_with_503`; `the_33rd_hot_socket_is_refused_with_503` (the limit of `/hot` is its own 32: 32 `/message` sockets do not use it); `a_message_frame_over_64_kib_closes_the_socket`; `a_hot_frame_over_64_kib_closes_the_socket`.
   - `tests/dev_native.rs`: `a_failed_first_build_then_the_fix_reloads_by_message` (a session that starts with a broken `app/index.tsx`; a `/message` socket of the test; the fix batch; the socket gets `RELOAD_FRAME`; the next bundle request is 200); `a_second_failure_after_the_fix_shows_in_logbox` (a native dev socket is now connected: the failure gives it an `error` frame with `frame` text, and the `/message` socket gets nothing); `reload_goes_to_message_only_when_the_platform_has_no_dev_socket` (iOS has a dev socket, Android has only `/message`: a route change gives `reload` on the iOS dev socket and `RELOAD_FRAME` on the Android `/message` socket, and the iOS `/message` socket gets nothing; when N1 found no platform in the query, each `/message` socket gets the frame and the test asserts that); `the_hot_socket_gets_no_frame` (a `/hot` socket; a change; a second change; then the test closes the socket and reads: no frame came before the close).
   - `tests/dev_native_socket.rs`: `a_native_hello_with_the_secret_of_an_earlier_session_is_closed_with_4003` (two sessions in one test: the second refuses the secret of the first with 4003, sends no frame, and its `/message` sockets get nothing; the shell's answer to that code is Task 11's `a_close_with_4003_reloads_one_time`).
   - `tests/native_dev_shell.rs`, with the real `LogBoxData` of the fixture (`node_modules/react-native/Libraries/LogBox/Data/LogBoxData.js` and `parseLogBoxLog.js`, stripped of Flow by `native::swc::strip_flow`, run in QuickJS with stand-ins for their imports): `a_build_error_is_a_syntax_entry_of_logbox` (after the `error` frame, `LogBoxData` has one log with `level === 'syntax'`, and its `codeFrame.fileName` is the file of the error); `clear_removes_the_entry`; `a_schema_error_is_a_warning`; `an_update_after_an_error_clears_it`. When the stripped modules cannot run in QuickJS, the test runs `parseLogBoxException` of `parseLogBoxLog.js` alone (the function that decides the level) and asserts `level === 'syntax'`; record which form is used.
@@ -757,13 +886,14 @@ pub fn code_frame(lines: &[SourceLine], line: u32, column: Option<u32>) -> Strin
 
 **Interfaces:**
 - Consumes: `guard::Lists::sync_origins`; `ferrobase_sync::server::upgrade_on` and its origin list (5d Task 10); the backend procedure of 5d Task 24; of the client: `connect`, `sqliteQueue(open)` (`client/src/sqlite-queue.ts`), the SQL adapter over `node:sqlite` that the tests of part 2c use (read `client/tests/` for its helper), and the helper of the client tests that starts a `ferrobase` binary and reads its stdout lines.
-- Produces: the sync upgrade of `dev` accepts each origin of `Lists::sync_origins()` of the listener that took the connection, and no `--allow-origin` exists for `dev`.
+- Produces: the sync hub has ONE origin list (`upgrade_on` checks `origin_allowed(origin) || hub.allowed_origins`), so a list for each listener is not possible in the hub. The rule: (1) the guard of each listener runs first and applies the list of that listener to `Host` and `Origin`, also for `/ws`; (2) the hub gets the union of `Lists::sync_origins()` of all listeners of the session. The session gives that union at each new hub, also to the hub that the backend procedure makes after a restart. No `--allow-origin` exists for `dev`. In this task the session has one listener; Task 29 adds the LAN list to the union and has the test of two listeners.
 
 - [ ] **Step 1: Tests (they fail).**
-  - `dev_backend.rs`: `a_sync_upgrade_with_the_emulator_origin_is_accepted_with_native_android` (`Origin: http://10.0.2.2:<port>`, `Host: 10.0.2.2:<port>`: 101); `…_is_refused_with_no_native_android` (403); `a_phone_client_resumes_after_a_server_change` (a sync client with no `Origin`: socket closed with 1012, `resumed: true`); `a_schema_version_change_sends_reload_to_a_native_client` (a native dev socket gets `reload`).
+  - `dev_backend.rs`: `a_sync_upgrade_with_the_emulator_origin_is_accepted_with_native_android` (`Origin: http://10.0.2.2:<port>`, `Host: 10.0.2.2:<port>`: 101); `…_is_refused_with_no_native_android` (403); `a_phone_client_resumes_after_a_server_change` (a sync client with no `Origin`: socket closed with 1012, `resumed: true`); `a_schema_version_change_sends_reload_to_a_native_client` (a native dev socket gets `reload`); `the_hub_of_a_restarted_backend_keeps_the_origin_list` (after `backend restarted`, the upgrade with the emulator origin is still 101). Red runs: `a_phone_client_resumes_after_a_server_change` can pass before the code (5d accepts a socket with no `Origin`): it is a guard, and the task report records that it has no red run.
   - `client/tests/dev-restart.test.ts` (Node 26; it starts `target/debug/ferrobase dev` on a copy of `e2e/fixture-dev` with `--port 0`, reads the `ready` line, and waits on `backend` event lines; no timer):
     - `an entry of the old schema that the new schema accepts is applied one time`: connect with a SQLite queue; go offline (close the socket through the client's test seam); write a note; change a rule in `schema.ts` (a new schema version, no table change); wait for `backend restarted`; make a NEW client on the same queue store (the app after its reload); it gets `ready` with `resumed: false`; the note is on the server one time; the store has no entry.
     - `an entry of the old schema that the new schema refuses leaves the store with its code`: as above, but the schema change makes the write invalid (a rule that refuses each insert of `notes`): the new client's write ends as a refusal with the server's code, the app's refusal callback gets it, and the store has no entry.
+    - The two client tests can pass at once, because the client of part 2c may have the behaviour already. Then they are guards with no red run: record it, and that the client needed no change.
 - [ ] **Step 2: Run; expect the failures.** `$CARGO test $M -p ferrobase --features test-support --test dev_backend` and `sh -c 'cd /Users/nas/code/ferrobase-5e/client && pnpm exec vitest run tests/dev-restart.test.ts'` (the command of the client's test script; read `client/package.json`).
 - [ ] **Step 3: Implement** the origin list. The client needs no change when both client tests pass; a failure there is a defect of the rule of spec 18: fix it in `client/src/` at its cause and name the change in the task report.
 - [ ] **Step 4: Run.** Expected: all pass.
@@ -825,7 +955,7 @@ pub fn exit_code(results: &[DeviceResult]) -> u8;
   - `a_program_that_is_not_installed_is_an_empty_list_with_a_message` (the runner gives `ErrorKind::NotFound` for `adb`: the iOS half still runs).
   - `a_failed_action_is_exit_1`; `no_device_is_exit_0`.
   - `an_argument_with_shell_characters_is_refused` (S17: a serial `emulator-5554; rm -rf ~` from a fake `adb devices` output gives a result with `ok: false` and no `reverse` call; a bundle id `a b`, `$(x)`, `-x` from the flag is a usage error; a UDID with a space is skipped; the `Runner` never gets a program name other than `adb` and `xcrun`).
-  - `the_json_output` (the exact text for two results).
+  - `the_json_output` (the exact text for two results); `the_plain_output_has_one_line_for_each_device` (with no `--json`: the exact lines for one ok result, one failed result with its message, and the line for no device).
   - `dev_command.rs`: `dev_device_with_no_app_and_no_data_is_accepted` (the binary with a `PATH` of two stand-in scripts that print fixed outputs: exit 0 and one JSON object); `dev_with_no_subcommand_still_needs_app_and_data` (exit 2).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase --lib dev::device`.
 - [ ] **Step 3: Implement.** `SystemRunner` uses `Command::new(program).args(args).stdin(Stdio::null())`; never `sh -c`.
@@ -863,31 +993,32 @@ export function fromBundleOrigin(url: string): { http: string; ws: string } | nu
 **Files:**
 - Create: `e2e-native/run-dev.sh`, `e2e-native/maestro/dev-start.yaml`, `dev-reload.yaml`, `dev-error.yaml`, `dev-route.yaml`, `dev-class.yaml`, `dev-server.yaml`, `e2e-native/fixture/lib/dev-helper.ts`, `e2e-native/fixture/packages/notes/` (`schema.ts`, `server.ts`, `migrations/`: a copy of `e2e/fixture-dev/packages/notes`)
 - Modify: `e2e-native/fixture/app/dev.tsx` (create it here when Task 5 moved to part C), `e2e-native/fixture/app/_layout.tsx` (a link to the lab screen), `.github/workflows/ci.yml`, `README.md`, `crates/ferrobase/tests/readme.rs`
-- Delete: `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/`, `e2e-native/maestro/dev-spike*.yaml` (when Tasks 4 and 5 are done; else Task 22 deletes them)
+- Delete: `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/`, `e2e-native/maestro/dev-spike*.yaml` (when Task 5 is done; else Task 5 still needs them, and Task 22 deletes them). `e2e-native/lib/wait.sh`, `wait-pid.py` and `wait-test.sh` stay.
 
 **Interfaces:**
-- Consumes: `ferrobase dev --native <p> --port 8081`, its event lines; `ferrobase dev device`; the debug binaries; `device_lock`; `lib/ios.sh`, `lib/android.sh`, `lib/assert-log.py`.
+- Consumes: `ferrobase dev --native <p> --port 8081`, its event lines; `ferrobase dev device`; the debug binaries; `device_lock`; `lib/wait.sh` (`stream_open`, `app_watch`, `app_unwatch`, `wait_event`; Task 3); `lib/ios.sh`, `lib/android.sh`, `lib/assert-log.py`.
 - Produces: `e2e-native/run-dev.sh <ios|android> [flow …]`. The last line is `<platform>: <n> checks ok, <m> failed`; the exit is non-zero when a check failed or a step did not run. The flows of stage 1: `start`, `reload`, `error`, `route`, `class`, `server` (flows 1, 2 in its stage 1 form, 5, 6, 7 in its stage 1 form, 8 of spec 21). Results in `e2e-native/out/run-dev-<platform>/`.
 
 What the runner does:
 
-1. `device_lock`. Builds `target/release/ferrobase` when a source is newer.
-2. Makes the app copy `out/run-dev-<platform>/app`: the fixture's sources (not `ios/`, `android/`, `node_modules/`), with `node_modules` as a link to the fixture's.
-3. Starts `ferrobase dev --app <copy> --data <temp> --port 8081 --native <platform> --insecure-dev-auth --dev-user <the fixture's user>` with `FERROBASE_PUBLIC_E2E_NONCE=<new>`; stdout goes through a FIFO to a reader function `wait_event <jq filter>` that reads lines until one matches (a blocking read; the server's exit ends the read with a failure). A port in use is `fail_setup` with "another dev server (Metro?) listens on 8081".
-4. Waits for `ready`. Starts the device; installs the debug binary clean; runs `ferrobase dev device --port 8081 --platform <p> --ios-bundle-id org.ferrobase.e2e.fixture --json` and checks `ok` of each result.
-5. Starts the app and waits for the `bundle` event and the `native` event `connected`.
-6. For each flow: the wait is made before the file change (`wait_event` runs as a background reader that is started first); then the change (`cp` of a prepared file into the app copy); then the event; then the Maestro flow; then the log window of the step, as `run.sh` reads it.
-7. Stops the server (SIGTERM; its exit code must be 143), the device that it started, and deletes the temp data directory.
+1. `device_lock`. Builds `target/release/ferrobase` when a source is newer (the caller's `CARGO_HOME`).
+2. Makes the app copy `out/run-dev-<platform>/app`: the fixture's sources (not `ios/`, `android/`, `node_modules/`), with `node_modules` as a link to the fixture's. Then the setup check, before a device step: each file that a flow of this run changes or reads is in the copy (`app/dev.tsx`, `lib/dev-helper.ts`, `packages/notes/server.ts`), else `fail_setup "<file> is not in the fixture"`.
+3. `stream_open`. Starts `ferrobase dev --app <copy> --data <temp> --port 8081 --native <platform> --insecure-dev-auth --dev-user <the fixture's user>` with `FERROBASE_PUBLIC_E2E_NONCE=<new>`; its stdout goes into the stream. A port in use is `fail_setup` with "another dev server (Metro?) listens on 8081".
+4. `wait_event` for `ready`. Starts the device; installs the debug binary clean; runs `ferrobase dev device --port 8081 --platform <p> --ios-bundle-id org.ferrobase.e2e.fixture --json` and checks `ok` of each result.
+5. Starts the app, then `app_watch`. `wait_event` for the `bundle` event and the `native` event `connected`.
+6. For each flow: the read is started before the file change (`wait_event` runs as a background reader that is started first); then the change (`cp` of a prepared file into the app copy); then the event; then the Maestro flow; then the log window of the step, as `run.sh` reads it. A read for a good build (`built`, `bundle`, `applied`) has the failure filter of the `failed` event of that platform; the flow `error`, which waits for `failed`, has none.
+7. Each `wait_event` that returns 1 (the failure filter, `app-ended`, or the end of the server) fails the flow with `WAIT_FAILURE`, and the runner goes to step 8: it does not start the next flow on an app that ended.
+8. In an exit trap: `app_unwatch`; stops the server (SIGTERM; its exit code must be 143 in a run with no failure); stops the device that it started; deletes the temp data directory. The exit releases the lock.
 
-- [ ] **Step 1: Write the runner and the flows (the run fails: the lab screen has no notes list).** The checks of each flow:
-  - `start`: the start line has the nonce; the `bundle` event names the platform and `multipart` as N1 found; the `native` event is `connected`; the log has no line of `ERRORS`.
+- [ ] **Step 1: Write the runner and the flows (the run fails at the setup check of step 2, for the first file that is absent: `lib/dev-helper.ts`, or `app/dev.tsx` when Task 5 moved to part C; no device starts).** The checks of each flow:
+  - `start`: the start line has the nonce; the `bundle` event names the platform and `multipart` as N1 found; the `native` event is `connected`; the log has no line of `ERRORS`; the watcher, as in Task 3: a read for a line that never comes ends with `app-ended` when the runner ends the app (the runner then starts the app and the watcher again and waits for `native connected`).
   - `reload` (stage 1 form): change `DEV_LAB_TEXT_A` to `DEV_LAB_TEXT_B`; events `built` (platform, `action: "reload"`), a second `bundle`, `native connected`; `assertVisible: DEV_LAB_TEXT_B`; the start line is in the step's window one time (one reload).
   - `error`: write a syntax error into `lib/dev-helper.ts`; event `failed` with the file and the line; Maestro `assertVisible` of the file name `lib/dev-helper.ts` (LogBox); write the fix; event `built`; `assertNotVisible` of the file name; `assertVisible: "Dev lab"`.
   - `route`: add `app/extra.tsx`; events `built` with `reload`, `bundle`; tap the link `extra` on the lab screen (the screen lists the route names of One's route table); `assertVisible: MARKER_EXTRA`.
   - `class`: add the class `pt-[37px]` to the lab's box; events `built`, `bundle`; the lab screen logs the measured top padding of the box in `onLayout` (`[fixture] dev-pad 37`); the check reads that line.
   - `server`: change the title prefix of `packages/notes/server.ts`; event `backend` with `state: "restarted"`; tap `dev-add-note`; `assertVisible` of a note with the new prefix; a second client (the runner's own script with the client library on Node, as the flow `queue` of `run.sh` does) writes a note, and `assertVisible` shows it (the list is live); the start line is in the window zero times (no reload).
   Each flow ends with `mark.yaml`, as in `run.sh`. The script holds the number of checks of each flow.
-- [ ] **Step 2: Run; expect the failure.** `e2e-native/run-dev.sh ios start`.
+- [ ] **Step 2: Run; expect the failure.** `env CARGO_HOME=$HOME/code/vendor/cargo e2e-native/run-dev.sh ios`. Expected: `setup: <that file> is not in the fixture` and a non-zero exit, before the device starts.
 - [ ] **Step 3: Write the lab screen's parts** (`dev.tsx`: the counter and the text of Task 5's contract, the helper value of `lib/dev-helper.ts`, the box with `onLayout`, the route list, the notes list and the button `dev-add-note` with the connection of Task 20), `packages/notes`, and add the fixture's package to `ferrobase.nativeFiles` only when a native file changed (none does: no new binary is necessary; the stale check of the debug record must still pass, and the task report says so).
 - [ ] **Step 4: Run each platform, one after the other, two times.** `e2e-native/run-dev.sh ios`, `e2e-native/run-dev.sh android`, then both again. Expected: the same number of checks, 0 failed, four times. A flow that passes one time and fails one time is a defect: find its cause.
 - [ ] **Step 5: CI.** `ci.yml`: the three Rust targets run `native_dev`, `native_dev_facts`, `native_dev_shell`, `dev_native`, `dev_native_socket` with the feature `test-support`; the fixture's `node_modules` are installed for them as for `tests/native.rs`. No device job.
@@ -900,16 +1031,31 @@ What the runner does:
 
 ## Part C: stage 2 (Fast Refresh on native, and the hot style module)
 
-Part C starts only when (1) the base has stage 2 of part 5d (5d Tasks 27 to 31: `applyJs` in `runtime.js`, `dev/preamble.rs`, the `update` frames of the session), by `git merge web-dev-5d` or `origin/main`, and (2) the facts file has "Proved" for N3 and N4. When Tasks 4 and 5 moved here, they are the first two tasks of this part. When (1) is not true at the end of part B, the lane does parts D, E and F first.
+Part C starts only when (1) the base has stage 2 of part 5d (5d Tasks 27 to 31: `applyJs` in `runtime.js`, `dev/preamble.rs`, the `update` frames of the session), by `git merge web-dev-5d` or `origin/main`, and (2) the facts file has "Proved" for N3 and N4. When Task 5 moved here, it is the first task of this part, and (2) is known after it.
+
+**The order of the stages is 1, 2, 3, 4, 5.** Stage 3 (part D) comes after stage 2: its device step and its patch maps use stage 2. When (1) is not true at the end of part B, the lane does not start part D. It does only the tasks of stages 4 and 5 that share no file with a task of stage 2 (Tasks 22 to 25), and then waits for (1):
+
+| Task | Can it run before stage 2? | Why |
+|---|---|---|
+| 28 (`--lan`, `--device`) | Yes | `lan.rs` (new), `main.rs`, `dev/mod.rs`, `dev_command.rs`: no task of stage 2 changes them |
+| 31 (the CA) | Yes | `ca.rs` (new), `Cargo.toml`, `crates/ferrobase/Cargo.toml`, `dev/mod.rs`: no task of stage 2 changes them |
+| 29 (two listeners) | No | `session.rs` is also a file of Task 23 |
+| 30 (the network config) | No | `README.md` is also a file of Tasks 22, 24 and 25, and its Step 4 runs `run-dev.sh`, which Task 25 changes |
+| 32 (`--tls`) | No | `session.rs` (Task 23) and `README.md` |
+| 33 (`dev trust`) | No | `README.md`; it also needs Task 30 |
+| 34 (the documents) | No | It is the last task of stage 5 |
+
+When stage 2 is recorded as not built (N3 or N4 "Refuted"), part C has no task of the product, and the lane goes on with part D. When Task 5 ran in this part, the lane first deletes the spike files that Task 22 names, in one commit (`E2E: remove the native dev spike`).
 
 ### Task 22: The refresh transform, the dev footer and the native preamble in the product
 
 **Files:**
 - Modify: `crates/ferrobase-build/src/native/dev_stubs.rs`, `native/dev.rs`, `native/mod.rs`, `crates/ferrobase-build/tests/native_dev.rs`, `crates/ferrobase-build/tests/native_dev_shell.rs`, `README.md` (the warning code)
+- Delete (only when Task 5 ran in this part, so Task 21 did not delete them): `crates/ferrobase/examples/native_dev_spike.rs`, `e2e-native/spike/`, `e2e-native/maestro/dev-spike.yaml`, `dev-spike-refresh.yaml`
 
 **Interfaces:**
-- Consumes: Task 4's `NATIVE_PREAMBLE`, `native_refresh_runtime`, `native_preamble_module`, `refresh_copies`; `dev::preamble::FOOTER`; the seam `fast_refresh_state(option, runtime)` of 5d Task 27.
-- Produces: `DevNative::fast_refresh()` is `options.fast_refresh && native_refresh_runtime(app)?.is_some() && refresh_copies(..) == 1`. The warnings `fast_refresh_unavailable` (no runtime; the text of 5d) and `fast_refresh_two_copies` ("the bundle has two copies of react-refresh (<path 1>, <path 2>), so each JavaScript change reloads the app") are in the first task. `NativeTask::page_change` is `Reload` for a patch when `fast_refresh()` is false.
+- Consumes: Task 4's `NATIVE_PREAMBLE`, `native_refresh_runtime`, `native_preamble_module`, `refresh_copies`; `dev::preamble::FOOTER`; `fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Diagnostic>)` of 5d Task 27 (`dev.rs`; a private `fn` in 5d, which Task 2 made `pub(crate)`).
+- Produces: `DevNative::start` computes one `bool` and keeps it in the engine: `options.fast_refresh`, and `native_refresh_runtime(app)?` is `Some` (through `fast_refresh_state`, which also gives the warning), and after the first build `refresh_copies(..) == 1`. `DevNative::fast_refresh(&self) -> bool` only reads that value (it cannot fail, so it has no `?`). The warnings `fast_refresh_unavailable` (no runtime; the text of 5d) and `fast_refresh_two_copies` ("the bundle has two copies of react-refresh (<path 1>, <path 2>), so each JavaScript change reloads the app") are in the first task. `NativeTask::page_change` is `Reload` for a patch when `fast_refresh()` is false.
 
 - [ ] **Step 1: Tests (they fail).** `native_dev.rs`: `two_copies_of_react_refresh_turn_fast_refresh_off_with_one_warning` (the test adds a second copy as `node_modules/other-lib/node_modules/react-refresh` with an import of it in `lib/`); `with_no_fast_refresh_option_the_chunk_has_no_refresh_code`; `the_footer_does_not_move_a_source_position` (with `maps: true`, when N6 is proved; else the test is not written and the report says so). `native_dev_shell.rs`: `the_real_preamble_reaches_the_runtime` (the entry of a dev build of `fixture-native-dev-plain` plus one JSX file, with the real preamble and the real `react-refresh` of the fixture, runs in QuickJS: `$RefreshReg$` reaches `refreshRegister` of the runtime for the component of app code, and no exception goes out).
 - [ ] **Step 2: Run; expect the failures.**
@@ -923,12 +1069,12 @@ Part C starts only when (1) the base has stage 2 of part 5d (5d Tasks 27 to 31: 
 - Modify: `crates/ferrobase/src/dev/session.rs`, `crates/ferrobase-build/src/native/dev_shell.js`, `crates/ferrobase-build/tests/native_dev_shell.rs`, `crates/ferrobase/tests/dev_native_socket.rs`, `client/src/connection.ts` (only when 5d Task 29's call is behind a web check; read it)
 
 **Interfaces:**
-- Consumes: the runtime's `applyJs(js, …)` and its result values (5d Task 28: read `runtime.js` for the exact signature and use it as it is); the session's update path of 5d Task 30 (how it builds `ServerFrame::Update` and adds the patch to the site); `add_native_patch`; the global that `@ferrobase/client` calls when it opens a sync connection (5d Task 29); `DevArgs::fast_refresh`.
-- Produces: a native client whose engine has `fast_refresh()` gets `ServerFrame::Update { build, js: Some(JsUpdate { url: payload_url(engine, file), seq, changed_ids }), css: None }` for a patch; the patch (lowered, with the `payloadDelivered` statement) is added with `add_native_patch`. The shell gives the `update` frame to the runtime as the web shell does, sends `applied` with the result, and shows a module that throws as `LogBox.addException({ …, isFatal: false })` (kind `update`).
+- Consumes: the runtime's `applyJs(js, …)` and its result values (5d Task 28: read `runtime.js` for the exact signature and use it as it is); the session's update path of 5d Task 30 (how it builds `ServerFrame::Update` and adds the patch to the site); `DevSite::add_patch(platform, ..)` and `NativeDevOptions::engine` (Tasks 14 and 2); the global that `@ferrobase/client` calls when it opens a sync connection (5d Task 29); `DevArgs::fast_refresh`.
+- Produces: a native client whose engine has `fast_refresh()` gets `ServerFrame::Update { build, js: Some(JsUpdate { url: payload_url(engine, file), seq, changed_ids }), css: None }` for a patch; the patch (lowered, with the `payloadDelivered` statement) is added with `add_patch(<the platform of the engine>, ..)`, so it needs the secret header and it is in the ring of its own engine. `engine` is `NativeDevOptions::engine` of that engine. The shell gives the `update` frame to the runtime as the web shell does, sends `applied` with the result, and shows a module that throws as `LogBox.addException({ …, isFatal: false })` (kind `update`).
 
 - [ ] **Step 1: Tests (they fail).**
   - `native_dev_shell.rs` (QuickJS, real patches of `DevNative` on `fixture-native-dev-plain` with JSX files and a stand-in `react-refresh` that counts `performReactRefresh`): `an_update_runs_the_patch_and_refreshes_one_time` (`applied` with `refresh`; `globalThis.__mark` that the test set is still there); `a_seq_gap_reloads`; `a_patch_that_does_not_load_reloads` (the fetch stand-in answers 403); `a_module_that_throws_is_a_logbox_error_and_the_app_stays`; `an_update_during_which_a_sync_connection_opens_reloads` (the patch calls the client's global); `a_patch_with_a_loop_closure_runs_as_lowered_text` (the values are `0,1,2`).
-  - `dev_native_socket.rs`: `a_component_change_gives_a_native_client_an_update_with_a_payload_url` (the payload answers 200 with the secret header, and its text holds no `let` in the loop of the fixture file and ends with the delivery statement); `with_no_fast_refresh_a_native_client_gets_reload`; `a_native_client_and_a_web_page_get_their_own_updates_for_one_change`.
+  - `dev_native_socket.rs`: `a_component_change_gives_a_native_client_an_update_with_a_payload_url` (the payload answers 200 with the secret header, and its text holds no `let` in the loop of the fixture file and ends with the delivery statement); `with_no_fast_refresh_a_native_client_gets_reload`; `a_native_client_and_a_web_page_get_their_own_updates_for_one_change`; `a_web_patch_and_a_native_patch_both_stay_served` (one component change gives a web payload URL and an iOS payload URL; both answer 200, the iOS one with the secret header; then a second change: the four URLs answer; no engine's patch removed a patch of the other).
 - [ ] **Step 2: Run; expect the failures.**
 - [ ] **Step 3: Implement.** The session gives `fast_refresh` to each native engine.
 - [ ] **Step 4: Run.** Also the tests of 5d Task 30 (`dev_session`).
@@ -974,12 +1120,18 @@ Part C starts only when (1) the base has stage 2 of part 5d (5d Tasks 27 to 31: 
 
 ## Part D: stage 3 (source maps and `/symbolicate`)
 
-Part D starts only when the facts file has "Proved" or "Changed: lines only" for N6.
+Part D starts only when (1) the facts file has "Proved" or "Changed: lines only" for N6, and (2) stage 2 is done (Task 25 is committed) or is recorded as not built (N3 or N4 "Refuted"). It does not start while stage 2 waits for part 5d.
+
+When stage 2 is not built, three things of this part change, and each task says so in its report:
+- Task 26: the session never adds a native patch, so it never calls `NativeMaps::patch`. The function and its unit tests stay.
+- Task 27: the test `a_frame_of_a_patch_maps_to_the_source_line` is not written (no native patch exists in the site).
+- Task 27 Step 5: the flow `helper` does not exist. The device step goes into a new flow `dev-stack.yaml` (flow name `stack`), so a platform has 7 flows.
 
 ### Task 26: The maps of the native bundle and of patches in the session
 
 **Files:**
-- Modify: `crates/ferrobase-build/src/native/dev.rs`, `crates/ferrobase/src/dev/session.rs`, `crates/ferrobase/tests/dev_native.rs`
+- Create: `crates/ferrobase/src/dev/symbolicate.rs`
+- Modify: `crates/ferrobase-build/src/native/dev.rs`, `crates/ferrobase/src/dev/mod.rs`, `session.rs`, `crates/ferrobase/tests/dev_native.rs`
 
 **Interfaces:**
 - Consumes: `lower_mapped`, `lowered_map` (Task 7); `NativeDevBundle::map`; `Patch::map`.
@@ -1004,14 +1156,14 @@ impl NativeMaps {
 
   The session starts each native engine with `maps: true`, and calls `served` when a bundle answer ends and `patch` when it adds a native patch. No router path serves a native map.
 
-- [ ] **Step 1: Tests (they fail to compile).** Unit tests of `NativeMaps`: `the_fifth_build_drops_the_first`; `a_bundle_frame_uses_the_bundle_of_its_peer` (two peers, two builds); `a_peer_that_loaded_nothing_has_no_map`; `a_payload_url_of_another_engine_has_no_map`; `a_file_that_is_no_url_of_this_session_has_no_map` (`http://evil/index.bundle`, `/etc/passwd`, an empty text). `dev_native.rs`: `no_path_serves_a_native_map` (`/index.bundle.map?platform=ios`, `/index.map`, the payload path with `.map`: each 404, also with the secret header).
+- [ ] **Step 1: Tests (they fail to compile).** Unit tests of `NativeMaps`: `the_fifth_build_drops_the_first`; `a_bundle_frame_uses_the_bundle_of_its_peer` (two peers, two builds); `a_peer_that_loaded_nothing_has_no_map`; `a_payload_url_of_another_engine_has_no_map`; `a_file_that_is_no_url_of_this_session_has_no_map` (`http://evil/index.bundle`, `/etc/passwd`, an empty text). `dev_native.rs`: `no_path_serves_a_native_map` (`/index.bundle.map?platform=ios`, `/index.map`, the payload path with `.map`: each 404, also with the secret header); and `the_secret_is_only_in_the_head_line` (S7, Task 15) now also reads the kept map of the bundle and of a patch through a `test-support` reader of `NativeMaps`: none holds the secret.
 - [ ] **Step 2 to 4: Run (compile error), implement, run.**
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the session keeps the maps of native bundles and patches"`.
 
 ### Task 27: `POST /symbolicate`
 
 **Files:**
-- Modify: `crates/ferrobase/src/dev/symbolicate.rs`, `session.rs`, `crates/ferrobase/src/dev/native.rs` (`/symbolicate` leaves the 404 answer), `e2e-native/fixture/app/dev.tsx`, `e2e-native/maestro/dev-helper.yaml`, `e2e-native/run-dev.sh`, `README.md`
+- Modify: `crates/ferrobase/src/dev/symbolicate.rs`, `session.rs`, `crates/ferrobase/src/dev/native.rs` (`/symbolicate` leaves the 404 answer), `e2e-native/fixture/app/dev.tsx`, `e2e-native/maestro/dev-helper.yaml` (of Task 25; or create `dev-stack.yaml` when stage 2 is not built), `e2e-native/run-dev.sh`, `README.md`
 - Create: `crates/ferrobase/tests/dev_symbolicate.rs`
 
 **Interfaces:**
@@ -1036,15 +1188,15 @@ pub fn symbolicate(stack: Vec<StackFrame>, map_for: impl Fn(&str) -> Option<Arc<
 
 - [ ] **Step 1: Tests (they fail to compile).** `dev_symbolicate.rs`, in process on the fixture copy, after one bundle request from a test peer:
   - `a_frame_of_the_bundle_maps_to_the_source_line` (the generated position of the marker `N6_COMPILED` in the served body, +1 for the head line, gives `app/memo.tsx` and its line; `methodName` is kept).
-  - `a_frame_of_a_patch_maps_to_the_source_line`.
+  - `a_frame_of_a_patch_maps_to_the_source_line` (a native client of the test gets an `update` of Task 23; the frame names its payload URL. Only when stage 2 is built).
   - `a_frame_of_node_modules_has_collapse_true`.
   - `the_code_frame_is_of_the_first_frame_inside_the_app` (its `content` has the source line; `location.row` is the line; `fileName` is relative to the app).
-  - `a_frame_cannot_name_a_file_to_read` (S11: frames with `file` of `/etc/passwd`, `file:///etc/passwd`, `../../secret`, `<app>/.env`, `http://127.0.0.1:<port>/.env`, a bundle URL with a line far outside the text: each comes back as it is, `codeFrame` is `null`, and the file-read counter of the test hook is 0; a `.env.local` that a map names as a source, in a map that the test makes by hand and gives to the pure function, gives a mapped frame with no code frame).
+  - `a_frame_cannot_name_a_file_to_read` (S11: frames with `file` of `/etc/passwd`, `file:///etc/passwd`, `../../secret`, `<app>/.env`, `http://127.0.0.1:<port>/.env`, a bundle URL with a line far outside the text: each comes back as it is, `codeFrame` is `null`, and `file_reads()` (Task 15) is the same before and after; a `.env.local` that a map names as a source, in a map that the test makes by hand and gives to the pure function, gives a mapped frame with no code frame).
   - `a_body_over_the_limit_is_400`; `more_than_500_frames_is_400`; `a_body_that_is_no_json_is_400`; `get_is_405`.
   - `with_no_bundle_loaded_by_this_peer_each_frame_comes_back`.
   - `the_answer_has_the_guard_headers` (CORP, `nosniff`, no CORS header).
 - [ ] **Step 2 to 4: Run (compile error), implement, run.**
-- [ ] **Step 5: The device step.** The lab screen gets a button `dev-throw`: it catches `new Error('N6_DEVICE')` thrown in `lib/dev-helper.ts`, calls React Native's `symbolicateStackTrace(parseErrorStack(error.stack))` and logs `[fixture] dev-stack <file>:<line>` of the first frame. The flow `helper` taps it as its last step; the check reads `lib/dev-helper.ts:<the line of the throw>`. No new flow (8 stays the count). Run each platform two times.
+- [ ] **Step 5: The device step.** The lab screen gets a button `dev-throw`: it catches `new Error('N6_DEVICE')` thrown in `lib/dev-helper.ts`, calls React Native's `symbolicateStackTrace(parseErrorStack(error.stack))` and logs `[fixture] dev-stack <file>:<line>` of the first frame. The flow `helper` taps it as its last step; the check reads `lib/dev-helper.ts:<the line of the throw>`. No new flow (8 stays the count). When stage 2 is not built: the new flow `stack` opens the lab screen and taps `dev-throw`, with the same check. Run each platform two times.
 - [ ] **Step 6: README** (the limit of two simulators of one platform; "no map is served"). **All checks, the full suites, the clean-up, then commit.** `git commit -m "Dev: symbolicate with the maps of the dev session"`.
 
 **PR group 5 (Tasks 26 and 27): stage 3.**
@@ -1053,7 +1205,11 @@ pub fn symbolicate(stack: Vec<StackFrame>, map_for: impl Fn(&str) -> Option<Arc<
 
 ## Part E: stage 4 (the LAN listener)
 
+Part E comes after part D. Only Task 28 can run before stage 2 (the table at the start of part C).
+
 ### Task 28: The `--lan` and `--device` values
+
+*Order: this task shares no file with a task of stage 2 (Tasks 22 to 25). It can run before stage 2, when stage 2 waits for part 5d.*
 
 **Files:**
 - Create: `crates/ferrobase/src/dev/lan.rs`
@@ -1094,30 +1250,34 @@ impl Lan { /** The lists of the LAN listener for `port`. */ pub fn lists(&self, 
 
 ### Task 29: Two listeners, and the guard by listener
 
+*Order: after stage 2 and stage 3 (`session.rs` is a file of Task 23 and of Tasks 26 and 27).*
+
 **Files:**
-- Modify: `crates/ferrobase/src/dev/mod.rs`, `session.rs`, `guard.rs`, `events.rs` (the value of `lan_url`), `crates/ferrobase/src/test_hooks.rs`
+- Modify: `crates/ferrobase/src/dev/mod.rs`, `session.rs`, `guard.rs`, `events.rs` (the value of `lan_url`), `crates/ferrobase/src/main.rs` (the test flag), `crates/ferrobase/src/test_hooks.rs`, `crates/ferrobase/tests/dev_command.rs`, `.github/workflows/ci.yml`
 - Create: `crates/ferrobase/tests/dev_lan.rs`
 
 **Interfaces:**
 - Consumes: `Lan`, `Lan::lists` (Task 28); `guard::{Lists, check}` (Task 14); `DevSession::router()`; `ferrobase_sync::server::listener(tcp)`.
-- Produces: `SessionOptions` gains `lan: Option<Lan>`. `DevSession::router_for(lists: Lists) -> Router` (the router with the guard layer of one listener; `router()` is `router_for(Lists::loopback(port, android))`). `dev()` binds `127.0.0.1:<port>` and, with `lan`, `<address>:<port>` (the same port; with `--port 0` the LAN listener takes the port that the loopback listener got), and serves each with its own router value. A failure to bind the LAN address is a start failure that names the address. The `ready` event has `lanUrl`, and `addresses` gains `{"target": "lan", "url": "http://<address>:<port>"}`. The log has one line: "the LAN listener <address>:<port> answers only <devices>".
+- Produces: `SessionOptions` gains `lan: Option<Lan>`. `DevSession::router_for(lists: Lists) -> Router` (the router with the guard layer of one listener; `router()` is `router_for(Lists::loopback(port, android))`). `dev()` binds `127.0.0.1:<port>` and, with `lan`, `<address>:<port>` (the same port; with `--port 0` the LAN listener takes the port that the loopback listener got), and serves each with its own router value. A failure to bind the LAN address is a start failure that names the address. The `ready` event has `lanUrl`, and `addresses` gains `{"target": "lan", "url": "http://<address>:<port>"}`. The log has one line: "the LAN listener <address>:<port> answers only <devices>". The sync hub gets the union of the sync origins of both listeners (Task 17), and the guard of each listener applies its own list first.
   - For in-process tests: `DevSession::serve_on(tcp: TcpListener, lists: Lists)` (feature `test-support`), so a test binds `127.0.0.2:<port>` (a second loopback address; macOS needs `ifconfig lo0 alias`, so the test uses `127.0.0.1` with two ports instead: the "LAN" listener of a test is a second loopback port whose `Lists` has the host `127.0.0.1`, the port, and a peer list that the test sets).
 
 - [ ] **Step 1: Tests (they fail to compile).** `dev_lan.rs`, in process, with a real TCP client (raw HTTP requests, so the test sets each header):
-  - `a_peer_that_is_not_listed_gets_403_on_every_path` (S1: the "LAN" listener with `peers: [10.9.9.9]`; the test's peer is `127.0.0.1`: `GET /`, `/status`, `/index.bundle?platform=ios`, `/assets/x?platform=ios`, `POST /symbolicate`, the upgrades of `/ws`, `/__ferrobase/dev/ws`, `/message`, `/hot`, `/__ferrobase/dev/payload/1/x`, `/api/…` of the backend: each 403; the event stream has no `bundle` event; the file-read counter is 0).
+  - `a_peer_that_is_not_listed_gets_403_on_every_path` (S1: the "LAN" listener with `peers: [10.9.9.9]`; the test's peer is `127.0.0.1`: `GET /`, `/status`, `/index.bundle?platform=ios`, `/assets/x?platform=ios`, `POST /symbolicate`, the upgrades of `/ws`, `/__ferrobase/dev/ws`, `/message`, `/hot`, `/__ferrobase/dev/payload/1/x`, `/api/…` of the backend: each 403; the event stream has no `bundle` event; `file_reads()` of Task 15 is the same before and after).
   - `a_listed_peer_passes_with_the_lan_host` (`peers: [127.0.0.1]`: `/status` is 200; the bundle is 200).
   - `the_lan_host_must_be_the_lan_address` (S2, in `guard.rs` as a unit test and here on the socket: `Host: localhost:<port>`, `Host: 10.0.2.2:<port>`, `Host: evil.example:<port>`, no `Host`: 403).
   - `the_browser_rules_hold_on_each_listener` (S4: on both listeners: a foreign `Origin` 403; `Sec-Fetch-Site: cross-site` 403; `same-site` 403; each answer has CORP `same-origin`, `nosniff`, and no `Access-Control-Allow-Origin`; an `Origin` of the loopback listener sent to the LAN listener is 403, and the other way too).
   - `the_secret_rules_hold_on_the_lan_listener` (a native `hello` with no secret: 4003; a native payload with no header: 403).
-  - `a_sync_upgrade_on_the_lan_listener_takes_the_lan_origin_only`.
+  - `a_sync_upgrade_on_the_lan_listener_takes_the_lan_origin_only` (the hub has the union of both lists, so the guard of the listener is the check: `/ws` on the LAN listener with the loopback `Origin` is 403); `the_origin_of_the_lan_listener_is_refused_on_the_loopback_listeners_ws` (the reverse: `/ws` on the loopback listener with `Origin: http://<lan address>:<port>` is 403, and with the loopback origin it is 101); `the_hub_of_a_restarted_backend_has_the_union_again` (after `backend restarted`, each listener still accepts its own origin on `/ws`).
   - `no_forwarded_header_changes_the_peer` (`X-Forwarded-For: 10.9.9.9` and `Forwarded: for=10.9.9.9` from a peer that is not listed: 403).
-  `dev_command.rs` (the binary; needs a start with `--lan`, which `main.rs` refuses before 1c: these two tests use the hidden flag of the feature `test-support` `--test-allow-lan-with-dev-auth`, which exists only in a test build and is absent from a release build; assert that too: `a_release_build_has_no_test_lan_flag` reads `--help` of `target/release/ferrobase` when it exists and the clap command definition in a unit test of `main.rs` built without the feature):
+  `dev_command.rs` (the binary; needs a start with `--lan`, which `main.rs` refuses before 1c: these two tests use the hidden flag of the feature `test-support` `--test-allow-lan-with-dev-auth`, which exists only in a build with the feature. A Rust test cannot prove that a release build does not have it: the dev-dependency `ferrobase = { path = ".", features = ["test-support"] }` turns the feature on in each test build, and a test that reads `target/release/ferrobase` "when it exists" can skip itself. The proof is a CI step after the release build, on each target (`ci.yml`, in this task): `target/release/ferrobase dev --help` has no line with `--test-allow-lan-with-dev-auth` (`! … | grep -q`), and `target/release/ferrobase dev --app . --data . --insecure-dev-auth --test-allow-lan-with-dev-auth` exits with 2 and a usage error that names the flag. Task 34 Step 4 runs the same two commands on the Mac):
   - `the_listeners_are_loopback_and_the_lan_address_only` (S10: with `--lan <the machine's first private address> --device 10.9.9.9`: a connection to `127.0.0.1:<port>` and to `<lan>:<port>` opens; the `ready` line has `lanUrl`; the process has exactly two listening TCP sockets, which the test reads through the hook `listening_addresses()` of `test_hooks.rs`, and none is `0.0.0.0` or `::`). When the machine has no private address (a CI runner can have none), the test binds nothing and FAILS with "this test needs a private address"; CI gives one with a dummy interface on Linux (`ip link add dummy0 type dummy; ip addr add 10.77.0.1/24 dev dummy0`) and a `lo0` alias on macOS (`ifconfig lo0 alias 10.77.0.1`), in `ci.yml`; on Windows the test is `cfg`-ed out with a comment that names this line.
   - `a_lan_address_that_cannot_be_bound_is_a_start_failure` (exit 1, the message names the address).
 - [ ] **Step 2 to 4: Run (compile error), implement, run.**
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: a LAN listener that answers only the named devices"`.
 
 ### Task 30: The native network config of the fixture's debug binaries
+
+*Order: after stage 2 (`README.md` is a file of Tasks 22, 24 and 25, and Step 4 runs the flows of `run-dev.sh`).*
 
 **Files:**
 - Create: `e2e-native/fixture/e2e-network/debug/network_security_config.xml`, `e2e-native/fixture/e2e-network/debug/AndroidManifest.xml`
@@ -1154,14 +1314,18 @@ impl Lan { /** The lists of the LAN listener for `port`. */ pub fn lists(&self, 
 
 ## Part F: stage 5 (dev TLS)
 
+Part F comes after part E. Only Task 31 can run before stage 2 (the table at the start of part C).
+
 ### Task 31: The CA and the server certificate
+
+*Order: this task shares no file with a task of stage 2. It can run before stage 2, when stage 2 waits for part 5d.*
 
 **Files:**
 - Create: `crates/ferrobase/src/dev/ca.rs`
-- Modify: `Cargo.toml`, `crates/ferrobase/Cargo.toml`, `crates/ferrobase/src/dev/mod.rs`
+- Modify: `Cargo.toml`, `Cargo.lock`, `crates/ferrobase/Cargo.toml`, `crates/ferrobase/src/dev/mod.rs`, the facts file (the versions)
 
 **Interfaces:**
-- Consumes: `rcgen` (Step 1 pins it), `rustls` =0.23.48 with the features `ring`, `std`, `tls12` and no default feature, `rustls-pki-types`, `rustls-webpki` (the version of the lock file, for the verification in tests), `time` (the version of the lock file).
+- Consumes: `rcgen` =0.14.12 (no default feature; the features `ring`, `pem`, `x509-parser`), `rustls` =0.23.48 with the features `ring`, `std`, `tls12` and no default feature, `rustls-pki-types` =1.16.0, `rustls-webpki` =0.103.17 (a dev-dependency, for the verification in tests), `x509-parser` =0.18.1 (a dev-dependency, to read a certificate back in tests), `time` =0.3.47. None of these is in `Cargo.lock` of the base: Step 1 adds them.
 - Produces:
 
 ```rust
@@ -1199,7 +1363,27 @@ pub struct ServerCertificate { pub chain: Vec<CertificateDer<'static>>, pub key:
 pub fn server_names(lan: Option<IpAddr>) -> Vec<ServerName>;
 ```
 
-- [ ] **Step 1: Pin `rcgen`.** `$CARGO add $M -p ferrobase rcgen --no-default-features --features ring,pem,x509-parser` (the features that the release has for: the `ring` provider, PEM, and reading a certificate back); then write the resolved version with `=` into `[workspace.dependencies]` and record it in the facts file ("rcgen =<version>"). `$CARGO tree $M -p ferrobase -d` must show no second copy of `ring` or `rustls-pki-types`. No `aws-lc-rs` in the tree of `ferrobase` (`$CARGO tree $M -p ferrobase -i aws-lc-rs` gives an error "did not match any packages").
+- [ ] **Step 1: Put each new crate into the vendored registry, at an exact version, before any `cargo add`.** The vendored registry is `$HOME/code/vendor/cargo`: it is a `CARGO_HOME`, and each crate in it is a file `registry/cache/index.crates.io-*/<name>-<version>.crate` that cargo downloaded with that `CARGO_HOME` (there is no other vendoring tool and no git copy; read the directory to confirm). So the method is one `cargo fetch` with that `CARGO_HOME`, on a scratch manifest, with the network. It is the only network step of this plan.
+  1. The provider is `ring`: `ring` 0.17.14 is in the registry, and the one lock file of a ferrobase worktree that has a TLS crate (`/Users/nas/code/ferrobase`, branch `native-spike-2`) has `rustls` with `ring`. `aws-lc-rs` is not used.
+  2. Read which files the registry has: `ls $HOME/code/vendor/cargo/registry/cache/*/ | grep -E '^(rustls|tokio-rustls|ring|rustls-webpki|rustls-pki-types|time|rcgen|x509-parser|yasna|pem|asn1-rs|der-parser|oid-registry|rusticata-macros)-'`. On 2026-12-10 it has `rustls-0.23.48`, `tokio-rustls-0.26.6`, `ring-0.17.14`, `rustls-webpki-0.103.17`, `rustls-pki-types-1.16.0`, `time-0.3.47`, and none of `rcgen`, `x509-parser`, `yasna`, `pem`, `asn1-rs`, `der-parser`, `oid-registry`, `rusticata-macros`.
+  3. Write a scratch package outside the repository (`$TMPDIR/5e-tls-crates/Cargo.toml`, with an empty `src/lib.rs`) whose dependencies are the exact pins:
+
+```toml
+[dependencies]
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "=1.16.0"
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["ring", "std"] }
+ring = "=0.17.14"
+time = "=0.3.47"
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
+x509-parser = "=0.18.1"
+```
+
+  4. `env CARGO_HOME=$HOME/code/vendor/cargo cargo fetch --manifest-path $TMPDIR/5e-tls-crates/Cargo.toml`. It downloads `rcgen` 0.14.12, `x509-parser` 0.18.1 and their dependencies (on 2026-12-10 the index gives `yasna` 0.6.0, `pem` 4.0.0, `asn1-rs` 0.7.2 with its two macro crates, `der-parser` 10.0.0, `oid-registry` 0.8.1, `rusticata-macros` 4.1.0; the scratch `Cargo.lock` is the record). Copy each name and version of the scratch `Cargo.lock` that the workspace lock does not have into the facts file ("Other records"), and check that the scratch lock has no `aws-lc-rs` and no `aws-lc-sys`.
+  5. Prove the registry with no network: `env CARGO_HOME=$HOME/code/vendor/cargo cargo build --offline --manifest-path $TMPDIR/5e-tls-crates/Cargo.toml` must pass.
+  6. Only now change the workspace, with no network: write the same eight pins with `=` into `[workspace.dependencies]` (the rule of Global Constraints), and add them to `crates/ferrobase` with `$CARGO add $M --offline -p ferrobase <name> …` (`rustls-webpki` and `x509-parser` with `--dev`; `tokio-rustls` is added in Task 32). Then `$CARGO build $M --offline -p ferrobase`. A command that tries the network here is a failure of step 4: add the missing crate there, with its version in the scratch manifest, and do not run the workspace command without `--offline`.
+  7. `$CARGO tree $M --offline -p ferrobase -d` must show no second copy of `ring` or `rustls-pki-types`. `$CARGO tree $M --offline -p ferrobase -i aws-lc-rs` gives the error "did not match any packages". Delete the scratch package.
 - [ ] **Step 2: Tests (they fail to compile).** In `ca.rs`, each with a temporary directory and a fixed `now`:
   - `the_ca_is_made_one_time_and_read_again` (two `load_or_create` calls give the same certificate bytes).
   - `the_ca_is_a_ca_with_path_length_0_for_730_days` (parsed back: `basicConstraints`, key usage `keyCertSign`, `notAfter - notBefore`).
@@ -1216,9 +1400,11 @@ pub fn server_names(lan: Option<IpAddr>) -> Vec<ServerName>;
 
 ### Task 32: `ferrobase dev --tls`
 
+*Order: after stage 2 and stage 4 (`session.rs` is a file of Task 23; the listeners are of Task 29).*
+
 **Files:**
 - Create: `crates/ferrobase/src/dev/tls.rs`, `crates/ferrobase/tests/dev_tls.rs`
-- Modify: `Cargo.toml` (`tokio-rustls = "=0.26.6"`, no default feature, with `ring` and `tls12`), `crates/ferrobase/src/main.rs`, `crates/ferrobase/src/dev/mod.rs`, `session.rs` (the path of the CA file), `events.rs` (the values of `tls_url`, `ca_url`), `README.md`
+- Modify: `Cargo.toml` and `crates/ferrobase/Cargo.toml` (`tokio-rustls = "=0.26.6"`, no default feature, with `ring` and `tls12`; it is in the vendored registry since Task 31 Step 1, so `$CARGO add --offline`), `crates/ferrobase/src/main.rs`, `crates/ferrobase/src/dev/mod.rs`, `session.rs` (the path of the CA file), `events.rs` (the values of `tls_url`, `ca_url`), `README.md`
 
 **Interfaces:**
 - Consumes: `DevCa`, `server_names`, `ServerCertificate` (Task 31); `axum::serve::Listener` (the trait that `ferrobase_sync::server::listener` implements: read it and follow its form); `DevSession::router_for(lists)` (Task 29).
@@ -1239,6 +1425,7 @@ impl axum::serve::Listener for TlsListener { type Io = tokio_rustls::server::Tls
   The flags `--tls` and `--tls-port <n>` (default 8443; a usage error with no `--tls`). `DevArgs` gains `tls: Option<u16>`. With `--tls`, `dev()` loads or makes the CA (a warning when `days_left < CA_WARN_DAYS`), makes one server certificate in memory, and adds one `TlsListener` for each HTTP listener, on the TLS port, with `Lists` of that address and the TLS port. `ready` has `tlsUrl` (`https://127.0.0.1:<tls port>`) and `caUrl` (`http://127.0.0.1:<port>/__ferrobase/dev/ca.pem`); `addresses` gains the `https` URLs. `GET /__ferrobase/dev/ca.pem` answers the CA certificate (`application/x-pem-file`, the guard headers) when `--tls` is set, else 404.
 
 - [ ] **Step 1: Tests (they fail to compile).** `dev_tls.rs`, with `FERROBASE_DEV_CA_DIR` in a temporary directory (in process: the session, a `TlsListener` on `127.0.0.1:0`, and a rustls client of the test that trusts only the CA of the directory):
+  - (Each client of these tests verifies the chain with rustls and webpki, with the CA of the temporary directory as its only root. No test uses a trust store of the system or of the user.)
   - `https_and_wss_work_with_the_ca` (`GET /status` over TLS for the name `localhost` and for `127.0.0.1`; the dev socket upgrade over TLS with `Origin: https://localhost:<tls port>` is accepted).
   - `a_client_that_does_not_trust_the_ca_fails_the_handshake`.
   - `tls_1_1_is_refused` is not testable with rustls as the client (it has no TLS 1.1): assert instead the config: `the_server_config_has_tls_1_2_and_1_3_only` (the `ServerConfig` of `TlsListener::new` lists exactly these two versions).
@@ -1247,15 +1434,17 @@ impl axum::serve::Listener for TlsListener { type Io = tokio_rustls::server::Tls
   - `the_guard_of_the_tls_listener_has_the_tls_port` (`Host: localhost:<http port>` over TLS is 403; `Origin: http://localhost:<tls port>` passes as its own origin with the scheme rule of 5d; `Origin: https://localhost:<http port>` is 403).
   - `the_ca_path_gives_the_certificate_and_not_the_key`; `with_no_tls_the_ca_path_is_404`.
   - `no_key_leaves_the_process` (S16: after a start with `--tls` and one request on each path of the router list (`/`, `/status`, the CA path, a bundle, a payload, an error answer): the directory of the data and of the app have no new `.key` or `.pem` file; the CA directory has only `ca.pem` and `ca.key`; no answer body, event line or log line holds the text `PRIVATE KEY`, or the base64 text of the CA key or of the server key, which the test reads through a hook).
-  - `dev_command.rs`: `tls_port_with_no_tls_is_a_usage_error`; `the_ready_line_has_the_tls_url_and_the_ca_url`.
+  - `dev_command.rs`: `tls_port_with_no_tls_is_a_usage_error`; `the_ready_line_has_the_tls_url_and_the_ca_url`; `tls_port_0_takes_a_free_port` (`--tls --tls-port 0`: the `tlsUrl` of the `ready` line has a port that is not 0, and a TLS request to it gets `/status`).
 - [ ] **Step 2 to 4: Run (compile error), implement, run.** `TlsListener::accept`: a task accepts TCP connections and starts one task for each handshake; a done handshake goes into an `mpsc` channel that `accept` reads; a failed handshake is a `debug` log line. The channel has a bound of 64; the accept task waits when it is full.
 - [ ] **Step 5: README** ("Dev TLS": the flags, the CA and its place, the risk of the CA key and the name constraints, the URL of the CA, the steps on an iPhone and an Android phone, "the debug bundle stays on HTTP"). **All checks, then commit.** `git commit -m "Dev: ferrobase dev --tls, an HTTPS listener with the development CA"`.
 
 ### Task 33: `ferrobase dev trust`
 
+*Order: after Task 30 (the debug binaries that trust a user CA) and Task 32.*
+
 **Files:**
-- Create: `crates/ferrobase/src/dev/trust.rs`
-- Modify: `crates/ferrobase/src/main.rs`, `crates/ferrobase/src/dev/mod.rs`, `crates/ferrobase/tests/dev_command.rs`, `README.md`
+- Create: `crates/ferrobase/src/dev/trust.rs`, `e2e-native/trust-check.sh`, `e2e-native/maestro/dev-tls.yaml`
+- Modify: `crates/ferrobase/src/main.rs`, `crates/ferrobase/src/dev/mod.rs`, `crates/ferrobase/tests/dev_command.rs`, `e2e-native/fixture/app/dev.tsx` (the button `dev-tls`), `README.md`
 
 **Interfaces:**
 - Consumes: `Runner`, `SystemRunner`, `DeviceResult`, `is_device_id`, `parse_adb_devices`, `parse_simctl`, `exit_code` (Task 19); `DevCa::{load_or_create, load, remove}`, `ca_dir` (Task 31).
@@ -1273,10 +1462,21 @@ pub fn trust(args: &TrustArgs, dir: &Path, macos: bool, login_keychain: &Path, r
   - simulator, install: `xcrun ["simctl", "keychain", <udid>, "add-root-cert", <ca.pem>]`; remove: no simctl command takes one root out, so the result has `ok: true`, the action `skip`, and the message "erase the simulator's trust with: xcrun simctl keychain <udid> reset".
   - emulator, install: `adb ["-s", <serial>, "push", <ca.pem>, "/sdcard/Download/ferrobase-dev-ca.pem"]`, and the message with the steps in the Settings app; remove: `adb ["-s", <serial>, "shell", "rm", "-f", "/sdcard/Download/ferrobase-dev-ca.pem"]`.
   - `--remove` then calls `DevCa::remove(dir)`, also when a device step failed (the result list still has the failure, and the exit code is 1).
+  - No hidden flag and no test seam changes the keychain argument: the binary always gives the login keychain of the user to `security`. So no automated run starts the real `ferrobase dev trust` on macOS (Global Constraints). The automated proofs are: the argument lists with `FakeRunner`; the binary with stand-in programs on `PATH`; the chain with rustls and webpki (Tasks 31 and 32); and the device check of Step 5, which installs the certificate with its own commands. The real host install is a line of the owner's checklist (Task 34).
 
-- [ ] **Step 1: Tests (they fail to compile).** With `FakeRunner`: `trust_makes_the_ca_and_installs_it_on_the_host_and_each_device` (the exact calls, in the order host, ios, android); `on_linux_the_host_commands_are_printed_and_not_run` (no call of `security`, `update-ca-certificates` or `trust`; the message has the commands for Debian and Fedora); `remove_takes_it_out_and_deletes_the_directory`; `remove_with_no_ca_is_exit_0_with_a_message`; `a_failed_host_step_is_exit_1_and_the_devices_still_run`; `a_serial_with_shell_characters_is_skipped` (S17, the second half); `the_ca_path_argument_is_the_file_of_the_directory` (a directory with a space in its name is one argument). `dev_command.rs`: `dev_trust_json_with_stand_in_programs` (the binary with a `PATH` of stand-in scripts and `FERROBASE_DEV_CA_DIR`: exit 0, one JSON object, and the CA files exist with their modes).
+- [ ] **Step 1: Tests (they fail to compile).** With `FakeRunner`: `trust_makes_the_ca_and_installs_it_on_the_host_and_each_device` (the exact calls, in the order host, ios, android); `on_linux_the_host_commands_are_printed_and_not_run` (no call of `security`, `update-ca-certificates` or `trust`; the message has the commands for Debian and Fedora); `remove_takes_it_out_and_deletes_the_directory`; `remove_with_no_ca_is_exit_0_with_a_message`; `a_failed_host_step_is_exit_1_and_the_devices_still_run`; `a_serial_with_shell_characters_is_skipped` (S17, the second half); `the_ca_path_argument_is_the_file_of_the_directory` (a directory with a space in its name is one argument). `dev_command.rs`: `dev_trust_json_with_stand_in_programs` (the binary with a `PATH` that holds ONLY stand-in scripts named `security`, `xcrun` and `adb`, which write their arguments to a file, and `FERROBASE_DEV_CA_DIR`: exit 0, one JSON object, the CA files exist with their modes, and the file has the argument lists. The real `security` program is not on that `PATH`, so the test cannot change a trust setting).
 - [ ] **Step 2 to 4: Run (compile error), implement, run.**
-- [ ] **Step 5: One real run on the Mac, behind the lock.** A new script `e2e-native/trust-check.sh` (it calls `device_lock`; it uses a temporary `FERROBASE_DEV_CA_DIR`, so the user's real CA is not touched, and a temporary keychain made with `security create-keychain` as the login keychain argument through the hidden test flag of the feature `test-support`, so the user's keychain is not touched): boots the simulator, runs `ferrobase dev trust --json`, starts `ferrobase dev --tls` on the fixture, and checks from the host with `curl --cacert <ca.pem> https://localhost:<tls port>/status` (200) and `curl https://localhost:<tls port>/status` with no CA (it fails); then on the simulator: `xcrun simctl openurl <udid> https://localhost:<tls port>/` and Maestro `assertVisible` of a text of the fixture's web page in Safari; then `ferrobase dev trust --remove --json`; deletes the temporary keychain. Record the output in the task report. The Android emulator half is the checklist (a user CA needs the Settings app).
+- [ ] **Step 5: The device check, behind the lock, with no prompt and no change of the host.** A new script `e2e-native/trust-check.sh <ios|android>` (it calls `device_lock`, and uses `lib/wait.sh`). It never runs `security`, and it never runs `ferrobase dev trust` (on macOS that command changes the trust settings of the user and opens a password dialog, so an unattended run would wait there with the lock held). The steps:
+  1. A temporary `FERROBASE_DEV_CA_DIR`, so the user's real CA is not touched. `stream_open`; start `ferrobase dev --native <p> --port 8081 --tls --tls-port 8443` on the fixture copy with `FERROBASE_PUBLIC_E2E_TLS_PORT=8443` (a port in use is `fail_setup`); `wait_event` for `ready`. `dev --tls` makes the CA in the temporary directory. Android: `adb reverse` for 8081 and for 8443, so the app uses `localhost`, which is a name of the server certificate.
+  2. The host, with no trust store: `curl --cacert <ca.pem> https://localhost:<tls port>/status` is 200, and `curl https://localhost:<tls port>/status` with no CA fails with a certificate error.
+  3. The device, before the install: start the device and the debug app (`app_watch`); the lab screen's button `dev-tls` runs `fetch('https://<host of the bundle origin>:<tls port>/status')` and logs `[fixture] dev-tls <status>` or `[fixture] dev-tls-failed`. The flow `dev-tls.yaml` taps it; the check reads `dev-tls-failed` (so the later pass is not a pass for no reason).
+  4. The install, with the commands that `dev trust` uses for a device and no other:
+     - iOS: `xcrun simctl keychain <udid> add-root-cert <ca.pem>` (no prompt; it changes only that simulator).
+     - Android: a user CA through `adb`, only on the emulator that this run started (the serial of `lib/android.sh`; the script refuses another serial): `adb -s <serial> root`; the file name is `<hash>.0`, with `<hash>` from `openssl x509 -subject_hash_old -noout -in <ca.pem>`; `adb -s <serial> push <ca.pem> /data/misc/user/0/cacerts-added/<hash>.0`; then `chown system:system` and `chmod 644` of that file through `adb shell`. When `adb root` is refused (an image of the Play Store): `fail_setup` with a message that names the image; it is not a skip.
+  5. `app_unwatch`; stop the app and start it again (a running app does not read its trust store again); `app_watch`; `wait_event` for `native connected`; the flow taps `dev-tls`; the check reads `[fixture] dev-tls 200`.
+  6. The clean-up, in the exit trap: iOS `xcrun simctl keychain <udid> reset` (no `simctl` command removes one root); Android `adb -s <serial> shell rm -f /data/misc/user/0/cacerts-added/<hash>.0`; stop the server and the device; delete the temporary CA directory.
+
+  The last line is `<platform>: 4 checks ok, 0 failed`. Run each platform one time, and record the output in the task report. The debug binaries are those of Task 30 (the Android debug config trusts user CAs).
 - [ ] **Step 6: README, all checks, the clean-up, then commit.** `git commit -m "Dev: ferrobase dev trust installs the development CA"`.
 
 ### Task 34: The documents, the checklist and the final checks
@@ -1285,10 +1485,10 @@ pub fn trust(args: &TrustArgs, dir: &Path, macos: bool, login_keychain: &Path, r
 - Create: `docs/checklists/5e-real-phones.md`
 - Modify: `README.md`, `docs/specs/2026-11-30-ferrobase-design.md` (sections 8, 11, 12), `docs/specs/2026-12-07-build-5d-web-dev-design.md` (sections 13 and 17: the `hello` fields, the `log` frame, the lists by listener), `docs/specs/2026-12-10-native-dev-5e-design.md` (the status line, each fact row, a section "Corrections after the plan was written" with each change that a task made), `.github/workflows/ci.yml`, `crates/ferrobase/tests/readme.rs`
 
-- [ ] **Step 1: The checklist** (the owner does it; each line has a box, the command, and what must show): the Mac's LAN address and the phone's address; `ferrobase dev --native ios --lan <a> --device <phone>`; the iPhone: write the bundle location, the local network prompt, the app starts, a text change shows; a second device that is not listed gets no bundle (`curl` from another machine: 403); the Android phone: USB with `dev device`, then the LAN with "Change bundle location"; the CA install on each phone from `caUrl`, the full-trust switch on iOS, a browser page over `https` on each; after part 1c: a browser sign-in on the phone over TLS, and a native sign-in over HTTP. The first line says which tasks must be merged (28, 29, 35).
-- [ ] **Step 2: The main design and the specs** (spec 29 lists each change).
+- [ ] **Step 1: The checklist** (the owner does it; each line has a box, the command, and what must show): the Mac's LAN address and the phone's address; `ferrobase dev --native ios --lan <a> --device <phone>`; the iPhone: write the bundle location, the local network prompt, the app starts, a text change shows; a second device that is not listed gets no bundle (`curl` from another machine: 403); the Android phone: USB with `dev device`, then the LAN with "Change bundle location"; the host install, which no automated test does: `ferrobase dev trust` on the Mac (the password dialog of macOS shows; then `curl https://localhost:<tls port>/status` with no `--cacert` is 200, and Safari on the Mac opens the page with no warning), then `ferrobase dev trust --remove` (the same `curl` fails again, and the CA directory is gone); the CA install on each phone from `caUrl`, the full-trust switch on iOS, a browser page over `https` on each; after part 1c: a browser sign-in on the phone over TLS, and a native sign-in over HTTP; the release app of the fixture beside a running `ferrobase dev --native ios` (spec 20: the app starts from its embedded bundle, and the server writes no `bundle` event). The first line says which tasks must be merged (28, 29, 35).
+- [ ] **Step 2: The main design and the specs** (spec 29 lists each change). The README test list says that S10 (`the_listeners_are_loopback_and_the_lan_address_only`) is not built on Windows.
 - [ ] **Step 3: CI.** The three targets run `dev_lan`, `dev_tls`, `dev_symbolicate` and the unit tests of `dev::` with `test-support`; the private address of Task 29 for Linux and macOS.
-- [ ] **Step 4: The whole proof, one time.** The full suites of the three crates; the client tests; `e2e-native/run.sh ios`, `run.sh android`, `run-dev.sh ios`, `run-dev.sh android` (one after the other); `lock-test.sh`; `trust-check.sh`. Then the clean-up. Put the last line of each into the task report.
+- [ ] **Step 4: The whole proof, one time.** The full suites of the three crates; the client tests; `e2e-native/run.sh ios`, `run.sh android`, `run-dev.sh ios`, `run-dev.sh android` (one after the other); `lock-test.sh`; `wait-test.sh`; `trust-check.sh ios`, `trust-check.sh android`; the two commands of Task 29 that prove that `target/release/ferrobase` has no test flag. Then the clean-up. Put the last line of each into the task report.
 - [ ] **Step 5: Commit.** `git commit -m "Docs: native dev mode, the checklist for real phones, and the main design"`.
 
 **PR group 7 (Tasks 31 to 34): stage 5 and the documents.**
@@ -1340,7 +1540,7 @@ Each task starts only after the named part is in `origin/main` and merged into t
 
 **Interfaces:**
 - Consumes: the parts that `DevWeb` and `DevNative` both have: the `Pending` value and the three callbacks, the `turn` mutex, the client table with the observer, `take_task`'s mapping of the engine's results.
-- Produces: `pub(crate) struct EngineCore` in `dev/core.rs` with those parts; `DevWeb` and `DevNative` hold one. No public name changes, and no behaviour changes.
+- Produces: `pub(crate) struct EngineCore` in `dev/core.rs` with those parts; `DevWeb` and `DevNative` hold one. 5d has a private struct `Core` in `dev.rs` already ("the engine and its state, which the task of each call shares"): this task moves the shared fields of `Core` into `EngineCore`, and `Core` keeps only the fields of the web build (the lazy ids, the stylesheet state). It does not add a second struct with the same parts. No public name changes, and no behaviour changes.
 
 - [ ] **Step 1: The tests exist.** Run `dev_facts`, `dev_engine`, `native_dev_facts`, `native_dev` before the change and keep the counts.
 - [ ] **Step 2: Move the code.** One commit; no test changes.
@@ -1357,22 +1557,25 @@ Read before Task 1. Each row was checked in the text of this plan. "Ruling" is t
 
 | Tasks | Shared | Conflict and ruling |
 |---|---|---|
-| 2, 9 | `native/dev.rs`: `DevNative`, `NativeTask`, `NativeDevOutput` | A spike type and a second final type would be two names. Ruling: Task 2 makes the types with their final names, hidden; Task 9 only adds (`bundle`, `full_build`, `page_change`, `head_line`) |
-| 2, 8 | The development defines | Task 2 has a local list; Task 8 moves it to `env::native_defines` and deletes the list |
+| 2, 9 | `native/dev.rs`: `DevNative`, `NativeTask`, `NativeDevOutput` | A spike type and a second final type would be two names. Ruling: Task 2 makes the types with their final names, hidden; Task 9 only adds (`bundle`, `full_build`, `head_line`) and fills the field `page_change` |
+| 2, 8 | The development values | Task 2 takes the defines from `env::client_defines(.., EnvMode::Development)` and sets the two prelude tokens, so each bundle of part A runs with development values. Task 8 adds only the env files of dev mode and `Build::NativeDev` |
 | 2, 3, 15 | Who lowers | The plugin does not lower in dev mode. `DevNative` lowers a patch in `take_task`; the chunk is lowered by `lower` (Tasks 2 and 3) and then by `DevNative::bundle` (Task 9), which the session calls (Task 15). No other code calls `lower_block_scoping` for dev output |
-| 2, 11 | The shell stand-in in the prelude | Task 2 writes a stand-in object in the prelude; Task 11 replaces it with `dev_shell_head.js`. The runtime's last line reads `globalThis.__ferrobase_dev__.client` in both |
-| 3, 5, 21 | The scratch server and the lab screen | Task 3 creates the server, Task 5 adds two paths and creates `app/dev.tsx`, Task 21 adds the product parts of the screen and deletes the server. When Tasks 4 and 5 move to part C, Task 21 creates the screen and Task 22 deletes the server |
+| 2, 5, 11 | The shell stand-in in the prelude | Task 2 writes a stand-in object with each member of the 5d contract and a real `load`; Task 5 uses it as it is and calls `applyJs({url, seq, changedIds})` of the runtime; Task 11 replaces it with `dev_shell_head.js`. The client id of part A is `spike` in each of them |
+| 3, 5, 21, 22 | The scratch server and the lab screen | Task 3 creates the server, Task 5 adds three paths and creates `app/dev.tsx`, Task 21 adds the product parts of the screen and deletes the server. When Task 5 moves to part C, Task 21 creates the screen, and Task 22 deletes the server |
+| 3, 21, 33 | `lib/wait.sh` | Task 3 owns it (with `wait-test.sh`); `run-dev.sh` and `trust-check.sh` source it and add no read of their own |
 | 4, 22 | The preamble and the footer in the native plugin | Task 4 writes them for the facts; Task 22 puts them behind `fast_refresh()` and adds the two warnings |
 | 7, 26, 27 | `maps: bool`, `lower_mapped` | Task 7 makes the chain; Task 26 turns `maps` on in the session and keeps the maps; Task 27 reads them. When N6 is refuted, `maps` stays false and Task 13's 404 for `/symbolicate` stays |
-| 9, 15 | `head_line` and the client id | The build crate writes the line; the session draws the UUID and gives the secret. The kept bundle text never holds the head line |
+| 9, 15 | `head_line` and the client id | The build crate writes the line; the session makes the client id (from `getrandom`, in the form of `is_client_id`) and gives the secret. The kept bundle text never holds the head line |
 | 12, 14, 15 | `SessionSecret` | Task 12 makes it; Task 14 gives it to `DevSite::respond`; Task 15 makes the one value of a session and gives it to the head line and to `Clients` |
+| 12, 14, 15, 23, 26 | The state by engine | `ClientPlatform` (Task 12) is the key. Task 14 changes `DevSite` to one slot for each engine (`set_engine(platform, n)`, `add_patch(platform, ..)`); Task 15 changes `Clients` to one `PageState` for each platform; Task 23 adds native patches with the platform of their engine; `NativeMaps::engine_closed(platform)` of Task 26 follows the same rule |
+| 15, 27, 29 | `file_reads()` | Task 15 makes the counter and `dev::read_for_request`; Tasks 27 and 29 only read it |
 | 13, 15, 16, 27 | The router paths | Task 13 makes the answers; Task 15 routes status, bundle, assets and the refused list, with 404 for `/message`, `/hot`, `/symbolicate`; Task 16 and Task 27 replace those three |
 | 14, 28, 29, 32 | `guard::Lists` | Task 14 makes the type and the loopback value; Task 28 makes the LAN value; Task 29 uses one value for each listener; Task 32 makes the values with the TLS port |
 | 19, 33 | `Runner`, `DeviceResult`, the id checks | Task 19 owns them in `device.rs`; Task 33 imports them |
 | 19, 28, 32 | `DevRunArgs` in `main.rs` | Each task adds flags to the one struct that Task 19 makes |
 | 28, 35 | `LanError::InsecureAuth` and the test flag | Task 28 adds both; Task 35 removes both |
 | 1, 36 | The debug record | Task 1 writes the fingerprint with the word `debug`; Task 36 changes it to the debug fingerprint of 5c |
-| 5d Tasks 27 to 31, this plan | `runtime.js`, `dev.rs`, `session.rs`, `clients.rs`, `frames.rs` | The 5d lane still changes these files. Ruling: this plan adds to them in new functions, new match arms and new fields, changes no line of 5d's logic but the call of `guard::check` (Task 14) and the serve call (Tasks 14, 29), and merges `web-dev-5d` at the start of each part |
+| 5d Tasks 27 to 31, this plan | `runtime.js`, `dev.rs`, `session.rs`, `clients.rs`, `site.rs`, `frames.rs` | The 5d lane still changes these files. Ruling: this plan adds to them in new functions, new match arms and new fields. The lines of 5d that it changes by design are named in the conflict rule of Global Constraints (the guard call, the serve call, `Clients::upgrade`, `DevSite::{set_engine, add_patch, respond}`, `Clients::set_state` and the build check, the two prelude lines). The lane merges `web-dev-5d` at the start of each part and follows that rule |
 
 ### Each spec section against its tasks
 
@@ -1395,6 +1598,50 @@ Read before Task 1. Each row was checked in the text of this plan. "Ruling" is t
 | 19 (auth) | 28 (before 1c), 35 (after 1c) |
 | 20 (OTA, the fingerprint) | 15 (`/ota/v1` is 404; the `fingerprint` field), 36 |
 | 21 (the test layers, the lock, the checklist) | 1, 21, 25, 34 |
+| 14 (`dev trust`), the real host install | 34 (the owner's checklist; no automated run) |
 | 22 (S1 to S21) | S1, S2, S4: 29; S3: 14; S5, S6, S7, S13, S21: 15 (S6 also 14); S8, S12: 12; S9: 28; S10: 29; S11: 27; S14, S15: 31; S16: 32; S17: 19, 33; S18: 18; S19: 35; S20: 30 |
 | 25 (each flag) | 18, 19, 28, 32, 33, 35 |
 | 29 (other documents) | 34 |
+
+### Changes from the pre-flight review of 2026-12-10
+
+The review is `.superpowers/sdd/2026-12-10-native-dev-5e/preflight-review.md` (1 BLOCKER, 7 HIGH, 14 MEDIUM, 15 LOW). The task count stays 37. What changed:
+
+| Finding | Where it is fixed |
+|---|---|
+| B1 | Global Constraints and Task 1 Step 1: the precondition that `web-dev-5d` contains `a74dff4c` |
+| H1, M12 | Tasks 2 and 5: the stand-in shell has a real `load`; N3 calls `applyJs({url, seq, changedIds})`; the outcomes of Task 5 Step 5; the one client id `spike` |
+| H2 | Task 2: the prelude tokens. Task 8 no longer changes the prelude |
+| H3, H4 | Task 14 (the site by engine), Task 15 (`Clients` by platform, the two `hello` tests), Task 23 (`a_web_patch_and_a_native_patch_both_stay_served`) |
+| H5 | The start of parts C, D, E and F, and the "Order" line of Tasks 28 to 33 |
+| H6 | Task 31 Step 1, the Tech Stack line |
+| H7 | Global Constraints, Task 33 (no test seam for the keychain; Step 5), Task 34 Step 1 |
+| M1, M3, L1, L2, L7 | Task 2 (`lib.rs`, the two option fields, `page_change`, the patch pattern, `fast_refresh_state`) |
+| M2 | Tasks 2 and 8 (`client_defines`) |
+| M4 | Task 11 |
+| M5, L8 | Task 4 (the run-order test, the kept hook, part A), Task 5 (`refresh-hook same=… renderers=…`) |
+| M6 | Task 2 Step 5 and Task 3 check 3 |
+| M7 | Global Constraints, Task 3 (`lib/wait.sh`), Tasks 21 and 33 |
+| M8 | Task 15 (`file_reads()`, `dev::read_for_request`) |
+| M9 | Task 29 (the CI step), Task 34 Step 4 |
+| M10 | Global Constraints, the conflict rule |
+| M11 | Tasks 17 and 29 |
+| M13 | Task 6 Step 4 |
+| M14 | Tasks 15 and 16 (the five tests) |
+| L3, L4 | Tasks 12 and 15 |
+| L5 | The file lists of Tasks 22, 26 and 33 |
+| L6 | Task 37 |
+| L9 | Task 21 Steps 1 and 2 (the setup check) |
+| L10 | Task 6 |
+| L11, L12 | Tasks 10 and 17 (guards with no red run) |
+| L13 | Task 26 (S7 reads the maps), Task 34 Step 2 (S10 on Windows) |
+| L14 | Task 33 Step 5, the clean-up |
+| L15 | Task 32 (`tls_port_0_takes_a_free_port`), Task 19 (`the_plain_output_has_one_line_for_each_device`), Global Constraints (`CARGO_HOME` of the scripts) |
+
+### Deferred pre-flight items
+
+These LOW items are not fixed in this plan. Each needs more than a line of a task.
+
+| Item | Why it waits | Where it goes |
+|---|---|---|
+| L15, spec 20: "a release binary that connects to a dev server keeps its embedded bundle" has no test | The proof needs a release binary and a running `ferrobase dev` on port 8081 in one device run: a new mode of `run.sh` or `run-dev.sh`, and a release build of the fixture that points at the dev port. It is a device run of about the size of a flow | A line of the owner's checklist (Task 34 Step 1 adds it: start `ferrobase dev --native ios`, open the release app of the fixture, and see that no `bundle` event comes). A device flow is a later item (spec 23) |
