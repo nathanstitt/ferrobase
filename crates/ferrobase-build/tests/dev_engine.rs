@@ -987,3 +987,14 @@ async fn a_second_page_of_a_route_gets_the_same_chunk_with_no_compile() {
     assert_eq!(dev.kept().lazy_chunks, 0);
     dev.close().await.unwrap();
 }
+
+/// Review 16, item 7: the source files of a native platform, which the web build resolves for no import with no suffix.
+#[test]
+fn the_native_only_files_are_the_source_files_of_a_native_platform() {
+    for path in ["lib/platform.native.ts", "a/b.ios.tsx", "c.android.js", "d.native.jsx", "e.ios.mjs"] {
+        assert!(DevWeb::native_only(Path::new(path)), "{path}");
+    }
+    for path in ["lib/platform.ts", "lib/platform.web.ts", "native.ts", "a.native.css", "lib/native/a.ts", "ios.android", "a.native"] {
+        assert!(!DevWeb::native_only(Path::new(path)), "{path}");
+    }
+}
