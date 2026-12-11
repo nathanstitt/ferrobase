@@ -1,0 +1,443 @@
+//! Who manages users (spec 6) and the admin routes R39, R43, R44, R47 and R48 (spec 12.7; plan Task 20). The tests use
+//! TinyCld's settings: `roles: owner, admin, member, guest`, `managerRoles: owner, admin`. No test waits on real time:
+//! the server's clock is a `TestClock`, and a socket test waits on a frame or a close.
+use std::time::Duration;
+
+use ferrobase_auth::{
+    Actor,
+    manage::{self, ACTS_BY_ROUTE, Act, UserRow},
+    test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
+};
+use ferrobase_data::{UserId, WriteError};
+use ferrobase_sync::test_support::Client;
+use serde_json::{Value, json};
+
+const ROLES: [&str; 4] = ["owner", "admin", "member", "guest"];
+
+fn tinycld() -> SettingsPatch {
+    SettingsPatch::default()
+        .set("auth.roles", "owner,admin,member,guest")
+        .set("auth.managerRoles", "owner,admin")
+        .set("auth.firstRole", "owner")
+}
+
+fn code(reply: &Reply) -> String {
+    reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
+}
+
+fn body(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("json")
+}
+
+/// A user with no password: the table makes many users, and only the actors sign in.
+async fn target(auth: &TestAuth, role: &str) -> TestUser {
+    auth.make_user_with(NewTestUser { role: role.to_string(), password: None, ..NewTestUser::default() }).await
+}
+
+async fn patch(auth: &TestAuth, token: &str, id: &str, value: &Value) -> Reply {
+    auth.http().with_bearer(token).send("PATCH", &format!("/api/auth/admin/users/{id}"), Some("application/json"), body(value)).await
+}
+
+async fn delete(auth: &TestAuth, token: &str, id: &str) -> Reply {
+    auth.http().with_bearer(token).send("DELETE", &format!("/api/auth/admin/users/{id}"), Some("application/json"), Vec::new()).await
+}
+
+async fn sign_out(auth: &TestAuth, token: &str, id: &str) -> Reply {
+    auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/sign-out"), &json!({})).await
+}
+
+/// The request of the route `route` of [`ACTS_BY_ROUTE`] on `id`.
+async fn call(auth: &TestAuth, token: &str, route: &str, id: &str) -> Reply {
+    match route {
+        "R43" => patch(auth, token, id, &json!({"name": "A new name"})).await,
+        "R44" => delete(auth, token, id).await,
+        "R47" => sign_out(auth, token, id).await,
+        other => panic!("the test has no request for {other}"),
+    }
+}
+
+/// The status of a route that passes.
+fn passed(route: &str) -> u16 {
+    if route == "R43" { 200 } else { 204 }
+}
+
+/// The rule of spec 6, written again here: a manager role acts on a role strictly below its own.
+fn expected(actor: &str, target: &str) -> bool {
+    let rank = |role: &str| ROLES.iter().position(|each| *each == role).unwrap_or(ROLES.len());
+    ["owner", "admin"].contains(&actor) && rank(target) > rank(actor)
+}
+
+fn exists(auth: &TestAuth, id: &str) -> bool {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)", [id], |row| row.get(0)))
+        .expect("a read")
+}
+
+fn role_of(auth: &TestAuth, id: &str) -> String {
+    let id = id.to_string();
+    auth.database().auth_read(move |conn| conn.query_row("SELECT role FROM users WHERE id = ?1", [id], |row| row.get(0))).expect("a role")
+}
+
+/// Spec 28 `manager_strictly_below`.
+#[tokio::test]
+async fn manager_strictly_below() {
+    let routes: Vec<&str> = ACTS_BY_ROUTE.iter().map(|(route, _)| *route).collect();
+    for route in ["R43", "R44", "R47"] {
+        assert!(routes.contains(&route), "{route} in {routes:?}");
+    }
+    let auth = TestAuth::start(tinycld()).await;
+    let mut actors = Vec::new();
+    for role in ROLES {
+        let user = auth.make_user(role).await;
+        let signed = auth.sign_in(&user).await;
+        actors.push((role, user, signed));
+    }
+    let mut rows = 0;
+    for (actor_role, _, signed) in &actors {
+        for target_role in ROLES {
+            for route in &routes {
+                rows += 1;
+                let user = target(&auth, target_role).await;
+                let reply = call(&auth, &signed.access_token, route, &user.id).await;
+                let what = format!("{actor_role} {route} on {target_role}");
+                if expected(actor_role, target_role) {
+                    assert_eq!(reply.status, passed(route), "{what}: {reply:?}");
+                    assert_eq!(exists(&auth, &user.id), **route != *"R44", "{what}: the row");
+                } else {
+                    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{what}: {reply:?}");
+                    assert!(exists(&auth, &user.id), "{what}: the row stays");
+                }
+            }
+        }
+    }
+    assert_eq!(rows, ROLES.len() * ROLES.len() * ACTS_BY_ROUTE.len());
+    assert_eq!(rows, 4 * 4 * routes.len());
+    let token =
+        |role: &str| actors.iter().find(|(each, _, _)| *each == role).map(|(_, _, signed)| signed.access_token.clone()).expect("an actor");
+    let (owner, admin) = (token("owner"), token("admin"));
+    // No manager gives the own role or a higher one; the positive controls give a lower role.
+    for (actor, given, status) in
+        [(&owner, "owner", 403), (&admin, "admin", 403), (&admin, "owner", 403), (&owner, "admin", 200), (&admin, "guest", 200)]
+    {
+        let user = target(&auth, "member").await;
+        let reply = patch(&auth, actor, &user.id, &json!({"role": given})).await;
+        assert_eq!(reply.status, status, "give {given}: {reply:?}");
+        let role = if status == 200 { given } else { "member" };
+        assert_eq!(role_of(&auth, &user.id), role, "give {given}");
+    }
+    // No manager sets `superuser`.
+    for actor in [&owner, &admin] {
+        let user = target(&auth, "member").await;
+        let reply = patch(&auth, actor, &user.id, &json!({"superuser": true})).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    }
+    // A manager on a superuser target, whose role is the lowest, is `forbidden` on each route.
+    for route in &routes {
+        let superuser =
+            auth.make_user_with(NewTestUser { role: "guest".into(), superuser: true, password: None, ..NewTestUser::default() }).await;
+        let reply = call(&auth, &owner, route, &superuser.id).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{route} on a superuser: {reply:?}");
+        assert!(exists(&auth, &superuser.id));
+    }
+    // R43 on the own id with `role` is `forbidden`, for a manager and for a superuser. The positive control: the
+    // superuser gives the role to another user.
+    let (_, owner_user, _) = actors.iter().find(|(role, _, _)| *role == "owner").expect("the owner");
+    let reply = patch(&auth, &owner, &owner_user.id, &json!({"role": "guest"})).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    let root = auth.make_superuser().await;
+    let root_signed = auth.sign_in(&root).await;
+    let reply = patch(&auth, &root_signed.access_token, &root.id, &json!({"role": "owner"})).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    let reply = patch(&auth, &root_signed.access_token, &owner_user.id, &json!({"role": "admin"})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    // A user whose role is not in `auth.roles` acts on nobody.
+    let boss = auth.make_user("boss").await;
+    let boss_signed = auth.sign_in(&boss).await;
+    for target_role in ROLES.into_iter().chain(["boss", "intern"]) {
+        let user = target(&auth, target_role).await;
+        let reply = call(&auth, &boss_signed.access_token, "R43", &user.id).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "boss on {target_role}: {reply:?}");
+    }
+    // The same in `allow`, with `boss` as a manager role that is not in `auth.roles` (the settings load refuses such a
+    // list, so it is made here). The positive control: `admin` passes on a guest.
+    let mut settings = auth.auth().settings().as_ref().clone();
+    settings.manager_roles.push("boss".into());
+    let actor =
+        |role: &str| Actor::User { id: UserId::from("actor".to_string()), session: "s".into(), superuser: false, role: role.into() };
+    for target_role in ROLES.into_iter().chain(["intern"]) {
+        let row = UserRow { id: "target".into(), role: target_role.into(), superuser: false };
+        let refused = manage::allow(&settings, &actor("boss"), Some(&row), Act::Change).expect_err("boss acts on nobody");
+        assert_eq!(refused.code, "forbidden", "boss on {target_role}");
+    }
+    let guest = UserRow { id: "target".into(), role: "guest".into(), superuser: false };
+    manage::allow(&settings, &actor("admin"), Some(&guest), Act::Change).expect("admin on a guest");
+}
+
+/// One session with its open socket, subscribed to `users`.
+struct Held {
+    signed: Signed,
+    client: Client,
+}
+
+async fn hold(auth: &TestAuth, signed: Signed) -> Held {
+    let (mut client, ready) = auth.socket(&signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    let snapshot = client.next().await;
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    Held { signed, client }
+}
+
+/// A socket that is open: its `ping` gets a `pong` (frames before it are skipped).
+async fn open(client: &mut Client) {
+    client.send(json!({"t": "ping"})).await;
+    loop {
+        match client.next_or_close().await {
+            Ok(frame) if frame["t"] == "pong" => return,
+            Ok(_) => {}
+            Err(code) => panic!("the socket closed with {code:?}"),
+        }
+    }
+}
+
+/// The last event `event` about `user`.
+fn event_of(auth: &TestAuth, event: &str, user: &str) -> ferrobase_auth::test_support::TestEvent {
+    auth.events()
+        .into_iter()
+        .rev()
+        .find(|each| each.event == event && each.user.as_deref() == Some(user))
+        .unwrap_or_else(|| panic!("no event {event} of {user}"))
+}
+
+/// Spec 28 `superuser_over_superuser`: with two superusers, one demotes the other, disables another and deletes a third.
+/// Each works, the sockets close as spec 29a says, and each has its event with the actor.
+#[tokio::test]
+async fn superuser_over_superuser() {
+    let auth = TestAuth::start(tinycld()).await;
+    let actor = auth.make_superuser().await;
+    let token = auth.sign_in(&actor).await.access_token;
+    let (demoted, disabled, deleted) = (auth.make_superuser().await, auth.make_superuser().await, auth.make_superuser().await);
+    let member = target(&auth, "member").await;
+    let mut demoted_socket = hold(&auth, auth.sign_in(&demoted).await).await;
+    let impersonation = auth.impersonation_session(&member, &demoted).await;
+    let (mut impersonation_socket, ready) = auth.socket(&impersonation.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let mut disabled_socket = hold(&auth, auth.sign_in(&disabled).await).await;
+    let mut deleted_socket = hold(&auth, auth.sign_in(&deleted).await).await;
+
+    // Demote: the sessions stay; the impersonation session that the user started ends (4003).
+    let reply = patch(&auth, &token, &demoted.id, &json!({"superuser": false})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.json()["user"]["superuser"], false);
+    auth.user_changes_settled().await;
+    assert_eq!(impersonation_socket.close_before_pong().await, Some(4003));
+    open(&mut demoted_socket.client).await;
+    let me = auth.http().with_bearer(&demoted_socket.signed.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "the session stays: {me:?}");
+    let event = event_of(&auth, "user.superuser_changed", &demoted.id);
+    assert_eq!(event.actor.as_deref(), Some(actor.id.as_str()));
+    assert_eq!((event.detail["old"].clone(), event.detail["new"].clone()), (json!(true), json!(false)), "{event:?}");
+
+    // Disable: each session ends (4003).
+    let reply = patch(&auth, &token, &disabled.id, &json!({"disabled": true})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    auth.user_changes_settled().await;
+    assert_eq!(disabled_socket.client.close_before_pong().await, Some(4003));
+    let me = auth.http().with_bearer(&disabled_socket.signed.access_token).get("/api/auth/me").await;
+    assert_eq!((me.status, code(&me).as_str()), (401, "session_ended"), "{me:?}");
+    assert_eq!(event_of(&auth, "user.disabled", &disabled.id).actor.as_deref(), Some(actor.id.as_str()));
+
+    // Delete: each session ends (4003).
+    let reply = delete(&auth, &token, &deleted.id).await;
+    assert_eq!(reply.status, 204, "{reply:?}");
+    auth.user_changes_settled().await;
+    assert_eq!(deleted_socket.client.close_before_pong().await, Some(4003));
+    assert!(!exists(&auth, &deleted.id));
+    assert_eq!(event_of(&auth, "user.deleted", &deleted.id).actor.as_deref(), Some(actor.id.as_str()));
+}
+
+const FIELDS: [&str; 11] =
+    ["id", "name", "email", "username", "role", "superuser", "disabled", "emailVerified", "state", "mfaEnrolled", "lastSignInAt"];
+
+/// Spec 12.7 R39 `admin_list`: the fields, the states, paging by `after`; a member gets `forbidden`.
+#[tokio::test]
+async fn admin_list() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let invited = target(&auth, "member").await;
+    let off = auth.make_user_with(NewTestUser { disabled: true, ..NewTestUser::default() }).await;
+    let member = auth.make_user("member").await;
+    let member_token = auth.sign_in(&member).await.access_token;
+    let (database, enrolled) = (auth.database().clone(), member.id.clone());
+    tokio::task::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |tx| {
+            tx.execute("INSERT INTO _totp (user, secret, confirmed_at) VALUES (?1, x'00', 1)", [enrolled])?;
+            Ok::<(), WriteError>(())
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("an enrolment");
+
+    let mut seen = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let path = match &after {
+            Some(id) => format!("/api/auth/admin/users?limit=2&after={id}"),
+            None => "/api/auth/admin/users?limit=2".to_string(),
+        };
+        let reply = auth.http().with_bearer(&token).get(&path).await;
+        assert_eq!(reply.status, 200, "{reply:?}");
+        let page = reply.json();
+        let users = page["users"].as_array().expect("users").clone();
+        assert!(users.len() <= 2, "{page}");
+        pages += 1;
+        seen.extend(users);
+        match page["next"].as_str() {
+            Some(next) => after = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 2, "4 users in pages of 2");
+    let ids: Vec<&str> = seen.iter().filter_map(|user| user["id"].as_str()).collect();
+    let mut expected = vec![owner.id.as_str(), invited.id.as_str(), off.id.as_str(), member.id.as_str()];
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "each user one time, in id order");
+    let user = |id: &str| seen.iter().find(|user| user["id"] == id).cloned().expect("the user");
+    for each in &seen {
+        let mut keys: Vec<&str> = each.as_object().expect("an object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut fields = FIELDS.to_vec();
+        fields.sort_unstable();
+        assert_eq!(keys, fields, "{each}");
+    }
+    assert_eq!(user(&invited.id)["state"], "invited");
+    assert_eq!(user(&invited.id)["lastSignInAt"], Value::Null);
+    assert_eq!(user(&off.id)["state"], "disabled");
+    assert_eq!(user(&off.id)["disabled"], true);
+    let signed_in = user(&member.id);
+    assert_eq!((signed_in["state"].clone(), signed_in["mfaEnrolled"].clone()), (json!("active"), json!(true)));
+    assert!(signed_in["lastSignInAt"].is_i64(), "{signed_in}");
+    assert_eq!(signed_in["email"], member.email.as_str());
+    assert_eq!(user(&owner.id)["mfaEnrolled"], false);
+    // A member is no manager.
+    let reply = auth.http().with_bearer(&member_token).get("/api/auth/admin/users").await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+}
+
+/// Spec 12.7 R48 `admin_events`: a superuser reads each user's events, with the filters `user` and `event`, newest
+/// first, in pages; a manager who is no superuser gets `forbidden`.
+#[tokio::test]
+async fn admin_events() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let (a, b) = (auth.make_user("member").await, auth.make_user("member").await);
+    let a_token = auth.sign_in(&a).await.access_token;
+    auth.sign_in(&b).await;
+    let renamed =
+        auth.http().with_bearer(&a_token).send("PATCH", "/api/auth/me", Some("application/json"), body(&json!({"name": "A"}))).await;
+    assert_eq!(renamed.status, 200, "{renamed:?}");
+    let events = |path: String| {
+        let http = auth.http().with_bearer(&token);
+        async move {
+            let reply = http.get(&path).await;
+            assert_eq!(reply.status, 200, "{path}: {reply:?}");
+            reply.json()
+        }
+    };
+    let all = events("/api/auth/admin/events".into()).await;
+    let users: Vec<&str> = all["events"].as_array().expect("events").iter().filter_map(|event| event["user"].as_str()).collect();
+    assert!(users.contains(&a.id.as_str()) && users.contains(&b.id.as_str()), "{all}");
+    let of_a = events(format!("/api/auth/admin/events?user={}", a.id)).await;
+    let names: Vec<&str> = of_a["events"].as_array().expect("events").iter().filter_map(|event| event["event"].as_str()).collect();
+    assert_eq!(names, ["user.renamed", "sign_in"], "newest first: {of_a}");
+    assert!(of_a["events"].as_array().expect("events").iter().all(|event| event["user"] == a.id.as_str()), "{of_a}");
+    let sign_ins = events(format!("/api/auth/admin/events?event=sign_in&user={}", b.id)).await;
+    assert_eq!(sign_ins["events"].as_array().expect("events").len(), 1, "{sign_ins}");
+    assert_eq!(sign_ins["events"][0]["user"], b.id.as_str());
+    // Pages: one event, then the next with `before`.
+    let first = events(format!("/api/auth/admin/events?user={}&limit=1", a.id)).await;
+    assert_eq!(first["events"][0]["event"], "user.renamed");
+    let next = first["next"].as_i64().expect("a next page");
+    let second = events(format!("/api/auth/admin/events?user={}&limit=1&before={next}", a.id)).await;
+    assert_eq!(second["events"][0]["event"], "sign_in", "{second}");
+    // A manager who is no superuser, and a member.
+    let owner = auth.make_user("owner").await;
+    for user in [owner, a] {
+        let token = auth.sign_in(&user).await.access_token;
+        let reply = auth.http().with_bearer(&token).get("/api/auth/admin/events").await;
+        assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    }
+}
+
+/// Spec 19.3: R44 and R43 with `superuser` need a proof of the last 10 minutes. After 11 minutes each is
+/// `reauth_required`; R43 with `name` needs none; after R8 each passes.
+#[tokio::test]
+async fn step_up_on_delete() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let signed = auth.sign_in(&root).await;
+    let member = target(&auth, "member").await;
+    auth.clock().advance(Duration::from_secs(11 * 60));
+    // The access token is past its `exp` now: a refresh gives a new one, and does not renew the proof.
+    let refreshed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(refreshed.status, 200, "{refreshed:?}");
+    let token = refreshed.json()["accessToken"].as_str().expect("a token").to_string();
+    let reply = delete(&auth, &token, &member.id).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "reauth_required"), "{reply:?}");
+    let reply = patch(&auth, &token, &member.id, &json!({"superuser": true})).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "reauth_required"), "{reply:?}");
+    assert!(exists(&auth, &member.id));
+    let reply = patch(&auth, &token, &member.id, &json!({"name": "No step"})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    // The positive control: after R8, each passes.
+    let proof = auth.http().with_bearer(&token).post("/api/auth/reauth", &json!({"password": root.password})).await;
+    assert_eq!(proof.status, 200, "{proof:?}");
+    let reply = patch(&auth, &token, &member.id, &json!({"superuser": true})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reply = patch(&auth, &token, &member.id, &json!({"superuser": false})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reply = delete(&auth, &token, &member.id).await;
+    assert_eq!(reply.status, 204, "{reply:?}");
+}
+
+/// What a deleted user leaves (Review Focus 5): after R44, and after a `DELETE FROM users` of raw SQL on the writer, the
+/// refresh token is `invalid_refresh`, the access token is `session_ended` on HTTP, and the socket closed with 4003.
+/// The positive control: another user's tokens work.
+#[tokio::test]
+async fn deleted_user_leftovers() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let other = auth.make_user("member").await;
+    let other_signed = auth.sign_in(&other).await;
+    for by_route in [true, false] {
+        let user = auth.make_user("member").await;
+        let mut held = hold(&auth, auth.sign_in(&user).await).await;
+        if by_route {
+            let reply = delete(&auth, &token, &user.id).await;
+            assert_eq!(reply.status, 204, "{reply:?}");
+        } else {
+            let id = user.id.clone();
+            auth.database()
+                .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
+                .expect("the writer")
+                .expect("a raw delete");
+        }
+        auth.user_changes_settled().await;
+        let what = if by_route { "R44" } else { "raw SQL" };
+        assert_eq!(held.client.close_before_pong().await, Some(4003), "{what}");
+        let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": held.signed.refresh_token})).await;
+        assert_eq!((refresh.status, code(&refresh).as_str()), (401, "invalid_refresh"), "{what}: {refresh:?}");
+        let me = auth.http().with_bearer(&held.signed.access_token).get("/api/auth/me").await;
+        assert_eq!((me.status, code(&me).as_str()), (401, "session_ended"), "{what}: {me:?}");
+    }
+    let me = auth.http().with_bearer(&other_signed.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "{me:?}");
+    let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": other_signed.refresh_token})).await;
+    assert_eq!(refresh.status, 200, "{refresh:?}");
+}

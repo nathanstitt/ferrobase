@@ -144,6 +144,23 @@ async fn revoke_sign_out_all() {
     assert_revoked(&mut scene, a2, 4003, true).await;
 }
 
+/// Spec 29a, a manager's sign-out of a user (R47): each socket of A closes with 4003, and the event `sign_out.all` has
+/// the manager as the actor. B's socket stays open.
+#[tokio::test]
+async fn revoke_manager_sign_out() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let root = scene.auth.make_superuser().await;
+    let token = scene.auth.sign_in(&root).await.access_token;
+    let path = format!("/api/auth/admin/users/{}/sign-out", scene.a.id);
+    let out = scene.auth.http().with_bearer(&token).post(&path, &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
+    let event = scene.auth.events().into_iter().rev().find(|event| event.event == "sign_out.all").expect("the event");
+    assert_eq!((event.user.as_deref(), event.actor.as_deref()), (Some(scene.a.id.as_str()), Some(root.id.as_str())), "{event:?}");
+}
+
 /// Spec 29a, the user ends a session (R10): that session's socket closes with 4003; the acting session stays.
 #[tokio::test]
 async fn revoke_session_ended_by_user() {

@@ -606,3 +606,62 @@ async fn last_superuser_guard() {
         assert_eq!(enabled, 1, "one enabled superuser is left");
     }
 }
+
+fn enabled_superusers(auth: &ferrobase_auth::test_support::TestAuth) -> i64 {
+    auth.database()
+        .auth_read(|conn| conn.query_row("SELECT count(*) FROM users WHERE superuser = 1 AND disabled = 0", [], |row| row.get(0)))
+        .expect("a count")
+}
+
+/// Plan Task 20, the route part of `last_superuser_guard`. With one enabled superuser (and a disabled one, which does
+/// not count), the superuser's R44 on the own row is `last_superuser`. R43 `superuser: false` and R43 `disabled: true`
+/// on the own row are `forbidden` first (spec 6: no user changes the own `superuser` or `disabled` through a route);
+/// another superuser who could send them would be a second enabled superuser. Each changes nothing. Two superusers who
+/// delete each other at once: exactly one passes, and one enabled superuser is left. The positive control: with a
+/// second enabled superuser, the own R44 passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_superuser_guard_routes() {
+    use ferrobase_auth::test_support::{NewTestUser, SettingsPatch, TestAuth};
+    use serde_json::json;
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    auth.make_user_with(NewTestUser { superuser: true, disabled: true, ..NewTestUser::default() }).await;
+    let token = auth.sign_in(&root).await.access_token;
+    let path = format!("/api/auth/admin/users/{}", root.id);
+    let before = superusers_snapshot(&auth);
+    let send = |method: &'static str, body: serde_json::Value| {
+        let (http, path) = (auth.http().with_bearer(&token), path.clone());
+        async move { http.send(method, &path, Some("application/json"), serde_json::to_vec(&body).expect("json")).await }
+    };
+    let code = |reply: &ferrobase_auth::test_support::Reply| reply.json()["error"]["code"].as_str().unwrap_or_default().to_string();
+    for (body, expected) in [(json!({"superuser": false}), "forbidden"), (json!({"disabled": true}), "forbidden")] {
+        let reply = send("PATCH", body.clone()).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (403, expected), "{body}: {reply:?}");
+        assert_eq!(superusers_snapshot(&auth), before, "{body} changed nothing");
+    }
+    let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (409, "last_superuser"), "{reply:?}");
+    assert_eq!(superusers_snapshot(&auth), before, "R44 changed nothing");
+    // The positive control.
+    auth.make_superuser().await;
+    let reply = auth.http().with_bearer(&token).send("DELETE", &path, Some("application/json"), Vec::new()).await;
+    assert_eq!(reply.status, 204, "{reply:?}");
+    assert_eq!(enabled_superusers(&auth), 1);
+    // Two superusers delete each other at once.
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (first, second) = (auth.make_superuser().await, auth.make_superuser().await);
+    let (first_token, second_token) = (auth.sign_in(&first).await.access_token, auth.sign_in(&second).await.access_token);
+    let (path_first, path_second) = (format!("/api/auth/admin/users/{}", first.id), format!("/api/auth/admin/users/{}", second.id));
+    let (by_first, by_second) = (auth.http().with_bearer(&first_token), auth.http().with_bearer(&second_token));
+    let (a, b) = tokio::join!(
+        by_first.send("DELETE", &path_second, Some("application/json"), Vec::new()),
+        by_second.send("DELETE", &path_first, Some("application/json"), Vec::new()),
+    );
+    let passed = [&a, &b].iter().filter(|reply| reply.status == 204).count();
+    assert_eq!(passed, 1, "{a:?} {b:?}");
+    let refused = if a.status == 204 { &b } else { &a };
+    // The refused one lost at the trigger (`last_superuser`), or came after the commit: its session ended then, or its
+    // actor row was gone when it was read.
+    assert!(["last_superuser", "session_ended", "forbidden"].contains(&code(refused).as_str()), "{refused:?}");
+    assert_eq!(enabled_superusers(&auth), 1, "one enabled superuser is left");
+}

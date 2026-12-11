@@ -1,6 +1,7 @@
 //! The HTTP layer of auth (spec 11): the router of `/api/auth`, the table of its routes, the error answer, the client
 //! address and the checks of each request. The binary mounts [`api`] before the static site.
 pub mod address;
+pub mod admin_routes;
 pub mod error;
 pub mod guard;
 pub mod session_routes;
@@ -168,6 +169,53 @@ pub static ROUTES: &[RouteInfo] = &[
         impersonation: false,
         api_token: ApiTokenUse::No,
     },
+    RouteInfo {
+        id: "R39",
+        method: Method::GET,
+        path: "/admin/users",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
+    // R43 with `superuser` also needs a superuser and step-up: the route checks it.
+    RouteInfo {
+        id: "R43",
+        method: Method::PATCH,
+        path: "/admin/users/{id}",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
+    // R44 also needs step-up, so an API token never calls it (spec 12.7).
+    RouteInfo {
+        id: "R44",
+        method: Method::DELETE,
+        path: "/admin/users/{id}",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R47",
+        method: Method::POST,
+        path: "/admin/users/{id}/sign-out",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
+    RouteInfo {
+        id: "R48",
+        method: Method::GET,
+        path: "/admin/events",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].
@@ -203,6 +251,7 @@ pub fn router(state: HttpState) -> Router {
 /// feature `test-routes`), so that the router of the binary never has them, whatever the features of the build.
 pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router {
     session_routes::routes()
+        .merge(admin_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

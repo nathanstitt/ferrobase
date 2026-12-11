@@ -20,6 +20,7 @@ use crate::{
     AuthError, AuthResult,
     account::{EventView, check_name},
     events::{EventFields, Source, record_in},
+    manage::{Act, allow},
     names,
     password::UserNames,
     random,
@@ -160,8 +161,24 @@ fn cli_request() -> Request<'static> {
 
 /// Writes one event of `actor` about `user` in `tx`.
 fn note(tx: &Transaction<'_>, event: &str, user: Option<&str>, actor: &Actor, now: i64, detail: Value) -> Result<(), WriteError> {
-    let source = cli_source();
-    let fields = EventFields { at: now, user, actor: Some(actor), session: None, api_token: None, source: &source, detail };
+    note_from(tx, event, user, actor, now, detail, &cli_source())
+}
+
+/// [`note`] with the source of a request. A user actor's event also names the actor's session.
+fn note_from(
+    tx: &Transaction<'_>,
+    event: &str,
+    user: Option<&str>,
+    actor: &Actor,
+    now: i64,
+    detail: Value,
+    source: &Source,
+) -> Result<(), WriteError> {
+    let session = match actor {
+        Actor::User { session, .. } => Some(session.as_str()),
+        Actor::Cli { .. } | Actor::System => None,
+    };
+    let fields = EventFields { at: now, user, actor: Some(actor), session, api_token: None, source, detail };
     record_in(tx, event, fields)
 }
 
@@ -242,52 +259,105 @@ impl Auth {
         Ok(ended)
     }
 
-    /// One change of `field` of `users` to `value`, with its event (`old` and `new` in the detail), and the end of the
-    /// sessions when `end` is a reason. Returns the view and the count of the sessions that ended.
-    fn change_user(
-        &self,
-        actor: &Actor,
-        user: &str,
-        field: &'static str,
-        value: DataValue,
-        event: &'static str,
-        end: Option<&'static str>,
-    ) -> AuthResult<(UserView, usize)> {
+    /// The change of `patch` to the user `id` (R43 and the CLI ops), in one system write of `users`: the check of the
+    /// actor for each field ([`allow`](crate::manage::allow)), then each field that changes, with its event (`old` and
+    /// `new` in the detail; none for `disabled`), and the end of the sessions when `disabled` becomes true. A field that
+    /// has its value already writes nothing. Returns the view and the count of the sessions that ended.
+    pub(crate) fn update_user(&self, actor: &Actor, id: &str, patch: &UserPatch, source: &Source) -> AuthResult<(UserView, usize)> {
+        if patch.name.is_none() && patch.role.is_none() && patch.disabled.is_none() && patch.superuser.is_none() {
+            return Err(invalid_request("give at least one of name, role, disabled and superuser"));
+        }
+        if let Some(name) = &patch.name {
+            check_name(name)?;
+        }
+        if let Some(role) = &patch.role {
+            check_role(role)?;
+        }
+        if matches!(actor, Actor::User { .. }) {
+            let target = self.target_row(id)?;
+            let mut acts = Vec::new();
+            if patch.name.is_some() || patch.disabled.is_some() {
+                acts.push(Act::Change);
+            }
+            if let Some(role) = &patch.role {
+                acts.push(Act::GiveRole(role));
+            }
+            if patch.superuser.is_some() {
+                acts.push(Act::SetSuperuser);
+            }
+            for act in acts {
+                allow(&self.settings, actor, Some(&target), act)?;
+            }
+        }
         let auth = self.arc()?;
-        let id = self.resolve_user(user)?;
-        let old = {
-            let id = id.clone();
-            let sql = match field {
-                "role" => "SELECT json_quote(role) FROM users WHERE id = ?1",
-                "superuser" => "SELECT json(CASE superuser WHEN 1 THEN 'true' ELSE 'false' END) FROM users WHERE id = ?1",
-                _ => "SELECT json(CASE disabled WHEN 1 THEN 'true' ELSE 'false' END) FROM users WHERE id = ?1",
-            };
-            let text: String = self.db.auth_read(move |conn| conn.query_row(sql, [id], |row| row.get(0))).map_err(storage)?;
-            serde_json::from_str::<Value>(&text).unwrap_or(Value::Null)
+        let (old, old_disabled) = {
+            let id = id.to_string();
+            self.db.auth_read(move |conn| user_row(conn, &id)).map_err(storage)?.ok_or_else(not_found)?
         };
-        let new = match &value {
-            DataValue::Text(text) => Value::from(text.clone()),
-            DataValue::Bool(on) => Value::from(*on),
-            _ => Value::Null,
-        };
-        let set: Row = [(field.to_string(), value)].into_iter().collect();
-        let (now, actor, target) = (self.timer.now_ms(), actor.clone(), id.clone());
+        let mut set = Row::new();
+        let mut notes: Vec<(&'static str, Value)> = Vec::new();
+        if let Some(name) = patch.name.as_ref().filter(|name| **name != old.name) {
+            set.insert("name".into(), DataValue::Text(name.clone()));
+            notes.push(("user.renamed", json!({"old": old.name, "new": name})));
+        }
+        if let Some(role) = patch.role.as_ref().filter(|role| **role != old.role) {
+            set.insert("role".into(), DataValue::Text(role.clone()));
+            notes.push(("user.role_changed", json!({"old": old.role, "new": role})));
+        }
+        if let Some(on) = patch.superuser.filter(|on| *on != old.superuser) {
+            set.insert("superuser".into(), DataValue::Bool(on));
+            notes.push(("user.superuser_changed", json!({"old": old.superuser, "new": on})));
+        }
+        let disable = patch.disabled.filter(|on| *on != old_disabled);
+        if let Some(on) = disable {
+            set.insert("disabled".into(), DataValue::Bool(on));
+            notes.push((if on { "user.disabled" } else { "user.enabled" }, json!({})));
+        }
+        if set.is_empty() {
+            return Ok((old, 0));
+        }
+        let (now, actor, target, source) = (self.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
         let (_, ended) = self
             .db
-            .system_write(vec![Op::Update { collection: users()?, id: id.clone().into(), set }], move |tx| {
-                let ended = match end {
-                    Some(reason) => auth.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), reason, now)?,
-                    None => Vec::new(),
+            .system_write(vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
+                let ended = match disable {
+                    Some(true) => auth.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "disabled", now)?,
+                    _ => Vec::new(),
                 };
-                let detail = if event == "user.disabled" || event == "user.enabled" { json!({}) } else { json!({"old": old, "new": new}) };
-                note(tx, event, Some(&target), &actor, now, detail)?;
+                for (event, detail) in notes {
+                    note_from(tx, event, Some(&target), &actor, now, detail, &source)?;
+                }
                 Ok(ended)
             })
             .map_err(map_guard)?;
         let count = ended.len();
         self.after_end(ended);
-        Ok((self.user_view(&id)?, count))
+        Ok((self.user_view(id)?, count))
     }
+
+    /// The CLI form of [`Auth::update_user`]: `user` is an id or an email.
+    fn change_user(&self, actor: &Actor, user: &str, patch: &UserPatch) -> AuthResult<(UserView, usize)> {
+        let id = self.resolve_user(user)?;
+        self.update_user(actor, &id, patch, &cli_source())
+    }
+}
+
+/// The fields of R43 (`PATCH /admin/users/:id`). An absent field does not change.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserPatch {
+    /// The shown name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The role.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// True to disable the user, false to enable.
+    #[serde(default)]
+    pub disabled: Option<bool>,
+    /// The flag `superuser`.
+    #[serde(default)]
+    pub superuser: Option<bool>,
 }
 
 /// `user.create` (spec 26.2, 26.3): a user with a password (hashed here) or an imported Argon2id PHC text. It is
@@ -305,6 +375,10 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
         check_name(name)?;
     }
     check_role(&args.role)?;
+    allow(&auth.settings, actor, None, Act::Invite { role: &args.role })?;
+    if args.superuser {
+        allow(&auth.settings, actor, None, Act::SetSuperuser)?;
+    }
     if args.invite.is_some() {
         return Err(invalid_request("an invite comes with a later version: give password or passwordHash"));
     }
@@ -403,6 +477,7 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
 /// `not_found`, `weak_password`, `invalid_request`, `busy`, `storage`.
 pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password: &str) -> AuthResult<usize> {
     let id = auth.resolve_user(user)?;
+    auth.permit(actor, &id, Act::ResetPassword)?;
     let view = auth.user_view(&id)?;
     let names = UserNames { email: view.email.as_deref(), username: view.username.as_deref(), name: &view.name };
     auth.hasher.check_rules(password, &names)?;
@@ -440,7 +515,8 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
 /// `invalid_role`, `not_found`, `storage`.
 pub fn user_set_role(auth: &Auth, actor: &Actor, user: &str, role: &str) -> AuthResult<UserView> {
     check_role(role)?;
-    auth.change_user(actor, user, "role", DataValue::Text(role.to_string()), "user.role_changed", None).map(|(view, _)| view)
+    let patch = UserPatch { role: Some(role.to_string()), ..UserPatch::default() };
+    auth.change_user(actor, user, &patch).map(|(view, _)| view)
 }
 
 /// `user.set_superuser`, with the event `user.superuser_changed`.
@@ -449,7 +525,8 @@ pub fn user_set_role(auth: &Auth, actor: &Actor, user: &str, role: &str) -> Auth
 ///
 /// `not_found`, `last_superuser`, `storage`.
 pub fn user_set_superuser(auth: &Auth, actor: &Actor, user: &str, on: bool) -> AuthResult<UserView> {
-    auth.change_user(actor, user, "superuser", DataValue::Bool(on), "user.superuser_changed", None).map(|(view, _)| view)
+    let patch = UserPatch { superuser: Some(on), ..UserPatch::default() };
+    auth.change_user(actor, user, &patch).map(|(view, _)| view)
 }
 
 /// `user.disable` and `user.enable`: a disable ends each session and pending step of the user (spec 29a). Returns the
@@ -459,11 +536,8 @@ pub fn user_set_superuser(auth: &Auth, actor: &Actor, user: &str, on: bool) -> A
 ///
 /// `not_found`, `last_superuser`, `storage`.
 pub fn user_set_disabled(auth: &Auth, actor: &Actor, user: &str, disabled: bool) -> AuthResult<(UserView, usize)> {
-    if disabled {
-        auth.change_user(actor, user, "disabled", DataValue::Bool(true), "user.disabled", Some("disabled"))
-    } else {
-        auth.change_user(actor, user, "disabled", DataValue::Bool(false), "user.enabled", None)
-    }
+    let patch = UserPatch { disabled: Some(disabled), ..UserPatch::default() };
+    auth.change_user(actor, user, &patch)
 }
 
 /// `user.delete`: a system delete of the `users` row. The trigger takes the private rows and the refresh secrets; this
@@ -471,17 +545,23 @@ pub fn user_set_disabled(auth: &Auth, actor: &Actor, user: &str, disabled: bool)
 ///
 /// # Errors
 ///
-/// `not_found`, `last_superuser`, `storage`.
+/// `not_found`, `forbidden` (a user actor, spec 6), `last_superuser`, `storage`.
 pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
-    let service = auth.arc()?;
     let id = auth.resolve_user(user)?;
-    let email = auth.user_view(&id)?.email;
-    let (now, actor, target) = (auth.timer.now_ms(), actor.clone(), id.clone());
+    user_delete_from(auth, actor, &id, &cli_source())
+}
+
+/// [`user_delete`] of the user `id`, with the source of the request in the event (R44).
+pub(crate) fn user_delete_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<()> {
+    auth.permit(actor, id, Act::Delete)?;
+    let service = auth.arc()?;
+    let email = auth.user_view(id)?.email;
+    let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
     let (_, ended) = auth
         .db
-        .system_write(vec![Op::Delete { collection: users()?, id: id.into() }], move |tx| {
+        .system_write(vec![Op::Delete { collection: users()?, id: id.to_string().into() }], move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "deleted", now)?;
-            note(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}))?;
+            note_from(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}), &source)?;
             Ok(ended)
         })
         .map_err(map_guard)?;
@@ -494,16 +574,22 @@ pub fn user_delete(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<()> {
 ///
 /// # Errors
 ///
-/// `not_found`, `storage`.
+/// `not_found`, `forbidden` (a user actor, spec 6), `storage`.
 pub fn user_end_sessions(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<usize> {
-    let service = auth.arc()?;
     let id = auth.resolve_user(user)?;
-    let (now, actor) = (auth.timer.now_ms(), actor.clone());
+    user_end_sessions_from(auth, actor, &id, &cli_source())
+}
+
+/// [`user_end_sessions`] of the user `id`, with the source of the request in the event (R47).
+pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
+    auth.permit(actor, id, Act::EndSessions)?;
+    let service = auth.arc()?;
+    let (now, actor, id, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
     let (_, ended) = auth
         .db
         .system_write(Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
-            note(tx, "sign_out.all", Some(&id), &actor, now, json!({"apiTokens": false}))?;
+            note_from(tx, "sign_out.all", Some(&id), &actor, now, json!({"apiTokens": false}), &source)?;
             Ok(ended)
         })
         .map_err(storage)?;
@@ -710,7 +796,7 @@ pub fn events_list(auth: &Auth, filter: EventFilter) -> AuthResult<Vec<EventView
     auth.db
         .auth_read(move |conn| {
             conn.prepare(
-                "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail FROM _auth_events \
+                "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail, user FROM _auth_events \
                  WHERE (?1 IS NULL OR user = ?1) AND (?2 IS NULL OR event = ?2) AND (?3 IS NULL OR at >= ?3) \
                  ORDER BY id DESC LIMIT ?4",
             )?
@@ -720,6 +806,7 @@ pub fn events_list(auth: &Auth, filter: EventFilter) -> AuthResult<Vec<EventView
                     id: row.get(0)?,
                     at: row.get(1)?,
                     event: row.get(2)?,
+                    user: row.get(9)?,
                     actor: row.get(3)?,
                     session: row.get(4)?,
                     api_token: row.get(5)?,

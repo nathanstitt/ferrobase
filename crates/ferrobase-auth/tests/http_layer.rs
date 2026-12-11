@@ -462,6 +462,11 @@ async fn odd_inputs_get_a_code() {
         ("R9", "GET".to_string(), "/sessions", RouteAuth::Bearer, LimitClass::G),
         ("R10", "DELETE".to_string(), "/sessions/{id}", RouteAuth::Bearer, LimitClass::G),
         ("R11", "GET".to_string(), "/events", RouteAuth::Bearer, LimitClass::G),
+        ("R39", "GET".to_string(), "/admin/users", RouteAuth::Manager, LimitClass::G),
+        ("R43", "PATCH".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
+        ("R44", "DELETE".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
+        ("R47", "POST".to_string(), "/admin/users/{id}/sign-out", RouteAuth::Manager, LimitClass::G),
+        ("R48", "GET".to_string(), "/admin/events", RouteAuth::Superuser, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -777,6 +782,7 @@ async fn odd_inputs_get_a_code() {
     }
     let path = format!("/api/auth/sessions/{}", signed.session);
     assert_eq!(bearer.send("DELETE", &path, Some("application/json"), Vec::new()).await.status, 204);
+    admin_odd_inputs(&auth, &bad_bearer).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -785,4 +791,112 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for the admin routes of Task 20 (R39, R43, R44, R47, R48), with a superuser's
+/// token, and the positive controls.
+async fn admin_odd_inputs(auth: &TestAuth, bad_bearer: &[(&'static str, Vec<u8>)]) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let root = auth.make_superuser().await;
+    let root_token = auth.sign_in(&root).await.access_token;
+    let target = auth.make_user("member").await;
+    let user = format!("/api/auth/admin/users/{}", target.id);
+    let nobody = format!("/api/auth/admin/users/{}", ferrobase_data::test_id("nobody"));
+    /// What, the method, the path, the body, with the token, more headers, the status and the code.
+    type AdminRow = (&'static str, &'static str, String, Vec<u8>, bool, Vec<(&'static str, Vec<u8>)>, (u16, &'static str));
+    let get = |what, path: &str, status, code| -> AdminRow { (what, "GET", path.to_string(), Vec::new(), true, vec![], (status, code)) };
+    let patch =
+        |what, value: Value, status, code| -> AdminRow { (what, "PATCH", user.clone(), json_body(value), true, vec![], (status, code)) };
+    let rows: Vec<AdminRow> = vec![
+        get("R39: a limit that is text", "/api/auth/admin/users?limit=abc", 400, "invalid_request"),
+        get("R39: a limit over 100", "/api/auth/admin/users?limit=101", 400, "invalid_request"),
+        get("R39: an after that is no ULID", "/api/auth/admin/users?after=x", 400, "invalid_request"),
+        get("R39: an unknown parameter", "/api/auth/admin/users?before=1", 400, "invalid_request"),
+        get("R39: a parameter two times", "/api/auth/admin/users?limit=1&limit=2", 400, "invalid_request"),
+        ("R39: no bearer", "GET", "/api/auth/admin/users".into(), Vec::new(), false, vec![], (401, "invalid_token")),
+        (
+            "R43: an id that is no ULID",
+            "PATCH",
+            "/api/auth/admin/users/not-a-ulid".into(),
+            json_body(json!({"name": "a"})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        patch("R43: a JSON array", json!(["a"]), 400, "invalid_request"),
+        patch("R43: an empty object", json!({}), 400, "invalid_request"),
+        patch("R43: an unknown field", json!({"email": "a@b.c"}), 400, "invalid_request"),
+        patch("R43: a role that is a number", json!({"role": 5}), 400, "invalid_request"),
+        patch("R43: a role that breaks its rule", json!({"role": "Hunter2 Secret"}), 422, "invalid_role"),
+        patch("R43: disabled that is text", json!({"disabled": "yes"}), 400, "invalid_request"),
+        patch("R43: a name of 10 000 characters", json!({"name": "n".repeat(10_000)}), 400, "invalid_request"),
+        ("R43: an unknown user", "PATCH", nobody.clone(), json_body(json!({"name": "a"})), true, vec![], (404, "not_found")),
+        ("R43: no bearer", "PATCH", user.clone(), json_body(json!({"name": "a"})), false, vec![], (401, "invalid_token")),
+        (
+            "R44: an id that is not UTF-8",
+            "DELETE",
+            "/api/auth/admin/users/%ff%fe".into(),
+            Vec::new(),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        ("R44: an unknown user", "DELETE", nobody.clone(), Vec::new(), true, vec![], (404, "not_found")),
+        ("R44: no bearer", "DELETE", user.clone(), Vec::new(), false, vec![], (401, "invalid_token")),
+        (
+            "R47: an id of 10 000 characters",
+            "POST",
+            format!("/api/auth/admin/users/{}/sign-out", "A".repeat(10_000)),
+            json_body(json!({})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        ("R47: an unknown user", "POST", format!("{nobody}/sign-out"), json_body(json!({})), true, vec![], (404, "not_found")),
+        (
+            "R47: a bearer that is no JWT",
+            "POST",
+            format!("{user}/sign-out"),
+            json_body(json!({})),
+            false,
+            bad_bearer.to_vec(),
+            (401, "invalid_token"),
+        ),
+        get("R48: a limit of 0", "/api/auth/admin/events?limit=0", 400, "invalid_request"),
+        get("R48: an unknown event", "/api/auth/admin/events?event=hunter2", 400, "invalid_request"),
+        get("R48: a user of 10 000 characters", &format!("/api/auth/admin/events?user={}", "u".repeat(10_000)), 400, "invalid_request"),
+        get("R48: a negative before", "/api/auth/admin/events?before=-1", 400, "invalid_request"),
+        get("R48: an unknown parameter", "/api/auth/admin/events?after=1", 400, "invalid_request"),
+        ("R48: no bearer", "GET", "/api/auth/admin/events".into(), Vec::new(), false, vec![], (401, "invalid_token")),
+    ];
+    assert!(rows.len() >= 5);
+    for (what, method, path, body, with_token, headers, (status, expected)) in rows {
+        let mut client = auth.http();
+        if with_token {
+            client = client.with_bearer(&root_token);
+        }
+        for (name, value) in &headers {
+            client = client.with_header(name, value);
+        }
+        let reply = client.send(method, &path, Some("application/json"), body).await;
+        assert!(reply.status < 500, "{what}: {reply:?}");
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.to_lowercase().contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // The positive controls: each route with right input.
+    let admin = auth.http().with_bearer(&root_token);
+    for (method, path, body, status) in [
+        ("GET", "/api/auth/admin/users?limit=100".to_string(), Vec::new(), 200),
+        ("GET", format!("/api/auth/admin/users?after={}&limit=1", target.id), Vec::new(), 200),
+        ("GET", format!("/api/auth/admin/events?user={}&event=sign_in&before=1000&limit=5", root.id), Vec::new(), 200),
+        ("PATCH", user.clone(), json_body(json!({"name": "B", "role": "guest", "disabled": false})), 200),
+        ("POST", format!("{user}/sign-out"), json_body(json!({})), 204),
+        ("DELETE", user.clone(), Vec::new(), 204),
+    ] {
+        let reply = admin.send(method, &path, Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{method} {path}: {reply:?}");
+    }
 }

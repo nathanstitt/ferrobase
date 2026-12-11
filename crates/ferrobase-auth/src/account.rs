@@ -93,6 +93,8 @@ pub struct EventView {
     pub at: i64,
     /// The event name of spec 23.
     pub event: String,
+    /// The user that the event is about.
+    pub user: Option<String>,
     /// Who did it: a user id, `cli` or `system`.
     pub actor: Option<String>,
     /// The session.
@@ -322,7 +324,7 @@ impl Auth {
             .db
             .auth_read(move |conn| {
                 conn.prepare(
-                    "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail FROM _auth_events \
+                    "SELECT id, at, event, actor, session, api_token, ip, user_agent, detail, user FROM _auth_events \
                      WHERE user = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
                 )?
                 .query_map(params![user, before, limit + 1], |row| {
@@ -331,6 +333,7 @@ impl Auth {
                         id: row.get(0)?,
                         at: row.get(1)?,
                         event: row.get(2)?,
+                        user: row.get(9)?,
                         actor: row.get(3)?,
                         session: row.get(4)?,
                         api_token: row.get(5)?,

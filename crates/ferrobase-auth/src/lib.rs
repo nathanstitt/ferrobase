@@ -17,6 +17,7 @@ pub mod http;
 pub mod json;
 pub mod keys;
 pub mod mail;
+pub mod manage;
 mod mfa;
 pub mod names;
 pub mod ops;
