@@ -89,6 +89,27 @@ struct FullLog {
     logged: Option<Instant>,
     /// The refusals since the last event.
     refused: u64,
+    /// The events that were logged, for a test.
+    events: u64,
+}
+
+impl FullLog {
+    /// The refusals to log now, at `now`: all of them when the period since the last event ended, or when `stop`;
+    /// then the event counts as logged at `now`. `None` when there is nothing to log.
+    fn take_due(&mut self, now: Instant, stop: bool) -> Option<u64> {
+        let due = self.logged.is_none_or(|logged| now.saturating_duration_since(logged) >= QUEUE_FULL_LOG_PERIOD);
+        if self.refused == 0 || !(due || stop) {
+            return None;
+        }
+        self.logged = Some(now);
+        self.events += 1;
+        Some(std::mem::take(&mut self.refused))
+    }
+}
+
+/// The `warn` event `runtime_queue_full` with the count of the writes that a full queue refused (spec 12.2, item 5).
+fn log_full(limit: usize, refused: u64) {
+    tracing::warn!(limit, refused, "runtime_queue_full: the queue of client sessions for a write runtime is full; the writes are refused");
 }
 
 impl State {
@@ -152,6 +173,8 @@ pub(crate) struct Queue {
     changed: Condvar,
     /// The changes of the pool, for `Pool::wait_for_counts`.
     changes: Arc<Changes>,
+    /// Wakes the watchdog of the pool: it logs a count of refusals at the end of its period.
+    watch: Arc<tokio::sync::Notify>,
 }
 
 /// A count of the changes of the state of the pool, with a condition variable: `Pool::wait_for_counts` reads the
@@ -192,7 +215,7 @@ impl Changes {
 
 impl Queue {
     /// A queue of the threads `threads`, each free, with at most `server_cap` server sessions in the line or in a slot.
-    pub(crate) fn new(threads: Vec<RuntimeThread>, server_cap: usize, changes: Arc<Changes>) -> Queue {
+    pub(crate) fn new(threads: Vec<RuntimeThread>, server_cap: usize, changes: Arc<Changes>, watch: Arc<tokio::sync::Notify>) -> Queue {
         let free = vec![true; threads.len()];
         let slots = threads.into_iter().map(|thread| Some(Arc::new(Mutex::new(thread)))).collect();
         Queue {
@@ -211,7 +234,29 @@ impl Queue {
             }),
             changed: Condvar::new(),
             changes,
+            watch,
         }
+    }
+
+    /// Logs the count of refusals that waits when its period ended at `now`, or at once with `stop` (the stop of the
+    /// pool). The time at which the count that waits is due, for the next wake of the watchdog; `None` when no count
+    /// waits.
+    pub(crate) fn log_full_when_due(&self, limit: usize, now: Instant, stop: bool) -> Option<Instant> {
+        let mut state = self.state();
+        let logged = state.full.take_due(now, stop);
+        let next = (state.full.refused > 0).then(|| state.full.logged.and_then(|at| at.checked_add(QUEUE_FULL_LOG_PERIOD))).flatten();
+        drop(state);
+        if let Some(refused) = logged {
+            log_full(limit, refused);
+            self.changes.bump();
+        }
+        next
+    }
+
+    /// The `runtime_queue_full` events that were logged.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn full_events(&self) -> u64 {
+        self.state().full.events
     }
 
     /// Wakes the sessions that wait and each wait for the counts.
@@ -280,23 +325,19 @@ impl Queue {
         }
         if kind == Kind::Client && state.clients_waiting() >= limit {
             // A full queue is a `warn` event (spec 12.2, item 5), at most one in each `QUEUE_FULL_LOG_PERIOD` with the
-            // count of the refusals since the event before; the client gets `server_busy`.
-            let now = timer.now();
+            // count of the refusals since the event before; the client gets `server_busy`. A count that waits is logged
+            // by the watchdog at the end of its period (`log_full_when_due`), or at the stop of the pool (review 5 of
+            // 3a, item 7).
             state.full.refused += 1;
-            let due = state.full.logged.is_none_or(|logged| now.saturating_duration_since(logged) >= QUEUE_FULL_LOG_PERIOD);
-            let refused = std::mem::take(&mut state.full.refused);
-            if due {
-                state.full.logged = Some(now);
-            } else {
-                state.full.refused = refused;
-            }
+            let logged = state.full.take_due(timer.now(), false);
+            let first_pending = logged.is_none() && state.full.refused == 1;
             drop(state);
-            if due {
-                tracing::warn!(
-                    limit,
-                    refused,
-                    "runtime_queue_full: the queue of client sessions for a write runtime is full; the writes are refused"
-                );
+            if let Some(refused) = logged {
+                log_full(limit, refused);
+                self.changes.bump();
+            } else if first_pending {
+                // The watchdog learns the end of the period of this count.
+                self.watch.notify_one();
             }
             return Err(Busy);
         }

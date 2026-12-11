@@ -196,7 +196,7 @@ pub(crate) struct Shared {
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
     pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
-    queue_limit: usize,
+    pub(crate) queue_limit: usize,
     /// The longest wait of a client session.
     queue_wait: Duration,
     /// The shared threads.
@@ -339,7 +339,7 @@ impl Pool {
         let shared_threads = threads.split_off(settings.write_runtimes);
         let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {
-            queue: Queue::new(threads, settings.server_sessions, changes.clone()),
+            queue: Queue::new(threads, settings.server_sessions, changes.clone(), watch.clone()),
             timer,
             next_call: AtomicU64::new(1),
             bundle,
@@ -489,6 +489,17 @@ impl Pool {
     #[cfg(feature = "test-support")]
     pub fn wait_for_request_for_tests(&self, text: &str) {
         self.wait_for_requests_for_tests(text, 1);
+    }
+
+    /// Blocks until the pool logged `count` events `runtime_queue_full` in all.
+    ///
+    /// # Panics
+    ///
+    /// The events did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_queue_full_logs_for_tests(&self, count: u64) {
+        let reached = self.shared.changes.wait_until(|| self.shared.queue.full_events() >= count, WAIT_GUARD);
+        assert!(reached, "wait_for_queue_full_logs_for_tests: {} events, not {count}, in {WAIT_GUARD:?}", self.shared.queue.full_events());
     }
 
     /// Blocks until the shared calls made the request `text` at least `count` times in all.
@@ -820,7 +831,11 @@ impl Drop for Pool {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.watch.notify_one();
         let lost = self.shared.after.close();
-        tracing::dispatcher::with_default(&self.shared.dispatch, || after::log_lost_at_stop(&lost));
+        tracing::dispatcher::with_default(&self.shared.dispatch, || {
+            after::log_lost_at_stop(&lost);
+            // The count of refusals of a full queue whose period has not ended (review 5 of 3a, item 7).
+            self.shared.queue.log_full_when_due(self.shared.queue_limit, self.shared.timer.now(), true);
+        });
         let write = self.shared.queue.close();
         let shared = self.shared.threads.close();
         drop(write);

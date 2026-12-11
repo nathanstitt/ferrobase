@@ -49,7 +49,8 @@ async fn watch(shared: &Arc<Shared>) {
             return;
         }
         let now = shared.timer.now();
-        let mut earliest: Option<Instant> = None;
+        // A count of refusals of a full queue that waits is logged at the end of its period (review 5 of 3a, item 7).
+        let mut earliest: Option<Instant> = shared.queue.log_full_when_due(shared.queue_limit, now, false);
         let mut acted = false;
         for (slot, thread) in shared.queue.threads() {
             let running = thread.lock().unwrap_or_else(PoisonError::into_inner).running();

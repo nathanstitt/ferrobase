@@ -117,6 +117,35 @@ fn a_full_queue_logs_one_event_for_each_period_with_the_count_of_refused_writes(
     assert_eq!(full()[1].field("refused"), Some("6"), "{:?}", full());
 }
 
+/// Review 5 of 3a, item 7: a burst of refusals with no later refusal logs its count at the next tick of the pool's
+/// timer after its period, and the count of a period that has not ended is logged when the pool stops. The timer is
+/// held: the test moves it and wakes the pool. Mutation: count the refusals only at the next refusal (the code before
+/// the fix) → the second event never comes, and the stop logs nothing.
+#[test]
+fn a_burst_of_refusals_logs_its_count_after_its_period_and_at_the_stop() {
+    let events = collect_events();
+    let (pool, timer) = pool_timed(COUNTER, queued(2, 0, Duration::from_secs(3600)));
+    let held = [lease(&pool), lease(&pool)];
+    for _ in 0..3 {
+        assert!(matches!(pool.lease(), Err(Busy)));
+    }
+    let full = || events.named("runtime_queue_full");
+    assert_eq!(full().len(), 1, "{:?}", full());
+    timer.advance(ferrobase_js::QUEUE_FULL_LOG_PERIOD);
+    pool.wake_limits_for_tests();
+    pool.wait_for_queue_full_logs_for_tests(2);
+    assert_eq!(full()[1].field("refused"), Some("2"), "{:?}", full());
+    // A second burst; the pool stops before its period ends.
+    for _ in 0..4 {
+        assert!(matches!(pool.lease(), Err(Busy)));
+    }
+    assert_eq!(full().len(), 2, "{:?}", full());
+    drop(held);
+    drop(pool);
+    assert_eq!(full().len(), 3, "{:?}", full());
+    assert_eq!(full()[2].field("refused"), Some("4"), "{:?}", full());
+}
+
 #[test]
 fn waiting_sessions_get_a_runtime_in_arrival_order() {
     let pool = pool_with(COUNTER, queued(2, 10, Duration::from_secs(3600)));
