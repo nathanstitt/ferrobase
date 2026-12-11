@@ -10,7 +10,7 @@ use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
-use ferrobase::dev::session::{BackendHooks, DevSession, SessionOptions, Turn};
+use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, SessionOptions, Turn};
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -81,6 +81,22 @@ fn link_modules(app: &Path) {
     std::os::unix::fs::symlink(tailwind, modules.join("tailwindcss")).unwrap();
 }
 
+/// A copy of `fixture` with the files `added` written into it, and its `node_modules`: the directory, the app and the
+/// path of a data directory (not made).
+pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    copy_tree(fixture, &app);
+    for (path, text) in added {
+        let path = app.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    link_modules(&app);
+    let data = dir.path().join("data");
+    (dir, app, data)
+}
+
 /// Percent-encodes `text` for a query value.
 pub fn encode(text: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte);
@@ -91,17 +107,21 @@ impl Harness {
     /// A session on a copy of `fixture` with the files `added` written into the copy, a new data directory, and the
     /// options that `edit` changes.
     pub async fn start(fixture: &Path, added: &[(&str, &str)], edit: impl FnOnce(&mut SessionOptions)) -> Harness {
-        let dir = tempfile::tempdir().unwrap();
-        let app = dir.path().join("app");
-        copy_tree(fixture, &app);
-        for (path, text) in added {
-            let path = app.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        link_modules(&app);
-        let data = dir.path().join("data");
+        let (dir, app, data) = copy_app(fixture, added);
         Harness::start_on(&app, &data, vec![dir], edit).await
+    }
+
+    /// The options of a session on `app` and `data`, with no Fast Refresh, no dev user, and the port `port`.
+    pub fn options(app: &Path, data: &Path, port: u16) -> SessionOptions {
+        SessionOptions {
+            app: app.to_path_buf(),
+            data: data.to_path_buf(),
+            dev_users: Vec::new(),
+            fast_refresh: false,
+            settings: Settings::default(),
+            port,
+            threads: BackendThreads::default(),
+        }
     }
 
     /// A session on the app `app` (made already) and the data directory `data`.
@@ -109,14 +129,7 @@ impl Harness {
         let app = app.canonicalize().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut options = SessionOptions {
-            app: app.clone(),
-            data: data.to_path_buf(),
-            dev_users: Vec::new(),
-            fast_refresh: false,
-            settings: Settings::default(),
-            port,
-        };
+        let mut options = Harness::options(&app, data, port);
         edit(&mut options);
         let (sender, source) = ChannelSource::new();
         let session = DevSession::start(options, Box::new(source)).await.unwrap();

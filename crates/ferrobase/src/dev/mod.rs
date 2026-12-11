@@ -160,11 +160,12 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// server and the loop of the session run.
 ///
 /// The first signal starts the stop in order at once (review 26): during the start, the start is cancelled (what it
-/// opened closes as it is dropped; the first start of the backend is not waited for: the process exits about 200 ms
-/// later, and SQLite rolls back a migration that the exit cut); later, the listener closes, the running turn of the
-/// loop is cancelled, and the loop closes the dev sockets and the engine, stops the backend (the sync sockets close
-/// with 1001 and the database stops), and waits for a restart of the backend that the stop cancelled, with the lock
-/// of the data directory held (review 27). A second signal exits at once, after a last close of the database.
+/// opened closes as it is dropped), and a start of the backend that runs goes on: `dev` waits for it with the lock of
+/// the data directory held, and stops the backend that it gave (ruling 1 after Task 29). Later, the listener closes,
+/// the running turn of the loop is cancelled, and the loop closes the dev sockets and the engine, stops the backend (the
+/// sync sockets close with 1001 and the database stops), and waits for a start or a stop of a restart that the stop
+/// cancelled, with the lock of the data directory held (review 27, ruling 2 after Task 29). These waits have no time
+/// limit: a second signal exits at once, after a last close of the database.
 ///
 /// # Errors
 ///
@@ -186,11 +187,14 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port };
+    let threads = session::BackendThreads::default();
+    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone() };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {
             tracing::info!(signal, "stopped during the start");
+            // The start of the backend runs on with the lock held: wait for it (ruling 1 after Task 29).
+            threads.end().await?;
             return Ok(Stopped { signal });
         }
         session = DevSession::start(options, source) => session?,

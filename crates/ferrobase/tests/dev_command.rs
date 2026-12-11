@@ -275,7 +275,8 @@ async fn entry_and_home_chunk(server: &DevServer, client: &str) -> (String, Stri
     assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
     let (status, entry) = raw(port, &get_head(port, "/assets/entry.js"));
     assert_eq!(status, 200);
-    let (status, chunk) = raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id=app%2Findex.tsx%3Frolldown-lazy%3D1&client={client}")));
+    let (status, chunk) =
+        raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id=app%2Findex.tsx%3Frolldown-lazy%3D1&client={client}")));
     assert_eq!(status, 200, "{chunk}");
     (entry, chunk)
 }
