@@ -375,6 +375,16 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_unless_gone", Bound::Authority),
+    // A run again of a job write reads the records of its ops with full authority: the job wrote them (plan 2, 2B).
+    ("database::Database::write_job_unless_gone", Bound::Authority),
+    (
+        "database::Database::stored_job_answer",
+        Bound::Unruled("reads `_writes` only (the stored answer of a job key), a table of the server"),
+    ),
+    (
+        "database::Database::store_job_refusal",
+        Bound::Unruled("writes `_writes` only (a refusal of a guard under a job key), a table of the server"),
+    ),
     ("database::Database::write_keyed_with", Bound::Authority),
     (
         "database::Database::sql",
