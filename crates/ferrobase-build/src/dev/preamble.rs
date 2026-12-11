@@ -41,14 +41,22 @@ pub(crate) fn refresh_runtime(app: &Path) -> Result<Option<PathBuf>, BuildError>
     Ok(root(&native, "react-refresh")?.map(|package| runtime_file(&package)).transpose()?.flatten())
 }
 
-/// The canonical `runtime.js` of the package `package` (the export `./runtime` of `react-refresh`), if it is a file.
+/// The canonical `runtime.js` of the package `package` (the export `./runtime` of `react-refresh`), if it and its
+/// development build (which the refresh script holds) are files. A package with no development build is no refresh
+/// runtime: the dev build warns `fast_refresh_unavailable` and runs without Fast Refresh (review 30).
 fn runtime_file(package: &Path) -> Result<Option<PathBuf>, BuildError> {
-    let file = package.join("runtime.js");
+    let Some(found) = existing_file(&package.join("runtime.js"))? else { return Ok(None) };
+    let development = found.parent().unwrap_or(Path::new("")).join(DEVELOPMENT);
+    Ok(existing_file(&development)?.map(|_| found))
+}
+
+/// The canonical path of `file`, if it is a file.
+fn existing_file(file: &Path) -> Result<Option<PathBuf>, BuildError> {
     match file.canonicalize() {
         Ok(found) if found.is_file() => Ok(Some(found)),
         Ok(_) => Ok(None),
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
-        Err(source) => Err(BuildError::Io { action: "read", path: file, source }),
+        Err(source) => Err(BuildError::Io { action: "read", path: file.to_path_buf(), source }),
     }
 }
 
@@ -97,6 +105,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"), format!("{{\"name\": \"{name}\"}}")).unwrap();
         std::fs::write(dir.join("runtime.js"), "").unwrap();
+        std::fs::create_dir_all(dir.join("cjs")).unwrap();
+        std::fs::write(dir.join("cjs/react-refresh-runtime.development.js"), "").unwrap();
         dir
     }
 
@@ -161,12 +171,20 @@ mod tests {
         assert!(!text.contains("$RefreshReg$"), "{text}");
     }
 
+    /// Review 30, item 5: a `react-refresh` with no development build is no refresh runtime, as an app with none (the
+    /// dev build then warns `fast_refresh_unavailable` and runs without Fast Refresh); the one beside `react-native`
+    /// still counts.
     #[test]
-    fn a_refresh_runtime_with_no_development_build_is_an_error() {
+    fn a_refresh_runtime_with_no_development_build_is_no_refresh_runtime() {
         let tree = tempfile::tempdir().unwrap();
-        let runtime = refresh_package(tree.path());
-        std::fs::remove_file(runtime.parent().unwrap().join("cjs/react-refresh-runtime.development.js")).unwrap();
-        assert!(matches!(refresh_script(&runtime), Err(BuildError::Io { .. })));
+        let app = tree.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let own = refresh_package(&app);
+        std::fs::remove_file(own.parent().unwrap().join("cjs/react-refresh-runtime.development.js")).unwrap();
+        assert_eq!(refresh_runtime(&app).unwrap(), None);
+        let native = package(&app, "react-native");
+        let beside = refresh_package(&native);
+        assert_eq!(refresh_runtime(&app).unwrap(), Some(beside.canonicalize().unwrap()));
     }
 
     #[test]

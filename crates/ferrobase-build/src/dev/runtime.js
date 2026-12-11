@@ -137,6 +137,25 @@ class FerrobaseDevRuntime extends DevRuntime {
     ended = new Set();
 
     /**
+     * Whether the boundaries of an update run now: `started` and `finished` then record each module.
+     * @type {boolean}
+     */
+    running = false;
+
+    /**
+     * The modules whose factory started during the run of an update (`registerModule`), also a module that the update
+     * imports for the first time and a module with no dev footer.
+     * @type {Set<string>}
+     */
+    started = new Set();
+
+    /**
+     * The modules whose `initModule` returned during the run of an update: their factory came to its end.
+     * @type {Set<string>}
+     */
+    finished = new Set();
+
+    /**
      * The modules of an update that threw whose run did not come to its end (rule 9, ruling of review 29): the module
      * that threw, half run, and each module that the throw kept from running. Each value says whether the module was a
      * boundary before that update. The next update starts its walk from these modules too and runs them again; a module
@@ -194,6 +213,9 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @param {boolean | 0 | 1} [isCommonJs]
      */
     registerModule(id, exportsHolder, isCommonJs) {
+        if (this.running) {
+            this.started.add(id);
+        }
         this.currentModule = null;
         this.componentModules.delete(id);
         const context = this.contexts.get(id);
@@ -201,6 +223,20 @@ class FerrobaseDevRuntime extends DevRuntime {
             context.accepts = [];
         }
         super.registerModule(id, exportsHolder, isCommonJs);
+    }
+
+    /**
+     * Each factory runs each of its static imports through this (Rolldown's HMR finalizer), so a module whose call
+     * returned came to its end.
+     * @param {string} id
+     * @returns {unknown}
+     */
+    initModule(id) {
+        const exports = super.initModule(id);
+        if (this.running) {
+            this.finished.add(id);
+        }
+        return exports;
     }
 
     /**
@@ -448,8 +484,11 @@ class FerrobaseDevRuntime extends DevRuntime {
             }
         }
         this.ended.clear();
+        this.started.clear();
+        this.finished.clear();
         /** @type {{ error: unknown } | null} */
         let acceptError = null;
+        this.running = true;
         try {
             for (const id of plan.updates) {
                 const context = this.contexts.get(id);
@@ -485,7 +524,17 @@ class FerrobaseDevRuntime extends DevRuntime {
                     this.pending.set(id, was.boundary);
                 }
             }
+            // A module that the update imported for the first time and whose run did not end (review 30): its half run
+            // leaves the module cache, so no importer uses it, and the next update runs it again.
+            for (const id of this.started) {
+                if (!before.has(id) && !this.finished.has(id)) {
+                    this.removeModuleCache(id);
+                    this.pending.set(id, false);
+                }
+            }
             return { error };
+        } finally {
+            this.running = false;
         }
         for (const id of plan.updates) {
             this.pending.delete(id);

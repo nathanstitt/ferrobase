@@ -849,11 +849,15 @@ impl DevSession {
         let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
         let inputs = Arc::new(BackendInputs::load(&app).await?);
+        // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
+        // (review 30).
+        let session = session_id()?;
+        let mut layout = layout_of(&app)?;
+        layout.server_read.clone_from(&inputs.read);
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
         let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         let stop_limit = Limit::default();
-        let session = session_id()?;
         let (clients, client_events) = Clients::new(session.clone(), port);
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
         let shared = Shared {
@@ -863,8 +867,6 @@ impl DevSession {
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             lazy,
         };
-        let mut layout = layout_of(&app)?;
-        layout.server_read.clone_from(&inputs.read);
         let mut dev = DevSession {
             app,
             fast_refresh,

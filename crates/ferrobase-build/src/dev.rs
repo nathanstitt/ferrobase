@@ -1321,7 +1321,7 @@ fn fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Dia
             false,
             Some(Diagnostic::new(
                 "fast_refresh_unavailable",
-                "the app has no react-refresh package (react-native brings it), so each JavaScript change reloads the page",
+                "the app has no react-refresh package with its development build (react-native brings it), so each JavaScript change reloads the page",
             )),
         ),
         (false, _) => (false, None),
@@ -1342,7 +1342,7 @@ mod tests {
         assert_eq!(warning.code, "fast_refresh_unavailable");
         assert_eq!(
             warning.message,
-            "the app has no react-refresh package (react-native brings it), so each JavaScript change reloads the page"
+            "the app has no react-refresh package with its development build (react-native brings it), so each JavaScript change reloads the page"
         );
         assert_eq!(fast_refresh_state(false, None), (false, None));
         let runtime = Path::new("/a/node_modules/react-refresh/runtime.js");

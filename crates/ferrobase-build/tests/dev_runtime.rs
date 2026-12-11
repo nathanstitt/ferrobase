@@ -827,6 +827,60 @@ export const useLabel = () => 'label 3';
     page.assert_stayed();
 }
 
+/// Writes each file of `files` (name, text, kind) in one change and gives the patch of the page.
+async fn patch_files(app: &App, dev: &DevWeb, files: &[(&str, &str, ChangeKind)]) -> Patch {
+    let mut changes = Vec::new();
+    for (name, text, kind) in files {
+        let path = app.root.join(name);
+        std::fs::write(&path, text).unwrap();
+        changes.push(FileChange { path, kind: *kind });
+    }
+    let task = dev.change(&changes).await;
+    match task.updates.as_slice() {
+        [ClientUpdate::Patch { client, patch }] if client == CLIENT => patch.clone(),
+        other => panic!("the page must get one patch: {other:#?}"),
+    }
+}
+
+/// Review 30, item 1 (probes N1 and N2): a module that an update imports for the first time, and that throws, is
+/// pending. Its half run leaves the module cache, so no later run uses it; the next update runs it again, and its fix
+/// refreshes.
+#[tokio::test]
+async fn a_new_module_that_throws_is_pending_and_its_half_run_is_never_used() {
+    let (app, dev, page) = fast().await;
+    let y = |body: &str| format!("(globalThis.__runs ??= []).push('y.js');\n{body}\nexport const y = 'y';\n");
+    let comp = |v: &str| {
+        format!(
+            "import {{ useLabel }} from './hook.js';
+import {{ y }} from './y.js';
+(globalThis.__runs ??= []).push('Comp.jsx');
+export function Comp() {{ return useLabel() + y + '{v}' }}
+"
+        )
+    };
+    let first = patch_files(
+        &app,
+        &dev,
+        &[("y.js", &y("throw new Error('Y_THROWS');"), ChangeKind::Create), ("Comp.jsx", &comp(" 2"), ChangeKind::Update)],
+    )
+    .await;
+    assert_eq!(page.apply(&first), "none");
+    assert_eq!(page.json("__rolldown_runtime__.isExecuted('y.js')"), false, "the half run of y.js is in the module cache");
+    assert_eq!(page.json("__rolldown_runtime__.pending.has('y.js')"), true, "y.js is not pending");
+    page.run_script("__ferrobase_dev__.errors = [];");
+    let from = page_len(&page, "globalThis.__runs");
+    // A change of the boundary alone: y.js runs again (and throws again); it is never used half run.
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", &comp(" 3")).await), "none", "the half run y.js was used");
+    assert!(page.runs_after(from).as_array().unwrap().iter().any(|id| id == "y.js"), "y.js did not run again");
+    assert!(error_messages(&page).iter().any(|m| m.contains("Y_THROWS")), "{:?}", error_messages(&page));
+    page.run_script("__ferrobase_dev__.errors = [];");
+    // The fix of y.js refreshes, and the boundary has the new code of both.
+    assert_eq!(page.apply(&patch(&app, &dev, "y.js", &y("")).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1y 3");
+    assert_eq!(page.json("__ferrobase_dev__.errors"), serde_json::json!([]));
+    page.assert_stayed();
+}
+
 /// Review 29, item 3 (probe P3): an `accept` function that throws does not hold off the other boundaries of the update
 /// nor `performReactRefresh`; the page shows the error after the refresh.
 #[tokio::test]
