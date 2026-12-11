@@ -17,7 +17,7 @@ use std::{
 use anyhow::Context as _;
 use clap::{ArgGroup, Args, Subcommand};
 use ferrobase_auth::{
-    Actor, Auth, AuthParts,
+    Actor, Auth, AuthParts, UserChanges,
     control::{self, ControlRequest, Reach},
     mail::CaptureMailer,
     secrets::{EnvValues, MasterKey},
@@ -500,7 +500,9 @@ async fn reset_directly(common: &Common) -> anyhow::Result<Value> {
     }
     drop(env);
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
-    let database = open_database(data, &settings.manager_roles)?;
+    // No `Auth` here (the key is lost): the user changes that are left stay in their table for the next start, and the
+    // reset ends each session, which is more than any of them asks (review 15, item 1).
+    let database = open_database(data, &settings.manager_roles, Box::new(|_| {}))?;
     // The op's code goes to the answer: `invalid_request` for a key that fits (review 12, item 8).
     if let Err(error) = ferrobase_auth::ops::reset_secrets(data, &database, &SystemTimer) {
         return Ok(failure(error.code, &error.message));
@@ -571,7 +573,10 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     let (master, source) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
     drop(env);
-    let database = open_database(data, &settings.manager_roles)?;
+    // The user changes that a stop left, and those of this command, reach the same handler as in `serve` (review 15,
+    // item 1).
+    let user_changes = UserChanges::new();
+    let database = open_database(data, &settings.manager_roles, user_changes.callback())?;
     // A master key rotation that a stop cut (spec 10), as at the start of `serve`.
     let master = master.settle(data, &database, &source).map_err(|error| anyhow::anyhow!(error.message))?;
     let auth = Auth::open(AuthParts {
@@ -584,8 +589,12 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
         sockets: Arc::new(NoSockets),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
     let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
+    // The changes of this command are handled before the database closes; a row that is still left goes at the next
+    // start.
+    user_changes.settled().await;
     // The database closes before the lock goes.
     drop(auth);
     drop(lock);
@@ -593,14 +602,18 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
 }
 
 /// The database of `data` with the core schema, its pending core migrations run, and the auth tables and guard.
-fn open_database(data: &Path, manager_roles: &[String]) -> anyhow::Result<Database> {
+fn open_database(
+    data: &Path,
+    manager_roles: &[String],
+    on_user_changes: Box<dyn Fn(Vec<ferrobase_data::UserChange>) + Send>,
+) -> anyhow::Result<Database> {
     let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
     let mut schema = Schema::from_compiled(&PackageName::core(), &compiled).context("the core schema")?;
     schema.validate().context("the core schema")?;
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
-    let database =
-        Database::open(&db_dir, schema, Options::default()).with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
+    let database = Database::open(&db_dir, schema, Options { on_user_changes, ..Options::default() })
+        .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     let migrations = vec![core_package::migrations()];
     database
         .with_writer(move |conn| ferrobase_migrate::up(conn, &migrations))

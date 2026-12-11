@@ -393,6 +393,26 @@ impl Auth {
         Ok(count)
     }
 
+    /// `user_disabled` when `user` is disabled (review 15, item 1). Each bearer route of `/api/auth` calls it after
+    /// [`Auth::bearer`]: a disable by another path ends the sessions just after its commit, and this read covers the
+    /// time before that end, and an end that failed and waits for its next try. The bearer check itself reads no row
+    /// (spec 9.4).
+    ///
+    /// # Errors
+    ///
+    /// `user_disabled`, `storage`.
+    pub fn refuse_disabled(&self, user: &UserId) -> AuthResult<()> {
+        let id = user.to_string();
+        let disabled: Option<bool> = self
+            .db
+            .auth_read(move |conn| conn.query_row("SELECT disabled FROM users WHERE id = ?1", [id], |row| row.get(0)).optional())
+            .map_err(storage)?;
+        if disabled == Some(true) {
+            return Err(user_disabled());
+        }
+        Ok(())
+    }
+
     /// True when the session is in the ended-session set (no database read).
     #[must_use]
     pub fn is_ended(&self, session: &str) -> bool {

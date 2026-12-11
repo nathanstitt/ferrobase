@@ -280,6 +280,12 @@ pub struct Auth {
     /// The held step of the tests in `flush_last_used`: between the read of the uses and the write.
     #[cfg(feature = "test-support")]
     flush_hold: Mutex<Option<HeldStep>>,
+    /// The held step of the tests in the effect of a user change: after the sockets close, before the write.
+    #[cfg(feature = "test-support")]
+    user_change_hold: Mutex<Option<HeldStep>>,
+    /// Set by a test: the next write of a user change fails.
+    #[cfg(feature = "test-support")]
+    user_change_failure: std::sync::atomic::AtomicBool,
 }
 
 /// A step that a test holds: the code says that it reached the step, then waits for the release.
@@ -346,6 +352,10 @@ impl Auth {
             control_gate: Mutex::default(),
             #[cfg(feature = "test-support")]
             flush_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            user_change_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
         auth.fill_ended_set()?;
         auth.start_timers()?;
@@ -489,6 +499,34 @@ impl Auth {
         let (release_tx, release) = std::sync::mpsc::channel();
         *self.flush_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
         (reached_rx, release_tx)
+    }
+
+    /// Holds the next effect of a disable or a delete of a user between the close of the sockets and the write that
+    /// ends the sessions. The first value says that the effect reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_user_change_end(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.user_change_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The held step of a user change, once.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_user_change_hold(&self) -> Option<HeldStep> {
+        self.user_change_hold.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The next write of the effect of a user change fails, as a failure of the database would.
+    #[cfg(feature = "test-support")]
+    pub fn fail_next_user_change(&self) {
+        self.user_change_failure.store(true, Ordering::SeqCst);
+    }
+
+    /// True once after [`Auth::fail_next_user_change`].
+    #[cfg(feature = "test-support")]
+    pub(crate) fn take_user_change_failure(&self) -> bool {
+        self.user_change_failure.swap(false, Ordering::SeqCst)
     }
 
     /// The held step of `flush_last_used`, once.

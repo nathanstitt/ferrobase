@@ -154,23 +154,32 @@ fn a_change_of_role_reaches_on_user_changes_on_each_path() {
     let (db, seen) = open(dir.path(), true);
     with_alice(&db);
     let alice = id("alice");
-    let role = |kind: &str| UserChange { user: alice.clone(), kind: kind.into() };
-    // Raw SQL: the trigger's insert passes the guard, and the writer empties the table after the closure. Raw SQL makes
+    let role = |n: i64| UserChange { n, user: alice.clone(), kind: "role".into() };
+    // Raw SQL: the trigger's insert passes the guard, and the writer gives the new row after the closure. Raw SQL makes
     // no commit: the change reaches auth through the table only.
     let commits = seen.commits().len();
     raw(&db, "UPDATE users SET role = 'admin'").unwrap();
-    assert_eq!(seen.user_changes(), [role("role")]);
+    assert_eq!(seen.user_changes(), [role(1)]);
     assert_eq!(seen.commits().len(), commits);
-    // A system write.
+    // A system write: only its own new row is given.
     let set = auth_fixture::row(&[("role", auth_fixture::text("owner"))]);
     db.system_write(vec![ferrobase_data::Op::Update { collection: auth_fixture::users(), id: alice.clone().into(), set }], |_| Ok(()))
         .unwrap();
-    assert_eq!(seen.user_changes(), [role("role"), role("role")]);
+    assert_eq!(seen.user_changes(), [role(1), role(2)]);
     // No change of the value: nothing.
     raw(&db, "UPDATE users SET role = 'owner'").unwrap();
     assert_eq!(seen.user_changes().len(), 2);
-    assert_eq!(db.auth_read(|conn| conn.query_row("SELECT count(*) FROM _changes", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
+    // The writer never deletes a row: the auth crate deletes it with its effect (review 15, item 1).
+    let rows = || db.auth_read(|conn| conn.query_row("SELECT count(*) FROM _changes", [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(rows(), 2);
     assert_eq!(GUARD.changes_table, "_changes");
+    // After `user_changes_again`, the next write path gives each row again (an effect that failed is tried again).
+    db.user_changes_again();
+    db.system_write(vec![insert_user("bob", &[])], |_| Ok(())).unwrap();
+    assert_eq!(seen.user_changes(), [role(1), role(2), role(1), role(2)]);
+    // Once: the write after it gives nothing.
+    db.system_write(vec![insert_user("carol", &[])], |_| Ok(())).unwrap();
+    assert_eq!(seen.user_changes().len(), 4);
 }
 
 #[test]
@@ -191,5 +200,5 @@ fn rows_left_in_the_changes_table_are_given_when_the_guard_is_set() {
     let db = Database::open(&dir.path().join("db"), auth_fixture::schema(), options).unwrap();
     assert!(seen.user_changes().is_empty());
     db.guard_auth(GUARD).unwrap();
-    assert_eq!(seen.user_changes(), [UserChange { user: "u1".into(), kind: "deleted".into() }]);
+    assert_eq!(seen.user_changes(), [UserChange { n: 1, user: "u1".into(), kind: "deleted".into() }]);
 }

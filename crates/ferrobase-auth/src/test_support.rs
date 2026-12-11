@@ -81,6 +81,7 @@ pub struct TestAuth {
     hub: Arc<Hub>,
     mailer: Arc<CaptureMailer>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
+    cell: Arc<UserChanges>,
     users_made: AtomicUsize,
     server: Option<Running>,
     dir: Option<tempfile::TempDir>,
@@ -352,6 +353,7 @@ impl TestAuth {
             hub,
             mailer,
             user_changes,
+            cell,
             users_made: AtomicUsize::new(0),
             server: Some(Running { task, stop, control, stop_control }),
             dir: Some(dir),
@@ -395,6 +397,12 @@ impl TestAuth {
     #[must_use]
     pub fn auth(&self) -> &Arc<Auth> {
         &self.auth
+    }
+
+    /// Ends when the auth service has handled each `users` change that the writer gave so far (review 15, item 3): a
+    /// test then sees the effect of a write that it made, with no wait on a time.
+    pub async fn user_changes_settled(&self) {
+        self.cell.settled().await;
     }
 
     /// The hub of `/ws`.

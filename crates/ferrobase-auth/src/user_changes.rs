@@ -1,28 +1,43 @@
 //! Each `users` commit reaches auth (rulings R-c and R-f; spec 9.4, 29a; plan Task 15). The triggers of `users` write
-//! `_auth_changes`; the writer drains it after each write path and gives the rows to `Options::on_user_changes` on the
-//! writer thread. That callback must not wait, and the effects need the writer, so [`UserChanges`] puts the rows on a
-//! channel, and one worker thread gives them to [`Auth::users_changed`].
+//! `_auth_changes`; the writer gives the new rows to `Options::on_user_changes` on the writer thread, after each write
+//! path. That callback must not wait, and the effects need the writer, so [`UserChanges`] puts the rows on a channel,
+//! and one worker thread gives them to [`Auth::users_changed`].
+//!
+//! A row leaves `_auth_changes` only in the transaction that does its effect (review 15, item 1). So a stop between a
+//! commit and its effect, or an effect that fails, loses no change: the next open gives each row that is left, and a
+//! failed effect asks the writer to give the rows again at its next write path.
 //!
 //! The database is opened before the auth service (`Auth::open` needs it), so the callback is made first and the
-//! service is attached after: [`UserChanges::attach`] does the rows that came before (rows that a stop left, given at
+//! service is attached after: [`UserChanges::attach`] does the rows that came before (each row that is left, given at
 //! `install`) on the caller's thread, before the server listens, and then starts the worker.
 use std::sync::{
     Arc, Mutex, PoisonError, Weak,
+    atomic::{AtomicU64, Ordering},
     mpsc::{Receiver, Sender, channel},
 };
 
 use ferrobase_data::{UserChange, UserId, WriteError};
+use rusqlite::{OptionalExtension as _, params};
 
 use crate::{
     AuthError, AuthResult,
-    service::{Actor, Auth},
-    sessions::{Which, storage},
+    service::Auth,
+    sessions::{Ended, Which, storage},
 };
+
+/// The batches that the callback sent and the worker handled, for a test that waits until each is handled.
+#[derive(Default)]
+struct Counts {
+    sent: AtomicU64,
+    handled: AtomicU64,
+    changed: tokio::sync::Notify,
+}
 
 /// The cell between `Options::on_user_changes` and the auth service.
 pub struct UserChanges {
     sender: Mutex<Sender<Vec<UserChange>>>,
     receiver: Mutex<Option<Receiver<Vec<UserChange>>>>,
+    counts: Arc<Counts>,
 }
 
 impl std::fmt::Debug for UserChanges {
@@ -36,15 +51,18 @@ impl UserChanges {
     #[must_use]
     pub fn new() -> Arc<UserChanges> {
         let (sender, receiver) = channel();
-        Arc::new(UserChanges { sender: Mutex::new(sender), receiver: Mutex::new(Some(receiver)) })
+        Arc::new(UserChanges { sender: Mutex::new(sender), receiver: Mutex::new(Some(receiver)), counts: Arc::default() })
     }
 
     /// The callback for `Options::on_user_changes`. It never waits: it puts the rows on the channel.
     #[must_use = "the callback does nothing until it is put in the database options"]
     pub fn callback(&self) -> Box<dyn Fn(Vec<UserChange>) + Send> {
         let sender = self.sender.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let counts = self.counts.clone();
         Box::new(move |changes| {
+            counts.sent.fetch_add(1, Ordering::SeqCst);
             if sender.send(changes).is_err() {
+                // The rows stay in the table: the next open gives them.
                 tracing::error!("the user changes have no receiver: the auth service is gone");
             }
         })
@@ -63,76 +81,151 @@ impl UserChanges {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or_else(|| AuthError::storage("the user changes are attached already"))?;
-        while let Ok(changes) = receiver.try_recv() {
+        let counts = self.counts.clone();
+        let handle = move |auth: &Auth, changes: Vec<UserChange>| {
             auth.users_changed(changes);
+            counts.handled.fetch_add(1, Ordering::SeqCst);
+            counts.changed.notify_waiters();
+        };
+        while let Ok(changes) = receiver.try_recv() {
+            handle(auth, changes);
         }
         let service: Weak<Auth> = Arc::downgrade(auth);
         std::thread::Builder::new()
             .name("ferrobase-auth-user-changes".into())
             .spawn(move || {
                 while let Ok(changes) = receiver.recv() {
-                    // A service that has stopped needs no change: its sessions and sockets are gone with it.
+                    // A service that has stopped does nothing: the rows stay in the table for the next open.
                     if let Some(auth) = service.upgrade() {
-                        auth.users_changed(changes);
+                        handle(&auth, changes);
                     }
                 }
             })
             .map_err(|error| AuthError::storage(format!("the thread of the user changes does not start: {error}")))?;
         Ok(())
     }
+
+    /// Ends when each batch that the callback sent so far is handled. A test seam: it waits for an event.
+    pub async fn settled(&self) {
+        loop {
+            let changed = self.counts.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the counts are read, so a change between the read and the wait is not lost.
+            changed.as_mut().enable();
+            if self.counts.handled.load(Ordering::SeqCst) >= self.counts.sent.load(Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
+    }
 }
 
 impl Auth {
     /// The effect of spec 29a for each `users` change, whoever wrote it (rulings R-c and R-f; decisions P11 and P13). A
-    /// delete or a disable ends each session of the user (the rows, the ended-session set, the pending steps, and the
-    /// impersonation sessions on and by the user) and closes each socket of the user with 4003, API tokens included.
-    /// `superuser` false ends the impersonation sessions that the user started. A change of `role` closes the user's
-    /// sockets with 4004 and keeps the sessions. An end that an auth function did already is a no-op.
+    /// delete or a disable closes each socket of the user with 4003 (API tokens included) at once, then ends each
+    /// session of the user (the rows, the ended-session set, the pending steps, and the impersonation sessions on and
+    /// by the user). `superuser` false ends the impersonation sessions that the user started. A change of `role` closes
+    /// the user's sockets with 4004 and keeps the sessions.
+    ///
+    /// Each change row leaves `_auth_changes` in the transaction of its effect (review 15, item 1). A row that is gone
+    /// was done already (a change can come two times), and is skipped. A failed effect keeps its row and asks the
+    /// writer to give the rows again at its next write path.
     ///
     /// It waits for the writer: never call it on the writer thread ([`UserChanges`] calls it on its worker).
     pub fn users_changed(&self, changes: Vec<UserChange>) {
         for change in changes {
-            let user = UserId::from(change.user.clone());
-            let done = match change.kind.as_str() {
-                kind @ ("deleted" | "disabled") => self.end_user_sessions(&user, kind).map(|_| self.sockets.end_user(&user)),
-                "superuser_removed" => {
-                    self.end_sessions(Which::ImpersonationBy(&user), "superuser_removed", &Actor::System, None).map(|_| ())
+            match self.user_change_is_open(&change) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::error!(code = error.code, message = %error.message, "a user change cannot be read");
+                    self.db.user_changes_again();
+                    continue;
                 }
-                "role" => {
-                    self.sockets.refresh_user(&user);
-                    Ok(())
-                }
-                other => {
-                    tracing::error!(kind = other, "a user change of an unknown kind");
-                    Ok(())
-                }
-            };
-            if let Err(error) = done {
-                tracing::error!(kind = %change.kind, code = error.code, message = %error.message, "a user change was not applied");
-                // The sockets close all the same: a socket must not outlive a user that is gone or disabled.
-                if matches!(change.kind.as_str(), "deleted" | "disabled") {
-                    self.sockets.end_user(&user);
-                }
+            }
+            if let Err(error) = self.apply_user_change(&change) {
+                tracing::error!(
+                    kind = %change.kind,
+                    code = error.code,
+                    message = %error.message,
+                    "a user change was not applied; it is tried again at the next commit"
+                );
+                self.db.user_changes_again();
             }
         }
     }
 
-    /// Ends each session of `user` and each session that one of them started, the impersonation sessions that the user
-    /// started, and the pending steps, with `reason`.
-    fn end_user_sessions(&self, user: &UserId, reason: &str) -> AuthResult<usize> {
-        let auth = self.arc()?;
-        let now = self.timer.now_ms();
-        let (user, reason) = (user.clone(), reason.to_string());
-        let (_, ended) = self
+    /// True while the row of `change` is in `_auth_changes`.
+    fn user_change_is_open(&self, change: &UserChange) -> AuthResult<bool> {
+        let (n, user, kind) = (change.n, change.user.clone(), change.kind.clone());
+        let found = self
             .db
-            .system_write(Vec::new(), move |tx| -> Result<_, WriteError> {
-                let mut ended = auth.end_all_in(tx, &user, &reason, now)?;
-                ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&user), &reason, now)?);
-                Ok(ended)
+            .auth_read(move |conn| {
+                conn.query_row("SELECT 1 FROM _auth_changes WHERE n = ?1 AND user = ?2 AND kind = ?3", params![n, user, kind], |_| Ok(()))
+                    .optional()
             })
             .map_err(storage)?;
-        let count = ended.len();
+        Ok(found.is_some())
+    }
+
+    /// The effect of one change, and the delete of its row in the same transaction.
+    fn apply_user_change(&self, change: &UserChange) -> AuthResult<()> {
+        let user = UserId::from(change.user.clone());
+        match change.kind.as_str() {
+            "deleted" | "disabled" => {
+                // The row says it already: the sockets close first (review 15, item 2).
+                self.sockets.end_user(&user);
+                #[cfg(feature = "test-support")]
+                if let Some(step) = self.take_user_change_hold() {
+                    step.wait();
+                }
+                let reason = if change.kind == "deleted" { "deleted" } else { "disabled" };
+                self.end_with_row(change, move |auth, tx, now| {
+                    let mut ended = auth.end_all_in(tx, &user, reason, now)?;
+                    ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&user), reason, now)?);
+                    Ok(ended)
+                })
+            }
+            "superuser_removed" => self.end_with_row(change, move |auth, tx, now| {
+                Ok(auth.ended_in(tx, Which::ImpersonationBy(&user), "superuser_removed", now)?)
+            }),
+            "role" => {
+                self.sockets.refresh_user(&user);
+                self.end_with_row(change, |_, _, _| Ok(Vec::new()))
+            }
+            other => {
+                tracing::error!(kind = other, "a user change of an unknown kind; its row goes");
+                self.end_with_row(change, |_, _, _| Ok(Vec::new()))
+            }
+        }
+    }
+
+    /// One system write: the delete of the row of `change`, and the ends of `end`; then the ended-session set and the
+    /// sockets.
+    fn end_with_row(
+        &self,
+        change: &UserChange,
+        end: impl FnOnce(&Auth, &rusqlite::Transaction<'_>, i64) -> Result<Ended, WriteError> + Send + 'static,
+    ) -> AuthResult<()> {
+        #[cfg(feature = "test-support")]
+        if self.take_user_change_failure() {
+            return Err(AuthError::storage("a failure that a test asked for"));
+        }
+        let auth = self.arc()?;
+        let now = self.timer.now_ms();
+        let (n, user, kind) = (change.n, change.user.clone(), change.kind.clone());
+        let (_, ended) = self
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<Ended, WriteError> {
+                let deleted = tx.execute("DELETE FROM _auth_changes WHERE n = ?1 AND user = ?2 AND kind = ?3", params![n, user, kind])?;
+                // Gone: another delivery of the same row did it.
+                if deleted == 0 {
+                    return Ok(Vec::new());
+                }
+                end(&auth, tx, now)
+            })
+            .map_err(storage)?;
         self.after_end(ended);
-        Ok(count)
+        Ok(())
     }
 }

@@ -82,12 +82,15 @@ async fn gets_commit(client: &mut Client, seq: u64) {
     }
 }
 
-/// The close of `held`'s socket with `close` (the test waits on the event), then a marker write that B's socket gets
-/// and `held`'s does not. With `tokens_live`, the old access token is also `session_ended` on HTTP and in a new `hello`.
+/// The close of `held`'s socket with `close`, then a marker write that B's socket gets and `held`'s does not. With
+/// `tokens_live`, the old access token is also `session_ended` on HTTP and in a new `hello`.
+///
+/// The revoke has returned, and the user changes that it made are handled (review 15, item 3): a `ping` then must find
+/// a closed socket. A `pong` is an open socket, and the assertion fails at once (no wait on a close that never comes).
 async fn assert_revoked(scene: &mut Scene, which: fn(&mut Scene) -> &mut Held, close: u16, tokens_live: bool) {
+    scene.auth.user_changes_settled().await;
     let held = which(scene);
-    let closed = held.client.read_close().await;
-    assert_eq!(closed.map(|(code, _)| code), Some(close), "the close code");
+    assert_eq!(held.client.close_before_pong().await, Some(close), "the close code");
     let seq = scene.marker().await;
     gets_commit(&mut scene.b.client, seq).await;
     let held = which(scene);
@@ -221,6 +224,98 @@ async fn control_end_sessions() {
     assert_revoked(&mut scene, a2, 4003, true).await;
 }
 
+/// The live sessions of `user`.
+fn live_rows(auth: &TestAuth, user: &str) -> i64 {
+    let user = user.to_string();
+    auth.database()
+        .auth_read(move |conn| {
+            conn.query_row("SELECT count(*) FROM _sessions WHERE user = ?1 AND ended_at IS NULL", [user], |row| row.get(0))
+        })
+        .expect("the sessions")
+}
+
+/// Review 15, item 1 (probe p1): a disable that commits while no server runs (as a stop between a commit and the
+/// worker leaves it) stays in `_auth_changes`, and the next start applies it before it serves: the session is ended,
+/// and its access token is refused. The positive control: another user's session is live.
+#[tokio::test]
+async fn a_change_left_by_a_stop_is_applied_at_the_start() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let other = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let kept = auth.sign_in(&other).await;
+    let stopped = auth.stop().await;
+    {
+        let (db, _clock) = stopped.open_database();
+        let id = user.id.clone();
+        db.system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("a disable with no server");
+    }
+    let auth = stopped.start().await.expect("a start");
+    assert_eq!(live_rows(&auth, &user.id), 0, "the session ended at the start");
+    let me = auth.http().with_bearer(&signed.access_token).get("/api/auth/me").await;
+    assert_eq!(me.status, 401, "{me:?}");
+    assert_eq!(auth.http().with_bearer(&kept.access_token).get("/api/auth/me").await.status, 200);
+}
+
+/// Review 15, item 1: a worker write that fails leaves the change row, and the next commit gives it again: the session
+/// then ends. Until then the user is disabled with a live session, and `/me` refuses the disabled user.
+#[tokio::test]
+async fn a_failed_change_is_tried_again_at_the_next_commit() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    scene.auth.auth().fail_next_user_change();
+    system_sql(&scene.auth, "UPDATE users SET disabled = 1 WHERE id = ?1", &scene.a.id).await;
+    scene.auth.user_changes_settled().await;
+    assert_eq!(live_rows(&scene.auth, &scene.a.id), 2, "the failed write ended nothing");
+    let me = scene.auth.http().with_bearer(&scene.a2.signed.access_token).get("/api/auth/me").await;
+    assert_eq!((me.status, code(&me).as_str()), (403, "user_disabled"), "{me:?}");
+    // The next commit gives the change again.
+    scene.marker().await;
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_eq!(live_rows(&scene.auth, &scene.a.id), 0, "the retry ended the sessions");
+}
+
+/// Review 15, item 2: a disable by another path closes the user's sockets before the worker's write that ends the
+/// sessions: while that write is held, the socket is closed already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sockets_close_before_the_end_is_written() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let (reached, release) = scene.auth.auth().hold_user_change_end();
+    system_sql(&scene.auth, "UPDATE users SET disabled = 1 WHERE id = ?1", &scene.a.id).await;
+    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker reached its write");
+    assert_eq!(scene.a1.client.close_before_pong().await, Some(4003), "closed while the write is held");
+    release.send(()).expect("the release");
+    scene.auth.user_changes_settled().await;
+    assert_eq!(live_rows(&scene.auth, &scene.a.id), 0);
+}
+
+/// Review 15, item 5: a user session's socket closes at the session's absolute limit, on the server's clock, not at
+/// the next trim.
+#[tokio::test]
+async fn a_user_socket_closes_at_the_absolute_limit() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let now = scene.auth.clock().now_ms();
+    let (id, at) = (scene.a2.signed.session.clone(), now + 60_000);
+    scene
+        .auth
+        .database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute("UPDATE _sessions SET expires_at = ?1 WHERE id = ?2", rusqlite::params![at, id])?;
+            Ok::<(), WriteError>(())
+        })
+        .expect("a near limit");
+    let (mut client, ready) = scene.auth.socket(&scene.a2.signed.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    // The wait of the test clock starts when `hello` makes it, before `ready` goes out: no wait for it is needed, and
+    // with no wait (no expiry) the assertion below fails at once.
+    scene.auth.clock().set(at);
+    assert_eq!(client.close_before_pong().await, Some(4003));
+    assert_open(&mut scene, a1).await;
+}
+
 /// Plan Task 13 and 15: an identity with `expires_at` (an impersonation session) closes its socket at that time, with
 /// 4003, through the server's clock.
 #[tokio::test]
@@ -247,7 +342,7 @@ async fn revoke_at_expiry() {
     gets_commit(&mut client, seq).await;
     client.expect_nothing_before_pong().await;
     scene.auth.clock().set(expires_at);
-    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4003));
+    assert_eq!(client.close_before_pong().await, Some(4003));
     assert_open(&mut scene, a1).await;
 }
 
@@ -362,7 +457,7 @@ async fn hello_races_revoke() {
             // The end came after the join: `ready` may go out before the close.
             Ok(ready) if ready["t"] == "ready" => {
                 readies += 1;
-                assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4003));
+                assert_eq!(client.close_before_pong().await, Some(4003));
             }
             Ok(refused) => {
                 refusals += 1;
@@ -421,7 +516,8 @@ async fn a_role_change_between_the_read_and_the_join_gives_the_new_role() {
     auth.hub().until("a hello at the join", |hub| hub.hellos_at_join() == 1).await;
     let changed = auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": user.id, "role": "admin"}})).await;
     assert_eq!(changed["ok"], true, "{changed}");
-    assert_eq!(other.read_close().await.map(|(code, _)| code), Some(4004));
+    auth.user_changes_settled().await;
+    assert_eq!(other.close_before_pong().await, Some(4004));
     drop(gate);
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");

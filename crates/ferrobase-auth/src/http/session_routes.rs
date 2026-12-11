@@ -59,6 +59,8 @@ async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<C
     if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
         return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
     }
+    let user = caller.user.clone();
+    state.auth.blocking(move |auth| auth.refuse_disabled(&user)).await?;
     Ok(caller)
 }
 

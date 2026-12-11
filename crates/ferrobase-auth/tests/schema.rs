@@ -243,9 +243,11 @@ fn install_drops_unlisted_triggers_on_private_tables() {
 fn auth_changes_on_each_path() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, changes) = open(dir.path());
-    let seen = || std::mem::take(&mut *changes.lock().expect("lock"));
-    let change = |name: &str, kind: &str| UserChange { user: id(name), kind: kind.into() };
-    let empty = |db: &Database| assert_eq!(count(db, "SELECT count(*) FROM _auth_changes"), 0);
+    let seen = || std::mem::take(&mut *changes.lock().expect("lock")).into_iter().map(|c| (c.user, c.kind)).collect::<Vec<_>>();
+    let change = |name: &str, kind: &str| (id(name), kind.to_string());
+    // The writer never deletes a row (review 15, item 1): the auth service deletes it with its effect, and this test
+    // has no service. Each change is given one time all the same.
+    let kept = |db: &Database, rows: i64| assert_eq!(count(db, "SELECT count(*) FROM _auth_changes"), rows);
     system(&db, vec![user("root", true, false), user("bob", true, false), user("alice", false, false), user("carol", false, false)])
         .expect("users");
     db.system_write(Vec::new(), move |tx| {
@@ -257,11 +259,11 @@ fn auth_changes_on_each_path() {
     // A system write.
     system(&db, vec![update("alice", "role", Value::Text("admin".into()))]).expect("role");
     assert_eq!(seen(), [change("alice", "role")]);
-    empty(&db);
+    kept(&db, 1);
     // Raw SQL of server code, where spec 5.5 allows the statement.
     raw_for(&db, "UPDATE users SET role = 'owner' WHERE id = ?1", "alice").expect("raw role");
     assert_eq!(seen(), [change("alice", "role")]);
-    empty(&db);
+    kept(&db, 2);
     // The same value again: nothing.
     raw_for(&db, "UPDATE users SET role = 'owner' WHERE id = ?1", "alice").expect("same role");
     system(&db, vec![update("alice", "role", Value::Text("owner".into()))]).expect("same role");
@@ -270,7 +272,7 @@ fn auth_changes_on_each_path() {
     assert_eq!(seen(), [change("alice", "disabled")]);
     system(&db, vec![update("bob", "superuser", Value::Bool(false))]).expect("superuser");
     assert_eq!(seen(), [change("bob", "superuser_removed")]);
-    empty(&db);
+    kept(&db, 4);
     // A delete by raw SQL: the change, and the private rows of the user go too.
     raw_for(&db, "DELETE FROM users WHERE id = ?1", "carol").expect("raw delete");
     assert_eq!(seen(), [change("carol", "deleted")]);
@@ -280,7 +282,7 @@ fn auth_changes_on_each_path() {
     assert_eq!(seen(), [change("alice", "deleted")]);
     system(&db, vec![delete("alice")]).expect("system delete");
     assert_eq!(seen(), [change("alice", "deleted")]);
-    empty(&db);
+    kept(&db, 7);
     // Raw SQL cannot write the table itself.
     for sql in ["INSERT INTO _auth_changes (user, kind) VALUES ('x', 'role')", "DELETE FROM _auth_changes"] {
         let error = raw(&db, sql.into()).expect_err(sql);
@@ -300,8 +302,10 @@ fn rows_left_in_auth_changes_are_given_at_the_next_open() {
     let (db, changes) = open_bare(dir.path());
     assert_eq!(*changes.lock().expect("lock"), []);
     install(&db).expect("install");
-    assert_eq!(*changes.lock().expect("lock"), [UserChange { user: "u1".into(), kind: "disabled".into() }]);
-    assert_eq!(count(&db, "SELECT count(*) FROM _auth_changes"), 0);
+    let given: Vec<(String, String)> = changes.lock().expect("lock").iter().map(|c| (c.user.clone(), c.kind.clone())).collect();
+    assert_eq!(given, [("u1".to_string(), "disabled".to_string())]);
+    // The row stays until the auth service does its effect (review 15, item 1); this test has no service.
+    assert_eq!(count(&db, "SELECT count(*) FROM _auth_changes"), 1);
 }
 
 fn last_superuser(result: Result<u64, WriteError>) {
@@ -448,7 +452,7 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
     // One row of each table for each of two users. Each value is a fixed text, number or blob; the table name and the
     // column names come from the database's own list of the private tables.
     system(&db, vec![user("gone", false, false), user("stays", false, false)]).expect("users");
-    // The writer empties `_auth_changes` after each write, so it has no rows to count.
+    // `_auth_changes` is the log of the changes, which the auth service empties with their effects: not counted here.
     let tables: Vec<&'static str> = with_user.iter().copied().filter(|table| *table != "_auth_changes").collect();
     let shapes: Vec<(&'static str, Columns)> = tables.iter().map(|table| (*table, columns(&db, table))).collect();
     db.system_write(Vec::new(), move |tx| {

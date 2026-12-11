@@ -1509,6 +1509,24 @@ impl Client {
         }
     }
 
+    /// Sends a `ping` and reads until the socket closes, and returns the close code (`None` for none). For a test whose
+    /// revoke has returned: the socket must be closed then, so a `pong` fails the assertion at once, with no wait on a
+    /// close that never comes. Frames before the close (a commit that came first) are skipped.
+    ///
+    /// # Panics
+    ///
+    /// When the `pong` comes: the socket is still open.
+    pub async fn close_before_pong(&mut self) -> Option<u16> {
+        // The server may have closed the socket already: a failed send is no error here.
+        let _ = self.try_send_text(json!({"t": "ping"}).to_string()).await;
+        loop {
+            match self.next_or_close().await {
+                Ok(frame) => assert_ne!(frame["t"], "pong", "the socket is still open: {frame}"),
+                Err(code) => return code,
+            }
+        }
+    }
+
     /// The next message, or `None` when none comes within `wait`. Panics when the socket closes.
     pub async fn next_within(&mut self, wait: Duration) -> Option<Value> {
         if let Some(message) = self.backlog.pop_front() {

@@ -85,7 +85,7 @@ async fn refresh_reuse_ends_session() {
     // B is now the previous token, after its grace time: reuse.
     let reuse = refresh(&auth, &second).await;
     assert_eq!((reuse.status, code(&reuse).as_str()), (401, "invalid_refresh"));
-    assert_eq!(socket.read_close().await.map(|(close, _)| close), Some(4003), "the open socket of the session closes");
+    assert_eq!(socket.close_before_pong().await, Some(4003), "the open socket of the session closes");
     let current = refresh(&auth, &third).await;
     assert_eq!((current.status, code(&current).as_str()), (401, "invalid_refresh"), "the thief's token is refused too");
     let used = whoami(&auth, &access).await;

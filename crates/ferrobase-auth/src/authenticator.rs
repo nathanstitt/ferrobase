@@ -177,8 +177,9 @@ impl Authenticator for AuthAuthenticator {
         };
         auth.note_use(&claims.sid, now);
         let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
-        // An impersonation session has no refresh: its socket ends with the session (Task 15 closes it then).
-        let expires_at = (kind == SessionKind::Impersonation).then_some(row.expires_at);
+        // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
+        // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
+        let expires_at = Some(row.expires_at);
         Ok(Identity {
             user: User { id: UserId::from(claims.sub), role },
             kind,

@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     thread::JoinHandle,
@@ -208,15 +209,19 @@ pub struct Options {
     pub wait_for_disk: bool,
     /// Gets the rows that the triggers of the auth crate wrote into its changes table (ruling R-f), in their order, on the
     /// writer thread after the commit that made them: after a write batch, after a system write, after a
-    /// [`Database::with_writer`] closure, and one time at [`Database::guard_auth`] for rows that a stop left. It must not
-    /// block. A panic in it is logged.
+    /// [`Database::with_writer`] closure, and at [`Database::guard_auth`] each row that is in the table. The writer
+    /// never deletes a row: the auth crate deletes it with its effect (review 15, item 1), so a row that a stop or a
+    /// failed effect left is given again at the next open, or at the next write path after
+    /// [`Database::user_changes_again`]. It must not block. A panic in it is logged.
     pub on_user_changes: Box<dyn Fn(Vec<UserChange>) + Send>,
 }
 
-/// One row of the changes table of the auth crate: a user, and the kind of the change (`role`, `disabled`,
-/// `superuser_removed`, `deleted`).
+/// One row of the changes table of the auth crate: its number, a user, and the kind of the change (`role`,
+/// `disabled`, `superuser_removed`, `deleted`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserChange {
+    /// The number of the row (`n`): the auth crate deletes the row by it.
+    pub n: i64,
     /// The id of the user.
     pub user: String,
     /// The kind of the change, as the trigger wrote it.
@@ -1362,12 +1367,13 @@ fn write_batch(
         return replay(stored, hash).map(|applied| (applied, Vec::new()));
     }
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
+    let mark = changes_mark(&tx, auth).map_err(write_storage)?;
     let mut batch = Batch { seq, deleted: Deleted::default() };
     for op in ops {
         apply(&tx, schema, hooks, Some(user), feed, &mut batch, op)?;
     }
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
-    let changes = drain_user_changes(&tx, auth).map_err(write_storage)?;
+    let changes = read_user_changes(&tx, auth, mark).map_err(write_storage)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {
@@ -1391,21 +1397,33 @@ fn write_batch(
 struct Auth<'a> {
     guard: Option<&'a AuthGuard>,
     scope: &'a ScopeFlag,
+    /// Set by [`Database::user_changes_again`]: the next write path reads each row of the changes table.
+    again: &'a AtomicBool,
 }
 
-/// Empties the changes table of the guard (ruling R-f), in the auth scope, and gives its rows in the order of `n`. With
-/// no guard there is no table, and nothing. The statement is not cached: it is prepared in the scope.
-fn drain_user_changes(conn: &Connection, auth: Auth<'_>) -> rusqlite::Result<Vec<UserChange>> {
-    let Some(guard) = auth.guard else { return Ok(Vec::new()) };
+/// Where a write path starts to read the changes table (review 15, item 1): after its last row now, so that the path
+/// gives only the rows that it adds; or at the start of the table when [`Database::user_changes_again`] asked for each
+/// row again. `None` with no guard. A row is never deleted here: the auth crate deletes it in the transaction that does
+/// its effect, so a stop or a failed effect loses no change. The statement is not cached: it is prepared in the scope.
+fn changes_mark(conn: &Connection, auth: Auth<'_>) -> rusqlite::Result<Option<i64>> {
+    let Some(guard) = auth.guard else { return Ok(None) };
+    if auth.again.swap(false, Ordering::SeqCst) {
+        return Ok(Some(0));
+    }
     let _scope = auth.scope.enter();
     // The table name is a constant of the auth crate, checked by `guard_auth`; no value of a row is in the text.
-    let sql = format!("DELETE FROM \"{}\" RETURNING \"n\", \"user\", \"kind\"", guard.changes_table);
-    let mut rows: Vec<(i64, UserChange)> = conn
-        .prepare(&sql)?
-        .query_map([], |r| Ok((r.get(0)?, UserChange { user: r.get(1)?, kind: r.get(2)? })))?
-        .collect::<rusqlite::Result<_>>()?;
-    rows.sort_by_key(|(n, _)| *n);
-    Ok(rows.into_iter().map(|(_, change)| change).collect())
+    let sql = format!("SELECT coalesce(max(\"n\"), 0) FROM \"{}\"", guard.changes_table);
+    conn.query_row(&sql, [], |r| r.get(0)).map(Some)
+}
+
+/// The rows of the changes table of the guard (ruling R-f) after `after` (see [`changes_mark`]), in the order of `n`,
+/// read in the auth scope. With no guard there is no table, and nothing.
+fn read_user_changes(conn: &Connection, auth: Auth<'_>, after: Option<i64>) -> rusqlite::Result<Vec<UserChange>> {
+    let (Some(guard), Some(after)) = (auth.guard, after) else { return Ok(Vec::new()) };
+    let _scope = auth.scope.enter();
+    // The table name is a constant of the auth crate, checked by `guard_auth`; no value of a row is in the text.
+    let sql = format!("SELECT \"n\", \"user\", \"kind\" FROM \"{}\" WHERE \"n\" > ?1 ORDER BY \"n\"", guard.changes_table);
+    conn.prepare(&sql)?.query_map([after], |r| Ok(UserChange { n: r.get(0)?, user: r.get(1)?, kind: r.get(2)? }))?.collect()
 }
 
 /// Gives the drained rows to the callback; a panic in it is logged.
@@ -1419,12 +1437,18 @@ fn deliver_user_changes(on_user_changes: &dyn Fn(Vec<UserChange>), changes: Vec<
     }
 }
 
-/// Empties the changes table in a transaction of its own, after a `with_writer` closure or at `guard_auth`, and
-/// gives the rows to the callback after the commit. A failure leaves the rows for the next write path.
-fn drain_alone(conn: &mut Connection, auth: Auth<'_>, on_user_changes: &dyn Fn(Vec<UserChange>)) -> rusqlite::Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let changes = drain_user_changes(&tx, auth)?;
-    tx.commit()?;
+/// After a write path that rolled back (its mark may have taken a request to read each change again): the next path
+/// reads each row. More reads than needed are harmless: the auth crate skips a row that is gone.
+fn mark_again_on_failure(guard: &Option<AuthGuard>, again: &AtomicBool) {
+    if guard.is_some() {
+        again.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Reads the changes table after `after`, after a `with_writer` closure or at `guard_auth` (`Some(0)`: each row), and
+/// gives the rows to the callback. A failure leaves the rows in the table.
+fn drain_alone(conn: &Connection, auth: Auth<'_>, after: Option<i64>, on_user_changes: &dyn Fn(Vec<UserChange>)) -> rusqlite::Result<()> {
+    let changes = read_user_changes(conn, auth, after)?;
     deliver_user_changes(on_user_changes, changes);
     Ok(())
 }
@@ -1445,6 +1469,7 @@ fn system_batch(
 ) -> Result<(u64, bool, Vec<UserChange>), WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
+    let mark = changes_mark(&tx, auth).map_err(write_storage)?;
     let mut batch = Batch { seq, deleted: Deleted::default() };
     let had_ops = !ops.is_empty();
     for op in ops {
@@ -1454,12 +1479,12 @@ fn system_batch(
     let number = |seq: i64| u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")));
     if !had_ops && feed.capture.recorded() == 0 {
         // Only private tables changed: they are not collections, so no new number and no commit event.
-        let changes = drain_user_changes(&tx, auth).map_err(write_storage)?;
+        let changes = read_user_changes(&tx, auth, mark).map_err(write_storage)?;
         tx.commit().map_err(write_storage)?;
         return Ok((number(seq - 1)?, false, changes));
     }
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
-    let changes = drain_user_changes(&tx, auth).map_err(write_storage)?;
+    let changes = read_user_changes(&tx, auth, mark).map_err(write_storage)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {
@@ -1564,6 +1589,8 @@ pub struct Database {
     guard: OnceLock<AuthGuard>,
     /// The writer's clock (`Options::clock`).
     clock: Arc<dyn Clock>,
+    /// Set by [`Database::user_changes_again`]; the writer reads it at its next write path.
+    again: Arc<AtomicBool>,
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -1698,6 +1725,7 @@ fn writer_loop(
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
     scope: ScopeFlag,
+    again: Arc<AtomicBool>,
 ) {
     let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _, on_user_changes } = options;
     // The factory must run here, on this thread.
@@ -1730,7 +1758,7 @@ fn writer_loop(
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let run = Run { user: &user, ops, at: now, key: key.as_ref().map(|(key, hash)| (key, hash)) };
-                let auth = Auth { guard: guard.as_ref(), scope: &scope };
+                let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, run, auth);
                 let answer = match result {
                     Ok((Applied::Replayed(seq), _)) => {
@@ -1749,6 +1777,8 @@ fn writer_loop(
                     }
                     Err(error) => {
                         capture.clear();
+                        // The batch rolled back: a request to read each change again goes to the next path.
+                        mark_again_on_failure(&guard, &again);
                         if let (Some((key, hash)), true) = (&key, error.is_decided()) {
                             store_refusal(&mut conn, &user, key, hash, now, &error);
                         }
@@ -1772,6 +1802,11 @@ fn writer_loop(
                     let _ = done.send(Err(WriterError::Storage(error)));
                     continue;
                 }
+                // The last change row before the closure: after it, the rows that its raw SQL added are given.
+                let mark = changes_mark(&conn, Auth { guard: guard.as_ref(), scope: &scope, again: &again }).unwrap_or_else(|error| {
+                    tracing::error!(error = %error, "the changes table was not read before a closure; each row is read after it");
+                    Some(0)
+                });
                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
                 // In the scope: the guard refuses a pragma that sets a value, and the restore may set one.
                 let restored = {
@@ -1819,8 +1854,9 @@ fn writer_loop(
                     // The closure may have set another authorizer, or none: the guard is set again (spec 5.5).
                     crate::guard::install(&conn, guard, scope.clone());
                     // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
-                    let auth = Auth { guard: Some(&guard), scope: &scope };
-                    if let Err(error) = drain_alone(&mut conn, auth, &on_user_changes) {
+                    let auth = Auth { guard: Some(&guard), scope: &scope, again: &again };
+                    if let Err(error) = drain_alone(&conn, auth, mark, &on_user_changes) {
+                        again.store(true, Ordering::SeqCst);
                         tracing::error!(error = %error, "the user changes of a closure were not read; the next write reads them");
                     }
                 }
@@ -1837,7 +1873,7 @@ fn writer_loop(
                 let now = clock.now_ms();
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
-                let auth = Auth { guard: guard.as_ref(), scope: &scope };
+                let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let ran = {
                     let _scope = scope.enter();
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1862,10 +1898,12 @@ fn writer_loop(
                     }
                     Ok(Err(error)) => {
                         capture.clear();
+                        mark_again_on_failure(&guard, &again);
                         Err(error)
                     }
                     Err(payload) => {
                         capture.clear();
+                        mark_again_on_failure(&guard, &again);
                         let message = panic_message(payload);
                         tracing::error!(panic = %message, "a system write panicked; it rolled back");
                         Err(WriteError::Storage(format!("the system write panicked: {message}")))
@@ -1876,9 +1914,9 @@ fn writer_loop(
             WriterCommand::Guard { guard: given, done } => {
                 crate::guard::install(&conn, given, scope.clone());
                 guard = Some(given);
-                // Rows that a stop left between a commit and its drain (ruling R-f).
-                let auth = Auth { guard: Some(&given), scope: &scope };
-                let _ = done.send(drain_alone(&mut conn, auth, &on_user_changes).map_err(WriterError::Storage));
+                // Each row that is in the table: a stop, or an effect of auth that failed, left it (review 15, item 1).
+                let auth = Auth { guard: Some(&given), scope: &scope, again: &again };
+                let _ = done.send(drain_alone(&conn, auth, Some(0), &on_user_changes).map_err(WriterError::Storage));
             }
             WriterCommand::Shutdown => break,
         }
@@ -2441,6 +2479,8 @@ impl Database {
         let writer_schema = schema.clone();
         let wait_for_disk = options.wait_for_disk;
         let clock = options.clock.clone();
+        let again = Arc::new(AtomicBool::new(false));
+        let writer_again = again.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -2456,7 +2496,7 @@ impl Database {
                 match opened {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
-                        let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, scope)));
+                        let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, scope, writer_again)));
                         if let Err(payload) = run {
                             // The callers see a storage error: their reply channel closes.
                             tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
@@ -2478,6 +2518,7 @@ impl Database {
             readers: Mutex::new(readers),
             guard: OnceLock::new(),
             clock,
+            again,
         })
     }
 
@@ -2586,6 +2627,12 @@ impl Database {
     /// [`Denied`] with the table and the column that the action would use outside the auth scope.
     pub fn auth_guard(guard: &AuthGuard, in_scope: bool, context: &rusqlite::hooks::AuthContext<'_>) -> Result<(), Denied> {
         crate::guard::decide(guard, in_scope, context)
+    }
+
+    /// Asks the writer to give each row of the changes table again at its next write path (review 15, item 1): the
+    /// auth crate calls it when the effect of a change failed, so the change is tried again at the next commit.
+    pub fn user_changes_again(&self) {
+        self.again.store(true, Ordering::SeqCst);
     }
 
     /// Runs `work` on a reader connection inside the auth scope: it may read the private tables.

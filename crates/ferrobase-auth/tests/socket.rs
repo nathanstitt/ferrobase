@@ -226,7 +226,8 @@ async fn hello_for_a_disabled_user() {
             Ok::<(), WriteError>(())
         })
         .expect("a disable");
-    assert_eq!(open.read_close().await.map(|(code, _)| code), Some(4003), "the open socket closes");
+    auth.user_changes_settled().await;
+    assert_eq!(open.close_before_pong().await, Some(4003), "the open socket closes");
     let (client, answer) = auth.socket(&signed.access_token).await;
     assert_refused(client, &answer, "session_ended", 4003).await;
 }

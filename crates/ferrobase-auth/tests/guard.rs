@@ -68,6 +68,11 @@ fn open(dir: &Path) -> (Database, Changes) {
     (db, changes)
 }
 
+/// The changes given so far, as (user, kind): the row number does not matter here.
+fn given(changes: &Changes) -> Vec<(String, String)> {
+    changes.lock().expect("lock").iter().map(|change| (change.user.clone(), change.kind.clone())).collect()
+}
+
 fn id(name: &str) -> String {
     test_id(name)
 }
@@ -270,7 +275,7 @@ fn state_pragmas_are_refused_outside_the_scope() {
     let replaced = db
         .with_writer(move |c| c.execute("INSERT OR REPLACE INTO users (id) VALUES (?1)", [off]).map_err(|e| explain_denied(e).to_string()));
     replaced.expect("writer").expect("replace");
-    assert_eq!(*changes.lock().expect("lock"), [UserChange { user: id("off"), kind: "deleted".into() }]);
+    assert_eq!(given(&changes), [(id("off"), "deleted".to_string())]);
     assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 2, "the delete trigger ran");
     let root = id("root");
     let error = db
@@ -347,7 +352,7 @@ fn sqlite_sequence_holds_no_private_counter() {
         |_| Ok(()),
     )
     .expect("disable");
-    assert_eq!(*changes.lock().expect("lock"), [UserChange { user: id("mallory"), kind: "disabled".into() }]);
+    assert_eq!(given(&changes), [(id("mallory"), "disabled".to_string())]);
 }
 
 /// Review item 6: a read of a table with no column (`count(*)`) names the table alone.
