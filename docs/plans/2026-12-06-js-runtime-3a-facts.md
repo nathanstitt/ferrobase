@@ -887,3 +887,36 @@ here; the made module 18,112 / 139 µs there, 18,149 / 135 µs here). The pool a
 idle runtime (78 against 68 µs for the example bundle; the review's 124 µs with the bridge) and 13 to 42 µs to the
 median of a call with a new runtime (inside the spread of the runs). The memory numbers of the same runs equal those of section 14
 within 1 %.
+
+### 14.2 The example app with its real server code (plan 2, Task 8, Step 3b, 2026-12-11)
+
+The bundle: `ferrobase build --app example` after Task 8 (a guard, two `before` hooks, a `beforeCommit` hook, an
+`after` hook, the job `note-digest`, the generated field references and the filter module of the client):
+`server/index.js` is 17,744 bytes. `call_load <dir>/server/index.js 10000 --empty-job`, release build, 3 runs on each
+system; each number is the median of the 3 runs with the lowest and the highest. `--empty-job` runs the added empty
+job, not `note-digest`, which reads its payload and the database that the tool does not give: so the time is the load
+of the real bundle and a call that does nothing. The engine has the `rust-alloc` feature of `rquickjs` (the ruling
+after review 6 of 3a). Linux: brokkr (as above), 24 cores; the load average of the last minute at the start of the
+runs: median 7.4 (from 3.4 to 20.9). macOS: the M4 Pro (as above), 14 cores; load median 370 (from 214 to 409): other
+work ran on the machine, so the macOS 99th percentiles are noisy.
+
+| Number | Linux | macOS |
+|---|---|---|
+| A call with a new runtime, engine, median, µs | 4,705 (4,638–4,718) | 1,527 (1,513–1,823) |
+| A call with a new runtime, engine, 99th percentile, µs | 5,563 (4,810–6,626) | 3,653 (3,284–26,018) |
+| A call with a new runtime, pool, median, µs | 4,776 (4,742–4,785) | 1,518 (1,453–1,524) |
+| A call on the idle runtime, engine, median, µs | 81 (76–85) | 20 (18–21) |
+| A call on the idle runtime, pool, median, µs | 92 (86–127) | 23 (23–23) |
+| `malloc_size` of one loaded call runtime that waits, bytes | 374,008 | 345,128 |
+| Resident memory, 0 calls that wait, KiB | 6,672 (6,572–6,696) | 5,488 (5,488–5,536) |
+| Resident memory, 128 calls that wait, KiB | 65,080 (64,956–65,184) | 66,320 (66,320–66,336) |
+| Resident memory, 512 calls that wait, KiB | 240,560 (240,436–240,664) | 248,272 (248,240–248,320) |
+
+- A loaded call runtime of the real bundle holds 0.36 MiB (`malloc_size`): 2.2 % of the 16 MiB of
+  `--shared-call-memory-mb`, far from it. 512 calls that wait hold about 235 MiB resident, about 0.46 MiB each.
+- A call with a new runtime costs 4.7 ms on Linux against 1.96 ms for the bundle of 0 bytes of section 14.1: the load
+  of 17.7 KB of real server code is about 2.7 ms on this machine. An idle runtime (`--shared-idle-runtimes` above 0)
+  cuts a call to 81 µs.
+- The `rust-alloc` feature costs nothing that the runs can see: the same 3 Linux runs without it gave 4,670 µs
+  (4,649–4,680) for a call with a new runtime, 79 µs (77–84) on the idle runtime, `malloc_size` 374,256 bytes, and the
+  resident memory within 1 %.
