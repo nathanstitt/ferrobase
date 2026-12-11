@@ -115,6 +115,8 @@ pub struct Settings {
     pub sync: SyncSettings,
     /// The flags of the start-time settings and the `.env` file.
     pub auth: AuthStart,
+    /// Start also when [`acl_paths`] finds an extended ACL (`--allow-acl`); without it such a start is refused.
+    pub allow_acl: bool,
 }
 
 /// What the command line gives to the start-time settings (spec section 24): the flags as (key, value) pairs
@@ -237,12 +239,14 @@ pub fn secure_data_dir(data: &Path) -> anyhow::Result<()> {
 /// Makes the data directory private to the user `euid` (review 11, item 2): the database holds password hashes, and
 /// the directory holds the key file. It sets the umask of the process to 077, so that each file and directory that
 /// this process makes after it gets mode 0600 or 0700. A directory that does not exist is made with mode 0700. A
-/// directory whose mode lets the group or others in is set to 0700 when `euid` owns it, with a warn line.
+/// directory that another user owns stops the start, whatever its mode and also for root (review 12, item 7). A
+/// directory whose mode lets the group or others in is set to 0700, with a warn line. Each file and directory below
+/// it that `euid` owns loses its group and other bits (review 12, item 6), with one warn line; a link is not followed.
 ///
 /// # Errors
 ///
-/// A path that is not a directory; a directory that lets the group or others in and that another user owns (its mode
-/// does not change); a directory that cannot be made, read or changed.
+/// A path that is not a directory; a directory that another user owns (its mode does not change); a directory or a
+/// file that cannot be made, read or changed.
 pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
@@ -262,25 +266,94 @@ pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
         bail!("the data directory {} is not a directory", data.display());
     }
     let mode = meta.mode() & 0o777;
-    if mode & 0o077 == 0 {
-        return Ok(());
-    }
     if meta.uid() != euid {
         bail!(
-            "the data directory {} has mode {mode:03o}, which lets other users in, and it belongs to the user {}, not to \
-             the user of this server ({euid}): give the directory to this user with mode 0700",
+            "the data directory {} belongs to the user {}, not to the user of this server ({euid}): give the directory to \
+             this user with mode 0700",
             data.display(),
             meta.uid()
         );
     }
-    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("cannot set the mode of the data directory {}", data.display()))?;
-    tracing::warn!(
-        data = %data.display(),
-        old_mode = %format!("{mode:03o}"),
-        "set the mode of the data directory to 0700: it let other users in, and it holds password hashes and the key file"
-    );
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("cannot set the mode of the data directory {}", data.display()))?;
+        tracing::warn!(
+            data = %data.display(),
+            old_mode = %format!("{mode:03o}"),
+            "set the mode of the data directory to 0700: it let other users in, and it holds password hashes and the key file"
+        );
+    }
+    let changed = close_entries(data, euid)?;
+    if changed > 0 {
+        tracing::warn!(
+            data = %data.display(),
+            changed,
+            "removed the group and other bits of files and directories in the data directory: they let other users in"
+        );
+    }
     Ok(())
+}
+
+/// Removes the group and other bits of each file and directory below `dir` that `euid` owns, and returns how many
+/// changed. A link is not followed; an entry of another user is left as it is.
+fn close_entries(dir: &Path, euid: u32) -> anyhow::Result<usize> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let mut changed = 0;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let entries = std::fs::read_dir(&dir).with_context(|| format!("cannot read {}", dir.display()))?;
+        for entry in entries {
+            let path = entry.with_context(|| format!("cannot read {}", dir.display()))?.path();
+            let meta = std::fs::symlink_metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            if meta.file_type().is_symlink() || meta.uid() != euid {
+                continue;
+            }
+            if meta.is_dir() {
+                todo.push(path.clone());
+            }
+            let mode = meta.mode() & 0o7777;
+            if mode & 0o077 != 0 {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & !0o077))
+                    .with_context(|| format!("cannot set the mode of {}", path.display()))?;
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// The paths among the data directory, `db/` and the key files that have an extended ACL (review 12, item 6). An ACL
+/// can let another user read what the modes keep private. macOS only: the entries that `ls -led` prints (no crate is
+/// vendored for it, and the code has no `unsafe`). On other systems the list is empty.
+#[must_use]
+pub fn acl_paths(data: &Path) -> Vec<std::path::PathBuf> {
+    let candidates = [
+        data.to_path_buf(),
+        data.join("db"),
+        data.join(ferrobase_auth::secrets::SECRET_KEY_FILE),
+        data.join(ferrobase_auth::secrets::NEW_KEY_FILE),
+    ];
+    candidates.into_iter().filter(|path| path.symlink_metadata().is_ok() && has_acl(path)).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn has_acl(path: &Path) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/ls").arg("-led").arg("--").arg(path).output() else {
+        tracing::warn!(path = %path.display(), "cannot run /bin/ls to look for an access control list");
+        return false;
+    };
+    // `-e` prints each entry of an ACL on its own line after the line of the path: ` 0: group:everyone allow …`. (The
+    // `+` after the mode is not reliable: `@` of extended attributes takes its place.)
+    String::from_utf8_lossy(&output.stdout).lines().skip(1).any(|line| {
+        let line = line.trim_start();
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && line.as_bytes().get(digits) == Some(&b':')
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_acl(_path: &Path) -> bool {
+    false
 }
 
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
@@ -427,9 +500,20 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let Settings { retention, mut sync, auth } = settings;
+    let Settings { retention, mut sync, auth, allow_acl } = settings;
     // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
     secure_data_dir(data)?;
+    let acl = acl_paths(data);
+    if !acl.is_empty() {
+        let names = acl.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+        if !allow_acl {
+            bail!(
+                "an extended access control list is on {names}: it can let other users read the password hashes or the key \
+                 file. Remove it (chmod -N <path>), or start with --allow-acl"
+            );
+        }
+        tracing::warn!(paths = %names, "an extended access control list is on the data directory; --allow-acl lets the start go on");
+    }
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");

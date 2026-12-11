@@ -314,6 +314,7 @@ fn the_data_directory_is_private() {
 
 /// Review 11, item 2: a data directory that lets the group or others in and that belongs to another user stops the
 /// start, and its mode does not change. The positive control: the same directory of the server's own user is fixed.
+/// Review 12, item 7: the owner is checked also when the mode is 0700, and also for root (uid 0).
 #[test]
 fn a_data_directory_of_another_user_is_refused() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -325,6 +326,70 @@ fn a_data_directory_of_another_user_is_refused() {
     assert_eq!(open_bits(dir.path()), 0o050, "the mode did not change");
     ferrobase::secure_data_dir_as(dir.path(), own).expect("the user's own directory");
     assert_eq!(open_bits(dir.path()), 0);
+    for other in [own.wrapping_add(1), 0] {
+        if other == own {
+            continue;
+        }
+        let refused = ferrobase::secure_data_dir_as(dir.path(), other).expect_err("a private directory of another user");
+        assert!(format!("{refused:#}").contains("belongs to the user"), "{other}: {refused:#}");
+    }
+}
+
+/// Review 12, item 6 (probe D1): a start also removes the group and other bits of each file and directory in the data
+/// directory that the server's user owns.
+#[test]
+fn the_files_of_the_data_directory_are_made_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    let set = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("the mode");
+    set(data.path(), 0o755);
+    set(&data.path().join("db"), 0o755);
+    set(&data.path().join("db/data.sqlite"), 0o644);
+    std::fs::create_dir_all(data.path().join("web/assets")).expect("a directory");
+    std::fs::write(data.path().join("web/assets/a.js"), b"1").expect("a file");
+    set(&data.path().join("web"), 0o755);
+    set(&data.path().join("web/assets"), 0o755);
+    set(&data.path().join("web/assets/a.js"), 0o644);
+    let output = auth(data.path(), &["settings", "get", "--json"], "");
+    ok(&output);
+    for path in [
+        data.path().to_path_buf(),
+        data.path().join("db"),
+        data.path().join("db/data.sqlite"),
+        data.path().join("web"),
+        data.path().join("web/assets"),
+        data.path().join("web/assets/a.js"),
+    ] {
+        assert_eq!(open_bits(&path), 0, "{} is open to the group or others", path.display());
+    }
+    assert!(String::from_utf8_lossy(&output.stderr).contains("removed the group and other bits"), "{output:?}");
+}
+
+/// Review 12, item 6 (probe D2), macOS: an extended ACL on the data directory, `db/` or a key file is found. The CLI
+/// warns; `serve` refuses to start unless `--allow-acl` is given. The positive control is the same directory with no
+/// ACL.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_acl_on_the_data_directory_is_found() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    assert!(ferrobase::acl_paths(data.path()).is_empty(), "the positive control: no ACL");
+    let added = Command::new("/bin/chmod")
+        .args(["+a", "everyone allow list,search,read,readattr,readextattr"])
+        .arg(data.path().join("db"))
+        .status()
+        .expect("chmod");
+    assert!(added.success());
+    assert_eq!(ferrobase::acl_paths(data.path()), vec![data.path().join("db")]);
+    let output = auth(data.path(), &["settings", "get", "--json"], "");
+    ok(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("access control list"), "{output:?}");
+    let refused = exit_output(&mut common::serve_command(Path::new(EXAMPLE), data.path()));
+    assert_ne!(refused.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("access control list") && stderr.contains("--allow-acl"), "{stderr}");
+    let _server = common::start_app_with(Path::new(EXAMPLE), data.path(), &["--allow-acl"]);
 }
 
 /// Review 11, item 4: a file at `control.sock` that is not a socket (a stale file) means no server: the command works

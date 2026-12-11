@@ -167,6 +167,10 @@ enum Command {
         /// Accept an unverified user id from each client.
         #[arg(long)]
         insecure_dev_auth: bool,
+        /// Start also when the data directory, `db/` or a key file has an extended ACL (macOS), which can let other
+        /// users read what the modes keep private.
+        #[arg(long)]
+        allow_acl: bool,
         /// Add this user to `users` at start when it is missing. With `:ROLE`, create it with that role
         /// or set the role of the existing user; without, a new user gets `member` and an existing one
         /// keeps its role. The id is a ULID (26 characters, upper case); a role matches [a-z][a-z0-9_]*,
@@ -565,6 +569,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             env_file,
             set,
             insecure_dev_auth,
+            allow_acl,
             dev_user,
             source_maps,
             prebuilt,
@@ -602,7 +607,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
             flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
             flags.extend(set);
-            let settings = ferrobase::Settings { retention, sync, auth: ferrobase::AuthStart { flags, env_file } };
+            let settings = ferrobase::Settings { retention, sync, auth: ferrobase::AuthStart { flags, env_file }, allow_acl };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {
