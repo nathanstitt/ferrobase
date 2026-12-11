@@ -746,8 +746,12 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         handler.handle_events(vec![FsEvent::new(link.clone(), WatcherChangeKind::Delete)]);
-        let through: Vec<FileChange> =
-            batches.try_recv().unwrap_or_default().into_iter().filter(|change| change.path.starts_with(&link) && change.path != link).collect();
+        let through: Vec<FileChange> = batches
+            .try_recv()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|change| change.path.starts_with(&link) && change.path != link)
+            .collect();
         assert_eq!(through, [], "changes through the link");
         let known: Vec<PathBuf> = handler.files.keys().filter(|file| file.starts_with(&link) && **file != link).cloned().collect();
         assert_eq!(known, Vec::<PathBuf>::new(), "files known through the link; before: {known_before:?}");

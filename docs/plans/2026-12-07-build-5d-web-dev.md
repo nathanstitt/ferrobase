@@ -1483,6 +1483,13 @@ export function nextLoad(page: Page): Promise<void>   // page.waitForEvent('load
 - [ ] **Step 6: Documents.** README: a section `## Develop: ferrobase dev` after "Quick start" with the flags of spec 5, the event table, the table of spec 10, the backend table of spec 15, the security rules of spec 17 (with the sentence of D31: "The dev output can hold absolute paths of your machine. It never leaves the machine: the server listens on 127.0.0.1 only."), the limits of spec 16, and "Fast Refresh: not in this version; each JavaScript change reloads the page" (Task 31 replaces the sentence). Remove dev mode from "Not supported in this version". The main design, section 8, and the React Compiler plan as spec 23 says.
 - [ ] **Step 7: All checks, then commit.** `git commit -m "Dev: browser tests of stage 1, numbers in CI, and the documents"`.
 
+**Corrections after Task 26 (as built; later tasks use these):**
+- Rulings first: a route conflict at start is production's error (it was already: `app/index.tsx` with `app/(home)/index.tsx` is no conflict in production either, only the warning `route_warning`; dev mode now logs the warnings of the first build and of each batch); SIGINT and SIGTERM stop `dev` in order, with the exit code 130 or 143 (`dev::Stopped`; the change source ends at the signal, so the loop's own stop runs); a start that panicked is `StartFailure::Panicked` and opens the data directory no more in the process.
+- `e2e/dev-server.ts` has `watchDevEvents(page)` (call it before the page opens; `nextApplied` needs it: a binding of the page gives each `ferrobase:dev` event to the test with no race) and `nextReadyFrame(page)` (the `ready` frame of the dev socket: the server knows the page, so a lazy request of a click works). `nextEvent(name)` gives the next line of that name after the call.
+- Test 9 asserts `none` and no reload (spec 10 and spec 18), not a reload. Test 8 waits for each of its two writes in turn (each is one batch and one reload).
+- Found by the browser tests and fixed: FSEvents gives events of writes from before the stream started (an event of a known file whose stamp did not change is no change now); One's client asks for loaders under `/_one/assets/` in development (the site serves the stubs there); a lazy route that did not compile answers 200 with a module that waits for ever (a 500 was a console error, and the router's error could reload the page before the `error` frame).
+- The fixture has `tsconfig.json` (the example's `@tanstack/db` path, so the client and the app use one copy). Task 31 changes tests 6, 9 and 14 by number, as planned; test 9 already has the stage 2 form.
+
 **PR group 8: Task 26.** Stage 1 is whole: `ferrobase dev` is a documented command.
 
 ---

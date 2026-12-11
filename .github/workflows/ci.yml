@@ -265,6 +265,13 @@ jobs:
               with:
                   name: native-ids-${{ matrix.os }}
                   path: native-ids.txt
+            # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size
+            # and the time of a patch, and the resident size after many changes. They print; they fail on an error, never
+            # on a number.
+            - name: dev-build-numbers
+              run: cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture
+            - name: dev-session-numbers
+              run: cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture
     client:
         needs: release
         strategy:

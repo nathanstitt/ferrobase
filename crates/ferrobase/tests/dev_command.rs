@@ -212,7 +212,9 @@ fn two_pages_of_one_url_at_start_are_the_warning_of_production() {
     assert_eq!(built["event"], "built", "{built}");
     let third = built["warnings"]
         .as_array()
-        .and_then(|warnings| warnings.iter().find_map(|warning| warning["message"].as_str().filter(|text| text.contains("app/(more)/index.tsx"))))
+        .and_then(|warnings| {
+            warnings.iter().find_map(|warning| warning["message"].as_str().filter(|text| text.contains("app/(more)/index.tsx")))
+        })
         .unwrap_or_else(|| panic!("no warning of app/(more)/index.tsx: {built}"))
         .to_string();
     server.wait_stderr(|line| line.contains("route_warning") && line.contains(&third));

@@ -205,15 +205,16 @@ enum Command {
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
     },
-    /// Experimental: serve the app for development, and build it again when a file changes.
+    /// Serve the app for development, and build it again when a file changes.
     ///
     /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
     /// output in memory (nothing goes into the app directory or into <data>/web), and tells each open page to load
     /// the change. A change of server code or of a schema starts the backend again in the process. It is for
     /// development only: it serves the source text of the app and accepts an unverified user id. Stdout has one JSON
     /// line for each event (ready, built, failed, backend, applied); the log goes to stderr. A build error of the app
-    /// does not stop the server. Exit 1: a failure at start that is no build error of the app (a locked data
-    /// directory, a port in use). Exit 2: a usage error.
+    /// does not stop the server. SIGINT and SIGTERM stop it in order (the sockets close and the database stops):
+    /// exit 130 or 143. Exit 1: a failure at start that is no build error of the app (a locked data directory, a port
+    /// in use), or a stop that failed. Exit 2: a usage error.
     Dev {
         /// The app directory.
         #[arg(long)]
@@ -598,7 +599,11 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 settings: ferrobase::Settings::default(),
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
-            ferrobase::dev::dev(args).await.map(|stopped| Outcome { code: stopped.exit_code(), stdout: String::new(), stderr: String::new() })
+            ferrobase::dev::dev(args).await.map(|stopped| Outcome {
+                code: stopped.exit_code(),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

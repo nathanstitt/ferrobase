@@ -38,6 +38,98 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
+## Develop: `ferrobase dev`
+
+```bash
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --dev-user 0616C696365000000000000000
+```
+
+Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a CSS change swaps the stylesheet and the page keeps its state; another change reloads the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+
+Fast Refresh: not in this version; each JavaScript change reloads the page.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. Required. |
+| `--data <dir>` | The data directory: the database (`<data>/db`) and the React Compiler cache (`<data>/cache`). Required. Nothing goes into `<data>/web`. |
+| `--port <n>` | The port on 127.0.0.1. 8080 by default; 0 is a free port. |
+| `--insecure-dev-auth` | Required, as for `serve`: the server accepts an unverified user id. |
+| `--dev-user <ID[:ROLE]>` | As for `serve`. Give it once for each user. |
+| `--no-fast-refresh` | A JavaScript change reloads the page. A style change still swaps the stylesheet. (In this version each JavaScript change reloads the page, with or without the flag.) |
+| `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+
+There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
+
+Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close, the backend stops, and the database closes cleanly. The exit code is then 130 (SIGINT) or 143 (SIGTERM). 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+
+### Events
+
+Stdout has one JSON line for each event; the log goes to stderr. A test or a tool waits on these lines, never on a time.
+
+| Event | Fields | When |
+|---|---|---|
+| `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once. |
+| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` | A change gave a good build. |
+| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error. |
+| `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
+| `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
+
+`build` is the number of the last good build that a page can see: 1 after a good first build, 0 when the first build failed. A good build whose `action` is not `none` adds 1. A build error has the codes of `ferrobase build` (see "Error codes"). Each error is also one `error:` line on stderr, and each warning one `warning:` line.
+
+### What goes to the page
+
+For each change the server sends at most one message to each open page. The first rule that matches wins.
+
+| # | Condition | Message | `action` |
+|---|---|---|---|
+| 1 | The build or the styles step failed | The error overlay (it covers the page) | (event `failed`) |
+| 2 | A config file, a route file (added or removed) or a file of `public/` changed | Reload | `reload` |
+| 3 | The backend started again with another schema version | Reload | `reload` |
+| 4 | The build cannot update the page | Reload | `reload` |
+| 5 | A JavaScript module of the page changed (no Fast Refresh in this version) | Reload | `reload` |
+| 6 | The stylesheet changed | New stylesheet | `css` |
+| 7 | Else | Nothing | `none` |
+
+The `action` of `built` is the strongest action that a page got. A module that only a route imports which the page did not open gives `none`: the page gets the new code when it opens that route. Routes compile when a page first opens them, so an error in a route that no page opened shows only then; `ferrobase build` checks each route. A page whose route did not compile shows the overlay and loads again after the fix.
+
+### Server code and schemas
+
+A change of `packages/<p>/server.ts` (or of a file that it imports), of `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
+
+| Change | Backend | Page |
+|---|---|---|
+| `server.ts` or a file that it imports | Starts again | Stays; the sync socket connects again |
+| A rule in `schema.ts` | Starts again; the schema version changes | Reload |
+| A field or a collection in `schema.ts`, with no migration file | Stays, with the old schema (`pending`) | Stays; a bar names the command `ferrobase migrate generate` |
+| A new migration file | Starts again and applies it | Reload when the schema version changed |
+| `packages/<p>/` added or removed | Starts again | Reload |
+
+The dev server never writes a migration and never changes a table outside a migration file. When a check fails (a `server.ts` that throws at load, a migration that fails), the event is `backend failed`, the page shows the error, and the last backend runs on. `ferrobase migrate generate` and `migrate check` run beside the dev server; `migrate down` needs it stopped.
+
+### Security
+
+The dev server gives the source text of the app to each client that can reach it, and it accepts an unverified user id. So:
+
+1. It listens on 127.0.0.1 only. There is no flag for another address.
+2. Each request must have a `Host` of `localhost`, `127.0.0.1` or `[::1]` with the port of the server. Else 403.
+3. A request with an `Origin` header must have the dev server's own origin (a local name and its port). Else 403.
+4. A request with a `Sec-Fetch-Site` other than `same-origin` or `none` gets 403: a link from another site, and a `<script>` on a page of another local port.
+5. Each response has `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and no `Access-Control-Allow-Origin`.
+6. The server starts no program and reads no `vite.config.*`. The log says at start that the server is for development only.
+
+The dev output can hold absolute paths of your machine. It never leaves the machine: the server listens on 127.0.0.1 only.
+
+### Limits
+
+- One build at a time and one backend procedure at a time.
+- At most 32 dev sockets. The server keeps the last 64 updates; a page that asks for an older one reloads.
+- No time limit and no memory limit for a dev build; `ferrobase build` has them.
+- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start.
+- A page that was open during a restart of `ferrobase dev` reloads when its socket connects again.
+- The memory grows with the modules that the session builds. On Linux, set `MALLOC_ARENA_MAX=2` for a long session: else the glibc arenas of each thread keep much freed memory.
+
 ## Build for production
 
 ```bash
@@ -158,8 +250,8 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
-- For React Compiler: dev mode and Fast Refresh with the compiler (part 5e), an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5), a web dev mode with file watch (part 5d), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
+- For React Compiler: Fast Refresh with the compiler (part 5d, stage 2), an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
+- OTA updates (part 5c of sub-project 5), React Fast Refresh in `ferrobase dev` (part 5d, stage 2), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -1101,7 +1193,7 @@ Flags of `serve`:
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
 
-The dev server (`ferrobase dev`, in progress) refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
+The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 
 `serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
 

@@ -1470,8 +1470,7 @@ async fn shell() -> Response {
 /// covers it) and reloads after the fix. A failed status or a module that throws would give console errors (the failed
 /// load, and the router's "Error loading route"), and a page could reload before the frame came; so the import waits for
 /// ever, and the router shows no error of its own.
-const FAILED_ROUTE: &str =
-    "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
+const FAILED_ROUTE: &str = "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
 
 /// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
 async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {

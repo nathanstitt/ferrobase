@@ -399,8 +399,8 @@ The production build has no module cache: a build of 300 modules takes about 15 
 ### Dev mode
 
 - `ferrobase dev`: file watch, incremental rebuild, and full reload on web and native. This is the v1 minimum.
-- Web: proved with the `rolldown_dev` crate, which has the file watch and the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7).
-- React Fast Refresh: the dev engine gives HMR patches when it is driven from Rust (spike Q7). A Ferrobase client runtime and a WebSocket transport are still necessary.
+- Web: proved with the `rolldown_dev` crate, which has the incremental rebuild; file save to new text on the page takes 0.2 s to 0.3 s (spike Q7). Built in part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md`; stage 1: full reload and stylesheet update). The file watcher is Ferrobase's own change source (one watcher for the modules, the styles, the config files and the server code, and a seam for tests), not the watcher of `rolldown_dev`, which is off. Routes are lazy compiles in dev mode: a route compiles when a page first opens it.
+- React Fast Refresh: the dev engine gives HMR patches when it is driven from Rust (spike Q7). The Ferrobase dev client (a shell and a runtime, two plain JavaScript files in the binary) and its own WebSocket, the dev socket, exist since part 5d stage 1; Fast Refresh itself is part 5d stage 2.
 - Native dev mode is not proved at all. It needs debug binaries and the React Native dev-server protocol, and gets its own spike before a plan.
 
 ### Build resources
