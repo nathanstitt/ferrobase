@@ -231,7 +231,8 @@ fn ready_updates(
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
 /// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...,"updates":{...}}` (`updates`: for each platform
 /// that `settings.native` released at start, `{"fingerprint","updateId","bundleId"}` of the current release of its
-/// line; `{}` with no native flag).
+/// line; no `updates` with no native flag and no line in the store, which then does not reserve `/ota/v1`: final
+/// review, S10).
 ///
 /// With `prebuilt` (a directory made by `ferrobase build`), the web app is not built: the directory is
 /// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
@@ -310,18 +311,30 @@ pub async fn serve(
     // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
     let ota_service = ota::OtaService::load(data, plain_js);
-    let updates = ready_updates(&ota_service, native, &released);
+    // Final review, S10: `/ota/v1` is reserved only for a server that serves updates.
+    let ota_service = ota_reserved(native, &ota_service).then_some(ota_service);
+    let updates = ota_service.as_ref().map(|service| ready_updates(service, native, &released));
     let backend = backend::start_backend(&inputs, data, dev_users, &settings).map_err(StartFailure::into_error)?;
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": backend.seq, "buildId": build_id, "updates": updates});
+    let mut ready = serde_json::json!({"event": "ready", "url": url, "seq": backend.seq, "buildId": build_id});
+    if let Some(updates) = updates {
+        ready["updates"] = serde_json::Value::Object(updates);
+    }
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
     axum::serve(ferrobase_sync::server::listener(listener), http::app_router(backend.hub, site, ota_service)).await?;
     Ok(())
+}
+
+/// Whether `serve` reserves `/ota/v1` (final review, S10): with `--native` or `--prebuilt-native`, or when the store
+/// has a line at start, or does not load (fail closed: a damaged store of a server that served updates). Else each path
+/// below it is the web app's, as before part 5c, and the ready line has no `updates`.
+fn ota_reserved(native: &NativeServe, service: &ota::OtaService) -> bool {
+    !native.platforms.is_empty() || !native.prebuilt.is_empty() || service.has_lines()
 }
 
 #[cfg(test)]
@@ -400,5 +413,36 @@ mod tests {
         let text = log.text();
         let errors: Vec<&str> = text.lines().filter(|l| l.contains(" ERROR ") && l.contains("5e9a21c0075632d98638")).collect();
         assert_eq!(errors.len(), 1, "{text}");
+    }
+
+    /// Final review, S10: `serve` reserves `/ota/v1` only with `--native` or `--prebuilt-native`, or when the store has
+    /// a line (or does not load: fail closed). Else a web route below it is the web app's, as before part 5c.
+    #[test]
+    fn ota_v1_is_reserved_only_with_a_native_flag_or_a_line() {
+        let service = |index: Option<&str>| {
+            let data = tempfile::tempdir().unwrap();
+            if let Some(index) = index {
+                std::fs::create_dir_all(data.path().join("ota")).unwrap();
+                std::fs::write(data.path().join("ota/index.json"), index).unwrap();
+            }
+            super::ota::OtaService::load(data.path(), super::ota::PlainJs::Refuse)
+        };
+        let none = super::NativeServe::default();
+        let android = super::NativeServe { platforms: vec![ferrobase_build::Platform::Android], ..Default::default() };
+        let prebuilt = super::NativeServe { prebuilt: vec!["native".into()], ..Default::default() };
+        let empty = service(None);
+        assert!(!super::ota_reserved(&none, &empty));
+        assert!(super::ota_reserved(&android, &empty));
+        assert!(super::ota_reserved(&prebuilt, &empty));
+        let release = serde_json::json!({
+            "updateId": "0".repeat(32), "bundleId": "0".repeat(20), "releasedAt": "2026-12-07T09:30:00Z", "source": "publish"
+        });
+        let line = serde_json::json!({"active": true, "current": "0".repeat(32), "releases": [release]});
+        let index = serde_json::json!({
+            "formatVersion": 1, "generation": 1, "nonce": "0123456789abcdef",
+            "channels": {"production": {"android": {"5e9a21c0075632d98638": line}}}
+        });
+        assert!(super::ota_reserved(&none, &service(Some(&index.to_string()))), "a line (closed here) reserves the prefix");
+        assert!(super::ota_reserved(&none, &service(Some("{"))), "a store that does not load reserves it (fail closed)");
     }
 }

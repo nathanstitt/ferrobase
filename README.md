@@ -580,13 +580,13 @@ A Ferrobase server gives each native app binary the JavaScript bundle that fits 
 - The build runs at start, after the web build and before the database opens. No request starts a build. A start with no change runs no Hermes step: it takes the bytecode of the bundle with the same bundle id from the store.
 - A failed native build stops the start (exit 1), as a failed web build does. A binary with no Hermes compiler stops with exit 2. A damaged store does not stop the start: the web app and sync start, and each request below `/ota/v1` is 503 `ota_unavailable`.
 - An iOS bundle is released only when the store has the link-set record of its fingerprint (`ota register`). Else the start stops with `ios_link_set_missing`.
-- The ready line gets `"updates": {"ios": {"fingerprint", "updateId", "bundleId"}, "android": {…}}`: for each released platform, the current release of its line. Without the flags it is `{}`, and the server serves the store as it is.
+- The ready line gets `"updates": {"ios": {"fingerprint", "updateId", "bundleId"}, "android": {…}}`: for each released platform, the current release of its line. Without the flags it is `{}` when the store has a line (the server serves the store as it is), and it is not in the ready line when the store has no line.
 - A release of `serve` never undoes a release rollback: it moves `current` only when the update is not in the list yet. It sets its own line active again (one warning when the line was inactive). It never sets another line inactive.
-- The path `/ota/v1` and each path below it are reserved for updates, as `/ws` is for sync. An app route below `/ota/v1` is not served.
+- With `--native` or `--prebuilt-native`, or when the store has a line at start (or does not load), the path `/ota/v1` and each path below it are reserved for updates, as `/ws` is for sync: an app route below `/ota/v1` is not served. Else the server serves no updates, and a path below `/ota/v1` is the web app's.
 
 ### The `ferrobase ota` commands
 
-Each command takes `--data <dir>` (except `patch` and `embed`, which take `--app <dir>`) and `--json`. It never asks a question, and it works beside a running server: it takes only the lock `<data>/ota/lock`, not the lock of the data directory. A running server sees each change at its next request below `/ota/v1`, with no restart.
+Each command takes `--data <dir>` (except `patch` and `embed`, which take `--app <dir>`) and `--json`. It never asks a question, and it works beside a running server: it takes only the lock `<data>/ota/lock`, not the lock of the data directory. A running server sees each change at its next request below `/ota/v1`, with no restart. A server that started with no native flag and no line in the store serves no updates: it needs a restart after the first publish.
 
 | Command | Does | Output (text) |
 |---|---|---|

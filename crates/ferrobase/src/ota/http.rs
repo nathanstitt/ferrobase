@@ -356,6 +356,12 @@ impl OtaService {
         Arc::new(OtaService { inner, refused: Mutex::new(Refused::default()) })
     }
 
+    /// Whether the store has a line, or did not load (final review, S10: then `serve` reserves `/ota/v1`, fail closed).
+    #[must_use]
+    pub fn has_lines(&self) -> bool {
+        self.inner.shared().served.as_ref().is_none_or(|served| !served.lines.is_empty())
+    }
+
     /// True for `/ota/v1` and each path below `/ota/v1/`.
     #[must_use]
     pub fn handles(path: &str) -> bool {

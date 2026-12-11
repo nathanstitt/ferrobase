@@ -222,10 +222,15 @@ fn serve_starts_on_the_generated_app() {
     let app = app(work.path());
     let log = work.path().join("log");
     let (server, ready) = start(&app, &work.path().join("data"), &[], &log).ready(&log);
-    assert_eq!(ready["updates"], serde_json::json!({}), "{ready}");
+    // Final review, S10: with no native flag and no line, the ready line has no `updates`, and `/ota/v1` is not
+    // reserved (the web app's 404 for a file, its page for a route).
+    assert!(ready.get("updates").is_none(), "{ready}");
     let answer = get(&server, &format!("{}/manifest.json", line_path("production", "ios", &"0".repeat(20))));
     assert_eq!(answer.status, 404);
-    assert_eq!(answer.json()["error"], "no_update");
+    assert!(!String::from_utf8_lossy(&answer.body).contains("no_update"), "{:?}", String::from_utf8_lossy(&answer.body));
+    let page = get(&server, "/ota/v1/settings");
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("<html"), "{:?}", String::from_utf8_lossy(&page.body));
 }
 
 #[test]

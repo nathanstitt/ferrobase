@@ -347,7 +347,8 @@ fn the_readme_states_the_ota_rules() {
     let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
     for text in [
         "\n## Serve updates to native apps\n",
-        "The path `/ota/v1` and each path below it are reserved",
+        "the path `/ota/v1` and each path below it are reserved",
+        "a path below `/ota/v1` is the web app's",
         "`generation`: one line, `<number> <nonce>`",
         "A new line of `ota publish` retires the other lines of its channel and platform",
         "`connectUpdates(confirmConnect(request))`",

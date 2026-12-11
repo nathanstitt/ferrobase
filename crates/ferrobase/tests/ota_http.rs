@@ -760,13 +760,33 @@ fn rollback_that_fails(data: &Path) {
 }
 
 #[test]
-fn an_empty_store_answers_404() {
+fn a_channel_with_no_line_answers_404() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    // A store with a line reserves `/ota/v1` (final review, S10); a retire does not change that while the server runs.
+    let dir = bundle(work.path(), "a", "android", FP);
+    ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js"]);
+    let server = start(&data, &work.path().join("log"));
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", FP]);
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 426, "update_app");
+    refusal(&get(&server, &format!("/ota/v1/beta/hbc-99/android/{FP}/manifest.json")), 404, "no_update");
+    refusal(&get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/assets/{}", "A".repeat(43))), 404, "no_update");
+}
+
+/// Final review, S10: with no native flag and no line in the store, `serve` does not reserve `/ota/v1`: a web route
+/// below it gets the page of the web app, as before part 5c, and the server makes no store.
+#[test]
+fn with_no_native_flag_and_no_line_ota_v1_is_a_web_route() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     let server = start(&data, &work.path().join("log"));
     assert!(!data.join("ota").exists(), "the server makes no store");
-    refusal(&get(&server, &manifest_path("android", FP)), 404, "no_update");
-    refusal(&get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/assets/{}", "A".repeat(43))), 404, "no_update");
+    let page = request(&server, "GET", "/ota/v1/settings", &[("Accept", "text/html")]);
+    assert_eq!(page.status, 200);
+    assert!(page.header("content-type").is_some_and(|value| value.starts_with("text/html")), "{:?}", page.headers);
+    let manifest = get(&server, &manifest_path("android", FP));
+    assert_eq!(manifest.status, 404);
+    assert!(!String::from_utf8_lossy(&manifest.body).contains("no_update"), "the web app's 404, not the OTA refusal");
 }
 
 #[test]
