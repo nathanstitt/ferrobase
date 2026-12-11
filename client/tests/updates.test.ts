@@ -20,7 +20,7 @@ import {
     UpdatesError,
     updatesUrl,
 } from '../src/updates-core.ts'
-import { fakeUpdates, nativeError } from './fake-updates.ts'
+import { type FakeNative, fakeUpdates, nativeError } from './fake-updates.ts'
 
 const URL = 'https://a.example/ota/v1/production/hbc-99'
 
@@ -129,7 +129,7 @@ describe('checkUpdates at start', () => {
         const fake = fakeUpdates({ updateId: 'u1', files: { [URL_FILE]: URL } })
         fake.native.script.check = [{ type: 'none' }]
         expect(await createUpdates(fake.deps).checkUpdates()).toEqual({ status: 'current', updateId: 'u1' })
-        expect(JSON.parse(fake.files.get(STATE_FILE) ?? '')).toEqual({ url: URL, updateId: 'u1', reloadedFor: null })
+        expect(JSON.parse(fake.files.get(STATE_FILE) ?? '')).toEqual({ url: URL, updateId: 'u1', reloadedFor: null, reloadedFrom: null })
         expect(fake.calls).toEqual(['check'])
         expect(fake.lines).toEqual([`url ${URL}`, 'check none', 'state current updateId=u1'])
     })
@@ -268,7 +268,7 @@ describe('checkUpdates at start', () => {
         expect(state).toEqual({ status: 'refused', reason: 'bad_update', message: 'This update failed on this device.' })
         expect(opensScreens(state)).toBe(false)
         expect(fake.lines).toContain(`bad update id=${id} reason=Error: fixture: throw before the root layout`)
-        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'u1', reloadedFor: null })
+        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'u1', reloadedFor: null, reloadedFrom: null })
     })
 
     it('a_bad_update_is_tried_again_when_the_launcher_lets_it', async () => {
@@ -593,7 +593,7 @@ describe('the start gate', () => {
         await updates.applyUpdate()
         expect(fake.calls).toEqual(['check', 'check', 'fetch', 'reload'])
         // Decision 6: the id is stored before the reload.
-        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'running-id', reloadedFor: 'n1' })
+        expect(storedState(fake.files)).toEqual({ url: URL, updateId: 'running-id', reloadedFor: 'n1', reloadedFrom: 'running-id' })
     })
 
     it('each_state_change_calls_each_listener_one_time', async () => {
@@ -739,6 +739,126 @@ describe('the web file', () => {
         web.subscribe(() => {})()
         await web.applyUpdate()
         await web.disconnectUpdates()
+    })
+})
+
+describe('review 17', () => {
+    /** The event of the next call of `native[name]()`. */
+    function called(native: FakeNative, name: 'check' | 'fetch'): Promise<void> {
+        return new Promise((resolve) => {
+            const scripted = native[name]
+            native[name] = (() => {
+                native[name] = scripted as never
+                resolve()
+                return scripted()
+            }) as never
+        })
+    }
+
+    /** The count of `reload` in `calls`. */
+    const reloads = (calls: string[]) => calls.filter((call) => call === 'reload').length
+
+    // P17: each start is a new module over the same files, as a reload gives; the launcher never runs what was fetched.
+    it('a_server_that_alternates_ids_gets_at_most_one_reload', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        const states: UpdateState[] = []
+        for (let start = 0; start < 6; start += 1) {
+            const id = start % 2 === 0 ? 'A' : 'B'
+            fake.native.script.check.push(available(id))
+            if (start === 0) fake.native.script.fetch.push(fetched(id))
+            states.push(await createUpdates(fake.deps).checkUpdates())
+        }
+        expect(reloads(fake.calls)).toBe(1)
+        expect(states.slice(1)).toEqual(new Array(5).fill({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false }))
+    })
+
+    // P18: the fetch gives another id than the check.
+    it('a_fetch_id_that_is_not_the_check_id_gets_at_most_one_reload', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        fake.native.script.check = [available('A'), available('A'), available('A'), available('A')]
+        fake.native.script.fetch = [fetched('B0')]
+        for (let start = 0; start < 4; start += 1) await createUpdates(fake.deps).checkUpdates()
+        expect(reloads(fake.calls)).toBe(1)
+        expect(fake.calls).toEqual(['check', 'fetch', 'reload', 'check', 'check', 'check'])
+    })
+
+    it('a_launcher_that_runs_the_new_bundle_lets_the_next_update_reload', async () => {
+        const first = fakeUpdates({ updateId: 'old', files: { [URL_FILE]: URL } })
+        first.native.script.check = [available('A')]
+        first.native.script.fetch = [fetched('A')]
+        await createUpdates(first.deps).checkUpdates()
+        // The launcher started A: the next start may reload for B.
+        const second = fakeUpdates({ updateId: 'A', files: Object.fromEntries(first.files) })
+        second.native.script.check = [available('B')]
+        second.native.script.fetch = [fetched('B')]
+        await createUpdates(second.deps).checkUpdates()
+        expect(second.calls).toEqual(['check', 'fetch', 'reload'])
+        // A start that gets `none` clears the mark.
+        const third = fakeUpdates({ updateId: 'A', files: Object.fromEntries(second.files) })
+        third.native.script.check = [{ type: 'none' }]
+        await createUpdates(third.deps).checkUpdates()
+        expect(storedState(third.files)).toEqual({ url: URL, updateId: 'A', reloadedFor: null, reloadedFrom: null })
+    })
+
+    // P19: a manifest id that is not a text is refused, with no reload.
+    it('a_manifest_id_that_is_not_a_text_is_refused_with_no_reload', async () => {
+        for (const manifest of [{ id: 7 }, { id: '' }, null, {}]) {
+            const atCheck = fakeUpdates({ files: { [URL_FILE]: URL } })
+            atCheck.native.script.check = [{ type: 'available', manifest } as never]
+            expect(await createUpdates(atCheck.deps).checkUpdates(), JSON.stringify(manifest)).toEqual({
+                status: 'offline',
+                code: 'E_UPDATES_CHECK',
+                usable: false,
+            })
+            expect(atCheck.calls).toEqual(['check'])
+
+            const atFetch = fakeUpdates({ files: { [URL_FILE]: URL } })
+            atFetch.native.script.check = [available('A')]
+            atFetch.native.script.fetch = [{ type: 'fetched', manifest } as never]
+            expect(await createUpdates(atFetch.deps).checkUpdates()).toEqual({ status: 'offline', code: 'E_UPDATES_FETCH', usable: false })
+            expect(atFetch.calls).toEqual(['check', 'fetch'])
+            expect(atFetch.files.has(STATE_FILE)).toBe(false)
+        }
+    })
+
+    // P20: connectUpdates during a check of the old server.
+    it('connect_during_a_check_starts_its_own_check_and_drops_the_old_result', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        const old = held<{ type: 'available'; manifest: { id: string } }>()
+        fake.native.script.check = [old.promise, { type: 'none' }]
+        const updates = createUpdates(fake.deps)
+        const checking = called(fake.native, 'check')
+        const first = updates.checkUpdates()
+        await checking
+        const second = updates.connectUpdates({ server: 'https://b.example' })
+        const B = 'https://b.example/ota/v1/production/hbc-99'
+        expect(await second).toEqual({ status: 'current', updateId: 'running-id' })
+        expect(fake.calls).toEqual(['check', 'check'])
+        old.resolve(available('X'))
+        await first
+        // The old check fetched nothing and wrote nothing.
+        expect(fake.calls).toEqual(['check', 'check'])
+        expect(storedState(fake.files)).toEqual({ url: B, updateId: 'running-id', reloadedFor: null, reloadedFrom: null })
+        expect(updates.state()).toEqual({ status: 'current', updateId: 'running-id' })
+    })
+
+    // P20: disconnectUpdates during a fetch.
+    it('disconnect_during_a_fetch_drops_its_result', async () => {
+        const fake = fakeUpdates({ files: { [URL_FILE]: URL } })
+        const fetch = held<{ type: 'fetched'; manifest: { id: string } }>()
+        fake.native.script.check = [available('X')]
+        fake.native.script.fetch = [fetch.promise]
+        const updates = createUpdates(fake.deps)
+        const fetching = called(fake.native, 'fetch')
+        const check = updates.checkUpdates()
+        await fetching
+        await updates.disconnectUpdates()
+        fetch.resolve(fetched('X'))
+        expect(await check).toEqual({ status: 'no-server' })
+        expect(fake.calls).toEqual(['check', 'fetch'])
+        expect(fake.files.get(URL_FILE)).toBe('')
+        expect(fake.files.get(STATE_FILE)).toBe('')
+        expect(updates.state()).toEqual({ status: 'no-server' })
     })
 })
 

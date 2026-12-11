@@ -265,15 +265,19 @@ export function opensScreens(state: UpdateState): boolean {
 
 // --- The module ---
 
-/** The state file: the last current pair, and the id of the last reload with the URL of its check. */
+/**
+ * The state file: the last current pair; and of the last reload, the id that it was for and the id of the bundle that
+ * ran before it (`reloadedFrom`), with the URL of its check.
+ */
 interface Stored {
     url: string | null
     updateId: string | null
     reloadedFor: string | null
+    reloadedFrom: string | null
 }
 
 function parseStored(text: string | undefined): Stored {
-    const empty: Stored = { url: null, updateId: null, reloadedFor: null }
+    const empty: Stored = { url: null, updateId: null, reloadedFor: null, reloadedFrom: null }
     if (!text) return empty
     let value: unknown
     try {
@@ -286,7 +290,18 @@ function parseStored(text: string | undefined): Stored {
         const v = (value as Record<string, unknown>)[name]
         return typeof v === 'string' ? v : null
     }
-    return { url: field('url'), updateId: field('updateId'), reloadedFor: field('reloadedFor') }
+    return { url: field('url'), updateId: field('updateId'), reloadedFor: field('reloadedFor'), reloadedFrom: field('reloadedFrom') }
+}
+
+/** The id of a manifest of One's check() or fetch(): a text that is not empty, else undefined. */
+function manifestId(result: { manifest?: unknown }): string | undefined {
+    const id = (result.manifest as { id?: unknown } | null | undefined)?.id
+    return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+/** A rejection with the code of the call, for a manifest whose id is not a text. */
+function badManifest(code: 'E_UPDATES_CHECK' | 'E_UPDATES_FETCH', call: string): Error {
+    return Object.assign(new Error(`${call}() gave a manifest whose id is not a text`), { code })
 }
 
 /** The launcher's trim of the URL file: ASCII space, tab, CR and LF at both ends. */
@@ -354,29 +369,37 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     }
 
     const current = async (url: string): Promise<UpdateState> => {
-        await writeStored({ url, updateId: runningId, reloadedFor: null })
+        await writeStored({ url, updateId: runningId, reloadedFor: null, reloadedFrom: null })
         lastChecked = deps.now()
         return setState({ status: 'current', updateId: runningId })
     }
 
-    /** Decision 6: the id is stored before each reload, so that the module never reloads for it in a loop. */
+    /**
+     * Decision 6 and review 17: before each reload the module stores the id that it reloads for and the id of the bundle
+     * that runs now, so that a start that still runs that bundle does not reload again, for any update.
+     */
     const reloadFor = async (url: string, stored: Stored, id: string) => {
         // The pair stays only for the same URL; a pair of another server is no pair of this one.
         const pair = stored.url === url ? stored.updateId : null
-        await writeStored({ url, updateId: pair, reloadedFor: id })
+        await writeStored({ url, updateId: pair, reloadedFor: id, reloadedFrom: runningId })
         deps.log('reload')
         await native.reload()
     }
 
-    const failed = async (error: unknown, url: string, stored: Stored, mode: Mode): Promise<UpdateState> => {
+    // The number of the server: connectUpdates and disconnectUpdates change it, and a check of an older number drops its
+    // result (no write, no reload, no state).
+    let generation = 0
+
+    const failed = async (error: unknown, url: string, stored: Stored, mode: Mode, live: () => boolean): Promise<UpdateState> => {
         const code = errorCode(error)
         const message = errorMessage(error)
         deps.log(`error code=${code} message=${message}`)
+        if (!live()) return last
         if (code === 'E_UPDATES_BAD_UPDATE') {
             const bad = parseBadUpdate(message)
             deps.log(bad ? `bad update id=${bad.id} reason=${bad.reason}` : `bad update ${message}`)
             // The launcher's refused list is the guard now; after its 24 hours the phone tries one time again.
-            await writeStored({ ...stored, reloadedFor: null })
+            await writeStored({ ...stored, reloadedFor: null, reloadedFrom: null })
         }
         const usable = stored.url === url && stored.updateId === runningId
         const state = stateOfError(error, usable)
@@ -386,39 +409,59 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     }
 
     const run = async (mode: Mode): Promise<UpdateState> => {
+        const mine = generation
+        const live = () => mine === generation
+        const dropped = () => {
+            deps.log('dropped: the server changed during the check')
+            return last
+        }
         if (!native.isEnabled) return setState({ status: 'disabled' })
         const url = await readUrl()
+        if (!live()) return dropped()
         deps.log(`url ${url === '' ? 'none' : url}`)
         if (url === '') return setState({ status: 'no-server' })
         const stored = await readStored()
+        if (!live()) return dropped()
         try {
             const checked = await native.check()
+            if (!live()) return dropped()
             if (checked.type === 'none') {
                 deps.log('check none')
                 return await current(url)
             }
-            const id = checked.manifest.id
+            const id = manifestId(checked)
+            if (id === undefined) throw badManifest('E_UPDATES_CHECK', 'check')
             deps.log(`check available id=${id}`)
-            if (stored.reloadedFor === id && stored.url === url) {
-                // Decision 6: the launcher did not start the update of the last reload; never reload in a loop.
+            const sameUrl = stored.url === url
+            if (sameUrl && (stored.reloadedFor === id || (stored.reloadedFrom !== null && stored.reloadedFrom === runningId))) {
+                // The launcher still runs the bundle that ran before the last reload: never reload in a loop.
                 lastChecked = deps.now()
                 if (mode.background) return last
                 return setState({ status: 'offline', code: 'E_UPDATES_NOT_APPLIED', usable: false })
             }
             const result = await native.fetch()
+            if (!live()) return dropped()
             if (result.type === 'none') {
                 deps.log('fetch none')
                 return await current(url)
             }
-            deps.log(`fetch fetched id=${result.manifest.id}`)
+            const fetchedId = manifestId(result)
+            if (fetchedId === undefined) throw badManifest('E_UPDATES_FETCH', 'fetch')
+            deps.log(`fetch fetched id=${fetchedId}`)
             lastChecked = deps.now()
             // After the gate and at run time the app is open: the update runs at the next start, or at applyUpdate.
-            if (!mode.reload) return setState({ status: 'staged', updateId: result.manifest.id })
-            await reloadFor(url, stored, result.manifest.id)
-            return setState({ status: 'staged', updateId: result.manifest.id })
+            if (!mode.reload) return setState({ status: 'staged', updateId: fetchedId })
+            await reloadFor(url, stored, fetchedId)
+            return setState({ status: 'staged', updateId: fetchedId })
         } catch (error) {
-            return await failed(error, url, stored, mode)
+            return await failed(error, url, stored, mode, live)
         }
+    }
+
+    /** A new server: the check in flight is dropped, and the next call starts a new one. */
+    const newServer = () => {
+        generation += 1
+        flight = undefined
     }
 
     /** The check in flight, or a new one of `mode`: one check at a time. */
@@ -473,6 +516,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     return {
         async connectUpdates({ server, channel }) {
             const url = updatesUrl(server, channel ?? DEFAULT_CHANNEL, deps.bytecodeVersion ?? 0)
+            newServer()
             await deps.writeFile(URL_FILE, url)
             return checkUpdates()
         },
@@ -510,6 +554,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
         },
         async disconnectUpdates() {
             // Decision 5: an empty URL file is "no URL" for the launcher and the module.
+            newServer()
             await deps.writeFile(URL_FILE, '')
             await deps.writeFile(STATE_FILE, '')
             lastChecked = undefined
