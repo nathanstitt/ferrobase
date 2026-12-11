@@ -46,12 +46,22 @@ fn web_only(mut h: Harness) -> Harness {
     h
 }
 
+/// A session with Fast Refresh (stage 2, Task 30).
 async fn start() -> Harness {
-    web_only(Harness::start(&fixture(), &ADDED, |_| {}).await)
+    web_only(Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = true).await)
 }
 
-async fn start_with_fast_refresh() -> Harness {
-    web_only(Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = true).await)
+/// A session as `--no-fast-refresh` gives it.
+async fn start_with_no_fast_refresh() -> Harness {
+    web_only(Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = false).await)
+}
+
+/// The URL of the `js` part of an `update` frame, and the name of its file: the payload path of the engine `engine`
+/// (the correction after the review of Task 21: `/__ferrobase/dev/payload/<engine>/<file>`).
+fn patch_url(frame: &Value, engine: u64) -> (String, String) {
+    let url = frame["js"]["url"].as_str().unwrap_or_else(|| panic!("no js part: {frame}")).to_string();
+    let file = url.strip_prefix(&format!("/__ferrobase/dev/payload/{engine}/")).unwrap_or_else(|| panic!("{frame}")).to_string();
+    (url, file)
 }
 
 /// The `built` event, or a panic with the event that came.
@@ -105,20 +115,123 @@ async fn the_first_build_is_served() {
 }
 
 #[tokio::test]
-async fn a_component_change_gives_built_and_the_page_reloads_in_stage_one() {
+async fn a_component_change_gives_refresh_and_an_update_with_a_patch() {
     let mut h = start().await;
     let mut socket = page_on_home(&mut h).await;
     let change = h.write("app/Counter.tsx", &counter(&h, "SESSION_CHANGED:"));
     h.send_one(change);
     let (build, changed, action, compiler) = built(h.event().await);
-    assert_eq!((build, changed.as_slice(), action), (2, &["app/Counter.tsx".to_string()][..], Action::Reload));
+    assert_eq!((build, changed.as_slice(), action), (2, &["app/Counter.tsx".to_string()][..], Action::Refresh));
     assert_eq!(compiler["compiledFiles"], 1, "{compiler}");
-    assert_eq!(socket.next().await, json!({"t": "reload", "build": 2, "reason": "no fast refresh"}));
-    // A page that loads now gets the new code.
+    let frame = socket.next().await;
+    let (url, file) = patch_url(&frame, 1);
+    assert_eq!(frame, json!({"t": "update", "build": 2, "js": {"url": url, "seq": 1, "changedIds": ["app/Counter.tsx"]}}));
+    let (status, code) = h.get(&url).await;
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("SESSION_CHANGED:"), "{code}");
+    let lines: Vec<&str> = code.lines().filter(|line| !line.is_empty()).collect();
+    let [.., statement, comment] = lines.as_slice() else { panic!("{code}") };
+    assert_eq!(*statement, format!("__rolldown_runtime__.payloadDelivered(\"{file}\");"), "{code}");
+    assert_eq!(*comment, format!("//# sourceMappingURL={file}.map"), "{code}");
+    let (status, map) = h.get(&format!("{url}.map")).await;
+    assert_eq!(status, 200, "{map}");
+    let map: Value = serde_json::from_str(&map).unwrap();
+    let sources = map["sources"].as_array().unwrap_or_else(|| panic!("{map}"));
+    assert!(sources.iter().any(|source| source.as_str().is_some_and(|s| s.ends_with("app/Counter.tsx"))), "{sources:?}");
+}
+
+#[tokio::test]
+async fn no_fast_refresh_gives_reload_for_a_component_change_and_css_for_a_style_change() {
+    let mut h = start_with_no_fast_refresh().await;
+    let mut socket = page_with_stylesheet(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &h.read("app/Counter.tsx").replace("<div>", "<div className=\"mt-[13px]\">")));
+    let (build, changed, action, _) = built(h.event().await);
+    assert_eq!((changed.as_slice(), action), (&["app/Counter.tsx".to_string()][..], Action::Reload));
+    assert_eq!(socket.next().await, json!({"t": "reload", "build": build, "reason": "no fast refresh"}));
+    // A page that loads now gets the new code and a stylesheet with the new class.
     let (other, _) = h.socket().await;
     let (status, code) = h.lazy("app/index.tsx?rolldown-lazy=1", &other.client).await;
     assert_eq!(status, 200);
-    assert!(code.contains("SESSION_CHANGED:"), "{code}");
+    assert!(code.contains("mt-[13px]"), "{code}");
+    let (_, html) = h.get("/").await;
+    let at = html.find("/assets/app-").expect("the page links a stylesheet");
+    let href = &html[at..at + html[at..].find('"').unwrap()];
+    let (_, css) = h.get(href).await;
+    assert!(css.contains("13px"), "{css}");
+    // The page reloads, as a page does after `reload`: a new page opens the layout and the home page.
+    socket.close().await;
+    other.close().await;
+    let (mut socket, _) = h.socket().await;
+    h.visit(&mut socket, "app/_layout.tsx").await;
+    h.visit(&mut socket, "app/index.tsx").await;
+    h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "9px")));
+    let (_, changed, action, _) = built(h.event().await);
+    let frame = socket.next().await;
+    assert_eq!((changed.as_slice(), action), (&["global.css".to_string()][..], Action::Css), "{frame}");
+    assert_eq!(frame["t"], "update", "{frame}");
+    assert!(frame.get("js").is_none(), "{frame}");
+    assert!(frame["css"]["href"].as_str().is_some_and(|href| href.starts_with("/assets/app-")), "{frame}");
+}
+
+#[tokio::test]
+async fn two_pages_get_their_own_seq() {
+    let mut h = start().await;
+    let mut first = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_SEQ_ONE:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    assert_eq!(first.next().await["js"]["seq"], 1);
+    let mut second = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_SEQ_TWO:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let (one, two) = (first.next().await, second.next().await);
+    assert_eq!(one["js"]["seq"], 2, "{one}");
+    assert_eq!(two["js"]["seq"], 1, "{two}");
+}
+
+/// The engine keeps what each page ran (U5, the correction after the group 3 fixes): a page that reported the first
+/// patch as run does not get its unchanged modules again; a page that did not report it gets them in the next patch.
+#[tokio::test]
+async fn a_delivered_frame_reaches_the_engine() {
+    let mut h = start().await;
+    let mut told = page_on_home(&mut h).await;
+    let mut silent = page_on_home(&mut h).await;
+    let counter_change = h.write("app/Counter.tsx", &counter(&h, "SESSION_DELIVERED_ONE:"));
+    let label = h.write("lib/label.ts", "export const label = () => ['LABEL_ONE'][0]\n");
+    h.send(vec![vec![counter_change, label]]);
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let frame = told.next().await;
+    let (url, file) = patch_url(&frame, 1);
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("LABEL_ONE") && code.contains("SESSION_DELIVERED_ONE:"), "the first patch carries both: {code}");
+    silent.next_of("update").await;
+    told.send(json!({"t": "delivered", "file": file})).await;
+    told.send(json!({"t": "applied", "build": told.build, "result": "refresh"})).await;
+    // The `applied` of the page comes after its `delivered` in the loop: the engine has it now.
+    loop {
+        if let Event::Applied { client, .. } = h.event().await
+            && client == told.client
+        {
+            break;
+        }
+    }
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_DELIVERED_TWO:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    let (url, _) = patch_url(&told.next().await, 1);
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("SESSION_DELIVERED_TWO:"), "{code}");
+    assert!(!code.contains("LABEL_ONE"), "the page ran lib/label.ts already: {code}");
+    let (url, _) = patch_url(&silent.next().await, 1);
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("LABEL_ONE"), "the page that did not report the first patch gets lib/label.ts again: {code}");
+}
+
+#[tokio::test]
+async fn applied_from_a_page_is_an_event() {
+    let mut h = start().await;
+    let (mut socket, _) = h.socket().await;
+    socket.send(json!({"t": "applied", "build": 1, "result": "refresh"})).await;
+    let event = h.event().await;
+    assert_eq!(event, Event::Applied { client: socket.client.clone(), build: 1, result: Action::Refresh });
 }
 
 #[tokio::test]
@@ -139,9 +252,31 @@ async fn the_same_bytes_give_none_and_no_frame() {
     assert_eq!(socket.next().await["build"], 3, "the first frame is that of the later change");
 }
 
+/// The fix of a failed batch is a patch that follows the patch before the error (rule 1 of spec 10, and fact R4).
+#[tokio::test]
+async fn after_a_failed_batch_the_fix_gives_an_update_not_a_reload() {
+    let mut h = start().await;
+    let mut socket = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BEFORE_ERROR:")));
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    assert_eq!(socket.next().await["js"]["seq"], 1);
+    let good = h.read("app/Counter.tsx");
+    h.send_one(h.write("app/Counter.tsx", "export function Counter( {\n"));
+    failed(h.event().await);
+    let frame = socket.next().await;
+    assert_eq!((frame["t"].as_str(), frame["kind"].as_str()), (Some("error"), Some("build")), "{frame}");
+    h.send_one(h.write("app/Counter.tsx", &good.replace("SESSION_BEFORE_ERROR:", "SESSION_AFTER_ERROR:")));
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!((build, action), (3, Action::Refresh));
+    assert_eq!(socket.next().await, json!({"t": "clear", "kind": "build"}));
+    let frame = socket.next().await;
+    let (url, _) = patch_url(&frame, 1);
+    assert_eq!(frame, json!({"t": "update", "build": 3, "js": {"url": url, "seq": 2, "changedIds": ["app/Counter.tsx"]}}));
+}
+
 #[tokio::test]
 async fn a_syntax_error_gives_failed_and_the_fix_gives_built() {
-    let mut h = start().await;
+    let mut h = start_with_no_fast_refresh().await;
     let mut socket = page_on_home(&mut h).await;
     let good = h.read("app/Counter.tsx");
     h.send_one(h.write("app/Counter.tsx", "export function Counter( {\n"));
@@ -211,17 +346,21 @@ async fn a_css_change_gives_css_with_a_new_url() {
     assert!(css.contains("9px"), "{css}");
 }
 
+/// Spec 10, rule 6: a new class in a component is one `update` with both parts (the page loads the stylesheet first).
 #[tokio::test]
-async fn a_new_class_in_a_component_gives_a_stylesheet_too() {
+async fn a_new_tailwind_class_gives_an_update_with_both_parts() {
     let mut h = start().await;
     let mut socket = page_with_stylesheet(&mut h).await;
     h.send_one(h.write("app/Counter.tsx", &h.read("app/Counter.tsx").replace("<div>", "<div className=\"mt-[13px]\">")));
-    let (_, _, action, _) = built(h.event().await);
-    assert_eq!(action, Action::Reload);
-    assert_eq!(socket.next().await["t"], "reload");
-    let (_, html) = h.get("/").await;
-    let at = html.find("/assets/app-").expect("the page links a stylesheet");
-    let href = &html[at..at + html[at..].find('"').unwrap()];
+    let (build, _, action, _) = built(h.event().await);
+    assert_eq!(action, Action::Refresh);
+    let frame = socket.next().await;
+    assert_eq!((frame["t"].as_str(), frame["build"].as_u64()), (Some("update"), Some(build)), "{frame}");
+    let (url, _) = patch_url(&frame, 1);
+    assert_eq!(frame["js"]["changedIds"], json!(["app/Counter.tsx"]), "{frame}");
+    let (_, code) = h.get(&url).await;
+    assert!(code.contains("mt-[13px]"), "{code}");
+    let href = frame["css"]["href"].as_str().unwrap_or_else(|| panic!("no css part: {frame}"));
     let (_, css) = h.get(href).await;
     assert!(css.contains("13px"), "{css}");
 }
@@ -283,7 +422,7 @@ async fn a_change_of_env_development_gives_a_new_engine() {
 
 #[tokio::test]
 async fn the_lock_file_gives_a_new_engine_and_a_reload() {
-    let mut h = start_with_fast_refresh().await;
+    let mut h = start().await;
     let mut socket = page_on_home(&mut h).await;
     h.send_one(h.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"));
     assert_eq!(built(h.event().await).2, Action::Reload);
@@ -467,8 +606,8 @@ async fn a_page_that_connects_again_keeps_its_state_until_a_build() {
     let (mut again, ready) = h.socket_as(&client).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_AGAIN:")));
-    assert_eq!(built(h.event().await).2, Action::Reload);
-    assert_eq!(again.next().await["reason"], "no fast refresh", "the engine kept the page's modules");
+    assert_eq!(built(h.event().await).2, Action::Refresh);
+    assert_eq!(again.next().await["js"]["seq"], 1, "the engine kept the page's modules");
     again.close().await;
     tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
     // A build while the page is away: the page reloads when it connects again.

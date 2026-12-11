@@ -262,6 +262,42 @@ async fn an_unknown_lazy_id_gets_404() {
     assert_eq!(lazy("app%2Fnothing.tsx%3Frolldown-lazy%3D1").0, 404);
 }
 
+/// The entry and the lazy chunk of `/` (`app/index.tsx`) that a page of `server` gets.
+async fn entry_and_home_chunk(server: &DevServer, client: &str) -> (String, String) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let port = server.port();
+    let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": client, "session": server.ready["session"], "build": server.ready["build"]});
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
+    let (status, entry) = raw(port, &get_head(port, "/assets/entry.js"));
+    assert_eq!(status, 200);
+    let (status, chunk) = raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id=app%2Findex.tsx%3Frolldown-lazy%3D1&client={client}")));
+    assert_eq!(status, 200, "{chunk}");
+    (entry, chunk)
+}
+
+/// Task 30: `dev` gives the value of `--no-fast-refresh` to the session. With Fast Refresh the entry has the preamble and
+/// the chunk of a route registers its components; with the flag neither has refresh code.
+#[tokio::test]
+async fn no_fast_refresh_is_a_flag() {
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    let (entry, chunk) = entry_and_home_chunk(&server, "00000001-0000-4000-8000-000000000004").await;
+    assert!(entry.contains("injectIntoGlobalHook"), "the entry has no preamble");
+    assert!(chunk.contains("$RefreshReg$"), "the chunk of the home page registers no component");
+    drop(server);
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &["--no-fast-refresh"]);
+    let (entry, chunk) = entry_and_home_chunk(&server, "00000001-0000-4000-8000-000000000005").await;
+    for (name, code) in [("entry", &entry), ("chunk", &chunk)] {
+        assert!(!code.contains("$RefreshReg$") && !code.contains("injectIntoGlobalHook"), "the {name} has refresh code");
+    }
+}
+
 /// Review 26, item 2: a route that does not compile gives the `failed` event on stdout and an `error:` line on stderr
 /// (README, "Develop"), and the page still gets 200 with the module that waits.
 #[tokio::test]
