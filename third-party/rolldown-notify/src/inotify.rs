@@ -292,8 +292,11 @@ impl EventLoop {
 
                             num_events += 1;
                             if event.mask.contains(EventMask::Q_OVERFLOW) {
-                                let ev = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
-                                self.event_handler.handle_event(ev);
+                                // ferrobase patch (lost events): see `watch_again_after_overflow`.
+                                let roots = self.watch_again_after_overflow();
+                                let mut ev = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+                                ev.paths = roots;
+                                self.event_handler.handle_event(Ok(ev));
                             }
 
                             let path = match event.name {
@@ -657,6 +660,41 @@ impl EventLoop {
                 self.event_handler.handle_event(Err(add_watch_error));
             }
         }
+    }
+
+    /// ferrobase patch (lost events): the queue of the kernel overflowed, so the events after the overflow are lost,
+    /// the `CREATE` of a new directory too: no watch would ever be added for such a directory, and no later change in
+    /// it would give an event. So each directory below a recursive watch that has no watch gets one now, before the
+    /// rescan goes to the handler: a walk of the handler after the rescan, and each change after that walk, are then
+    /// seen. A path that went meanwhile is skipped; the limit of watches goes to the handler, as in `handle_inotify`.
+    /// Returns the watched paths, sorted: the paths of the rescan.
+    fn watch_again_after_overflow(&mut self) -> Vec<PathBuf> {
+        let mut roots: Vec<(PathBuf, bool)> = self
+            .watches
+            .iter()
+            .map(|(path, mode)| (path.clone(), mode.recursive_mode == RecursiveMode::Recursive))
+            .collect();
+        roots.sort();
+        for (root, recursive) in &roots {
+            if !recursive {
+                continue;
+            }
+            let directories: Vec<PathBuf> = self
+                .ignore_filter
+                .walk(WalkDir::new(root).follow_links(self.follow_links))
+                .filter_map(filter_dir)
+                .map(walkdir::DirEntry::into_path)
+                .collect();
+            for directory in directories {
+                if let Err(error) = self.add_single_watch(directory, false, false)
+                    && let ErrorKind::MaxFilesWatch = error.kind
+                {
+                    self.event_handler.handle_event(Err(error));
+                    break;
+                }
+            }
+        }
+        roots.into_iter().map(|(path, _)| path).collect()
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -1039,6 +1077,60 @@ mod tests {
 
     fn ignoring_watcher() -> (TestWatcher<INotifyWatcher>, Receiver) {
         ignoring_channel()
+    }
+
+    /// ferrobase patch (lost events): the queue of the kernel overflows while the loop is held (its first event waits
+    /// for the test), and a directory is made then: its event is lost. After the overflow the watcher watches it all
+    /// the same, before it gives the rescan: a file written in it after the rescan gives an event. The rescan names
+    /// the root.
+    #[test]
+    fn a_directory_made_during_an_overflow_is_watched_after_the_rescan() {
+        // A failure, not a wait: each wait below ends at an event.
+        const GUARD: Duration = Duration::from_secs(60);
+        let tmpdir = testdir();
+        let root = tmpdir.path().canonicalize().unwrap();
+        let (events, received) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(Some(released));
+        let mut watcher = INotifyWatcher::new(
+            move |result: Result<Event>| {
+                if let Some(released) = held.lock().unwrap().take() {
+                    let _ = released.recv();
+                }
+                let _ = events.send(result);
+            },
+            Config::default(),
+        )
+        .unwrap();
+        watcher.watch(&root, WatchMode::recursive()).unwrap();
+        let limit: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Each write gives at least two events (open and close); two files in turn, so that the kernel merges none.
+        let (a, b) = (root.join("a"), root.join("b"));
+        for i in 0..=limit {
+            std::fs::write(if i % 2 == 0 { &a } else { &b }, i.to_string()).unwrap();
+        }
+        let made = root.join("made");
+        std::fs::create_dir(&made).unwrap();
+        release.send(()).unwrap();
+        loop {
+            let event = received.recv_timeout(GUARD).expect("no rescan: the queue did not overflow").unwrap();
+            if event.need_rescan() {
+                assert_eq!(event.paths, vec![root.clone()]);
+                break;
+            }
+        }
+        let file = made.join("x");
+        std::fs::write(&file, "x").unwrap();
+        loop {
+            let event = received.recv_timeout(GUARD).expect("no event of a file in the directory made during the overflow");
+            if event.unwrap().paths.contains(&file) {
+                break;
+            }
+        }
     }
 
     #[test]

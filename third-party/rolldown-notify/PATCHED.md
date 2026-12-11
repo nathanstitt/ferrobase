@@ -1,9 +1,10 @@
 # Patched: `rolldown-notify` 11.0.1
 
 This directory is the crates.io package `rolldown-notify` 11.0.1 (Rolldown's fork of `notify`, which
-`rolldown_fs_watcher` 1.3.2 uses), with four local fixes: the inotify race in two parts (a new directory, and a directory
-made again), the order of a late FSEvents removal (macOS), a race of the poll watcher (a file that goes during a scan),
-and a false error at the stop of an FSEvents stream (macOS). The workspace uses it in place of the crates.io package
+`rolldown_fs_watcher` 1.3.2 uses), with six local fixes: the inotify race in two parts (a new directory, and a directory
+made again), the watches after an inotify queue overflow, the order of a late FSEvents removal (macOS), two fixes of the
+poll watcher (a file that goes during a scan, a removed path of no track), and a false error at the stop of an FSEvents
+stream (macOS). The workspace uses it in place of the crates.io package
 through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 
 ## Source
@@ -19,10 +20,11 @@ through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 `LOCAL-CHANGES.patch` is the whole change (`patch -R -p1` in a copy of this directory, then the removal of the
 patch file and of this file, gives the package byte for byte). It changes four files:
 
-- `src/inotify.rs`: the fix below, in its two parts.
+- `src/inotify.rs`: the fix below, in its two parts, and the fix of an overflow ("A queue overflow", below).
 - `src/fsevent.rs`: the fix of a late removal ("A removal of a path that exists", below) and of the purge at a stop
   ("The purge at the stop of a stream", below).
-- `src/poll.rs`: the fix of a hash that cannot be read ("A file that goes during a scan", below).
+- `src/poll.rs`: the fix of a hash that cannot be read ("A file that goes during a scan", below) and of a removed path
+  of no track ("A removed path of no track", below).
 - `Cargo.toml`: `[lints.rust] warnings = "allow"`. Cargo caps the lints of a crates.io dependency but not of a path
   dependency, and the workspace builds with `CARGO_BUILD_WARNINGS=deny`: rustc 1.100 warns on this package's macOS
   code (a deprecated `fetch_update`, unused `upgrade_with`/`upgraded_with`). The table does for the copy what Cargo
@@ -64,6 +66,25 @@ place has a comment that starts with "ferrobase patch (a directory made again)".
 Proof: `w1_a_directory_removed_and_made_again_is_watched` and `w2_a_directory_renamed_away_and_made_again_is_watched`
 (`crates/ferrobase/tests/dev_watcher.rs`; 300 directories each, a first file, then a second file in each). On Linux
 before this fix, each missed all 300 second files; after it, none.
+
+### A queue overflow (Linux, inotify)
+
+When the inotify thread reads slower than events come (a burst on a slow machine; the queue holds
+`/proc/sys/fs/inotify/max_queued_events` events, 16384 by default), the kernel drops the events after the limit and
+queues one `Q_OVERFLOW`. Upstream gives a rescan event with no path and changes no watch. So a directory whose `CREATE`
+was dropped never gets a watch: a file written in it later gives no event. And `rolldown_fs_watcher` dropped a rescan
+with no path (its `PATCHED.md`, "a rescan with no path"), so the files of the lost events were never named either. CI
+on Linux missed 93 and 696 files of `a_file_in_each_of_many_new_directories_is_named` (8 rounds of 4000 files).
+
+The fix (`watch_again_after_overflow`): at the overflow, each directory below a recursive watch that has no watch gets
+one, before the rescan goes to the handler; the rescan names the watched paths. A walk of the handler after the rescan,
+and each change after that walk, are then seen. The changed places have a comment that starts with "ferrobase patch
+(lost events)".
+
+Proof: `inotify::tests::a_directory_made_during_an_overflow_is_watched_after_the_rescan`. The handler holds the loop
+at its first event while the test writes more events than the queue holds, then makes a directory, then lets the loop
+go. Before the fix: the rescan had no path (`left: [] right: [<root>]`), and no event named a file written in the
+directory after the rescan. On a Linux machine with the default limit the overflow came in each run.
 
 ### A removal of a path that exists (macOS, FSEvents)
 
@@ -108,6 +129,18 @@ the copy so that the package's own tests pass.
 
 Proof: `poll::data::hash_tests::a_hash_that_cannot_be_read_is_no_change_of_the_data` (red before the fix:
 `left: Some(Modify(Data(Any))) right: None`).
+
+### A removed path of no track (the poll watcher)
+
+A watch with `TargetMode::NoTrack` must not follow its path after the path goes (the inotify watch of a removed file
+goes with it). The poll watcher kept the watch, so a scan after the path was made again gave a `Create`. The package's
+test `poll::tests::delete_self_file_no_track` failed in this way on a loaded Linux machine (2026-12-11: `Create(File)`
+of `entry`): a `Poll` that its waits had queued ran a scan after the write. The fix: a scan that finds a watched path of
+no track gone removes the watch. The changed place has a comment that starts with "ferrobase patch (a removed path of
+no track)".
+
+Proof: `poll::tests::a_removed_path_of_no_track_gives_no_event_at_a_later_scan`, which runs a scan after the write
+(red before the fix: `Unexpected event was received: ... Create(File)`).
 
 ### The purge at the stop of a stream (macOS, FSEvents)
 
