@@ -2177,6 +2177,8 @@ fn write_batch(
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
     // Each stored record with its collection, so that a batch with no net change can read it again after its rollback.
     let mut records: Vec<(CollectionName, Row)> = Vec::new();
+    // The (collection, id) of each record that a create op made, for `_writes.created` of a job key.
+    let mut created: Vec<(String, String)> = Vec::new();
     let mut failure = None;
     for op in ops {
         let current: Option<&mut dyn HookSession> = match session.as_mut() {
@@ -2186,8 +2188,14 @@ fn write_batch(
         let collection = match &op {
             Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection.clone(),
         };
+        let create = matches!(op, Op::Insert { .. });
         match apply(&mut w, current, authority, &place, op) {
-            Ok(Some(record)) => records.push((collection, record)),
+            Ok(Some(record)) => {
+                if create {
+                    created.push((collection.to_string(), String::from(id_text(&record))));
+                }
+                records.push((collection, record));
+            }
             Ok(None) => {}
             Err(error) => {
                 failure = Some(error);
@@ -2221,7 +2229,9 @@ fn write_batch(
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
     let records: Vec<Row> = records.into_iter().map(|(_, record)| record).collect();
     let answer = job_answer(key, &records)?;
-    let seq = finish_batch(tx, feed, batch.seq, at, key, answer.as_deref(), None, claim)?;
+    let created = job_created(key, &created)?;
+    let stored = StoredAnswer { answer: answer.as_deref(), created: created.as_deref() };
+    let seq = finish_batch(tx, feed, batch.seq, at, key, stored, None, claim)?;
     tools.wake_jobs(batch.jobs_added);
     Ok((Applied::Committed(seq), records))
 }
@@ -2236,6 +2246,29 @@ fn job_answer(key: Option<&Keyed>, records: &[Row]) -> Result<Option<String>, Wr
         }
         _ => Ok(None),
     }
+}
+
+/// The text that `_writes.created` stores for a record write with the key `key`: for a job key, the JSON array of the
+/// `[collection, id]` of each record that a create op of the write made (review 5 of 3a, items 3 and 4); `None` for a
+/// client key.
+fn job_created(key: Option<&Keyed>, created: &[(String, String)]) -> Result<Option<String>, WriteError> {
+    match key {
+        Some(keyed) if keyed.is_job() => {
+            serde_json::to_string(created).map(Some).map_err(|e| write_storage(format!("the creates of a job write key: {e}")))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What `_writes` stores with a job key beside the number: `answer`, and for a record write the records that its
+/// creates made (`created`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StoredAnswer<'a> {
+    /// The answer of a job key (`_writes.answer`): the records of a record write, or the result of a transaction's
+    /// callback, as JSON text.
+    pub(crate) answer: Option<&'a str>,
+    /// `_writes.created`: the JSON array of `[collection, id]` of the creates of a record write of a job key.
+    pub(crate) created: Option<&'a str>,
 }
 
 /// The records of a stored job key (`_writes.answer`): empty when the key stores none.
@@ -2261,8 +2294,8 @@ fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(Collec
 
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
 /// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
-/// the commit. `answer` is the stored answer of a job key (`_writes.answer`): the JSON text of the records of a record
-/// write, or of the result of a transaction's callback, as it is at the commit. `end` is the end of the time of an
+/// the commit. `stored` is what a job key stores beside its number ([`StoredAnswer`]): the answer as it is at the
+/// commit, and the records that the creates of a record write made. `end` is the end of the time of an
 /// explicit transaction or of a raw statement: the stamp stops there. `claim` is the claim of a write of a call: the
 /// commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`).
 #[expect(clippy::too_many_arguments, reason = "each argument is one part of the commit; a struct would only rename them")]
@@ -2272,7 +2305,7 @@ pub(crate) fn finish_batch(
     seq: i64,
     at: i64,
     key: Option<&Keyed>,
-    answer: Option<&str>,
+    stored_answer: StoredAnswer<'_>,
     end: StampEnd<'_>,
     claim: Option<&WriteClaim>,
 ) -> Result<u64, WriteError> {
@@ -2288,8 +2321,8 @@ pub(crate) fn finish_batch(
     }
     if let Some(Keyed { user, key, hash }) = key {
         tx.execute(
-            "INSERT INTO _writes (user, key, hash, seq, answer, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, at],
+            "INSERT INTO _writes (user, key, hash, seq, answer, created, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, stored_answer.answer, stored_answer.created, at],
         )
         .map_err(write_storage)?;
     }
@@ -2686,7 +2719,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
-    for (table, column) in [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "answer")] {
+    for (table, column) in [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "answer"), ("_writes", "created")] {
         let old: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)
@@ -2712,10 +2745,11 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          CREATE INDEX IF NOT EXISTS _tombstones_at ON _tombstones (at);
          -- `field` and `reason` of a stored refusal give the same answer again (a `rejected` has both). `answer`
          -- is the answer of a job key as it was at its commit (JSON text: the records of a record write, the result of a
-         -- transaction's callback): a run again of the job sees what the first run saw.
+         -- transaction's callback): a run again of the job sees what the first run saw. `created` is, for a record
+         -- write of a job key, the JSON array of the [collection, id] of the records that its creates made.
          CREATE TABLE IF NOT EXISTS _writes (
              user TEXT NOT NULL, key TEXT NOT NULL, hash BLOB NOT NULL,
-             seq INTEGER, code TEXT, message TEXT, field TEXT, reason TEXT, answer TEXT, at INTEGER NOT NULL,
+             seq INTEGER, code TEXT, message TEXT, field TEXT, reason TEXT, answer TEXT, created TEXT, at INTEGER NOT NULL,
              PRIMARY KEY (user, key)
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS _writes_at ON _writes (at);
@@ -5011,27 +5045,32 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?
     }
 
-    /// True when a stored answer of a record write of the job `job` holds a record with the id `id` (review 4 of 3a,
-    /// item 1): the row was made by a run of this job. The answers are read at the order numbers 0, 1, 2, … up to the
-    /// first number with no stored key. A write that failed with an error that is not stored (`server_error`, for
-    /// example) leaves a gap: the rows of the writes after it are not found, and a create of such an id stays a create
-    /// (it fails with the error that the id exists; it never overwrites a row).
+    /// True when a create of a stored record write of the job `job` made the record `id` of `collection` (review 4 of
+    /// 3a, item 1; review 5, items 3 and 4): the row was made by a run of this job. Only the creates of a record write
+    /// count (`_writes.created`): the answer of an update, of a find or of a transaction never counts, also when it
+    /// holds the id, and a create in another collection does not count. The keys are read at the order numbers 0, 1,
+    /// 2, … up to the first number with no stored key. A write that failed with an error that is not stored
+    /// (`server_error`, for example) leaves a gap: the rows of the writes after it are not found, and a create of such
+    /// an id stays a create (it fails with the error that the id exists; it never overwrites a row).
     ///
     /// # Errors
     ///
-    /// As [`Database::stored_answer`].
-    pub fn job_answers_hold(&self, job: &str, id: &str) -> Result<bool, QueryError> {
+    /// As [`Database::stored_answer`]; a stored `created` that does not parse.
+    pub fn job_answers_hold(&self, job: &str, collection: &CollectionName, id: &str) -> Result<bool, QueryError> {
         let user = User { id: "".into(), role: String::new() };
+        let wanted = (collection.to_string(), id.to_string());
         self.with_reader(|conn| {
             for number in 0_u32.. {
                 let key = JobWriteKey::Order { job: job.to_string(), number }.stored();
-                let Some(stored) = lookup_key(conn, &user, &key).map_err(|error| QueryError::Storage(error.to_string()))? else {
-                    return Ok(false);
-                };
-                let Some(answer) = stored.answer else { continue };
-                // The answer of a transaction is the result of its callback, which need not be a list of records.
-                let Ok(serde_json::Value::Array(records)) = serde_json::from_str::<serde_json::Value>(&answer) else { continue };
-                if records.iter().any(|record| record.get("id").and_then(serde_json::Value::as_str) == Some(id)) {
+                let row: Option<Option<String>> = conn
+                    .query_row("SELECT created FROM _writes WHERE user = ?1 AND key = ?2", [user.id.as_str(), key.as_str()], |r| r.get(0))
+                    .optional()
+                    .map_err(|error| QueryError::Storage(error.to_string()))?;
+                let Some(created) = row else { return Ok(false) };
+                let Some(created) = created else { continue };
+                let created: Vec<(String, String)> = serde_json::from_str(&created)
+                    .map_err(|error| QueryError::Storage(format!("the stored creates of a job write key do not parse: {error}")))?;
+                if created.contains(&wanted) {
                     return Ok(true);
                 }
             }

@@ -491,7 +491,9 @@ pub(crate) fn serve_transaction(
         (Stop::Commit(reply, claim, keyed), None) => {
             let (key, result) = keyed.map_or((None, None), |(keyed, result)| (Some(keyed), Some(result)));
             let stamp_end = Some((end, tools.timer.as_ref()));
-            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), result.as_deref(), stamp_end, claim.as_deref()) {
+            // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
+            let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref()) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply }

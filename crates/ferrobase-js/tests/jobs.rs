@@ -33,6 +33,13 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "other": {
+            "fields": {
+                "name": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         }
     }
 }"#;
@@ -988,4 +995,111 @@ async fn q8_the_ids_of_the_run_after_the_first_differing_write() {
     // The event of a primitive of the run is in the span of the run (the blocking work carries its context).
     assert_eq!(diverged[0].spans.last().map(|(name, _)| name.as_str()), Some("ferrobase.job"), "{diverged:?}");
     assert_eq!(server.events.named("job_create_as_update").len(), 2);
+}
+
+/// The rows of `notes/other` as (id, name).
+fn other_rows(server: &Server) -> Vec<(String, String)> {
+    let other = CollectionName::parse("notes/other").unwrap();
+    server
+        .db
+        .find_records(&Authority::Full, &other, None, &[], None)
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            let text = |name: &str| match row.get(name) {
+                Some(Value::Text(text)) => text.clone(),
+                _ => String::new(),
+            };
+            (text("id"), text("name"))
+        })
+        .collect()
+}
+
+/// Bob writes a row `bob-row` with the id `id` in `collection`.
+fn bob_insert(server: &Server, collection: &str, id: &str) {
+    let bob = ferrobase_data::User { id: test_id("bob").into(), role: "member".into() };
+    let op = ferrobase_data::Op::Insert {
+        collection: CollectionName::parse(collection).unwrap(),
+        row: [("id".to_string(), Value::Text(id.to_string())), ("name".to_string(), Value::Text("bob-row".to_string()))].into(),
+    };
+    server.db.write(&bob, vec![op]).unwrap();
+}
+
+/// Review 5 of 3a, item 3: the run made the row I0 in `results`, and bob made a row with the same id in `other`. The
+/// rerun diverges with a create in `other` at that id: the stored create was in another collection, so the create stays
+/// a create and bob's row stays. Mutation: `job_answers_hold` matches the id in any collection (the code before the
+/// fix) → bob's row in `other` is overwritten with `O2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rerun_create_in_another_collection_than_the_stored_create_stays_a_create() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('x', async ({ job }) => {
+    if (job.attempt === 1) { await db.create('notes/results', { name: 'A1' }); throw new Error('f') }
+    await db.create('notes/other', { name: 'O2' })
+}, { attempts: 2 })
+",
+    );
+    let job = server.enqueue("x", "{}");
+    server.idle().await;
+    let i0 = ferrobase_data::job_ulid(&job, "w:0:0").unwrap();
+    bob_insert(&server, "notes/other", &i0);
+    server.advance(ms(10_000));
+    server.idle().await;
+    let other = other_rows(&server);
+    assert!(other.iter().any(|row| row.0 == i0 && row.1 == "bob-row"), "bob's row in other was overwritten: {other:?}");
+    assert!(server.events.named("job_create_as_update").is_empty(), "{:?}", server.events.named("job_create_as_update"));
+    // The twin: the row of the first run in `results` is there, so the id was the run's.
+    assert!(server.rows_with_ids().iter().any(|row| row.0 == i0 && row.1 == "A1"), "{:?}", server.rows_with_ids());
+}
+
+/// Review 5 of 3a, item 4: a `db.transaction` of the first run returns rows that it read (bob's row, whose id is an id
+/// of the run). Only the answer of a create counts: the rerun's create with that id stays a create. Mutation: count each
+/// stored answer that holds the id (the code before the fix) → bob's row is overwritten with `A2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_result_that_holds_an_id_of_the_run_does_not_make_a_create_an_update() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('x', async ({ job }) => {
+    if (job.attempt === 1) { const rows = await db.find('notes/results'); await db.transaction(async (tx) => rows); throw new Error('f') }
+    await db.create('notes/results', { name: 'A2' })
+}, { attempts: 2 })
+",
+    );
+    let job = server.enqueue_after("x", "{}", 5_000);
+    let i0 = ferrobase_data::job_ulid(&job, "w:0:0").unwrap();
+    bob_insert(&server, "notes/results", &i0);
+    server.advance(ms(5_000));
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    let rows = server.rows_with_ids();
+    assert!(rows.iter().any(|row| row.0 == i0 && row.1 == "bob-row"), "bob's row was overwritten: {rows:?}");
+    let row = server.job_row("x");
+    assert!(row.error.as_deref().is_some_and(|error| error.contains("exists already")), "{row:?}");
+}
+
+/// Review 5 of 3a, item 4: an update of the first run stores the record of bob's row, whose id is the id that the rerun
+/// gives its create. Only the answer of a create counts: the create stays a create. Mutation: as above → bob's row is
+/// overwritten with `C`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_answer_that_holds_an_id_of_the_run_does_not_make_a_create_an_update() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('x', async ({ job }) => {
+    const [bob] = await db.find('notes/results')
+    if (job.attempt === 1) { await db.update('notes/results', bob.id, { text: 'first' }); throw new Error('f') }
+    await Promise.all([db.update('notes/results', bob.id, { text: 'second' }), db.create('notes/results', { name: 'C' })])
+}, { attempts: 2 })
+",
+    );
+    let job = server.enqueue_after("x", "{}", 5_000);
+    let i1 = ferrobase_data::job_ulid(&job, "w:1:0").unwrap();
+    bob_insert(&server, "notes/results", &i1);
+    server.advance(ms(5_000));
+    server.idle().await;
+    server.advance(ms(10_000));
+    server.idle().await;
+    let rows = server.rows_with_ids();
+    assert!(rows.iter().any(|row| row.0 == i1 && row.1 == "bob-row"), "bob's row was overwritten: {rows:?}");
+    assert!(server.events.named("job_create_as_update").is_empty(), "{:?}", server.events.named("job_create_as_update"));
 }
