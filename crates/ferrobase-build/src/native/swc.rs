@@ -10,11 +10,15 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use swc_common::{
-    BytePos, FileName, GLOBALS, Globals, Mark, SourceMap, Span,
+    BytePos, DUMMY_SP, FileName, GLOBALS, Globals, Mark, SourceMap, Span, SyntaxContext,
     errors::{DiagnosticBuilder, HANDLER, Handler},
     sync::Lrc,
 };
-use swc_ecma_ast::{EsVersion, Pass, Program};
+use swc_ecma_ast::{
+    AssignExpr, AssignTarget, CallExpr, Callee, ClassDecl, ClassExpr, Decl, DefaultDecl, EsVersion, Expr, ExprStmt, FnDecl, FnExpr,
+    Function, FunctionBody, Ident, IdentName, MemberExpr, MemberProp, MetaPropExpr, MetaPropKind, ModuleDecl, ModuleItem, NamedExport,
+    ObjectLit, ParenExpr, Pass, Program, Script, SimpleAssignTarget, Stmt,
+};
 use swc_ecma_codegen::{Emitter, text_writer::JsWriter};
 use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, parse_file_as_module, parse_file_as_program};
 use swc_ecma_transforms_base::{
@@ -23,7 +27,7 @@ use swc_ecma_transforms_base::{
     hygiene::hygiene,
     resolver,
 };
-use swc_ecma_visit::VisitMutWith;
+use swc_ecma_visit::{VisitMut, VisitMutWith};
 
 use crate::error::BuildError;
 use crate::react_compiler::{Insertion, Insertions};
@@ -479,6 +483,137 @@ impl Place {
     }
 }
 
+/// The text of the statement that ends the prelude of a dev chunk (the last line of the dev `intro`). In the text for
+/// Hermes ([`hermes_dev_text`]) each statement after it runs in a function, and the marker goes. It is an assignment,
+/// because the dead-code step of the dev build drops a statement with no effect (a plain string).
+pub(crate) const MODULE_SCOPE_MARKER: &str = "globalThis.__ferrobase_module_scope__ = true;";
+
+/// The property that [`MODULE_SCOPE_MARKER`] sets.
+const MODULE_SCOPE: &str = "__ferrobase_module_scope__";
+
+/// The step name of [`hermes_dev_text`].
+const HERMES_DEV: &str = "hermes-dev";
+
+/// The text that Hermes runs, from the ESM text of a native dev chunk or patch (spec 8, ESM form; ruling R18).
+/// Rolldown's dev mode builds only ESM, and Hermes runs a script:
+/// - each `export` statement goes: a declaration stays as a declaration, `export default <expression>` becomes an
+///   expression statement, and an export list goes;
+/// - `import.meta` becomes `({})` (so `import.meta.hot` is `undefined`);
+/// - a dynamic `import(x)` (Rolldown's runtime has one) becomes `globalThis.__ferrobase_dev__.load(x)`, the loader of the
+///   shell;
+/// - each statement after [`MODULE_SCOPE_MARKER`] runs in a function, so that a declaration of a module is not a
+///   property of the global object (a script-level one can hide a lazy global of React Native). The prelude before the
+///   marker stays at script scope: it sets globals on purpose. A text with no marker (a patch) gets no function;
+/// - block scoping is lowered, as [`lower_block_scoping`] does.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `hermes-dev` when `code` does not parse, or when it imports or
+/// re-exports a module (one chunk has no other module to import).
+pub(crate) fn hermes_dev_text(code: &str) -> Result<String, BuildError> {
+    transform(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::Program, false, |_, program| {
+        let unresolved = Mark::new();
+        let top_level = Mark::new();
+        resolver(unresolved, top_level, false).process(program);
+        let mut body = script_body(std::mem::replace(program, Program::Script(Script::default())))?;
+        body.visit_mut_with(&mut HermesSyntax { unresolved });
+        let mut body = in_module_scope(body);
+        let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
+        swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
+        hygiene().process(&mut script);
+        fixer(None).process(&mut script);
+        *program = script;
+        Ok(())
+    })
+}
+
+/// The statements of `program` as a script: see [`hermes_dev_text`] for the `export` statements. An import, and an
+/// export with a source, is an error.
+fn script_body(program: Program) -> Result<Vec<Stmt>, String> {
+    let items = match program {
+        Program::Script(script) => return Ok(script.body),
+        Program::Module(module) => module.body,
+    };
+    let mut body = Vec::with_capacity(items.len());
+    for item in items {
+        let decl = match item {
+            ModuleItem::Stmt(stmt) => {
+                body.push(stmt);
+                continue;
+            }
+            ModuleItem::ModuleDecl(decl) => decl,
+        };
+        match decl {
+            ModuleDecl::ExportDecl(export) => body.push(Stmt::Decl(export.decl)),
+            ModuleDecl::ExportNamed(NamedExport { src: None, .. }) => {}
+            ModuleDecl::ExportDefaultExpr(export) => body.push(Stmt::Expr(ExprStmt { span: export.span, expr: export.expr })),
+            ModuleDecl::ExportDefaultDecl(export) => match export.decl {
+                DefaultDecl::Fn(FnExpr { ident: Some(ident), function }) => {
+                    body.push(Stmt::Decl(Decl::Fn(FnDecl { ident, declare: false, function })));
+                }
+                DefaultDecl::Class(ClassExpr { ident: Some(ident), class }) => {
+                    body.push(Stmt::Decl(Decl::Class(ClassDecl { ident, declare: false, class })));
+                }
+                DefaultDecl::Fn(function) => body.push(Stmt::Expr(ExprStmt { span: export.span, expr: Box::new(Expr::Fn(function)) })),
+                DefaultDecl::Class(class) => body.push(Stmt::Expr(ExprStmt { span: export.span, expr: Box::new(Expr::Class(class)) })),
+                DefaultDecl::TsInterfaceDecl(_) => {}
+            },
+            _ => return Err("the dev chunk imports or re-exports a module, and one chunk has no other module".to_string()),
+        }
+    }
+    Ok(body)
+}
+
+/// `body` with each statement after the marker in `(function() { … })();`, and the marker gone. With no marker, `body`.
+fn in_module_scope(mut body: Vec<Stmt>) -> Vec<Stmt> {
+    let is_marker = |stmt: &Stmt| {
+        let Stmt::Expr(ExprStmt { expr, .. }) = stmt else { return false };
+        let Expr::Assign(AssignExpr { left: AssignTarget::Simple(SimpleAssignTarget::Member(member)), .. }) = &**expr else {
+            return false;
+        };
+        matches!(&*member.obj, Expr::Ident(object) if object.sym == "globalThis")
+            && matches!(&member.prop, MemberProp::Ident(name) if name.sym == MODULE_SCOPE)
+    };
+    let Some(at) = body.iter().position(is_marker) else { return body };
+    let modules = body.split_off(at + 1);
+    body.pop();
+    let function = Function { body: Some(FunctionBody { span: DUMMY_SP, stmts: modules }), ..Function::default() };
+    let callee = Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(Expr::Fn(FnExpr { ident: None, function: Box::new(function) })) });
+    let call = CallExpr { callee: Callee::Expr(Box::new(callee)), ..CallExpr::default() };
+    body.push(Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(Expr::Call(call)) }));
+    body
+}
+
+/// The rewrite of `import.meta` and of a dynamic `import()` in [`hermes_dev_text`].
+struct HermesSyntax {
+    /// The mark of the names that no scope declares (the global object's).
+    unresolved: Mark,
+}
+
+impl VisitMut for HermesSyntax {
+    fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        expr.visit_mut_children_with(self);
+        if matches!(expr, Expr::MetaProp(MetaPropExpr { kind: MetaPropKind::ImportMeta, .. })) {
+            *expr = Expr::Object(ObjectLit { span: DUMMY_SP, props: Vec::new() });
+        }
+    }
+
+    fn visit_mut_callee(&mut self, callee: &mut Callee) {
+        callee.visit_mut_children_with(self);
+        if matches!(callee, Callee::Import(_)) {
+            let global = Ident::new("globalThis".into(), DUMMY_SP, SyntaxContext::empty().apply_mark(self.unresolved));
+            let member = |obj: Expr, prop: &str| {
+                Expr::Member(MemberExpr {
+                    span: DUMMY_SP,
+                    obj: Box::new(obj),
+                    prop: MemberProp::Ident(IdentName::new(prop.into(), DUMMY_SP)),
+                })
+            };
+            *callee = Callee::Expr(Box::new(member(member(Expr::Ident(global), "__ferrobase_dev__"), "load")));
+        }
+    }
+}
+
 /// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the
 /// binding. Hermes gives a loop one binding, so a closure made in a loop would read the last value.
 ///
@@ -526,5 +661,31 @@ mod tests {
         let out = codegen_and_strip_flow(id, code).unwrap();
         assert!(out.contains("function codegenNativeComponent(name)"), "{out}");
         assert!(!out.contains("__flow_spread"), "{out}");
+    }
+
+    /// Spec 8 (ESM form): the text of a dev chunk for Hermes. The statements before the marker stay at script scope;
+    /// the rest runs in a function. No `export`, no `import.meta`, no `import()`; block scoping is lowered.
+    #[test]
+    fn the_hermes_text_of_a_dev_chunk() {
+        let code = format!(
+            "var kept = 1;\n{MODULE_SCOPE_MARKER}\nexport const hot = import.meta.hot;\nexport default function load() {{ return import(\"/x.js\"); }}\nfor (let i = 0; i < 2; i++) f(() => i);\nexport {{ hot as other }};\n"
+        );
+        let out = hermes_dev_text(&code).unwrap();
+        assert!(out.starts_with("var kept = 1;\n(function() {"), "{out}");
+        assert!(out.trim_end().ends_with("})();"), "{out}");
+        for gone in ["export", "import.meta", "import(", MODULE_SCOPE_MARKER, "let i"] {
+            assert!(!out.contains(gone), "{gone}: {out}");
+        }
+        assert!(out.contains("var hot = {}.hot;"), "{out}");
+        assert!(out.contains("function load()"), "{out}");
+        assert!(out.contains("globalThis.__ferrobase_dev__.load(\"/x.js\")"), "{out}");
+        // A patch has no marker: no function scope, the rest is the same.
+        let patch = hermes_dev_text("export const a = import.meta.hot;\n").unwrap();
+        assert!(!patch.contains("(function()") && !patch.contains("export"), "{patch}");
+        // One chunk imports no module: an import or a re-export with a source is an error.
+        for refused in ["import a from \"a\";\n", "export * from \"a\";\n", "export { a } from \"a\";\n"] {
+            let error = hermes_dev_text(refused).unwrap_err();
+            assert_eq!(error.code(), "native_transform", "{refused}");
+        }
     }
 }

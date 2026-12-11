@@ -17,7 +17,7 @@ export default function Home() {
         setLazy(mod.lazyResult)
     }
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_HOME" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Text testID="home-title">Ferrobase fixture</Text>
             <Image testID="home-image" source={logoSource} style={{ width: 64, height: 64 }} />
             <Text testID="platform-name">{platformName}</Text>

@@ -15,7 +15,8 @@ concurrency:
 # The jobs that build the ferrobase binary (the Rust tests of the part `rest`, `release` and `build-numbers`) and the
 # tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
 # binary embeds (tools/build-hermesc.sh), with the stamp that
-# crates/ferrobase/build.rs watches. The compiler is cached for each platform. The key holds the hash of the
+# crates/ferrobase/build.rs watches, and the Hermes VM that the tests of the native dev bundle run (the binary does not
+# embed it). The compiler and the VM are cached for each platform. The key holds the hash of the
 # script, which pins the Hermes tag and commit: a new Hermes version or a changed script makes a new cache. The
 # cache step is after rust-cache: rust-cache restores target/ first, and at the end of the job it deletes the files
 # of target/hermesc/ only after this cache saved them (post steps run in the reverse order). With a cached compiler
@@ -53,6 +54,7 @@ jobs:
               with:
                   path: |
                       target/hermesc/hermesc
+                      target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler
@@ -150,6 +152,7 @@ jobs:
               with:
                   path: |
                       target/hermesc/hermesc
+                      target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler
@@ -211,6 +214,7 @@ jobs:
               with:
                   path: |
                       target/hermesc/hermesc
+                      target/hermesc/hermes
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler

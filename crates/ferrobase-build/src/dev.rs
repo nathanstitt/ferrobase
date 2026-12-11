@@ -342,7 +342,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The result of the task of a call; a panic of the task is a panic of the call, as it was before the task.
-async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+pub(crate) async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
     match task.await {
         Ok(value) => value,
         // Nothing aborts the task, so only a panic (or the end of the runtime, which drops the caller too) ends it.
@@ -1134,7 +1134,7 @@ impl exports::Graph for EngineGraph<'_> {
     }
 }
 
-fn dedup(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+pub(crate) fn dedup(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
     let mut seen = BTreeSet::new();
     found.retain(|d| seen.insert((d.code.clone(), d.file.clone(), d.line, d.column, d.message.clone())));
     found
@@ -1175,7 +1175,7 @@ const FULL_BUILD: &str = "full build";
 
 /// The strongest of `updates`: a reload (the reason of the first), then a patch; else a reload "full build" when
 /// `reload_for_full_build`; else nothing.
-fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, reload_for_full_build: bool) -> PageChange {
+pub(crate) fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, reload_for_full_build: bool) -> PageChange {
     if let Some(reason) = updates.clone().find_map(|update| match update {
         ClientUpdate::FullReload { reason, .. } => Some(reason),
         _ => None,
@@ -1195,7 +1195,7 @@ fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, relo
 /// R10) on its own line: before the comment of the map when the code has one, else at the end. The comment stays the
 /// last line, so the map still applies, and no line before the statement moves. With `map_url`, the comment names the
 /// map by that URL (a lazy chunk, which does not load from the payload path).
-fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
+pub(crate) fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
     const COMMENT: &str = "//# sourceMappingURL=";
     let statement = format!("__rolldown_runtime__.payloadDelivered({});\n", serde_json::Value::String(file.to_string()));
     let body = code.trim_end_matches('\n');
@@ -1296,7 +1296,7 @@ fn canonical(path: &str) -> PathBuf {
 
 /// Whether the build prepares Fast Refresh, from the option and the refresh runtime that the app has
 /// (`preamble::refresh_runtime`), and the warning of the first task when the option is on and the app has none (spec 9).
-fn fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Diagnostic>) {
+pub(crate) fn fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Diagnostic>) {
     match (option, runtime) {
         (true, Some(_)) => (true, None),
         (true, None) => (

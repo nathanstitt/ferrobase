@@ -12,7 +12,7 @@ export default function Depfix() {
         text = `url-error:${String(error)}`
     }
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+        <View nativeID="MARKER_DEPFIX" style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
             <Text testID="depfix-url">{text}</Text>
         </View>
     )

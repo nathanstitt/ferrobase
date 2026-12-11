@@ -216,7 +216,9 @@ impl DevNative {
     pub async fn delivered(&self, file: &str);
     pub async fn close(self) -> Result<(), BuildError>;
 }
-/// The lowering step for a whole chunk or a patch: `native::swc::lower_block_scoping(code, false)`.
+/// The lowering step for a whole chunk or a patch: `native::swc::hermes_dev_text(code)` (the text for Hermes of spec 8,
+/// ESM form: no `export`, no `import.meta`, `import()` through the shell's loader, the modules in a function after the
+/// marker `swc::MODULE_SCOPE_MARKER`, block scoping lowered), with the notice line first when the chunk starts with it.
 pub fn lower(code: &str) -> Result<String, BuildError>;
 // crates/ferrobase-build/src/lib.rs (`mod native` stays private; a test imports from the crate root)
 #[doc(hidden)]
@@ -224,6 +226,7 @@ pub use native::dev::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, 
 ```
 
   - **The prelude.** `native/prelude.js` line 10 becomes `globalThis.__DEV__ = __DEV_VALUE__;` and line 49 becomes `process.env.NODE_ENV = "__NODE_ENV_VALUE__";`. The code that replaces `__PLATFORM__` replaces both: `false` and `production` in a production build (the same bytes as today), `true` and `development` in `NativeMode::Dev`. So each bundle of part A runs with development values at run time, not only in the defines.
+  - **The ESM form (ruling R18, after the IIFE form was refuted on 2026-12-10).** `experimental.devMode` builds only `OutputFormat::Esm`. The dev intro is the prelude, the stand-in shell, then the line `swc::MODULE_SCOPE_MARKER` (`globalThis.__ferrobase_module_scope__ = true;`: an assignment, because the dead-code step drops a plain string). `minify: DeadCodeEliminationOnly`, and no `post_banner` (the intro keeps the notice line one time). `swc::hermes_dev_text` is one SWC pass: the `export` statements to statements (an import or an export with a source is an error), `import.meta` to `({})`, `import(x)` to `globalThis.__ferrobase_dev__.load(x)`, each statement after the marker into `(function() { … })();` (the marker goes), then block scoping.
   - **The stand-in shell.** In this task the `implement` text is the 5d runtime (`DEV_RUNTIME`), and the prelude of `NativeMode::Dev` sets a stand-in shell, which Task 11 replaces. It has each member of the 5d shell contract (`tools/dev-client/types.d.ts`: `client`, `build`, `send`, `load`, `reload`, `showError`), and its `load` is real: it fetches the URL and evaluates the text.
 
 ```js
@@ -246,7 +249,8 @@ globalThis.__ferrobase_dev__ = {
 
 - [ ] **Step 1: Write the facts tests (they fail: the crate root has no `DevNative`).** `tests/native_dev_facts.rs`, on a copy of `e2e-native/fixture` (the helper `copy_app` of `tests/dev_facts.rs`; `node_modules` as a link) for `Platform::Ios` and `Platform::Android`:
   - `n2_the_first_dev_build_is_one_chunk_with_each_route`: `build` is `Ok`; `chunk` holds `registerModule(`, the marker text of each of the 12 route files of `e2e-native/fixture/app` (one `MARKER_` constant for each; add the markers to the fixture's route files as a string in each component when a file has none), and no `import(` that names a second file.
-  - `n2_the_chunk_has_development_values`: the chunk holds `globalThis.__DEV__ = true;` and `process.env.NODE_ENV = "development";` (the two prelude lines), `react.development` (a path of React's development build in a module id), and none of `__DEV_VALUE__`, `__NODE_ENV_VALUE__`, `react.production`.
+  - `n2_the_chunk_has_development_values`: the chunk holds `globalThis.__DEV__ = true;` and `process.env.NODE_ENV = "development";` (the two prelude lines), `react.development` (a path of React's development build in a module id), the call `require_react_development()` and not `require_react_production()` (the dev engine keeps the production module in its graph as a factory that never runs; the dead-code step removes the branch that calls it), none of `__DEV_VALUE__`, `__NODE_ENV_VALUE__`, and the notice of vxrn one time.
+  - `n2_the_hermes_text_has_no_module_syntax_and_a_module_scope` (ESM form): the lowered chunk has no line that starts with `export `, no `import.meta`, a `(function() {` after the end of the prelude, and ends with `})();`. And the unit test `swc::tests::the_hermes_text_of_a_dev_chunk` (each rewrite on a small text; a patch has no function scope; an import or an export with a source is an error).
   - `n2_a_changed_file_gives_a_lowered_patch`: register `spike`; change the marker of `app/index.tsx`; `updates` is one `ClientUpdate::Patch { client, patch: Patch { seq, .. } }` (the form of 5d, `dev.rs`) with `client == "spike"` and `seq == 1`; the code holds `registerFactory(` and the new marker.
   - `n2_a_dynamic_import_of_app_code_is_in_the_chunk`: `app/index.tsx` of the fixture has a dynamic import; the text of the imported module is in the chunk. (The run-time proof is Step 5 and Task 3.)
   - `n2_react_lazy_of_app_code_is_in_the_chunk`: the test adds `lib/lazy-part.tsx` and `React.lazy(() => import('../lib/lazy-part'))` to `app/second.tsx` of the copy; the marker of `lazy-part` is in the chunk.
@@ -255,20 +259,21 @@ globalThis.__ferrobase_dev__ = {
   - `n2_a_syntax_error_then_the_fix`: as `u4_r5` of 5d: `Err` with `syntax_error`, the file relative to the app and line 1; the fix gives a patch.
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --test native_dev_facts`. Expected: `error[E0432]: unresolved import ferrobase_build::DevNative`.
 - [ ] **Step 3: Implement.**
-  - `native/mod.rs`: `pub(crate) enum NativeMode { Production, Dev { fast_refresh: bool } }` in `NativeInputs` and the plugin. `bundler_options` in `Dev`: `minify: false`, `keep_names: true`, no `post_banner` change, `experimental: Some(ExperimentalOptions { incremental_build: Some(true), dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.into()), lazy: Some(false), ..Default::default() }), ..Default::default() })`, `code_splitting` stays off, and the defines of `client_defines(ClientTarget::Native(platform), .., EnvMode::Development)` (no local list of defines). In `Dev`, `render_chunk` does NOT lower: `DevNative` lowers.
+  - `native/mod.rs`: `pub(crate) enum NativeMode { Production, Dev { fast_refresh: bool } }` in `NativeInputs` and the plugin. `bundler_options` in `Dev`: `format: Some(OutputFormat::Esm)`, `minify: DeadCodeEliminationOnly`, `keep_names: true`, `post_banner: None`, the intro with `swc::MODULE_SCOPE_MARKER` as its last line, `experimental: Some(ExperimentalOptions { incremental_build: Some(true), dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.into()), lazy: Some(false), ..Default::default() }), ..Default::default() })`, `code_splitting` stays off, and the defines of `client_defines(ClientTarget::Native(platform), .., EnvMode::Development)` (no local list of defines). In `Dev`, `render_chunk` does NOT lower: `DevNative` lowers.
   - `native/prelude.js` and its replace code: the two tokens.
   - `native/dev.rs`: as `DevWeb::start` of 5d (`dev.rs`), with the native plugin and the native options: `DevEngine::new(BundlerConfig::new(options, plugins), rolldown_dev::DevOptions { on_hmr_updates, on_output, on_additional_assets, rebuild_strategy: Some(RebuildStrategy::Always), watch: Some(DevWatchOptions { enabled: Some(false), skip_write: true, ..Default::default() }), hot_update: None })`; the callbacks fill one `Pending`; a `turn` mutex; `take_task` maps the output (exactly one chunk: more is the error `BuildError::NativeTransform { step: "dev", .. }` with "the native dev build gave <n> chunks") and lowers each patch.
+  - `native/swc.rs`: `MODULE_SCOPE_MARKER` and `hermes_dev_text(code)` (the step `hermes-dev`), as the ESM form above says.
   - `dev_stubs.rs`: only the constants `SHELL: &str = "virtual:ferrobase-dev-native-shell"` and its resolved id; Task 9 and Task 11 fill the file.
   - `lib.rs`: the hidden re-exports.
-- [ ] **Step 4: Run.** Expected: `8 passed` (one test body runs both platforms). Then `$CARGO test $M -p ferrobase-build --test native`: the recorded bundle ids of the production fixture do not change (the production prelude has the same bytes).
+- [ ] **Step 4: Run.** Expected: `9 passed` (one test body runs both platforms; Step 5 adds the tenth), and the unit test. Then `$CARGO test $M -p ferrobase-build --test native`: the recorded bundle ids of the production fixture do not change (the production prelude has the same bytes).
 - [ ] **Step 5: `import()` and `React.lazy` at run time, on the host.** Read `tools/build-hermesc.sh`. When its CMake build can also make the target `hermes` (the VM) for the host with no new dependency, add the target and a function `hermes_vm() -> Option<PathBuf>` to the test support (`tests/support`). Write `n2_the_plain_fixture_runs_in_the_hermes_vm`: `start_plain_for_tests` on `tests/fixture-native-dev-plain` (the directory gets a `node_modules` link to the fixture's, for the real `react`), lowered, after the head line of `spike` and a stand-in `fetch` that answers from a map of the test. The entry does this at run time and writes one line with `print`:
   - the three values of the loop closures;
   - the value that `await import('./lazy.js')` gives;
   - the name of the class;
   - the default export through `React.lazy`: `const part = React.lazy(() => import('./lazy.js'))`; the entry calls `part._init(part._payload)` in a `try`, awaits the thenable that the call throws, and calls it again.
 
-  The VM prints `0,1,2 lazy Klass lazy-default`. Then, when the base has `applyJs` (Task 1 recorded it): the test puts the lowered patch of a change of `loop.js` into the `fetch` map and calls `globalThis.__ferrobase_dev__.applyJs({ url, seq, changedIds })` with the values of the `ClientUpdate::Patch`; the VM prints the new values. When the base has no `applyJs`, that second half is the first step of Task 5, and the facts file says so. When the build script cannot make the VM: record "the VM is not built: <reason>" in the facts file, write the same test against QuickJS (`rquickjs`), and the device run of Task 3 is the Hermes proof. Do not write a test that skips itself.
-- [ ] **Step 6: Facts file and spec 5.** If the engine cannot build the native entry with `dev_mode` (no chunk, more than one chunk that `code_splitting: false` does not stop, a runtime that the IIFE form breaks): **STOP.** If only `import()` or `React.lazy` of app code fails with `lazy` off (in the chunk text, or at run time in Step 5): record "Changed" with the plugin change that made it pass (the native plugin turns a dynamic import of app code into `Promise.resolve().then(() => require-form)` as part 5b does in production); no stop.
+  The test adds the line `print('global ' + typeof loopValues);` after the bundle, so the VM prints `global undefined` (a module's function is no global: the module scope works), then `0,1,2 lazy Klass lazy-default`. Then, when the base has `applyJs` (Task 1 recorded it): the test puts the lowered patch of a change of `loop.js` into the `fetch` map and calls `globalThis.__ferrobase_dev__.applyJs({ url, seq, changedIds })` with the values of the `ClientUpdate::Patch`; the VM prints the new values. When the base has no `applyJs`, that second half is the first step of Task 5, and the facts file says so. When the build script cannot make the VM: record "the VM is not built: <reason>" in the facts file, write the same test against QuickJS (`rquickjs`), and the device run of Task 3 is the Hermes proof. Do not write a test that skips itself.
+- [ ] **Step 6: Facts file and spec 5.** The IIFE form was refuted on 2026-12-10 (Rolldown's dev mode builds only ESM; ruling R18). If the engine cannot build the native entry with `dev_mode` in the ESM form (no chunk, more than one chunk that `code_splitting: false` does not stop), or one of the 10 tests fails and no change of `hermes_dev_text` can make it pass: **STOP.** If only `import()` or `React.lazy` of app code fails with `lazy` off (in the chunk text, or at run time in Step 5): record "Changed" with the plugin change that made it pass (the native plugin turns a dynamic import of app code into `Promise.resolve().then(() => require-form)` as part 5b does in production); no stop.
 - [ ] **Step 7: All checks, then commit.** `git commit -m "Build: fact N2, a Rolldown dev build of the native entry and its lowered text"`.
 
 ### Task 3: Fact N1, a debug binary loads the bundle from ferrobase
@@ -409,7 +414,7 @@ applyJs?: (js: { url: string; seq: number; changedIds: string[] }) => Promise<'r
 - Modify: `crates/ferrobase-build/src/native/swc.rs`, `native/mod.rs`, `native/dev.rs`, `crates/ferrobase-build/tests/native_dev_facts.rs`, `crates/ferrobase-build/tests/native_swc.rs`, the facts file, spec 5
 
 **Interfaces:**
-- Consumes: the SWC steps of `native/swc.rs` (`codegen`, `strip_flow`, `codegen_and_strip_flow`, `worklets`, `lower_block_scoping`), each of which returns only text today; `oxc_sourcemap` =9.0.0 (`SourceMap`, `ConcatSourceMapBuilder`); the map chain of the web build through React Compiler (plan of 2026-12-06, D12); `HookTransformOutput::map`.
+- Consumes: the SWC steps of `native/swc.rs` (`codegen`, `strip_flow`, `codegen_and_strip_flow`, `worklets`, `hermes_dev_text` of Task 2), each of which returns only text today; `oxc_sourcemap` =9.0.0 (`SourceMap`, `ConcatSourceMapBuilder`); the map chain of the web build through React Compiler (plan of 2026-12-06, D12); `HookTransformOutput::map`.
 - Produces:
 
 ```rust
@@ -419,13 +424,16 @@ pub(crate) struct Stepped { pub code: String, pub map: Option<oxc_sourcemap::Sou
 /// Joins the map of a later step with the map of the step before it.
 pub(crate) fn join(earlier: Option<&SourceMap>, later: Option<&SourceMap>) -> Option<SourceMap>;
 /// The map of the lowered text: the map of the lowering step joined with the map of the chunk. `head_lines` lines
-/// are added before the first line (the head line of spec 8).
+/// are added before the first line (spec 8, ESM form: the head line and the notice line, so 2 for a bundle; 0 for a
+/// patch, which has neither).
 pub(crate) fn lowered_map(chunk_map: &str, lowering: &SourceMap, head_lines: u32) -> Result<String, BuildError>;
 // native/swc.rs: each step gets a variant that also gives its map; the production call sites keep the text-only form.
 pub(crate) fn strip_flow_mapped(id: &str, code: &str) -> Result<Stepped, BuildError>;
 pub(crate) fn codegen_and_strip_flow_mapped(id: &str, code: &str) -> Result<Stepped, BuildError>;
 pub(crate) fn worklets_mapped(id: &str, code: &str, plugin_version: &str) -> Result<Stepped, BuildError>;
-pub(crate) fn lower_block_scoping_mapped(code: &str) -> Result<Stepped, BuildError>;
+/// The map of `hermes_dev_text` (the text for Hermes and the lowering of block scoping are one SWC pass, so its map
+/// covers the removed exports, the rewrites and the module scope).
+pub(crate) fn hermes_dev_text_mapped(code: &str) -> Result<Stepped, BuildError>;
 // native/dev.rs
 /// The lowered text and its map (when `NativeDevOptions::maps`).
 pub fn lower_mapped(chunk: &str, chunk_map: Option<&str>) -> Result<(String, Option<String>), BuildError>;
@@ -437,7 +445,7 @@ pub fn lower_mapped(chunk: &str, chunk_map: Option<&str>) -> Result<(String, Opt
   - `n6_a_line_of_a_flow_file_maps_to_its_line` (a marker comment cannot be used: a string that the test adds to a copy of a Flow file of the fixture's own `lib/`, `lib/flow-sample.js` with `// @flow` and a typed function);
   - `n6_a_codegen_spec_file_still_maps` (a native component spec of `react-native-screens`: one export name maps into that file);
   - `n6_a_patch_maps_through_the_lowering_step` (a patch of `app/memo.tsx`);
-  - `n6_the_head_line_moves_each_line_by_one`;
+  - `n6_the_head_line_and_the_notice_line_move_each_line_by_two` (ESM form: the notice line is written again before the lowered text);
   - `n6_no_source_name_is_absolute_or_has_two_dots_at_the_start_for_an_app_file`.
   And `native_swc.rs`: `the_production_text_of_each_step_is_unchanged` (the text of each `_mapped` function is equal to the text of the text-only function, for each file of `fixture-flow-strip-expected` and `fixture-codegen-expected`).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --test native_dev_facts n6_`.
@@ -461,7 +469,7 @@ Part B starts only when the facts file has "Proved" or "Changed" for N1 and N2, 
 
 **Interfaces:**
 - Consumes: `EnvMode` and `client_defines(target, app_name, public, mode)` of 5d Task 11 (`env.rs`, both `pub(crate)`); `react_compiler::Build::{Web, Native, WebDev}`; `NativeMode` and the prelude tokens `__DEV_VALUE__` and `__NODE_ENV_VALUE__` (Task 2).
-- Produces: `react_compiler::Build::NativeDev` (the step's cache key has it; `STEP_VERSION` grows by 1); the native dev build reads the env files of `EnvMode::Development`. No new function for the defines: `client_defines(ClientTarget::Native(platform), .., EnvMode::Development)` is the one place of `__DEV__` and `process.env.NODE_ENV` for native, and Task 2 uses it already. The prelude does not change here (Task 2 did it).
+- Produces: `react_compiler::Build::NativeDev` (the step's cache key has it; `STEP_VERSION` grows by 1); the native dev build reads the env files of `EnvMode::Development`. No new function for the defines: `client_defines(ClientTarget::Native(platform), .., EnvMode::Development)` is the one place of `__DEV__` and `process.env.NODE_ENV` for native, and Task 2 uses it already. The prelude does not change here (Task 2 did it). Task 2 already reads the env files with `EnvMode::Development` (`DevNative::start`), so `a_dev_build_reads_the_development_env_files` is a guard with no red run: record it so. The chunk is ESM with the dead-code step (ruling R18): a test that reads a value in the chunk reads a value that app code uses (an unused value is dropped).
 
 - [ ] **Step 1: Tests.**
   - A unit test in `env.rs` (`env` and `EnvMode` are `pub(crate)`, so an integration test cannot reach them): `the_defines_of_a_native_target_by_mode` (`client_defines(Native(Ios), .., Development)` has `__DEV__` = `true` and `process.env.NODE_ENV` = `"development"`; `Production` has `false` and `"production"`). This test is a guard: it passes before the code of this task, because the function exists. Record that in the task report; it has no red run.
@@ -530,7 +538,7 @@ pub(crate) fn hmr_client_stub() -> &'static str;
   - `with_no_client_the_task_says_what_a_client_would_get` (the observer client, as 5d Task 12).
   - `an_asset_of_a_changed_module_is_in_the_output` (`assets` has the key that the module's registration names).
 - [ ] **Step 2: Run; expect the compile error.** `$CARGO test $M -p ferrobase-build --features test-support --test native_dev`.
-- [ ] **Step 3: Implement.** `bundle()`: a `tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>` keyed by a counter of good builds; the lowering runs inside `tokio::task::spawn_blocking` while the mutex is held, so a second caller waits and then reads the kept value. `resolve.rs`: after the normal resolve, `is_hmr_client(&path)` gives `HMR_CLIENT_STUB`; the plugin's `load` answers it. The observer client is registered at start. Remove `#[doc(hidden)]` from `DevNative` and from the re-exports of `lib.rs`, and add `NativeDevBundle`, `BundleError` and `head_line` to them (and `lower_mapped` of Task 7, when N6 is proved).
+- [ ] **Step 3: Implement.** `bundle()`: a `tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>` keyed by a counter of good builds; the lowering (`lower` of Task 2: the text for Hermes of the ESM form and block scoping, one SWC pass) runs inside `tokio::task::spawn_blocking` while the mutex is held, so a second caller waits and then reads the kept value. `resolve.rs`: after the normal resolve, `is_hmr_client(&path)` gives `HMR_CLIENT_STUB`; the plugin's `load` answers it. The observer client is registered at start. Remove `#[doc(hidden)]` from `DevNative` and from the re-exports of `lib.rs`, and add `NativeDevBundle`, `BundleError` and `head_line` to them (and `lower_mapped` of Task 7, when N6 is proved). Three parts that Task 2 left out: the assets of `NativeDevOutput` (empty in part A), the importer search of a `SHIMMED_EXPORT` (5d `exports::explain`; in part A a shim is only a warning), and the full build after a deleted module (5d `DevWeb::change`).
 - [ ] **Step 4: Run.** Expected: all tests of `native_dev` and `native_dev_facts` pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: DevNative, the native dev engine with the lowering step at a bundle request"`.
 
@@ -1187,7 +1195,7 @@ pub fn symbolicate(stack: Vec<StackFrame>, map_for: impl Fn(&str) -> Option<Arc<
   The route: `POST /symbolicate` with a body limit of `MAX_SYMBOLICATE_BODY`; a larger body, a body that is no JSON object with a `stack` array, or more than `MAX_STACK_FRAMES` frames: 400 with `{"error": "<text>"}`. Other methods: 405. The work runs in `spawn_blocking`.
 
 - [ ] **Step 1: Tests (they fail to compile).** `dev_symbolicate.rs`, in process on the fixture copy, after one bundle request from a test peer:
-  - `a_frame_of_the_bundle_maps_to_the_source_line` (the generated position of the marker `N6_COMPILED` in the served body, +1 for the head line, gives `app/memo.tsx` and its line; `methodName` is kept).
+  - `a_frame_of_the_bundle_maps_to_the_source_line` (the generated position of the marker `N6_COMPILED` in the served body, +2 for the head line and the notice line, gives `app/memo.tsx` and its line; `methodName` is kept).
   - `a_frame_of_a_patch_maps_to_the_source_line` (a native client of the test gets an `update` of Task 23; the frame names its payload URL. Only when stage 2 is built).
   - `a_frame_of_node_modules_has_collapse_true`.
   - `the_code_frame_is_of_the_first_frame_inside_the_app` (its `content` has the source line; `location.row` is the line; `fileName` is relative to the app).

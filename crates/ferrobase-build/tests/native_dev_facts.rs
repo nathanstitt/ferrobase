@@ -1,0 +1,393 @@
+//! Facts about the native dev build that part 5e depends on (`docs/specs/2026-12-10-native-dev-5e-design.md`, section
+//! 5). An upgrade that changes one of them fails here.
+//!
+//! N2: a Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, IIFE) of the native entry, with the
+//! native plugin of the product, gives one chunk with each route and the development values; its lowered text
+//! compiles with Hermes; a change gives a lowered patch; `import()` and `React.lazy` of app code are in the one chunk,
+//! and they work at run time in the Hermes VM of the host.
+#[path = "support/hermes_vm.rs"]
+mod hermes_vm;
+
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange};
+use ferrobase_build::{BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower};
+
+const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
+
+/// The one client id of part A (plan, Task 2).
+const CLIENT: &str = "spike";
+
+/// The marker text of each route file of `e2e-native/fixture/app`.
+const MARKERS: [(&str, &str); 14] = [
+    ("app/_layout.tsx", "MARKER_LAYOUT"),
+    ("app/assets.tsx", "MARKER_ASSETS"),
+    ("app/depfix.tsx", "MARKER_DEPFIX"),
+    ("app/gesture.tsx", "MARKER_GESTURE"),
+    ("app/index.tsx", "MARKER_HOME"),
+    ("app/location.tsx", "MARKER_LOCATION"),
+    ("app/memo.tsx", "MARKER_MEMO"),
+    ("app/native-views.tsx", "MARKER_NATIVE_VIEWS"),
+    ("app/q6.tsx", "MARKER_Q6"),
+    ("app/queue.tsx", "MARKER_QUEUE"),
+    ("app/second.tsx", "MARKER_SECOND"),
+    ("app/sqlite.tsx", "MARKER_SQLITE"),
+    ("app/styled.tsx", "MARKER_STYLED"),
+    ("app/worklet.tsx", "MARKER_WORKLET"),
+];
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+}
+
+fn fixture() -> PathBuf {
+    let fixture = repo().join("e2e-native/fixture");
+    assert!(
+        fixture.join("node_modules").is_dir(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    fixture
+}
+
+/// Makes `to/node_modules` a directory with a link to each package of the fixture's `node_modules`, and a copy of
+/// `uniwind` (with its own `node_modules` as a link): uniwind's build code reads `uniwind/uniwind.css`, and the read
+/// rule grants only a file inside the app.
+fn link_node_modules(fixture: &Path, to: &Path) {
+    let modules = to.join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(fixture.join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "uniwind" {
+            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+        }
+    }
+    let uniwind = fixture.join("node_modules/uniwind");
+    for entry in walkdir::WalkDir::new(&uniwind).into_iter().filter_entry(|entry| entry.path() != uniwind.join("node_modules")) {
+        let entry = entry.unwrap();
+        let target = modules.join("uniwind").join(entry.path().strip_prefix(&uniwind).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(uniwind.join("node_modules"), modules.join("uniwind/node_modules")).unwrap();
+}
+
+/// A copy of the native e2e fixture (no `node_modules`, no native projects) in a temporary directory, by its canonical
+/// path, with the packages of the fixture's `node_modules` (`link_node_modules`).
+struct App {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl App {
+    fn new() -> Self {
+        let fixture = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_entry(|entry| {
+            let relative = entry.path().strip_prefix(&fixture).unwrap();
+            !matches!(
+                relative.components().next().map(|c| c.as_os_str().to_string_lossy()).as_deref(),
+                Some("node_modules" | "ios" | "android")
+            )
+        }) {
+            let entry = entry.unwrap();
+            let target = dir.path().join(entry.path().strip_prefix(&fixture).unwrap());
+            if entry.file_type().is_dir() {
+                std::fs::create_dir_all(&target).unwrap();
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+        link_node_modules(&fixture, dir.path());
+        let root = dir.path().canonicalize().unwrap();
+        Self { _dir: dir, root }
+    }
+
+    fn write(&self, relative: &str, text: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.root.join(relative)).unwrap()
+    }
+}
+
+fn options(platform: Platform) -> NativeDevOptions {
+    NativeDevOptions {
+        platform,
+        env: BuildEnv::new(),
+        fast_refresh: false,
+        react_compiler: ReactCompiler::FromApp,
+        cache: None,
+        maps: false,
+        watch: CompileWatch::default(),
+        engine: 1,
+    }
+}
+
+async fn start(app: &App, platform: Platform) -> (DevNative, NativeTask) {
+    DevNative::start(&app.root, options(platform)).await.unwrap()
+}
+
+fn output(platform: Platform, task: &NativeTask) -> &NativeDevOutput {
+    match &task.build {
+        Ok(output) => output,
+        Err(errors) => panic!("{platform}: the task failed: {errors:#?}"),
+    }
+}
+
+fn update(path: PathBuf) -> FileChange {
+    FileChange { path, kind: ChangeKind::Update }
+}
+
+/// The one patch of the task, for the client `spike`.
+fn the_patch(platform: Platform, task: &NativeTask) -> &ferrobase_build::dev::Patch {
+    match task.updates.as_slice() {
+        [ClientUpdate::Patch { client, patch }] if client == CLIENT => patch,
+        other => panic!("{platform}: one patch for {CLIENT}: {other:#?}"),
+    }
+}
+
+#[tokio::test]
+async fn n2_the_first_dev_build_is_one_chunk_with_each_route() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let chunk = &output(platform, &task).chunk;
+        assert!(chunk.contains("registerModule("), "{platform}: no registerModule( in the chunk");
+        for (file, marker) in MARKERS {
+            assert!(chunk.contains(marker), "{platform}: the marker of {file} is not in the chunk");
+        }
+        // A second chunk would be loaded by a relative import of a `.js` file. (React's own text has
+        // `import('./MyComponent')` in an error message, with no extension.)
+        for quote in ['"', '\''] {
+            let second = chunk
+                .match_indices(&format!("import({quote}./"))
+                .any(|(at, found)| chunk[at + found.len()..].split(quote).next().is_some_and(|name| name.ends_with(".js")));
+            assert!(!second, "{platform}: the chunk imports a second file");
+        }
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_the_chunk_has_development_values() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let chunk = &output(platform, &task).chunk;
+        for wanted in ["globalThis.__DEV__ = true;", "process.env.NODE_ENV = \"development\";", "react.development"] {
+            assert!(chunk.contains(wanted), "{platform}: the chunk has no {wanted}");
+        }
+        for unwanted in ["__DEV_VALUE__", "__NODE_ENV_VALUE__"] {
+            assert!(!chunk.contains(unwanted), "{platform}: the chunk has {unwanted}");
+        }
+        // The dev engine keeps each module of the graph, so React's production build stays as a factory; the dead-code
+        // step removes the branch that would call it, and React's `index.js` calls only the development build.
+        assert!(chunk.contains("require_react_development()"), "{platform}: React's development build is not called");
+        assert!(!chunk.contains("require_react_production()"), "{platform}: React's production build is called");
+        assert_eq!(chunk.matches("Copied from vxrn").count(), 1, "{platform}: the prelude notice is not in the chunk one time");
+        dev.close().await.unwrap();
+    }
+}
+
+/// Spec 8 (ESM form, ruling R18): the text that Hermes runs has no `export` statement and no `import.meta`, and the
+/// modules run in a function scope after the prelude.
+#[tokio::test]
+async fn n2_the_hermes_text_has_no_module_syntax_and_a_module_scope() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let lowered = lower(&output(platform, &task).chunk).unwrap();
+        assert!(!lowered.lines().any(|line| line.trim_start().starts_with("export ")), "{platform}: an export statement");
+        assert!(!lowered.contains("import.meta"), "{platform}: import.meta");
+        let prelude_end = lowered.find("process.env.TAMAGUI_TARGET").expect("the prelude");
+        let scope = lowered.find("(function() {").expect("the module scope");
+        assert!(prelude_end < scope, "{platform}: the module scope starts before the end of the prelude");
+        assert!(lowered.trim_end().ends_with("})();"), "{platform}: the module scope does not close at the end");
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_a_changed_file_gives_a_lowered_patch() {
+    let app = App::new();
+    let original = app.read("app/index.tsx");
+    for platform in PLATFORMS {
+        app.write("app/index.tsx", &original);
+        let (dev, _) = start(&app, platform).await;
+        dev.register_client(CLIENT).await;
+        let index = app.write("app/index.tsx", original.replace("MARKER_HOME", "MARKER_HOME_CHANGED"));
+        let task = dev.change(&[update(index)]).await;
+        output(platform, &task);
+        let patch = the_patch(platform, &task);
+        assert_eq!(patch.seq, 1, "{platform}");
+        assert!(patch.code.contains("registerFactory("), "{platform}: {}", patch.code);
+        assert!(patch.code.contains("MARKER_HOME_CHANGED"), "{platform}: {}", patch.code);
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_a_dynamic_import_of_app_code_is_in_the_chunk() {
+    let app = App::new();
+    assert!(app.read("app/index.tsx").contains("import('../lib/lazy')"), "the fixture's home page has no dynamic import");
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let chunk = &output(platform, &task).chunk;
+        assert!(chunk.contains("lib/lazy.ts"), "{platform}: the module of the dynamic import is not in the chunk");
+        assert!(chunk.contains("lazyResult"), "{platform}: the text of lib/lazy.ts is not in the chunk");
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_react_lazy_of_app_code_is_in_the_chunk() {
+    let app = App::new();
+    app.write(
+        "lib/lazy-part.tsx",
+        "import { Text } from 'react-native'\n\nexport default function LazyPart() {\n    return <Text>MARKER_LAZY_PART</Text>\n}\n",
+    );
+    let second = app.read("app/second.tsx");
+    app.write(
+        "app/second.tsx",
+        format!("import {{ lazy }} from 'react'\n{second}\nexport const LazyPart = lazy(() => import('../lib/lazy-part'))\n"),
+    );
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let chunk = &output(platform, &task).chunk;
+        assert!(chunk.contains("MARKER_LAZY_PART"), "{platform}: the module of React.lazy is not in the chunk");
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_the_lowered_chunk_compiles_with_hermes() {
+    let hermesc = repo().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let lowered = lower(&output(platform, &task).chunk).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let js = work.path().join("bundle.js");
+        std::fs::write(&js, &lowered).unwrap();
+        let out = work.path().join("bundle.hbc");
+        let run = std::process::Command::new(&hermesc).arg("-emit-binary").arg("-out").arg(&out).arg(&js).output().unwrap();
+        assert!(run.status.success(), "{platform}: hermesc failed: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(out.metadata().unwrap().len() > 0, "{platform}: hermesc wrote no bytecode");
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_a_lowered_patch_has_no_block_scoped_loop_binding() {
+    let app = App::new();
+    let loops = |n: u32| {
+        format!(
+            "export function loopValues() {{\n    const fns = []\n    for (let i = 0; i < {n}; i++) fns.push(() => i)\n    return fns.map((f) => f())\n}}\n"
+        )
+    };
+    let index = app.read("app/index.tsx");
+    app.write("app/index.tsx", format!("import {{ loopValues }} from '../lib/loops'\n{index}\nexport const loopResult = loopValues()\n"));
+    for platform in PLATFORMS {
+        let file = app.write("lib/loops.ts", loops(3));
+        let (dev, _) = start(&app, platform).await;
+        dev.register_client(CLIENT).await;
+        app.write("lib/loops.ts", loops(4));
+        let task = dev.change(&[update(file)]).await;
+        output(platform, &task);
+        let patch = the_patch(platform, &task);
+        assert!(patch.code.contains("i < 4"), "{platform}: the patch does not hold the change: {}", patch.code);
+        assert!(!patch.code.contains("let i"), "{platform}: the patch has a block-scoped loop binding: {}", patch.code);
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn n2_a_syntax_error_then_the_fix() {
+    let app = App::new();
+    let original = app.read("app/index.tsx");
+    for platform in PLATFORMS {
+        app.write("app/index.tsx", &original);
+        let (dev, _) = start(&app, platform).await;
+        dev.register_client(CLIENT).await;
+        let index = app.write("app/index.tsx", "export default function (");
+        let task = dev.change(&[update(index.clone())]).await;
+        let Err(errors) = &task.build else { panic!("{platform}: the task built; it must fail") };
+        let [error] = errors.as_slice() else { panic!("{platform}: one error: {errors:#?}") };
+        assert_eq!(
+            (error.code.as_str(), error.file.as_deref(), error.line),
+            ("syntax_error", Some("app/index.tsx"), Some(1)),
+            "{platform}: {error:#?}"
+        );
+
+        app.write("app/index.tsx", original.replace("MARKER_HOME", "MARKER_HOME_FIXED"));
+        let task = dev.change(&[update(index)]).await;
+        output(platform, &task);
+        assert!(
+            task.updates.iter().any(
+                |u| matches!(u, ClientUpdate::Patch { client, patch } if client == CLIENT && patch.code.contains("MARKER_HOME_FIXED"))
+            ),
+            "{platform}: {:#?}",
+            task.updates
+        );
+        dev.close().await.unwrap();
+    }
+}
+
+/// The head line of part A, as the scratch server of Task 3 writes it, with no origin (no server in a VM).
+const HEAD_LINE: &str = r#"var __FERROBASE_DEV__={"client":"spike","origin":""};"#;
+
+/// A stand-in `fetch` that answers from `globalThis.__payloads` (a map of URL to text that a test can fill).
+const FETCH: &str = r"globalThis.__payloads = globalThis.__payloads || {};
+globalThis.fetch = function (url) {
+    var text = globalThis.__payloads[url];
+    return Promise.resolve({ ok: text !== undefined, status: text === undefined ? 404 : 200, text: function () { return Promise.resolve(text); } });
+};
+";
+
+/// A copy of `tests/fixture-native-dev-plain` with `node_modules` linked to the native fixture's (for the real `react`).
+fn plain_app() -> (tempfile::TempDir, PathBuf) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-native-dev-plain");
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+    }
+    std::os::unix::fs::symlink(fixture().join("node_modules"), dir.path().join("node_modules")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    (dir, root)
+}
+
+/// Runs `script` in the Hermes VM and gives what it printed.
+fn run_in_vm(script: &str) -> String {
+    let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("bundle.js");
+    std::fs::write(&file, script).unwrap();
+    let run = std::process::Command::new(&vm).arg(&file).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    assert!(run.status.success(), "the VM failed: {}\n{stdout}", String::from_utf8_lossy(&run.stderr));
+    stdout
+}
+
+/// Spec 5, N2: `import()` and `React.lazy` of app code work at run time in the one chunk, a loop closure reads its own
+/// turn after the lowering step, and a class keeps its name.
+#[tokio::test]
+async fn n2_the_plain_fixture_runs_in_the_hermes_vm() {
+    let (_dir, root) = plain_app();
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(platform)).await.unwrap();
+        let lowered = lower(&output(platform, &task).chunk).unwrap();
+        // The script line after the bundle runs before the jobs of `main`: a module's function is not a global.
+        let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\nprint('global ' + typeof loopValues);\n"));
+        assert_eq!(printed.trim_end(), "global undefined\n0,1,2 lazy Klass lazy-default", "{platform}");
+        dev.close().await.unwrap();
+    }
+}

@@ -10,10 +10,20 @@ State: Not proved (Task 3)
 Evidence: none yet. The task records, for the iOS simulator and the Android emulator: the path and the query of the bundle request; if `Accept` has `multipart/mixed`; if the query has `bytecode=hermes`; the line of the dynamic import in the device log; the line that the Android watcher saw when the app ended; the `Origin` and `Host` of each request and upgrade; the query and the frames of `/message` and `/hot`; the fields of the JSON error that the native red screen shows.
 Consequence: if false, STOP.
 
-## N2: a Rolldown dev build of the native entry runs on Hermes after the lowering step
+## N2 (ESM form): a Rolldown dev build of the native entry runs on Hermes after the lowering step
 
-State: Refuted as written (Task 2, 2026-12-10): Rolldown's dev engine does not build the IIFE form. STOP: the plan waits for the owner.
-Evidence:
+State: Changed (Task 2, 2026-12-11): proved in the ESM form, with the text for Hermes (spec 8; ruling R18). The IIFE form is refuted (2026-12-10, below). The device half is N1 (Task 3).
+Evidence of the ESM form:
+- `crates/ferrobase-build/tests/native_dev_facts.rs`: 10 passed, for iOS and Android in each test (`n2_the_first_dev_build_is_one_chunk_with_each_route`, `n2_the_chunk_has_development_values`, `n2_the_hermes_text_has_no_module_syntax_and_a_module_scope`, `n2_a_changed_file_gives_a_lowered_patch`, `n2_a_dynamic_import_of_app_code_is_in_the_chunk`, `n2_react_lazy_of_app_code_is_in_the_chunk`, `n2_the_lowered_chunk_compiles_with_hermes`, `n2_a_lowered_patch_has_no_block_scoped_loop_binding`, `n2_a_syntax_error_then_the_fix`, `n2_the_plain_fixture_runs_in_the_hermes_vm`). And the unit test `native::swc::tests::the_hermes_text_of_a_dev_chunk`.
+- The red run of the ESM form (format ESM, no text for Hermes, no dead-code step): 6 passed, 3 failed (`n2_the_lowered_chunk_compiles_with_hermes` and `n2_the_plain_fixture_runs_in_the_hermes_vm`: `Invalid expression encountered` at the `import(` of Rolldown's `DevRuntime`; `n2_the_chunk_has_development_values`: `react.production`).
+- The line that the Hermes VM printed for the plain fixture: `global undefined` (a module's function is not a global: the module scope works), then `0,1,2 lazy Klass lazy-default` (the loop closures after the lowering step, `await import('./lazy.js')`, a class name, the default export through `React.lazy`).
+- React: with `dce-only` the chunk calls `require_react_development()` and never `require_react_production()`. The dev engine keeps the module `react/cjs/react.production.js` in its graph (each module of the graph is registered for HMR), so its text stays, as a factory that never runs. So `react.production` "drops out" of the run, not of the text.
+- The marker of the module scope must have an effect: the dead-code step dropped a plain string statement. It is `globalThis.__ferrobase_module_scope__ = true;`, and the step removes it.
+- A patch of the fixture (`app/index.tsx`) reaches Rolldown's helpers only through the global `__rolldown_runtime__` (`__rolldown_runtime__.__toESM`, `.__exportAll`, `.loadExports`): a script-scope eval of a patch works with the module scope. The run-time proof is N3.
+- The patch half of the run-time test waits for `applyJs` (Task 5): the base has no 5d Task 28.
+Consequence: none for stage 1. The spec (3, 5, 8, 24, 26: R18) and the plan (Tasks 2, 3, 7, 8, 9, 26) have the ESM form.
+
+Evidence of the refuted IIFE form (2026-12-10):
 - The IIFE form is refused before the first build. All 9 tests of `crates/ferrobase-build/tests/native_dev_facts.rs` fail at `DevNative::start` with `INVALID_OPTION`: `Invalid value "iife" for option "output.format" - "experimental.devMode" only supports the "esm" format. Set "output.format" to "esm" when using dev mode.` The check is `rolldown-1.3.2/src/utils/prepare_build_context.rs:78` (message: `rolldown_error-1.3.2/src/build_diagnostic/events/invalid_option.rs:49`).
 - One does the same: its native dev engine uses `format: 'esm'` (`e2e-native/fixture/node_modules/vxrn/src/utils/createNativeDevEngine.ts:598`; production uses `iife`, `:1521`). Then it post-processes the text for Hermes (`postProcessNativeBundle`, `:826-848`): it removes the `export` statements, replaces `typeof import.meta` with `"object"`, removes `if (import.meta.hot)` lines, and wraps the module scope in a function (`wrapNativeBundleModuleScope`, `:880-905`: "production uses rolldown's iife format; the dev engine needs this wrapper"). It also lowers the class fields of the runtime (`:907-940`) and uses `minify: 'dce-only'` (`:609`).
 - A probe with `format: Some(OutputFormat::Esm)` in the dev options (one line; reverted, not in the tree). With the same tests: 5 passed, 4 failed.
@@ -24,7 +34,7 @@ Evidence:
   - `n2_the_first_dev_build_is_one_chunk_with_each_route`: a false positive of the test (React's error text holds `import('./MyComponent')`); the check is now for a relative `.js` file only.
   - The prelude notice is two times at the top (the intro keeps its comment, and `post_banner` adds it again); not a test, a fact for the fix.
 - The Hermes VM: `tools/build-hermesc.sh` can make the `hermes` target with no new dependency (the configure step of Hermes finds ICU for both targets, `CMakeLists.txt:625-680` of the tag). The script now builds it into `target/hermesc/hermes` (92 s on the Mac with the compiler). The patch half of the run-time test waits for `applyJs` (Task 5): the base has no 5d Task 28.
-Consequence: STOP (the N2 rule). The question for the owner is in `.superpowers/sdd/2026-12-10-native-dev-5e/task-2-report.md`. The likely change ("Changed", as One does it): the native dev build uses the ESM format of the dev engine, and `DevNative` makes the text that Hermes runs, in the lowering step at a bundle request: no `export` statement, the `import()` of Rolldown's runtime replaced, the module scope in a function (the prelude and the head line stay at script scope), and a dead-code step (`dce-only`) for `react.production`. This changes spec 3, 5, 8 (the format row and the head line) and the line count of the maps of stage 3 (N6).
+- The consequence then: STOP (the N2 rule). The coordinator ruled on 2026-12-11, under the owner's rule "the design that makes the most technical sense", for the ESM form (ruling R18); the owner can veto.
 
 ## N3: a lowered patch that runs with eval keeps the state of a component on a device
 

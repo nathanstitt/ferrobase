@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Builds the Hermes compiler (hermesc) that the ferrobase binary embeds, into target/hermesc/hermesc.
+# Builds the Hermes compiler (hermesc) that the ferrobase binary embeds, into target/hermesc/hermesc, and the
+# Hermes VM of the same commit for the host, into target/hermesc/hermes. Only the tests use the VM (they run a
+# native dev bundle in it, crates/ferrobase-build/tests/native_dev_facts.rs); the binary does not embed it.
 #
-# Needs git, CMake, Ninja and a C++ compiler. Works on macOS and Linux. A second run, with the compiler
-# present and of the right bytecode version, does nothing and exits 0. Then build ferrobase again
-# (crates/ferrobase/build.rs embeds the file; FERROBASE_HERMESC names another one).
+# Needs git, CMake, Ninja and a C++ compiler. Works on macOS and Linux. The VM needs nothing more than the
+# compiler: the configure step of Hermes finds ICU for both, on Linux (macOS uses the system's). A second run,
+# with the compiler present and of the right bytecode version and the VM present, does nothing and exits 0.
+# Then build ferrobase again (crates/ferrobase/build.rs embeds the file; FERROBASE_HERMESC names another one).
 #
 # The compiler is in target/, so `cargo clean` deletes it: run this script again after a `cargo clean`.
 # After a successful build the script deletes the Hermes source and build trees (about 260 MB); only the
@@ -32,11 +35,13 @@ SRC="$DIR/src"
 BUILD="$DIR/build"
 OUT="$DIR/hermesc"
 TMP="$OUT.tmp"
+VM="$DIR/hermes"
+VM_TMP="$VM.tmp"
 STAMP="$DIR/hermesc.stamp"
 STAMP_TMP="$STAMP.tmp"
 
-# The unfinished compiler and stamp are removed on every exit (each probe removes its own directory).
-trap 'rm -f "$TMP" "$STAMP_TMP"' EXIT
+# The unfinished compiler, VM and stamp are removed on every exit (each probe removes its own directory).
+trap 'rm -f "$TMP" "$VM_TMP" "$STAMP_TMP"' EXIT
 
 # The bytecode version of a compiled file: the little-endian u32 at byte offset 8.
 bytecode_version() {
@@ -62,6 +67,14 @@ probe() (
     fi
 )
 
+# Runs a small script in the VM $1 and prints what it prints (42 for a VM that works), or "none".
+vm_probe() (
+    work="$(mktemp -d "$DIR/probe.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    echo 'print(6 * 7);' > "$work/probe.js"
+    "$1" "$work/probe.js" 2> /dev/null || echo "none"
+)
+
 mkdir -p "$DIR"
 
 sha256() {
@@ -84,9 +97,9 @@ write_stamp() {
     mv "$STAMP_TMP" "$STAMP"
 }
 
-if [ -x "$OUT" ] && [ "$(probe "$OUT")" = "$BYTECODE_VERSION" ]; then
+if [ -x "$OUT" ] && [ "$(probe "$OUT")" = "$BYTECODE_VERSION" ] && [ -x "$VM" ] && [ "$(vm_probe "$VM")" = 42 ]; then
     write_stamp
-    echo "$OUT is present (bytecode version $BYTECODE_VERSION, $TAG); nothing to do"
+    echo "$OUT and $VM are present (bytecode version $BYTECODE_VERSION, $TAG); nothing to do"
     exit 0
 fi
 
@@ -106,7 +119,7 @@ if [ "$HEAD" != "$COMMIT" ]; then
 fi
 
 LOG="$DIR/build.log"
-if ! { cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build "$BUILD" --target hermesc; } > "$LOG" 2>&1; then
+if ! { cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build "$BUILD" --target hermesc hermes; } > "$LOG" 2>&1; then
     tail -n 40 "$LOG" >&2
     echo "error: the Hermes build failed; the whole log is $LOG. To start again from a clean build, delete $BUILD (rm -rf \"$BUILD\") and run this script again" >&2
     exit 1
@@ -120,8 +133,16 @@ if [ "$VERSION" != "$BYTECODE_VERSION" ]; then
     echo "error: the compiler of $TAG writes bytecode version $VERSION, not $BYTECODE_VERSION" >&2
     exit 1
 fi
+cp "$BUILD/bin/hermes" "$VM_TMP"
+strip "$VM_TMP"
+chmod 0755 "$VM_TMP"
+if [ "$(vm_probe "$VM_TMP")" != 42 ]; then
+    echo "error: the VM of $TAG does not run a script that prints 42" >&2
+    exit 1
+fi
 mv "$TMP" "$OUT"
+mv "$VM_TMP" "$VM"
 write_stamp
 rm -rf "$SRC" "$BUILD"
 
-echo "built $OUT from $TAG (bytecode version $VERSION) in $(( $(date +%s) - START )) s, $(wc -c < "$OUT" | tr -d ' ') bytes; the source and build trees are deleted"
+echo "built $OUT and $VM from $TAG (bytecode version $VERSION) in $(( $(date +%s) - START )) s, $(wc -c < "$OUT" | tr -d ' ') and $(wc -c < "$VM" | tr -d ' ') bytes; the source and build trees are deleted"

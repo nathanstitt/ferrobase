@@ -172,7 +172,7 @@ function useQueuePage() {
 export default function QueueScreen() {
     const { shown, add } = useQueuePage()
     return (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
+        <View nativeID="MARKER_QUEUE" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 12 }}>
             <Text testID="queue-status">{shown.status}</Text>
             <Text testID="queue-stored">{`stored:${shown.stored}`}</Text>
             <Text testID="queue-rows">{`rows:${shown.rows}`}</Text>
