@@ -769,6 +769,31 @@ async fn a_top_level_await_in_a_route_is_refused_as_production_refuses_it() {
     }
 }
 
+/// Review 13, item 1: a module with a top-level `await` that leaves the graph and comes back with no change of its own
+/// is refused again. Rolldown does not parse it again, so its mark must stay while Rolldown holds the module.
+#[tokio::test]
+async fn a_top_level_await_module_that_leaves_the_graph_and_comes_back_is_refused_again() {
+    for client in [None, Some("c")] {
+        let app = App::new();
+        app.write("lib/tla.ts", "export const t = await Promise.resolve(1)\n");
+        let second = app.read("app/second.tsx");
+        let with = format!("import {{ t }} from '../lib/tla'\nexport const usedT = t\n{second}");
+        let path = app.write("app/second.tsx", &with);
+        let (dev, task) = start(&app).await;
+        assert!(is_tla_error(errors(&task), "lib/tla.ts"), "{client:?} step 1: {:#?}", errors(&task));
+        app.write("app/second.tsx", &second);
+        let task = dev.change(&[update(path.clone())]).await;
+        output(Platform::Ios, &task);
+        if let Some(client) = client {
+            dev.bundle_for(client).await.unwrap();
+        }
+        app.write("app/second.tsx", &with);
+        let task = dev.change(&[update(path.clone())]).await;
+        assert!(is_tla_error(errors(&task), "lib/tla.ts"), "{client:?} step 3: {:#?}", task.build.as_ref().map(|_| "built"));
+        dev.close().await.unwrap();
+    }
+}
+
 /// Review 9, item 2: a request that took build N and lowers it after a request of build N+1 does not replace the kept
 /// text of N+1. Each bundle names its build. The steps are held by the hook of the feature `test-support`.
 #[tokio::test]

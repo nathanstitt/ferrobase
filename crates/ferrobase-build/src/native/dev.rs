@@ -924,14 +924,17 @@ impl Core {
     }
 
     /// The error of production for each module with a top-level `await` that an entry of the graph reaches, by its
-    /// path relative to the app. A marked module that left the graph gives none, and its mark goes.
+    /// path relative to the app. A marked module that no entry reaches gives none. Its mark stays while Rolldown holds
+    /// the module (Review 13, item 1): Rolldown does not parse it again when an import brings it back, so a mark that
+    /// went with the import would never come back. A mark goes only with the module, or at a parse with no `await`.
     fn top_level_await_errors(&self) -> Vec<Diagnostic> {
         let marked = lock(&self.findings.top_level_await).clone();
         if marked.is_empty() {
             return Vec::new();
         }
+        let held: BTreeSet<String> = self.engine.get_module_ids().iter().map(ToString::to_string).collect();
+        lock(&self.findings.top_level_await).retain(|id, _| held.contains(id));
         let reachable = self.reachable();
-        lock(&self.findings.top_level_await).retain(|id, _| reachable.contains(id));
         marked
             .iter()
             .filter(|(id, _)| reachable.contains(*id))
