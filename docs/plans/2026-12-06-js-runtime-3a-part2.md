@@ -25,7 +25,7 @@ The section "Global Constraints" of plan 1 applies, line for line. The lines tha
 - Each fault test names, in its doc comment, the mutation of the production code that makes it fail. The implementer applies the mutation one time by hand, sees the failure, reverts it, and writes the result in the commit message body.
 - SQL text is never built from a variable value. The statements of `_jobs` are constants with bound values.
 - No `unwrap()`, `expect()` or `#[allow]` on a production path. A span and an event of the runtime hold names, ids, counts and codes, never a field value of a record.
-- The last commands of each task: `cargo test` for the touched crates; `cargo fmt --all --check`; `CARGO_BUILD_WARNINGS=deny … cargo clippy --workspace --all-targets`; for `client/`, `example/` and `e2e/` changes their `tsc`, vitest and Playwright runs.
+- The last commands of each task: `cargo test` for the touched crates; `cargo fmt --all --check`; `cargo clippy --workspace --all-targets <features> -- -D warnings` (`CARGO_BUILD_WARNINGS` is not a Cargo setting: only `-D warnings` after `--` denies the warnings); for `client/`, `example/` and `e2e/` changes their `tsc`, vitest and Playwright runs.
 - Documents and messages in Simplified Technical English. No AI tool in a commit message. Do not push. An implementer dispatches no subagent.
 
 ## Decisions of this plan
@@ -942,7 +942,7 @@ Changes to this plan that the build or a ruling made. Each one binds the merge o
 
 ## After the last task
 
-1. Run the whole proof one time and keep the output: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_BUILD_WARNINGS=deny CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; in `client/`: `pnpm exec vitest run` and `pnpm exec tsc --noEmit`; in `example/`: `pnpm exec tsc --noEmit`; `target/release/ferrobase migrate check --app example`; in `e2e/`: `FERROBASE_E2E_PORT=4300 pnpm exec playwright test`, and the prebuilt config.
+1. Run the whole proof one time and keep the output: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets <features> -- -D warnings`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; in `client/`: `pnpm exec vitest run` and `pnpm exec tsc --noEmit`; in `example/`: `pnpm exec tsc --noEmit`; `target/release/ferrobase migrate check --app example`; in `e2e/`: `FERROBASE_E2E_PORT=4300 pnpm exec playwright test`, and the prebuilt config.
 2. Read spec section 16 line by line against the tests. Each line has a test that an executor can name. A line with no test is a gap: add the test in the crate that owns the code, in a new commit.
 3. Read spec section 3 ("Not in part 3a"). Nothing of that list is in the code: `fetch` throws, there is no route, no timer, no secret store.
 4. Update spec section 18: each decision whose status is "open" or "waits for the owner" has its final status.

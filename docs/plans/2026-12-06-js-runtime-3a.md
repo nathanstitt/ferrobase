@@ -31,7 +31,7 @@
 - Each new error variant gets its code in the `code()` function of its type (no catch-all arm).
 - A span and an event of the runtime hold names, ids, counts and codes, never a field value of a record.
 - No backward compatibility and no upgrade path: the product is not live. Replace a format outright.
-- The last commands of each task: `cargo test` for the crates that the task touched; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_BUILD_WARNINGS=deny CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets`. A task that touches `client/` also runs `pnpm exec vitest run` and `pnpm exec tsc --noEmit` in `client/`, after `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase` when a Rust file changed. Each must pass.
+- The last commands of each task: `cargo test` for the crates that the task touched; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets <features> -- -D warnings` (`CARGO_BUILD_WARNINGS` is not a Cargo setting: only `-D warnings` after `--` denies the warnings). A task that touches `client/` also runs `pnpm exec vitest run` and `pnpm exec tsc --noEmit` in `client/`, after `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase` when a Rust file changed. Each must pass.
 - Ids in tests are ULIDs: `test_id("name")` (Rust), `testId('name')` (TypeScript).
 - TypeScript: no `any`, 4-space indent, single quotes, no semicolons.
 - Documents, comments and messages use ASD-STE100 Simplified Technical English.
@@ -375,7 +375,7 @@ Expected: the tables for the six subjects, and each test of subject 5 passes. No
 
 ```bash
 CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check
-CARGO_BUILD_WARNINGS=deny CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets
+CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets -- -D warnings
 git add -A && git commit -m "js: the pool model harness, its numbers, and the facts of the runtime"
 ```
 
@@ -2090,7 +2090,7 @@ Expected: PASS. Then apply each of the five mutations of the property one time: 
 
 ## After the last task
 
-1. Run the whole proof one time, in this order, and keep the output: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_BUILD_WARNINGS=deny CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; in `client/`: `pnpm exec vitest run` and `pnpm exec tsc --noEmit`; in `example/`: `pnpm exec tsc --noEmit`; in `e2e/`: `FERROBASE_E2E_PORT=4300 pnpm exec playwright test` and the prebuilt config.
+1. Run the whole proof one time, in this order, and keep the output: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets <features> -- -D warnings`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; in `client/`: `pnpm exec vitest run` and `pnpm exec tsc --noEmit`; in `example/`: `pnpm exec tsc --noEmit`; in `e2e/`: `FERROBASE_E2E_PORT=4300 pnpm exec playwright test` and the prebuilt config.
 2. Check the state that D1 names: a bundle with an `after` hook and a job loads; the `after` hook does not run; `jobs.enqueue` throws `unavailable_here`. Write these three facts at the top of plan 2's first task as "the base".
 3. Do not edit `README.md` in this plan: plan 2's last task writes the documents for all of part 3a. The exception is a sentence of the README that a test of `crates/ferrobase/tests/readme.rs` checks and that Task 14 made false: fix that sentence in Task 14.
 4. Report to the owner: the commits, the numbers of Task 1 and the chosen model, the facts of Task 12A, the facts and the numbers of the facts file, section 13, the numbers of Task 12C (the cost of a runtime for a call) with the owner's answer for the two provisional defaults, the count of `kept_runtimes()` in each test run (it must be 0 outside the tests that make a leftover), each decision of this plan that an implementer had to change, each ruling of spec section 18.1 that the build showed to be wrong, and each fact of Task 1 that was false.
