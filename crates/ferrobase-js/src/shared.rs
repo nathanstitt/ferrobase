@@ -4,7 +4,7 @@
 //! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
 //! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
@@ -187,9 +187,75 @@ impl Slot {
     }
 }
 
+/// The slots of the shared threads by their number. A swap adds the slots of the new generation with new numbers; a
+/// number is never used again, so a place or a restart helper of a slot that left the map names no other slot. An old
+/// slot leaves the map when it has no thread, no call and no restart (review 7 of 3a, item 1); each slot that a place
+/// or a restart helper names stays until then, so the index of a number that the pool holds always finds its slot.
+#[derive(Default)]
+struct Slots {
+    map: BTreeMap<usize, Slot>,
+    next: usize,
+}
+
+impl Slots {
+    fn push(&mut self, slot: Slot) {
+        self.map.insert(self.next, slot);
+        self.next += 1;
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, &Slot)> {
+        self.map.iter().map(|(number, slot)| (*number, slot))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Slot> {
+        self.map.values()
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
+        self.map.values_mut()
+    }
+
+    fn get(&self, number: usize) -> Option<&Slot> {
+        self.map.get(&number)
+    }
+
+    fn get_mut(&mut self, number: usize) -> Option<&mut Slot> {
+        self.map.get_mut(&number)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Takes the old slots that have no thread, no call and no restart out of the map.
+    fn forget_done(&mut self) {
+        self.map.retain(|_, slot| !(slot.old && slot.thread.is_none() && slot.calls == 0 && !slot.restarting));
+    }
+}
+
+impl std::ops::Index<usize> for Slots {
+    type Output = Slot;
+
+    fn index(&self, number: usize) -> &Slot {
+        match self.map.get(&number) {
+            Some(slot) => slot,
+            None => panic!("the shared slot {number} left the map while the pool named it"),
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Slots {
+    fn index_mut(&mut self, number: usize) -> &mut Slot {
+        match self.map.get_mut(&number) {
+            Some(slot) => slot,
+            None => panic!("the shared slot {number} left the map while the pool named it"),
+        }
+    }
+}
+
 /// The state of the shared threads, behind its lock.
 struct State {
-    slots: Vec<Slot>,
+    slots: Slots,
     /// The callers of `place` that wait.
     waiting: usize,
     /// The calls of each class (`After`, `Job`) that wait to start again, at the head of their class: their thread
@@ -308,7 +374,10 @@ impl Threads {
         after_calls: usize,
         start: ThreadStart,
     ) -> Threads {
-        let slots = threads.into_iter().map(|thread| Slot::new(thread, generation)).collect();
+        let mut slots = Slots::default();
+        for thread in threads {
+            slots.push(Slot::new(thread, generation));
+        }
         Threads {
             state: Mutex::new(State {
                 slots,
@@ -341,11 +410,11 @@ impl Threads {
     pub(crate) fn counts(&self) -> ThreadCounts {
         let state = self.state();
         ThreadCounts {
-            calls: state.slots.iter().map(|slot| slot.calls).sum(),
+            calls: state.slots.values().map(|slot| slot.calls).sum(),
             waiting: state.waiting + state.head.iter().sum::<usize>(),
             recreations: state.recreations,
             abandoned: state.abandoned,
-            old: state.slots.iter().filter(|slot| slot.old && slot.thread.is_some()).count(),
+            old: state.slots.values().filter(|slot| slot.old && slot.thread.is_some()).count(),
         }
     }
 
@@ -356,7 +425,7 @@ impl Threads {
         let ended: Vec<Arc<SharedThread>> = {
             let mut state = self.state();
             let mut ended = Vec::new();
-            for slot in &mut state.slots {
+            for slot in state.slots.values_mut() {
                 if slot.old {
                     continue;
                 }
@@ -368,7 +437,10 @@ impl Threads {
                     ended.push(thread);
                 }
             }
-            state.slots.extend(threads.into_iter().map(|thread| Slot::new(thread, generation)));
+            state.slots.forget_done();
+            for thread in threads {
+                state.slots.push(Slot::new(thread, generation));
+            }
             ended
         };
         // A restart helper of an old slot that waits before its next load stops.
@@ -381,12 +453,14 @@ impl Threads {
     pub(crate) fn end_idle(&self, number: u64) -> Vec<RuntimeThread> {
         let ended: Vec<Arc<SharedThread>> = {
             let mut state = self.state();
-            state
+            let ended = state
                 .slots
-                .iter_mut()
+                .values_mut()
                 .filter(|slot| slot.old && slot.calls == 0 && slot.generation.number == number && !slot.held())
                 .filter_map(|slot| slot.thread.take())
-                .collect()
+                .collect();
+            state.slots.forget_done();
+            ended
         };
         self.changed.notify_waiters();
         ended.iter().filter_map(|thread| thread.take()).collect()
@@ -399,7 +473,7 @@ impl Threads {
 
     /// The slot and the thread of each slot that has one, for the watchdog.
     pub(crate) fn threads(&self) -> Vec<(usize, Arc<SharedThread>)> {
-        self.state().slots.iter().enumerate().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (slot, thread))).collect()
+        self.state().slots.iter().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (slot, thread))).collect()
     }
 
     /// Counts a thread that the watchdog abandoned (a write runtime or a shared thread).
@@ -413,7 +487,7 @@ impl Threads {
         let threads: Vec<Arc<SharedThread>> = {
             let mut state = self.state();
             state.closed = true;
-            state.slots.iter_mut().filter_map(|slot| slot.thread.take()).collect()
+            state.slots.values_mut().filter_map(|slot| slot.thread.take()).collect()
         };
         self.changed.notify_waiters();
         self.retry.notify_all();
@@ -427,7 +501,7 @@ impl Threads {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
-        for (index, slot) in state.slots.iter().enumerate() {
+        for (index, slot) in state.slots.iter() {
             let wanted = match only {
                 Some(number) => slot.generation.number == number,
                 None => !slot.old,
@@ -494,6 +568,7 @@ impl Drop for Place {
                     ended = slot.thread.take();
                 }
             }
+            state.slots.forget_done();
             if self.class == Class::After {
                 state.after = state.after.saturating_sub(1);
             }
@@ -635,18 +710,18 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
             if waiting.is_none() {
                 waiting = Some(Waiting::count(shared, &mut state, class, false));
             }
-            let empty: Vec<usize> = (0..state.slots.len())
-                .filter(|&slot| {
-                    let entry = &state.slots[slot];
-                    entry.thread.is_none() && !entry.restarting && !entry.old
-                })
+            let empty: Vec<usize> = state
+                .slots
+                .iter()
+                .filter(|(_, entry)| entry.thread.is_none() && !entry.restarting && !entry.old)
+                .map(|(slot, _)| slot)
                 .collect();
             for slot in &empty {
                 state.slots[*slot].restarting = true;
             }
             // An old generation is never started again: with no thread of it left, the wait is over.
             if let Some(number) = only
-                && !state.slots.iter().any(|slot| slot.generation.number == number && (slot.thread.is_some() || slot.restarting))
+                && !state.slots.values().any(|slot| slot.generation.number == number && (slot.thread.is_some() || slot.restarting))
             {
                 drop(state);
                 drop(waiting);
@@ -687,9 +762,11 @@ pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<Share
         }
         let entry = &mut state.slots[slot];
         entry.thread = None;
-        // An old thread is not started again (spec 7.6): its calls that did not start go to the current generation.
+        // An old thread is not started again (spec 7.6): its jobs that did not start go to the current generation.
         entry.restarting = !entry.old;
-        (entry.calls, entry.old)
+        let ended = (entry.calls, entry.old);
+        state.slots.forget_done();
+        ended
     };
     let (calls, old) = calls;
     drop_later(shared, thread.take());
@@ -826,6 +903,7 @@ fn load_slot(shared: &Shared, slot: usize) -> Loaded {
         Err(error) => (Loaded::Failed(error), false),
     };
     state.slots[slot].restarting = again;
+    state.slots.forget_done();
     loaded
 }
 
@@ -868,6 +946,7 @@ fn pace(shared: &Shared, slot: usize) -> bool {
 fn still_open(shared: &Shared, mut state: MutexGuard<'_, State>, slot: usize) -> bool {
     if state.closed || state.slots[slot].old {
         state.slots[slot].restarting = false;
+        state.slots.forget_done();
         drop(state);
         shared.changes.bump();
         return false;
@@ -1241,12 +1320,17 @@ impl Threads {
         self.retry.notify_all();
     }
 
+    /// The slots that the shared threads keep.
+    pub(crate) fn slots_for_tests(&self) -> usize {
+        self.state().slots.len()
+    }
+
     /// The test counts now.
     pub(crate) fn test_counts(&self) -> SharedTestCounts {
         let state = self.state();
         SharedTestCounts {
             restart_attempts: state.tests.attempts,
-            restart_helpers: state.slots.iter().filter(|slot| slot.restarting).count(),
+            restart_helpers: state.slots.values().filter(|slot| slot.restarting).count(),
             paced_restarts: state.tests.parked,
             held_requeues: state.tests.held,
             held_ends: state.tests.held_ends,
@@ -1354,7 +1438,7 @@ impl Threads {
 
     /// The places that calls hold on each thread.
     pub(crate) fn calls(&self) -> Vec<usize> {
-        self.state().slots.iter().map(|slot| slot.calls).collect()
+        self.state().slots.values().map(|slot| slot.calls).collect()
     }
 
     /// The gate `name` of `__test.block(name)` on the thread of the slot `slot`.

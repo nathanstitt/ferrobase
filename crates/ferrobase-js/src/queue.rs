@@ -8,7 +8,7 @@
 //! a slot at one time; a server session beyond the cap waits outside the line, with no position in the arrival order,
 //! and it goes to the end of the line when a server session of the line or of a slot ends. Only client sessions count
 //! in the queue limit.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -61,17 +61,33 @@ struct Ticket {
     kind: Kind,
 }
 
+/// One slot of a write runtime.
+struct Slot {
+    /// The thread; `None` when the slot is dead.
+    thread: Option<Runtime>,
+    /// True when no session holds the slot. An old slot is never free: it takes no new session.
+    free: bool,
+    /// The generation of the slot.
+    generation: Arc<Generation>,
+    /// True for a slot of an old generation: its thread ends when its lease ends, and it is never started again. An old
+    /// slot leaves the map when its thread is gone (review 7 of 3a, item 1).
+    old: bool,
+}
+
+impl Slot {
+    /// A free slot of `generation` with the thread `thread`.
+    fn new(thread: RuntimeThread, generation: &Arc<Generation>) -> Slot {
+        Slot { thread: Some(Arc::new(Mutex::new(thread))), free: true, generation: generation.clone(), old: false }
+    }
+}
+
 /// The state of the queue, behind its lock.
 struct State {
-    /// The thread of each slot; `None` when the slot is dead.
-    slots: Vec<Option<Runtime>>,
-    /// True for each slot that no session holds. An old slot is never free: it takes no new session.
-    free: Vec<bool>,
-    /// The generation of each slot. A swap adds the slots of the new generation after the others; a slot keeps its
-    /// index for good.
-    generations: Vec<Arc<Generation>>,
-    /// True for each slot of an old generation: its thread ends when its lease ends, and it is never started again.
-    old: Vec<bool>,
+    /// The slots by their number. A swap adds the slots of the new generation with new numbers; a number is never
+    /// used again, so a lease of a slot that left the map names no other slot.
+    slots: BTreeMap<usize, Slot>,
+    /// The number of the next slot.
+    next_slot: usize,
     /// The sessions that wait in the line, in arrival order.
     waiting: VecDeque<Ticket>,
     /// The server sessions that wait for the cap, outside the line, in arrival order.
@@ -123,20 +139,28 @@ fn log_full(limit: usize, refused: u64) {
 }
 
 impl State {
-    /// Takes the free slot with the lowest index that has a thread; else the free dead slot with the lowest index.
+    /// Takes the free slot with the lowest number that has a thread; else the free dead slot with the lowest number.
     fn grant(&mut self) -> Option<Grant> {
-        let open = |slot: usize| self.free[slot] && !self.old[slot];
-        let live = (0..self.slots.len()).find(|&slot| open(slot) && self.slots[slot].is_some());
-        let slot = live.or_else(|| (0..self.slots.len()).find(|&slot| open(slot)))?;
-        self.free[slot] = false;
-        let generation = self.generations[slot].clone();
+        let open = |entry: &Slot| entry.free && !entry.old;
+        let live = self.slots.iter().find(|(_, entry)| open(entry) && entry.thread.is_some()).map(|(slot, _)| *slot);
+        let slot = live.or_else(|| self.slots.iter().find(|(_, entry)| open(entry)).map(|(slot, _)| *slot))?;
+        let entry = self.slots.get_mut(&slot)?;
+        entry.free = false;
+        let generation = entry.generation.clone();
         // The grant holds its generation, under the lock of the queue: a swap that comes after it sees the hold. The
         // lease (or the caller of a failed restart) ends it with `Shared::release`.
         crate::pool::Shared::hold(&generation);
-        Some(match &self.slots[slot] {
+        Some(match &entry.thread {
             Some(thread) => Grant::Live { slot, thread: Arc::downgrade(thread), generation },
             None => Grant::Dead { slot, generation },
         })
+    }
+
+    /// Takes the old slot `slot` out of the map when its thread is gone: nothing names it again.
+    fn forget_if_done(&mut self, slot: usize) {
+        if self.slots.get(&slot).is_some_and(|entry| entry.old && entry.thread.is_none()) {
+            self.slots.remove(&slot);
+        }
     }
 
     /// Moves the server sessions that wait for the cap to the end of the line while the cap has room.
@@ -239,16 +263,12 @@ impl Queue {
         changes: Arc<Changes>,
         watch: Arc<tokio::sync::Notify>,
     ) -> Queue {
-        let free = vec![true; threads.len()];
-        let generations = vec![generation.clone(); threads.len()];
-        let old = vec![false; threads.len()];
-        let slots = threads.into_iter().map(|thread| Some(Arc::new(Mutex::new(thread)))).collect();
+        let next_slot = threads.len();
+        let slots = threads.into_iter().enumerate().map(|(slot, thread)| (slot, Slot::new(thread, generation))).collect();
         Queue {
             state: Mutex::new(State {
                 slots,
-                free,
-                generations,
-                old,
+                next_slot,
                 waiting: VecDeque::new(),
                 capped: VecDeque::new(),
                 server_cap,
@@ -301,21 +321,22 @@ impl Queue {
 
     /// The slot and the thread of each slot that has one, for the watchdog.
     pub(crate) fn threads(&self) -> Vec<(usize, Runtime)> {
-        self.state().slots.iter().enumerate().filter_map(|(slot, thread)| thread.clone().map(|thread| (slot, thread))).collect()
+        self.state().slots.iter().filter_map(|(slot, entry)| entry.thread.clone().map(|thread| (*slot, thread))).collect()
     }
 
     /// Takes the thread `thread` out of the slot `slot` (the watchdog found it stuck): the slot is dead, and its next
     /// lease starts a new thread. The thread is given back for its drop; `None` when it is not in the slot any more.
     pub(crate) fn take_out(&self, slot: usize, thread: &Runtime) -> Option<Runtime> {
         let mut state = self.state();
-        let here = state.slots.get(slot).and_then(Option::as_ref).is_some_and(|current| Arc::ptr_eq(current, thread));
+        let here = state.slots.get(&slot).and_then(|entry| entry.thread.as_ref()).is_some_and(|current| Arc::ptr_eq(current, thread));
         if !here {
             return None;
         }
-        let taken = state.slots.get_mut(slot).and_then(Option::take);
+        let taken = state.slots.get_mut(&slot).and_then(|entry| entry.thread.take());
         if let Some(taken) = &taken {
             state.retired += taken.lock().unwrap_or_else(PoisonError::into_inner).recreations();
         }
+        // An old slot is always held by a lease: it leaves the map at the end of that lease (`give_back`).
         self.wake();
         taken
     }
@@ -433,15 +454,16 @@ impl Queue {
             state.admit();
         }
         // The thread of an old slot ends with its lease (spec 7.6): it is never given to a session again.
-        let old = state.old.get(slot).copied().unwrap_or(false);
-        let thread = if gone || old { state.slots.get_mut(slot).and_then(Option::take) } else { None };
+        let old = state.slots.get(&slot).is_some_and(|entry| entry.old);
+        let thread = if gone || old { state.slots.get_mut(&slot).and_then(|entry| entry.thread.take()) } else { None };
         if let Some(thread) = &thread {
             let recreations = thread.lock().unwrap_or_else(PoisonError::into_inner).recreations();
             state.retired += recreations;
         }
-        if let Some(free) = state.free.get_mut(slot) {
-            *free = !old;
+        if let Some(entry) = state.slots.get_mut(&slot) {
+            entry.free = !old;
         }
+        state.forget_if_done(slot);
         self.wake();
         thread
     }
@@ -452,24 +474,32 @@ impl Queue {
     pub(crate) fn retire_and_add(&self, threads: Vec<RuntimeThread>, generation: &Arc<Generation>) -> Vec<Runtime> {
         let mut state = self.state();
         let mut ended = Vec::new();
-        for slot in 0..state.slots.len() {
-            if state.old[slot] {
+        let mut retired = 0;
+        let mut done = Vec::new();
+        for (slot, entry) in &mut state.slots {
+            if entry.old {
                 continue;
             }
-            state.old[slot] = true;
-            if state.free[slot] {
-                state.free[slot] = false;
-                if let Some(thread) = state.slots[slot].take() {
-                    state.retired += thread.lock().unwrap_or_else(PoisonError::into_inner).recreations();
+            entry.old = true;
+            if entry.free {
+                entry.free = false;
+                if let Some(thread) = entry.thread.take() {
+                    retired += thread.lock().unwrap_or_else(PoisonError::into_inner).recreations();
                     ended.push(thread);
                 }
+                done.push(*slot);
             }
         }
+        state.retired += retired;
+        // The old slots that no lease holds have no thread now: nothing names them again (review 7 of 3a, item 1). A
+        // held one leaves at the end of its lease (`give_back`).
+        for slot in done {
+            state.slots.remove(&slot);
+        }
         for thread in threads {
-            state.slots.push(Some(Arc::new(Mutex::new(thread))));
-            state.free.push(true);
-            state.generations.push(generation.clone());
-            state.old.push(false);
+            let slot = state.next_slot;
+            state.next_slot += 1;
+            state.slots.insert(slot, Slot::new(thread, generation));
         }
         self.wake();
         ended
@@ -484,18 +514,24 @@ impl Queue {
         }
         let thread = Arc::new(Mutex::new(thread));
         let weak = Arc::downgrade(&thread);
-        if let Some(place) = state.slots.get_mut(slot) {
-            *place = Some(thread);
+        if let Some(entry) = state.slots.get_mut(&slot) {
+            entry.thread = Some(thread);
         }
         state.retired += 1;
         self.wake();
         Ok(weak)
     }
 
+    /// The slots that the queue keeps.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn slots_for_tests(&self) -> usize {
+        self.state().slots.len()
+    }
+
     /// The thread of the slot `slot`, when it has one.
     #[cfg(feature = "test-support")]
     pub(crate) fn thread(&self, slot: usize) -> Option<Runtime> {
-        self.state().slots.get(slot).cloned().flatten()
+        self.state().slots.get(&slot).and_then(|entry| entry.thread.clone())
     }
 
     /// The counts now. The recreations are read from each thread.
@@ -507,7 +543,7 @@ impl Queue {
     pub(crate) fn close(&self) -> Vec<Runtime> {
         let mut state = self.state();
         state.closed = true;
-        let threads = state.slots.iter_mut().filter_map(Option::take).collect();
+        let threads = state.slots.values_mut().filter_map(|entry| entry.thread.take()).collect();
         self.wake();
         threads
     }
@@ -515,15 +551,19 @@ impl Queue {
 
 impl QueueCounts {
     fn of(state: &State) -> QueueCounts {
-        let live: u64 =
-            state.slots.iter().flatten().map(|thread| thread.lock().unwrap_or_else(PoisonError::into_inner).recreations()).sum();
+        let live: u64 = state
+            .slots
+            .values()
+            .filter_map(|entry| entry.thread.as_ref())
+            .map(|thread| thread.lock().unwrap_or_else(PoisonError::into_inner).recreations())
+            .sum();
         QueueCounts {
-            free: state.free.iter().filter(|free| **free).count(),
+            free: state.slots.values().filter(|entry| entry.free).count(),
             waiting: state.clients_waiting(),
             server_held: state.server_held,
             server_waiting: state.waiting.len() - state.clients_waiting() + state.capped.len(),
             recreations: state.retired + live,
-            old: (0..state.slots.len()).filter(|&slot| state.old[slot] && state.slots[slot].is_some()).count(),
+            old: state.slots.values().filter(|entry| entry.old && entry.thread.is_some()).count(),
         }
     }
 }

@@ -197,6 +197,23 @@ fn an_old_thread_that_ends_early_is_not_started_again() {
     assert_eq!(pool.counts().shared_recreations, 0, "the old thread was started again");
 }
 
+/// Review 7 of 3a, item 1: a swap leaves no slot and no generation behind. After 100 swaps, each with its old
+/// runtimes ended, the pool keeps the slots of one generation and at most 2 generations (a hold of the last one can
+/// still end). Red before the fix: `101 generations are kept`. Mutation: an old shared slot whose thread ended stays in
+/// its map (`Slots::forget_done` keeps each slot) → `101 generations are kept`.
+#[test]
+fn a_hundred_swaps_keep_no_old_slot_and_no_old_generation() {
+    let pool = start(ONE, shared_settings(1, 2));
+    for number in 1..=100 {
+        pool.swap(generation(TWO, &format!("b{number}"))).unwrap();
+        wait_for(&pool, |counts| counts.old_write == 0 && counts.old_shared == 0);
+    }
+    let (generations, write, shared) = pool.kept_for_tests();
+    assert!(generations <= 2, "{generations} generations are kept");
+    assert_eq!((write, shared), (1, 1), "the slots of old generations are kept");
+    assert_eq!(title(&mut pool.lease().unwrap()), text("two"));
+}
+
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
     "collections": {

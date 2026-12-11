@@ -566,6 +566,17 @@ impl Pool {
         Ok(())
     }
 
+    /// The generations that something of the pool still holds (a slot, a lease, a place, a run, or the current one),
+    /// and the slots of the write runtimes and of the shared threads that the pool keeps.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn kept_for_tests(&self) -> (usize, usize, usize) {
+        let generations = self.shared.generations.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = generations.iter().filter(|weak| weak.strong_count() > 0).count();
+        drop(generations);
+        (live, self.shared.queue.slots_for_tests(), self.shared.threads.slots_for_tests())
+    }
+
     /// The number of the current generation (0 at the start) and its build id.
     #[must_use]
     pub fn generation(&self) -> (u64, String) {
