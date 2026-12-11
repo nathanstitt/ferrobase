@@ -23,6 +23,7 @@ use tracing::Instrument;
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
 use crate::depfix;
+use crate::dev::preamble::{FOOTER, PREAMBLE, PREAMBLE_RESOLVED, jsx_options, preamble_module};
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
@@ -167,39 +168,49 @@ pub(crate) struct OneEntryPlugin {
     /// The package roots of the app, for the source test of React Compiler (`react_compiler::is_source`), which also
     /// picks the modules that get the dev footer.
     sources: BTreeMap<PathBuf, String>,
+    /// With Fast Refresh: the `runtime.js` of `react-refresh` that the preamble imports (`preamble::refresh_runtime`).
+    /// `None`: no footer, no preamble.
+    refresh_runtime: Option<PathBuf>,
 }
 
 impl OneEntryPlugin {
-    /// Whether Fast Refresh is on: the footer, the preamble and the refresh transform.
+    /// The edits of the `transform` hook after the compiler step, for a module that the compiler did not change (`code`
+    /// is the text after One's dependency patches, `patched` those patches): uniwind's suffix, or the port of
+    /// `one:remove-server-from-client`, or the patches. `None`: the module stays as it is.
+    ///
+    /// Each edit returns `map: null`, never an omitted map: Rolldown takes an omitted map as a broken one, and the module
+    /// then has no mappings at all (fact U9, group 3 fixes).
+    fn edit(&self, id: &str, code: &str, patched: Option<&str>) -> Option<HookTransformOutput> {
+        let output = |code: String| HookTransformOutput { code: Some(code), map: HookTransformOutputMap::Null, ..Default::default() };
+        if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(id)) {
+            // The suffix follows the last line: no position moves.
+            return Some(output(format!("{code}{suffix}")));
+        }
+        const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
+        if !id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
+            // The patches of the web (`depfix`) change no line count: an export after the last line, or a field
+            // declaration in place, which moves the columns of that line only.
+            return patched.map(|code| output(code.to_string()));
+        }
+        // The class takes the place of the import, padded to its length, so no position moves.
+        Some(output(code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len()))))
+    }
+
+    /// Whether Fast Refresh is on: the footer and the preamble (the refresh transform is an option of the build).
     fn fast_refresh(&self) -> bool {
-        matches!(self.mode, Mode::Dev { fast_refresh: true })
+        self.refresh_runtime.is_some()
     }
 
-    /// `react-refresh/runtime` for the preamble: from the app, else from the directory of `react-native`, which
-    /// depends on it (fact F4).
-    async fn refresh_runtime(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
-        let options = || PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+    /// The refresh runtime that the preamble imports: its path, resolved as a file, with the facts of its package
+    /// (a CommonJS module).
+    async fn resolve_refresh_runtime(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let from_app = self.app.join("package.json").display().to_string();
-        if let Ok(resolved) = ctx.resolve(args.specifier, Some(&from_app), Some(options())).await? {
-            return Ok(Some(with_facts(&resolved, resolved.id.to_string())));
+        match ctx.resolve(args.specifier, Some(&from_app), Some(options)).await? {
+            Ok(resolved) => Ok(Some(with_facts(&resolved, resolved.id.to_string()))),
+            Err(_) => anyhow::bail!("the refresh runtime {} cannot be read", display_name(&self.app, Path::new(args.specifier))),
         }
-        // Not through `ctx.resolve`: the web build aliases `react-native` to `react-native-web`.
-        if let Some(native) = react_native_package(&self.app)
-            && let Ok(resolved) = ctx.resolve(args.specifier, Some(&native.display().to_string()), Some(options())).await?
-        {
-            return Ok(Some(with_facts(&resolved, resolved.id.to_string())));
-        }
-        anyhow::bail!("Fast Refresh needs the package react-refresh; the app has none, and react-native has none")
     }
-}
-
-/// The real path of `react-native/package.json` as Node finds it from `app` (the nearest `node_modules` up the tree),
-/// with no alias.
-fn react_native_package(app: &Path) -> Option<PathBuf> {
-    app.ancestors()
-        .map(|dir| dir.join("node_modules/react-native/package.json"))
-        .find(|file| file.is_file())
-        .and_then(|file| file.canonicalize().ok())
 }
 
 /// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
@@ -413,7 +424,7 @@ impl Plugin for OneEntryPlugin {
         }
         let Some(importer) = args.importer else { return Ok(None) };
         if importer == PREAMBLE_RESOLVED {
-            return self.refresh_runtime(ctx, args).await;
+            return self.resolve_refresh_runtime(ctx, args).await;
         }
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
@@ -563,8 +574,10 @@ impl Plugin for OneEntryPlugin {
                 ..Default::default()
             }));
         }
-        if args.id == PREAMBLE_RESOLVED {
-            return Ok(Some(HookLoadOutput { code: PREAMBLE_CODE.into(), ..Default::default() }));
+        if args.id == PREAMBLE_RESOLVED
+            && let Some(runtime) = &self.refresh_runtime
+        {
+            return Ok(Some(HookLoadOutput { code: preamble_module(runtime).into(), ..Default::default() }));
         }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
@@ -612,39 +625,33 @@ impl Plugin for OneEntryPlugin {
                 return Err(anyhow::anyhow!(message));
             }
         };
-        // The dev footer goes after the compiler step, so the compiler's cache key does not change, and after the last
-        // line of the source, so no position moves (spec 9).
-        let footer = if self.fast_refresh() && is_source(&self.app, &self.sources, args.id) { DEV_FOOTER } else { "" };
-        if let Some(module) = compiled {
-            let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
-            return Ok(Some(HookTransformOutput { code: Some(format!("{}{footer}", module.code)), map, ..Default::default() }));
+        let output = match compiled {
+            Some(module) => {
+                let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
+                Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() })
+            }
+            None => self.edit(args.id, code, patched.as_deref()),
+        };
+        // The dev footer goes last: after the compiler step, so the compiler's cache key does not change, and after
+        // uniwind's suffix and each other edit, so that it is the last statement before the registrations of the
+        // refresh transform (fact F3). It follows the last line, so no position moves (spec 9).
+        if !(self.fast_refresh() && is_source(&self.app, &self.sources, args.id)) {
+            return Ok(output);
         }
-        if !footer.is_empty() {
-            // `map: null` (not an omitted map): the footer follows the last line, so no position moves, and the module
-            // keeps its mappings (fact U9). An omitted map breaks the chain, and the module has no mappings at all.
-            let code = Some(format!("{code}{footer}"));
-            return Ok(Some(HookTransformOutput { code, map: HookTransformOutputMap::Null, ..Default::default() }));
-        }
-        // Each edit below returns `map: null`, never an omitted map: Rolldown takes an omitted map as a broken one, and
-        // the module then has no mappings at all (fact U9, group 3 fixes).
-        if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
-            // The suffix follows the last line: no position moves.
-            let code = Some(format!("{code}{suffix}"));
-            return Ok(Some(HookTransformOutput { code, map: HookTransformOutputMap::Null, ..Default::default() }));
-        }
-        const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
-        if !args.id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
-            // The patches of the web (`depfix`) change no line count: an export after the last line, or a field
-            // declaration in place, which moves the columns of that line only.
-            return Ok(patched.map(|code| HookTransformOutput {
-                code: Some(code),
+        Ok(Some(match output {
+            Some(mut output) => {
+                let code = output.code.take().unwrap_or_else(|| args.code.to_string());
+                output.code = Some(format!("{code}{FOOTER}"));
+                output
+            }
+            // `map: null` (not an omitted map): the module keeps its mappings (fact U9). An omitted map breaks the chain,
+            // and the module has no mappings at all.
+            None => HookTransformOutput {
+                code: Some(format!("{}{FOOTER}", args.code)),
                 map: HookTransformOutputMap::Null,
                 ..Default::default()
-            }));
-        }
-        // The class takes the place of the import, padded to its length, so no position moves.
-        let code = code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len()));
-        Ok(Some(HookTransformOutput { code: Some(code), map: HookTransformOutputMap::Null, ..Default::default() }))
+            },
+        }))
     }
 
     /// The CSS files in import order: depth-first through the static imports, from the entry, then from
@@ -748,26 +755,6 @@ fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     }))
 }
 
-/// The virtual module that dev mode imports first in the entry when Fast Refresh is on (spec 9, "The dev footer and
-/// the preamble").
-const PREAMBLE: &str = "virtual:ferrobase-preamble";
-const PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-preamble";
-
-/// The text of the preamble: React's refresh runtime goes into React's global hook before `react-dom` starts, the two
-/// globals of the refresh transform are set, and the dev runtime gets the refresh runtime. `window.__hookInjected` is
-/// the mark that the browser test of fact U2 reads.
-const PREAMBLE_CODE: &str = r#"import RefreshRuntime from "react-refresh/runtime";
-RefreshRuntime.injectIntoGlobalHook(window);
-window.__hookInjected = true;
-window.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;
-window.$RefreshReg$ = (type, name) => globalThis.__rolldown_runtime__.refreshRegister(type, name);
-globalThis.__rolldown_runtime__.refresh = RefreshRuntime;
-"#;
-
-/// The statement that dev mode adds after the last line of each source module when Fast Refresh is on: it tells the
-/// dev runtime that the `$RefreshReg$` calls that follow belong to this module (spec 11).
-const DEV_FOOTER: &str = "\n;import.meta.hot.ferrobaseEnd();";
-
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
@@ -785,16 +772,7 @@ pub(crate) fn options(
     match inputs.mode {
         Mode::Production => production,
         Mode::Dev { fast_refresh } => BundlerOptions {
-            // React's development JSX, and the refresh registrations of each component (fact F2).
-            transform: Some(BundlerTransformOptions {
-                jsx: Some(Either::Right(JsxOptions {
-                    runtime: Some("automatic".into()),
-                    development: Some(true),
-                    refresh: fast_refresh.then_some(Either::Left(true)),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }),
+            transform: Some(BundlerTransformOptions { jsx: Some(Either::Right(jsx_options(fast_refresh))), ..Default::default() }),
             shim_missing_exports: Some(true),
             minify: Some(RawMinifyOptions::Bool(false)),
             sourcemap: Some(SourceMapType::File),
@@ -974,6 +952,9 @@ pub(crate) struct BuildInputs<'a> {
     /// The React Compiler compiles that run now, for both bundle runs.
     pub(crate) watch: &'a CompileWatch,
     pub(crate) mode: Mode,
+    /// With `Mode::Dev { fast_refresh: true }`: the `runtime.js` of `react-refresh` that the preamble imports. The dev
+    /// build gives it only when it found one (`preamble::refresh_runtime`); else Fast Refresh is off.
+    pub(crate) refresh_runtime: Option<&'a Path>,
 }
 
 /// The route table that the plugin gives: the dev build replaces it when it reads the routes again.
@@ -1101,6 +1082,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         resolved: state.resolved.clone(),
         loaded: state.loaded.clone(),
         sources: source_packages(app)?,
+        refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
     })
 }
 
@@ -1293,6 +1275,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         cache: cache.as_ref(),
         watch,
         mode: Mode::Production,
+        refresh_runtime: None,
     };
     let bundled = match bundle(&inputs, false, collected).await? {
         Ok(bundled) => bundled,

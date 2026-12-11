@@ -42,6 +42,7 @@ use crate::web::{
 
 mod exports;
 mod html;
+pub(crate) mod preamble;
 mod styles;
 
 pub use html::{dev_index_html, dev_shell_html};
@@ -574,6 +575,8 @@ impl Core {
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
+        let runtime = if options.fast_refresh { preamble::refresh_runtime(&app)? } else { None };
+        let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
         // A name only: the engine writes nothing (`skip_write`).
         let out = app.join(".ferrobase-dev");
         let inputs = BuildInputs {
@@ -588,7 +591,8 @@ impl Core {
             react_compiler,
             cache: cache.as_ref(),
             watch: &options.watch,
-            mode: Mode::Dev { fast_refresh: options.fast_refresh },
+            mode: Mode::Dev { fast_refresh },
+            refresh_runtime: runtime.as_deref(),
         };
         let step = react_compiler_step(&inputs)?;
         let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan));
@@ -642,7 +646,7 @@ impl Core {
         let dev = Core {
             engine,
             app,
-            fast_refresh: options.fast_refresh,
+            fast_refresh,
             engine_number: options.engine,
             external: options.external_ids,
             state,
@@ -670,6 +674,7 @@ impl Core {
         // The first build: no page holds an earlier output.
         task.page_change = PageChange::None;
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        task.warnings.extend(unavailable);
         Ok((dev, task))
     }
 
@@ -1289,9 +1294,43 @@ fn canonical(path: &str) -> PathBuf {
     Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path))
 }
 
+/// Whether the build prepares Fast Refresh, from the option and the refresh runtime that the app has
+/// (`preamble::refresh_runtime`), and the warning of the first task when the option is on and the app has none (spec 9).
+fn fast_refresh_state(option: bool, runtime: Option<&Path>) -> (bool, Option<Diagnostic>) {
+    match (option, runtime) {
+        (true, Some(_)) => (true, None),
+        (true, None) => (
+            false,
+            Some(Diagnostic::new(
+                "fast_refresh_unavailable",
+                "the app has no react-refresh package (react-native brings it), so each JavaScript change reloads the page",
+            )),
+        ),
+        (false, _) => (false, None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 9: with no `react-refresh`, Fast Refresh is off and the first task has one warning. The whole build with no
+    /// package is not a test: the example's `node_modules` has it, and a tree without it would be a second install.
+    #[test]
+    fn an_app_with_no_react_refresh_has_no_refresh_code_and_one_warning() {
+        let (on, warning) = fast_refresh_state(true, None);
+        assert!(!on);
+        let warning = warning.expect("one warning");
+        assert_eq!(warning.code, "fast_refresh_unavailable");
+        assert_eq!(
+            warning.message,
+            "the app has no react-refresh package (react-native brings it), so each JavaScript change reloads the page"
+        );
+        assert_eq!(fast_refresh_state(false, None), (false, None));
+        let runtime = Path::new("/a/node_modules/react-refresh/runtime.js");
+        assert_eq!(fast_refresh_state(true, Some(runtime)), (true, None));
+        assert_eq!(fast_refresh_state(false, Some(runtime)), (false, None));
+    }
 
     #[test]
     fn the_delivery_statement_is_before_the_map_comment_or_at_the_end() {

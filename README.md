@@ -369,6 +369,7 @@ Warning codes:
 | `react_compiler_failed` | `build` and `build-native`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
+| `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package (`react-native` brings it), so each JavaScript change reloads the page. The first build of the server gives it once. |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.

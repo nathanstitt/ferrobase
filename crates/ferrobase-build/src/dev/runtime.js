@@ -8,7 +8,8 @@
 // contexts, asks the shell for lazy chunks and reports each payload that ran. Task 28 adds the rules of spec 11.
 
 // A module of a library can run before the preamble (its chunk is imported by the entry): the refresh transform
-// calls these two globals at its top level, so they must exist. The preamble replaces them.
+// calls these two globals at its top level, so they must exist. The preamble replaces them (`$RefreshReg$` through
+// `setRefresh`).
 globalThis.$RefreshReg$ ??= () => {};
 globalThis.$RefreshSig$ ??= () => (type) => type;
 
@@ -95,8 +96,18 @@ class FerrobaseDevRuntime extends DevRuntime {
     }
 
     /**
-     * `$RefreshReg$` of the preamble. Stage 1 registers no component: each change of JavaScript reloads the page.
-     * Task 28 gives it its effect.
+     * The preamble gives React's refresh runtime (spec 9). `$RefreshReg$` of the refresh transform then reaches
+     * `refreshRegister` of this runtime.
+     * @param {unknown} runtime
+     */
+    setRefresh(runtime) {
+        this.refresh = runtime;
+        globalThis.$RefreshReg$ = (type, name) => this.refreshRegister(type, name);
+    }
+
+    /**
+     * `$RefreshReg$` of the refresh transform, after `setRefresh`. Stage 1 registers no component: each change of
+     * JavaScript reloads the page. Task 28 gives it its effect.
      * @param {unknown} type
      * @param {string} name
      */

@@ -9,20 +9,29 @@ use rquickjs::{CatchResultExt, Context, Module, Runtime};
 /// The client id of the page in the harness: a UUID, as the shell makes it.
 const CLIENT: &str = "6f1c2b9e-4a7d-4e2f-9b3a-0c5d8e7f1a2b";
 
-/// A copy of `tests/fixture-dev-plain` in a temporary directory, by its canonical path.
+/// A copy of a fixture in a temporary directory, by its canonical path. Its `node_modules` is a link to the example
+/// app's, so the build finds `react-refresh` (Fast Refresh is off with no `react-refresh`, spec 9).
 struct App {
     _dir: tempfile::TempDir,
     root: PathBuf,
 }
 
 impl App {
+    /// A copy of `tests/fixture-dev-plain`.
     fn new() -> Self {
+        Self::of("tests/fixture-dev-plain")
+    }
+
+    /// A copy of the fixture `fixture` (a directory of files, relative to the crate).
+    fn of(fixture: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-dev-plain");
-        for entry in std::fs::read_dir(&fixture).unwrap() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for entry in std::fs::read_dir(manifest.join(fixture)).unwrap() {
             let entry = entry.unwrap();
             std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
         }
+        let modules = manifest.join("../../example/node_modules").canonicalize().unwrap();
+        std::os::unix::fs::symlink(modules, dir.path().join("node_modules")).unwrap();
         let root = dir.path().canonicalize().unwrap();
         Self { _dir: dir, root }
     }
@@ -264,6 +273,56 @@ fn the_runtime_text_names_no_window_no_document_and_no_import() {
     for text in ["import ", "export ", "import("] {
         assert!(!code.contains(text), "the runtime has `{text}`:\n{code}");
     }
+}
+
+/// The prelude of the React test: a spy on the runtime's `refreshRegister` (set when Rolldown's runtime module makes
+/// `__rolldown_runtime__`, before any module runs), and a `console` that keeps each error and warning (QuickJS has
+/// none).
+const REACT_PRELUDE: &str = r"
+globalThis.__registered = [];
+Object.defineProperty(globalThis, '__rolldown_runtime__', {
+    configurable: true,
+    get() { return globalThis.__runtime },
+    set(runtime) {
+        globalThis.__runtime = runtime;
+        const register = runtime.refreshRegister.bind(runtime);
+        runtime.refreshRegister = (type, name) => {
+            globalThis.__registered.push([typeof type, name]);
+            return register(type, name);
+        };
+    },
+});
+globalThis.__console = [];
+globalThis.console = {
+    error(...parts) { globalThis.__console.push(parts.map(String).join(' ')) },
+    warn(...parts) { globalThis.__console.push(parts.map(String).join(' ')) },
+    log() {}, info() {}, debug() {},
+};
+";
+
+/// Required by the review of Task 14 (Tasks 27 and 28): the entry of a dev build with the real preamble and the real
+/// `react-refresh` (the example's) runs with this runtime: the preamble puts the refresh runtime into React's global
+/// hook and gives it to the dev runtime, `$RefreshReg$` reaches the runtime for the component of app code, and no
+/// exception goes out (an exception fails `run_entry`) and nothing is written to the console.
+#[tokio::test]
+async fn the_real_preamble_and_react_refresh_run_with_this_runtime() {
+    let app = App::of("tests/fixture-dev-react");
+    let (dev, task) = DevWeb::start_plain_for_tests(&app.root, "main.jsx", options(true)).await.unwrap();
+    assert!(dev.fast_refresh(), "the app has react-refresh: Fast Refresh is on");
+    let page = Page::new(REACT_PRELUDE);
+    page.run_entry(output(&task));
+    assert_eq!(page.json("globalThis.__runs"), serde_json::json!(["Comp.jsx", "main.jsx"]));
+    // The component of app code reached the runtime through `$RefreshReg$`.
+    assert_eq!(page.json("globalThis.__registered"), serde_json::json!([["function", "Comp"]]));
+    // The runtime holds React's refresh runtime, which the preamble put into React's global hook.
+    let refresh = "__rolldown_runtime__.refresh";
+    assert_eq!(page.json(&format!("typeof {refresh}.performReactRefresh")), "function");
+    assert_eq!(page.json(&format!("$RefreshSig$ === {refresh}.createSignatureFunctionForTransform")), true);
+    assert_eq!(page.json("typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.inject"), "function");
+    assert_eq!(page.json("'__hookInjected' in globalThis"), false, "the mark of the deleted spike test is gone");
+    assert_eq!(page.json("globalThis.__console"), serde_json::json!([]));
+    let shell = "[__ferrobase_dev__.reloads, __ferrobase_dev__.errors]";
+    assert_eq!(page.json(shell), serde_json::json!([[], []]));
 }
 
 #[tokio::test]

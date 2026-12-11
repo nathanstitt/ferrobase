@@ -1486,7 +1486,7 @@ const REACT_DOM_CLIENT: &str = "/node_modules/react-dom/client.js\"";
 
 /// The call of the preamble. The text `injectIntoGlobalHook` occurs first in the code of `react-refresh` that the
 /// preamble imports, so the test finds the call itself.
-const PREAMBLE_CALL: &str = ".injectIntoGlobalHook(window);";
+const PREAMBLE_CALL: &str = ".injectIntoGlobalHook(globalThis);";
 
 /// Fact U2 (spec 22): in a build with Fast Refresh, the preamble puts the refresh runtime into React's global hook
 /// before the code of `react-dom` is registered: the first `injectIntoGlobalHook`, and the preamble's call of it, come
@@ -1521,6 +1521,198 @@ async fn u2_the_preamble_is_the_first_import_of_the_entry() {
         "the preamble's call is not a plain top-level statement: {line:?}"
     );
     dev.close().await.unwrap();
+}
+
+// Task 27: the dev footer and the refresh registrations (facts F2 and F3 of spec 4), on `e2e/fixture-dev`.
+
+/// The marker that a test adds as the last line of a source file: the last statement of the source.
+const LAST: &str = "globalThis.__LAST = 1";
+
+/// The footer's call, as the output writes it.
+const FOOTER_CALL: &str = "ferrobaseEnd()";
+
+/// A copy of `e2e/fixture-dev` with the example's `node_modules`, `marked` files ending with the line [`LAST`],
+/// started with `fast_refresh`; the client `c1` registered.
+async fn fixture_dev(fast_refresh: bool, marked: &[&str]) -> (tempfile::TempDir, PathBuf, DevWeb, Task) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    copy_app(&repo().join("e2e/fixture-dev"), &root);
+    let root = root.canonicalize().unwrap();
+    for file in marked {
+        let path = root.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}{LAST}\n")).unwrap();
+    }
+    let (dev, first) = DevWeb::start(&root, DevOptions { fast_refresh, ..Default::default() }).await.unwrap();
+    output(&first);
+    dev.register_client("c1").await;
+    (dir, root, dev, first)
+}
+
+/// The text of the module `id` in `code`: from its `registerFactory(` (a patch or a lazy chunk) or its
+/// `createModuleHotContext(` (the first chunk, fact R9) to the start of the next module.
+fn module_text<'a>(code: &'a str, id: &str) -> &'a str {
+    let quoted = format!("\"{id}\"");
+    for call in ["registerFactory(", "createModuleHotContext("] {
+        let starts: Vec<usize> = code.match_indices(call).map(|(at, _)| at).collect();
+        let Some(start) = starts.iter().copied().find(|at| code[at + call.len()..].trim_start().starts_with(&quoted)) else {
+            continue;
+        };
+        let end = starts.iter().copied().find(|at| *at > start).unwrap_or(code.len());
+        return &code[start..end];
+    }
+    panic!("no module {id} in the code")
+}
+
+/// In `text` (the code of one module): the last statement of the source ([`LAST`]), then the footer's call, then the
+/// first `$RefreshReg$(` (facts F2 and F3).
+fn assert_footer_order(text: &str) {
+    let last = text.find(LAST).unwrap_or_else(|| panic!("no {LAST} in:\n{text}"));
+    let footer = text.find(FOOTER_CALL).unwrap_or_else(|| panic!("no {FOOTER_CALL} in:\n{text}"));
+    let registration = text.find("$RefreshReg$(").unwrap_or_else(|| panic!("no $RefreshReg$( in:\n{text}"));
+    assert!(last < footer && footer < registration, "last {last}, footer {footer}, registration {registration}:\n{text}");
+}
+
+/// Fact F2: in the factory of a patch of `app/Counter.tsx`, the registrations of the refresh transform come after each
+/// statement of the source, and the footer is between them.
+#[tokio::test]
+async fn f2_the_registrations_are_after_each_statement_of_the_source() {
+    let (_dir, root, dev, _) = fixture_dev(true, &["app/Counter.tsx"]).await;
+    visit_as_c1(&dev, "app/index.tsx").await;
+    let counter = root.join("app/Counter.tsx");
+    std::fs::write(&counter, std::fs::read_to_string(&counter).unwrap().replace("count:", "clicks:")).unwrap();
+    let task = dev.change(&[update(counter)]).await;
+    output(&task);
+    let patch = patch_of_c1(&task);
+    assert_footer_order(module_text(&patch.code, "app/Counter.tsx"));
+    dev.close().await.unwrap();
+}
+
+/// Fact F3: the footer is the last statement before the registrations in a factory (the lazy chunk of the home page),
+/// and in the first chunk (the entry of a plain build of `tests/fixture-dev-react`, whose component is in it).
+#[tokio::test]
+async fn f3_the_footer_is_the_last_statement_before_the_registrations_in_the_first_chunk_and_in_a_factory() {
+    let (_dir, _root, dev, _) = fixture_dev(true, &["app/index.tsx"]).await;
+    let lazy = visit_as_c1(&dev, "app/index.tsx").await;
+    assert_footer_order(module_text(&lazy.code, "app/index.tsx"));
+    dev.close().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-dev-react"), dir.path());
+    let root = dir.path().canonicalize().unwrap();
+    let (dev, first) =
+        DevWeb::start_plain_for_tests(&root, "main.jsx", DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
+    let entry = text(output(&first), "assets/entry.js");
+    assert_footer_order(module_text(&entry, "Comp.jsx"));
+    dev.close().await.unwrap();
+}
+
+/// The footer is only in app and package source: no module of `node_modules` calls it, in the first chunk (which
+/// carries `react-native-web` code) and in the lazy chunk of a route that alone imports a package (`deepmerge`: the
+/// entry holds all of `react-native-web`, so no route brings a module of it that the page does not hold).
+#[tokio::test]
+async fn the_footer_is_only_in_app_and_package_source() {
+    let (_dir, root, dev, first) = fixture_dev(true, &[]).await;
+    std::fs::write(
+        root.join("app/about.tsx"),
+        "import deepmerge from 'deepmerge'\n\nexport default function About() {\n    return <p>{JSON.stringify(deepmerge({ a: 1 }, { b: 2 }))}</p>\n}\n",
+    )
+    .unwrap();
+    let lazy = visit_as_c1(&dev, "app/about.tsx").await;
+    let entry = text(output(&first), "assets/entry.js");
+    for (name, code) in [("the entry", entry.as_str()), ("the lazy chunk", lazy.code.as_str())] {
+        let ids = factory_ids(code).into_iter().chain(context_ids(code)).collect::<BTreeSet<_>>();
+        let packages: Vec<&String> = ids.iter().filter(|id| id.contains("node_modules/")).collect();
+        assert!(!packages.is_empty(), "{name} has no module of node_modules: {ids:#?}");
+        for id in packages {
+            assert!(!module_text(code, id).contains(FOOTER_CALL), "{name}: {id} has the footer");
+        }
+    }
+    assert!(
+        context_ids(&entry).iter().any(|id| id.contains("node_modules/react-native-web/")),
+        "the entry carries no react-native-web code"
+    );
+    assert!(
+        factory_ids(&lazy.code).iter().any(|id| id.contains("node_modules/deepmerge/")),
+        "the lazy chunk carries no deepmerge code: {:#?}",
+        factory_ids(&lazy.code)
+    );
+    assert!(module_text(&lazy.code, "app/about.tsx").contains(FOOTER_CALL), "app code has the footer");
+    dev.close().await.unwrap();
+}
+
+/// With Fast Refresh off, the output has no refresh code: no registration, no footer, no preamble.
+#[tokio::test]
+async fn with_fast_refresh_off_the_output_has_no_refresh_code() {
+    let (_dir, _root, dev, first) = fixture_dev(false, &[]).await;
+    assert!(!dev.fast_refresh());
+    let lazy = visit_as_c1(&dev, "app/index.tsx").await;
+    let entry = text(output(&first), "assets/entry.js");
+    for (name, code) in [("the entry", entry.as_str()), ("the lazy chunk", lazy.code.as_str())] {
+        for refresh in ["$RefreshReg$(", FOOTER_CALL, "injectIntoGlobalHook(globalThis)", "ferrobase-preamble"] {
+            assert!(!code.contains(refresh), "{name} has {refresh}");
+        }
+    }
+    // The test of the test: with Fast Refresh on, the same build has each of them.
+    let (_dir, _root, on, first) = fixture_dev(true, &[]).await;
+    assert!(on.fast_refresh());
+    let lazy = visit_as_c1(&on, "app/index.tsx").await;
+    let entry = text(output(&first), "assets/entry.js");
+    assert!(entry.contains("injectIntoGlobalHook(globalThis)") && entry.contains("ferrobase-preamble"), "the entry has the preamble");
+    assert!(lazy.code.contains("$RefreshReg$(") && lazy.code.contains(FOOTER_CALL), "the lazy chunk has the registrations");
+    dev.close().await.unwrap();
+    on.close().await.unwrap();
+}
+
+/// The footer moves no source position: the map of a patch of a module with the footer (`lib/label.ts`, which React
+/// Compiler leaves as it is) gives the line of the source for a marker, as Task 7's test gives it.
+#[tokio::test]
+async fn the_footer_does_not_move_a_source_position() {
+    let (_dir, root, dev, _) = fixture_dev(true, &[]).await;
+    visit_as_c1(&dev, "app/index.tsx").await;
+    let label = root.join("lib/label.ts");
+    let text = "export const label = (): string => {\n    if (Math.random() < 0) {\n        throw new Error('F_THROW')\n    }\n    return 'LABEL_TWO'\n}\n";
+    std::fs::write(&label, text).unwrap();
+    let task = dev.change(&[update(label)]).await;
+    output(&task);
+    let patch = patch_of_c1(&task);
+    assert!(module_text(&patch.code, "lib/label.ts").contains(FOOTER_CALL), "the module has the footer:\n{}", patch.code);
+    let (place, sources) = u9_place(&patch.code, patch.map.as_deref(), "F_THROW");
+    assert_eq!(place, Some(("lib/label.ts".to_string(), 3)));
+    assert_relative(&sources);
+    dev.close().await.unwrap();
+}
+
+/// The page `c1` opens the route `file`.
+async fn visit_as_c1(dev: &DevWeb, file: &str) -> LazyChunk {
+    let lazy = chunk(dev.lazy(&format!("{file}?rolldown-lazy=1"), "c1").await);
+    dev.delivered(&lazy.file).await;
+    lazy
+}
+
+/// The patch of the page `c1` in `task`.
+fn patch_of_c1(task: &Task) -> ferrobase_build::dev::Patch {
+    task.updates
+        .iter()
+        .find_map(|u| match u {
+            ClientUpdate::Patch { client, patch } if client == "c1" => Some(patch.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no patch for c1: {:#?}", task.updates))
+}
+
+/// The module ids of the first argument of each `createModuleHotContext(` (the modules of a first chunk, fact R9).
+fn context_ids(code: &str) -> Vec<String> {
+    code.split("createModuleHotContext(")
+        .skip(1)
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let rest = &rest[1..];
+            rest.find(quote).map(|end| rest[..end].to_string())
+        })
+        .collect()
 }
 
 /// Fact U6 (spec 22): a task runs the plugin's `transform` hook only for the changed module. The routes are lazy (U3),
