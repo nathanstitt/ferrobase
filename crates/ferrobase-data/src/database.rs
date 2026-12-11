@@ -5011,6 +5011,34 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?
     }
 
+    /// True when a stored answer of a record write of the job `job` holds a record with the id `id` (review 4 of 3a,
+    /// item 1): the row was made by a run of this job. The answers are read at the order numbers 0, 1, 2, … up to the
+    /// first number with no stored key. A write that failed with an error that is not stored (`server_error`, for
+    /// example) leaves a gap: the rows of the writes after it are not found, and a create of such an id stays a create
+    /// (it fails with the error that the id exists; it never overwrites a row).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::stored_answer`].
+    pub fn job_answers_hold(&self, job: &str, id: &str) -> Result<bool, QueryError> {
+        let user = User { id: "".into(), role: String::new() };
+        self.with_reader(|conn| {
+            for number in 0_u32.. {
+                let key = JobWriteKey::Order { job: job.to_string(), number }.stored();
+                let Some(stored) = lookup_key(conn, &user, &key).map_err(|error| QueryError::Storage(error.to_string()))? else {
+                    return Ok(false);
+                };
+                let Some(answer) = stored.answer else { continue };
+                // The answer of a transaction is the result of its callback, which need not be a list of records.
+                let Ok(serde_json::Value::Array(records)) = serde_json::from_str::<serde_json::Value>(&answer) else { continue };
+                if records.iter().any(|record| record.get("id").and_then(serde_json::Value::as_str) == Some(id)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// The stored answer of the job key `key` for a write of `ops` with `authority`, read on a reader connection, as
     /// [`Database::stored_answer`] (the number, with no records): the primitive of a job reads it before the guards of
     /// a `db.as(user)` write, so that a run again runs no guard.

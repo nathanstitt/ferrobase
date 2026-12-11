@@ -913,6 +913,42 @@ async fn a_rerun_create_of_an_id_that_the_app_gave_stays_a_create() {
     assert!(server.events.named("job_create_as_update").is_empty());
 }
 
+/// Review 4, item 1: after a divergence, a create of an id of the run whose row this job did NOT make (bob wrote a row
+/// with the id that the run gives its second create) stays a create: it fails with the error that the id exists, and
+/// bob's row stays. Only an id that a stored answer of this job holds becomes an update (the first create, A2, updates
+/// the row A1 of the first run). Mutation: the check reads only that the row exists (the code before this fix) → bob's
+/// row is overwritten with `C`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rerun_create_of_an_id_of_the_run_whose_row_another_writer_made_stays_a_create() {
+    let server = server_with_jobs(
+        SCHEMA,
+        "jobs.define('x', async ({ job }) => {
+    if (job.attempt === 1) { await db.create('notes/results', { name: 'A1' }); throw new Error('f') }
+    await Promise.all([db.create('notes/results', { name: 'A2' }), db.create('notes/results', { name: 'C' })])
+}, { attempts: 2 })
+",
+    );
+    let job = server.enqueue("x", "{}");
+    server.idle().await;
+    let foreign = ferrobase_data::job_ulid(&job, "w:1:0").unwrap();
+    let bob = ferrobase_data::User { id: test_id("bob").into(), role: "member".into() };
+    let op = ferrobase_data::Op::Insert {
+        collection: results(),
+        row: [("id".to_string(), Value::Text(foreign.clone())), ("name".to_string(), Value::Text("bob-row".to_string()))].into(),
+    };
+    server.db.write(&bob, vec![op]).unwrap();
+    server.advance(ms(10_000));
+    server.idle().await;
+    let rows = server.rows_with_ids();
+    assert!(rows.iter().any(|row| row.0 == foreign && row.1 == "bob-row"), "bob's row was overwritten: {rows:?}");
+    let first = ferrobase_data::job_ulid(&job, "w:0:0").unwrap();
+    assert!(rows.iter().any(|row| row.0 == first && row.1 == "A2"), "the row of the first run is updated: {rows:?}");
+    let row = server.job_row("x");
+    assert_eq!(row.state, "failed", "{row:?}");
+    assert!(row.error.as_deref().is_some_and(|error| error.contains("exists already")), "{row:?}");
+    assert_eq!(server.events.named("job_create_as_update").len(), 1, "{:?}", server.events.named("job_create_as_update"));
+}
+
 /// Q8 (review of the job fixes): the rerun changes at its second write. The writes before it replay (A keeps its id);
 /// C and D were sent before the answer that reports the divergence, so they keep the ids of the run, and the rows of
 /// the first run with those ids (B and B2) are updated (create-as-update); E comes after that answer and gets a random

@@ -707,9 +707,10 @@ struct Target {
 }
 
 /// After a divergence of the job run `run` (spec 11.4; the ruling of 2026-12-10): each create op at a place of
-/// `generated` (an id that the run made) whose row exists (an earlier run made it) becomes an update of that row with
-/// the values of the create, and the `warn` event `job_create_as_update` says so. The update rule of the authority of
-/// the write applies. A create whose row does not exist keeps its id and stays a create.
+/// `generated` (an id that the run made) whose row exists and a stored answer of this job holds (an earlier run of the
+/// job made it) becomes an update of that row with the values of the create, and the `warn` event
+/// `job_create_as_update` says so. The update rule of the authority of the write applies. Each other create keeps its
+/// id and stays a create.
 ///
 /// # Errors
 ///
@@ -718,6 +719,11 @@ fn creates_as_updates(database: &Database, run: &JobRun, ops: &mut [Op], generat
     for &place in generated {
         let Some(Op::Insert { collection, row }) = ops.get(place) else { continue };
         let Some(RowValue::Text(id)) = row.get("id") else { continue };
+        // Only a row that a run of this job made (a stored answer of the job holds its id) is updated: a row with the
+        // same id that another writer made is not the run's, and the create fails as a create (review 4, item 1).
+        if !database.job_answers_hold(&run.id, id).map_err(|cause| DbError::from(&cause))? {
+            continue;
+        }
         let id = RowId::from(id.clone());
         // The run reads its own row, whatever the authority of the write: only the update below is checked by rules.
         if database.get_record(&Authority::Full, collection, &id).map_err(|cause| DbError::from(&cause))?.is_none() {
