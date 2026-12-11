@@ -57,6 +57,10 @@ case "$PLATFORM" in
 esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# One device run at a time on this machine (lib/lock.sh): a held lock stops this run (code 75).
+# shellcheck source=lib/lock.sh
+source "$HERE/lib/lock.sh"
+device_lock "$PLATFORM" "$@"
 REPO="$(cd "$HERE/.." && pwd)"
 FIXTURE="$HERE/fixture"
 RUN="$HERE/out/run-$PLATFORM"

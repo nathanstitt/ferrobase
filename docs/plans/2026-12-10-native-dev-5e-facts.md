@@ -46,3 +46,8 @@ Consequence: if false, stage 3 is not built (Tasks 26 and 27): no map, `/symboli
 - The commit id of `web-dev-5d` at each merge (the section `## Base`, which Task 1 adds).
 - Each test that is a guard with no red run (Tasks 8, 10, 17).
 - uniwind: if its native runtime takes a second registration (Task 24).
+
+## Base
+
+- Task 1 (2026-12-10): merged `web-dev-5d` at `e90cf9a2` (it contains the 2c merge `a74dff4c` and `origin/main`) into `native-dev-5e` at `79f1ebc7`, with no conflict. The merge commit is `fc7d596c`.
+- The 5d tasks 27 to 31 that the base has: Task 27 only (`947474e3`, the refresh transform, the dev footer and the preamble: `crates/ferrobase-build/src/dev/preamble.rs`, `pub(crate) mod preamble`). Tasks 28 to 31 are not in the base: `grep -n applyJs crates/ferrobase-build/src/dev/runtime.js` gives no line. So the patch half of the run-time test of Task 2 Step 5 moves to Task 5, and Task 5 moves to the start of part C unless a later merge brings 5d Task 28 before the end of Task 4.

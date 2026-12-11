@@ -7,6 +7,8 @@
 
 BINARY="$HERE/bin/fixture-release.apk"
 RECORD="$BINARY.record"
+# The debug binary (build-binaries.sh android debug): no embedded bundle; it loads its bundle from the dev server.
+DEBUG_BINARY="$HERE/bin/fixture-debug.apk"
 ANDROID_AVD="${FERROBASE_E2E_AVD:-Medium_Phone}"
 # The end of the app's process in a step's window (the ActivityManager line, or a Java crash). An ActivityManager
 # line is in the system buffer and can come after the end marker (main buffer), so the runner also asks the device

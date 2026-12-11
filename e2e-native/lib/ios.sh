@@ -5,6 +5,8 @@
 
 BINARY="$HERE/bin/Fixture-release.app"
 RECORD="$BINARY.record"
+# The debug binary (build-binaries.sh ios debug): no embedded bundle; it loads its bundle from the dev server.
+DEBUG_BINARY="$HERE/bin/Fixture-debug.app"
 IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
 # iOS has no log line for the end of the app: the runner asks whether the app's process still runs (app_pid).
 APP_END_PATTERN=

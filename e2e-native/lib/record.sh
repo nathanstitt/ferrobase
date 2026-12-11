@@ -6,9 +6,16 @@
 #   asset <path in the output> <sha256>           Android only, sorted: each file of drawable-*/ and raw/, which are
 #                                                 resources of the APK (iOS takes its assets from the run's output)
 #
-# binary_record <ios|android> <fingerprint> <build-native output directory>
+# A debug binary (no embedded bundle; its assets come from the dev server) has one line:
+#   fingerprint <runtime version> debug
+#
+# binary_record <ios|android> <fingerprint> <build-native output directory> [release|debug]
 binary_record() {
-    local platform="$1" fingerprint="$2" out="$3"
+    local platform="$1" fingerprint="$2" out="$3" config="${4:-release}"
+    if [ "$config" = debug ]; then
+        echo "fingerprint $fingerprint debug"
+        return 0
+    fi
     echo "fingerprint $fingerprint"
     [ "$platform" = android ] || return 0
     (
