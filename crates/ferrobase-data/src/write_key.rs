@@ -2,6 +2,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::{
+    authority::Authority,
     database::Op,
     scalar::{Row, Value},
 };
@@ -148,6 +149,28 @@ pub(crate) fn payload_hash(ops: &[Op]) -> PayloadHash {
         }
     }
     hasher.finalize().into()
+}
+
+/// The hash of a record write of a job run at an order number: its authority (full, or the user's id and role) and
+/// its ops (`payload_hash`). A run again that writes the same ops with another authority makes another write.
+pub(crate) fn job_write_hash(authority: &Authority, ops: &[Op]) -> PayloadHash {
+    let mut hasher = Sha256::new();
+    match authority {
+        Authority::Full => hasher.update(b"F"),
+        Authority::User(user) => {
+            hasher.update(b"U");
+            put_text(&mut hasher, user.id.as_str());
+            put_text(&mut hasher, &user.role);
+        }
+    }
+    hasher.update(payload_hash(ops));
+    hasher.finalize().into()
+}
+
+/// The hash that a job's own key stores: a fixed value. An own key is checked by the key only (spec 11.4): a write with
+/// the key that is stored gets the stored answer, whatever its values are.
+pub(crate) fn own_key_hash() -> PayloadHash {
+    Sha256::digest(b"ferrobase job own key").into()
 }
 
 fn put_len(hasher: &mut Sha256, length: usize) {

@@ -843,7 +843,7 @@ impl Pool {
     ) -> Result<(), WriteError> {
         // The deadlines of the guards are on the clock of the session (`session_now`); the rest of the call is read once
         // from the pool's timer. With a held timer the two clocks are one.
-        if self.shared.timer.held() {
+        if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) {
             return self.guard_ending(session, user, ops, old, Some(until));
         }
         let rest = until.saturating_duration_since(self.shared.timer.now());
@@ -853,7 +853,7 @@ impl Pool {
     /// The clock of the deadlines that a session gets: the real clock, or the pool's timer when it is held
     /// (`HookTimer::held`).
     fn session_now(&self) -> Instant {
-        if self.shared.timer.held() { self.shared.timer.now() } else { Instant::now() }
+        if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() }
     }
 
     /// The guards of `ServerCode::guard`; `call_end` (on the clock of `session_now`) also ends the guards of the batch.

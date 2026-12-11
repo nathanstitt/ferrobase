@@ -276,7 +276,7 @@ impl Queue {
             state.capped.push_back(ticket);
         }
         self.wake();
-        let held = timer.held();
+        let held = ferrobase_data::timer_is_held(timer);
         let end = if held { timer.now() } else { Instant::now() }.checked_add(wait);
         loop {
             if state.closed {

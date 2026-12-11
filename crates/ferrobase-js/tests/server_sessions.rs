@@ -4,8 +4,9 @@
 //! call or `queue_wait`.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
-//! `Pool::wait_for_counts`, on a gate, or on a result; a wait limit is a small setting with a runtime that a gate
-//! holds. `HANG_GUARD` is a failure path only.
+//! `Pool::wait_for_counts`, on a gate, or on a result. The pools run on a held clock: a test about a wait limit moves
+//! the clock past it. The two race probes (`capped`) run on a clock that is not held: they race a give-up of a few
+//! microseconds with a drop on purpose, and assert only what holds for each order. `HANG_GUARD` is a failure path only.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
@@ -31,9 +32,9 @@ fn pool_at(body: &str, settings: PoolSettings, timer: &Arc<TestTimer>) -> Arc<Po
     }
 }
 
-/// A pool of `GATED` with `settings`, on a test clock.
+/// A pool of `GATED` with `settings`, on a held test clock: no wait ends by real time.
 fn gated(settings: PoolSettings) -> (Arc<Pool>, Arc<TestTimer>) {
-    let timer = TestTimer::new();
+    let timer = TestTimer::held();
     (pool_at(GATED, settings, &timer), timer)
 }
 
@@ -148,7 +149,7 @@ fn a_write_of_a_collection_with_no_hook_takes_no_session() {
     let notes_write = leaked(create_note());
     assert_eq!(within_guard(&server_answer(&pool, notes_write, far()), "the session of a notes write"), Answer::Granted);
 
-    let timer = TestTimer::new();
+    let timer = TestTimer::held();
     let committed = pool_at(&format!("{GATED}hooks.beforeCommit('notes/notes', () => {{}})\n"), settings(1, 1, 10), &timer);
     assert_eq!(
         within_guard(&server_answer(&committed, authors, far()), "the session of an authors write with a beforeCommit hook"),
@@ -204,10 +205,15 @@ fn a_server_session_whose_end_is_past_is_busy_at_once() {
         held.open();
     }
 
-    let short = PoolSettings { queue_wait: Duration::from_millis(20), ..settings(2, 2, 10) };
-    let (pool, _timer) = gated(short.clone());
+    let wait = Duration::from_millis(20);
+    let short = PoolSettings { queue_wait: wait, ..settings(2, 2, 10) };
+    let (pool, timer) = gated(short.clone());
     let held = [hold(&pool), hold(&pool)];
-    assert_eq!(within_guard(&transaction_answer(&pool, far()), "the answer after the queue wait"), Answer::Busy);
+    let waiting = transaction_answer(&pool, far());
+    pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
+    timer.advance(wait);
+    pool.wake_limits_for_tests();
+    assert_eq!(within_guard(&waiting, "the answer after the queue wait"), Answer::Busy);
     assert_eq!(pool.counts().waiting_server_sessions, 0, "the session that gave up left the queue");
     for held in &held {
         held.open();
@@ -308,10 +314,14 @@ fn a_server_session_runs_a_hook_by_its_index_on_its_write_runtime() {
 fn a_server_session_that_gives_up_frees_its_place_in_the_cap() {
     let (pool, timer) = gated(settings(1, 1, 10));
     let held = hold(&pool);
-    let first = transaction_answer(&pool, timer.now() + Duration::from_millis(20));
+    let wait = Duration::from_millis(20);
+    let first = transaction_answer(&pool, timer.now() + wait);
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
     let (answers, answered) = channel();
     let second = take_on_thread(&pool, Kind::Server, 2, &answers);
+    pool.wait_for_counts(|counts| counts.waiting_server_sessions == 2);
+    timer.advance(wait);
+    pool.wake_limits_for_tests();
     assert_eq!(within_guard(&first, "the end of the wait of the first server session"), Answer::Busy);
     pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
     held.open();
@@ -321,7 +331,7 @@ fn a_server_session_that_gives_up_frees_its_place_in_the_cap() {
 
 #[test]
 fn a_session_with_no_runtime_has_the_table_of_the_pool_and_refuses_a_call() {
-    let timer = TestTimer::new();
+    let timer = TestTimer::held();
     let pool = pool_at("hooks.after('notes/notes', 'create', () => {})\n", settings(1, 1, 10), &timer);
     let mut session = pool.no_hooks_session();
     assert_eq!(session.table(), &pool.registrations().hooks);
@@ -353,21 +363,25 @@ fn a_pool_with_no_server_session_is_refused() {
 #[test]
 fn a_remade_write_runtime_of_a_server_session_ends_each_call_on_it() {
     // Hook 0 waits for its nested call; hook 1 never ends: its limit remakes the runtime (spec 7.3).
-    let timer = TestTimer::new();
+    let timer = TestTimer::held();
     let pool = pool_at(
         "hooks.before('notes/notes', 'create', async () => { await __test.wait('nest') })
-hooks.before('notes/notes', 'create', () => { for (;;) {} })
+hooks.before('notes/notes', 'create', () => { __test.mark('inner'); for (;;) {} })
 ",
         settings(1, 1, 10),
         &timer,
     );
-    let mut session = match pool.server_session(SessionFor::Transaction, far()) {
+    let session = match pool.server_session(SessionFor::Transaction, far()) {
         Ok(Some(lease)) => lease,
         other => panic!("no server session: {:?}", other.map(|lease| lease.is_some())),
     };
-    let nest = support::Nest { call: support::before_at(1, note("inner", "x")), within: Duration::from_millis(30) };
-    let mut tx = MemoryTx::with_nest(nest);
-    let outer = session.call(before_create(note("outer", "x")), &mut tx, far());
+    let limit = Duration::from_millis(30);
+    let nest = support::Nest { call: support::before_at(1, note("inner", "x")), deadline: timer.now() + limit };
+    let running = support::call_on_thread(session, before_create(note("outer", "x")), MemoryTx::with_nest(nest), far());
+    // The inner hook loops: the timer moves past its deadline only.
+    support::seen(&pool, "mark:inner");
+    timer.advance(limit);
+    let (outer, session, tx) = within_guard(&running, "the end of the outer call");
     assert_eq!(tx.nested(), vec![Err(HookError::Timeout)], "the nested call");
     assert!(outer.is_err(), "the outer call went on after the remake: {outer:?}");
     assert_eq!(pool.counts().write_recreations, 1);

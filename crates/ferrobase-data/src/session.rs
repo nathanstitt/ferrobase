@@ -290,6 +290,16 @@ impl From<&QueryError> for DbError {
     }
 }
 
+/// The commit of the transaction of a job run: its key, and the JSON text of the result of its callback, which the key
+/// stores as its answer (spec 11.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobCommit {
+    /// The key of the transaction.
+    pub key: crate::write_key::JobWriteKey,
+    /// The JSON text of the result of the callback (`null` for none).
+    pub result: String,
+}
+
 /// A database request of a hook, served on the open transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TxRequest {
@@ -351,10 +361,11 @@ pub enum TxRequest {
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
     Commit {
-        /// The key of the transaction of a job run (plan 2, Task 2B): it is looked up at the commit. A stored key rolls
-        /// the transaction back and answers `Committed` with the stored number; else the key is stored with the
-        /// commit. `None` for a transaction with no key.
-        key: Option<crate::write_key::JobWriteKey>,
+        /// The key of the transaction of a job run (plan 2, Task 2B), with the result of its callback: the key is looked
+        /// up at the commit too (the primitive looks it up at the begin first). A stored key rolls the transaction back
+        /// and answers `Committed` with the stored number; else the key and the result are stored with the commit.
+        /// `None` for a transaction with no key.
+        key: Option<JobCommit>,
     },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,

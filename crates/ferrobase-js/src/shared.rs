@@ -742,7 +742,7 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
     {
         let threads = &shared.threads;
         // A held timer (`HookTimer::held`) holds the limits too: no limit ends by real time.
-        let held = shared.timer.held();
+        let held = ferrobase_data::timer_is_held(shared.timer.as_ref());
         let start = {
             let state = threads.state();
             (state.tests.hold_limits || held).then_some(state.tests.limits_ended)
@@ -759,14 +759,9 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
             }
         }
     }
+    // A build without the feature `test-support` has no held timer.
     #[cfg(not(feature = "test-support"))]
-    {
-        let held = shared.timer.held();
-        drop((shared, end));
-        if held {
-            return std::future::pending().await;
-        }
-    }
+    drop((shared, end));
     tokio::time::sleep(limit).await;
 }
 

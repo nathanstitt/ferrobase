@@ -294,10 +294,25 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collect {
 /// in that time sends its events here too: it takes the dispatcher of the thread that starts it.
 pub struct Events {
     collect: Collect,
-    _guard: tracing::subscriber::DefaultGuard,
+    dispatch: tracing::Dispatch,
+    _guard: tracing::dispatcher::DefaultGuard,
 }
 
 impl Events {
+    /// A tokio runtime whose threads (its workers and its blocking pool) send their events here too.
+    pub fn tokio_runtime(&self) -> tokio::runtime::Runtime {
+        let dispatch = self.dispatch.clone();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_start(move || {
+                // The guard lives as long as the thread: each thread of the runtime keeps this dispatcher.
+                std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+            })
+            .build()
+            .unwrap()
+    }
+
     /// Each event so far.
     pub fn all(&self) -> Vec<Event> {
         self.collect.0.lock().unwrap().clone()
@@ -313,9 +328,9 @@ impl Events {
 pub fn collect_events() -> Events {
     keep_call_sites_open();
     let collect = Collect::default();
-    let subscriber = tracing_subscriber::registry().with(collect.clone());
-    let guard = tracing::subscriber::set_default(subscriber);
-    Events { collect, _guard: guard }
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(collect.clone()));
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    Events { collect, dispatch, _guard: guard }
 }
 
 /// A subscriber that wants each call site "sometimes" and no event.
@@ -413,10 +428,10 @@ pub fn run_child(variable: &str, name: &str) -> Child {
     }
 }
 
-/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call and the time to its deadline.
+/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call and its deadline (on the pool's timer).
 pub struct Nest {
     pub call: HookCall,
-    pub within: Duration,
+    pub deadline: Instant,
 }
 
 /// A `TxServer` over a map of rows, which records each request.
@@ -514,7 +529,7 @@ impl TxServer for MemoryTx {
         match request {
             TxRequest::Sql { text, .. } if text == "wait:nest" => {
                 if let Some(nest) = self.nest.take() {
-                    let result = session.call(nest.call, self, Instant::now() + nest.within);
+                    let result = session.call(nest.call, self, nest.deadline);
                     self.nested.push(result);
                 }
                 TxReply::Done
@@ -578,10 +593,17 @@ pub fn pool_settings(write_runtimes: usize) -> PoolSettings {
     PoolSettings { write_runtimes, shared_threads: 0, ..PoolSettings::default() }
 }
 
-/// A pool for the bundle `POOL_PRELUDE` + `body`, with `settings`.
+/// A pool for the bundle `POOL_PRELUDE` + `body`, with `settings`, on a held timer: no limit comes by real time.
 pub fn pool_with(body: &str, settings: PoolSettings) -> Arc<Pool> {
-    match Pool::start(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings) {
-        Ok(pool) => pool,
+    pool_timed(body, settings).0
+}
+
+/// `pool_with`, and its held timer: a test about a limit moves the timer past the limit.
+pub fn pool_timed(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTimer>) {
+    let timer = TestTimer::held();
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    match Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings, clock) {
+        Ok(pool) => (pool, timer),
         Err(error) => panic!("the pool did not start: {error}"),
     }
 }
@@ -653,9 +675,25 @@ pub fn before_commit_at(index: usize) -> HookCall {
     }
 }
 
-/// One hour from now, on the real clock: the deadline of a call that must not end by time.
+/// The deadline of a call that must not end by time: `HANG_GUARD` from now. On a held timer it comes only when the test
+/// moves the timer that far, and a held wait of a lease ends at its own hang guard. On a real clock it is the hang
+/// guard: a failure path only, which no passing test reaches.
 pub fn far() -> Instant {
-    Instant::now() + Duration::from_secs(3600)
+    Instant::now() + HANG_GUARD
+}
+
+/// Runs the hook call `call` of `session` on `tx` with `deadline` on a new thread: the test moves the timer while the
+/// call runs. The receiver gets the result, the session and the server.
+pub fn call_on_thread<S: HookSession + Send + 'static>(
+    mut session: S,
+    call: HookCall,
+    mut tx: MemoryTx,
+    deadline: Instant,
+) -> Receiver<(Result<HookReply, HookError>, S, MemoryTx)> {
+    on_thread(move || {
+        let result = session.call(call, &mut tx, deadline);
+        (result, session, tx)
+    })
 }
 
 /// Runs `work` on a new thread and gives a receiver of its result.

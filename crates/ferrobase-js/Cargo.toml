@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # `RuntimeThread::eval_for_tests` and the other test functions of a runtime thread, for the tests of this crate.
-test-support = []
+test-support = ["ferrobase-data/test-support"]
 
 [dependencies]
 tracing.workspace = true

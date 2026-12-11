@@ -14,7 +14,7 @@ mod native_rows;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{HookKind, SystemTimer};
+use ferrobase_data::HookKind;
 use ferrobase_js::{CallEnd, CallEvent, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf, abandoned_threads};
 use support::{Driver, Gate, HANG_GUARD, NO_INPUT, Seen, TestTimer, collect_events, done, in_child, job, run_child, shared, start};
 
@@ -595,7 +595,8 @@ fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
         let body = code(&format!(
             "jobs.define('a', async () => {{ await __test.wait('a') }})\njobs.define('b', () => {{ __test.mark('loop')\n{loop_code}}})\n"
         ));
-        let timer: Arc<SystemTimer> = Arc::new(SystemTimer);
+        // The turn limit does not come on the held timer: the drop of the thread while B runs is what abandons it.
+        let timer = TestTimer::held();
         let thread = start(&body, shared_with_turn(Duration::from_millis(30)), timer.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));

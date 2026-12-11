@@ -346,6 +346,17 @@ let openTransactions = 0
 // it for each call of the runtime.
 let jobRun = false
 
+// The job id of a job run, or null; and the number of the next id of the run (spec 11.4). In a job run, `newId()` and
+// the id of a create with no id come from the job id and this number, so that each run of the job makes the same ids.
+let jobRunId = null
+let nextJobId = 0
+
+/** A new id: in a job run the next id of the run, else a ULID that Rust makes. */
+function makeId() {
+    if (jobRunId === null) return native.newId()
+    return native.jobId(jobRunId, nextJobId++)
+}
+
 // A write key: 16 to 64 characters of `[A-Za-z0-9_-]` (`WriteKey::parse`).
 const WRITE_KEY = /^[A-Za-z0-9_-]{16,64}$/
 
@@ -499,7 +510,7 @@ function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {
         const record = writeValue(name, item.record)
-        if (record.id === undefined) defineValue(record, 'id', native.newId())
+        if (record.id === undefined) defineValue(record, 'id', makeId())
         return { create: collectionArg(name, item.create), record }
     }
     if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: writeValue(name, item.set) }
@@ -588,7 +599,7 @@ function makeView(view, as, prefix) {
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
             const key = writeKeyOption(name('create'), view, options)
-            if (row.id === undefined) defineValue(row, 'id', native.newId())
+            if (row.id === undefined) defineValue(row, 'id', makeId())
             return (await write('create', [{ create: collection, record: row }], key))[0]
         },
         async update(collection, target, set, options) {
@@ -639,17 +650,22 @@ const txDb = makeView('tx', null, 'tx')
 /**
  * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
  * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
- * with a key (`{ key }` in `options`, or its order number), which its commit looks up (plan 2, Task 2B).
+ * with a key (`{ key }` in `options`, or its order number; plan 2, Task 2B), which Rust looks up at the begin: when the
+ * key holds an answer, `run` does not run again, and the result is the JSON value of `run`'s result in the run that
+ * committed (spec 11.4). So in a job run the result of `run` must be JSON: the commit stores it with the key.
  */
 async function transaction(run, options) {
     if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
     checkScope('db.transaction', 'global')
     const key = writeKeyOption('db.transaction', 'global', options)
-    await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
+    const begun = await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
+    if (begun.replayed !== undefined) return JSONParse(begun.replayed)
     openTransactions++
     let result
+    let stored = null
     try {
         result = await run(txDb)
+        if (jobRun) stored = storedResult(result)
     } catch (error) {
         openTransactions--
         try {
@@ -658,8 +674,19 @@ async function transaction(run, options) {
         throw error
     }
     openTransactions--
-    await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null })
+    await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null, result: stored })
     return result
+}
+
+/** The JSON text of the result of the callback of a `db.transaction` of a job run, which its key stores. */
+function storedResult(result) {
+    let text
+    try {
+        text = JSONStringify(result)
+    } catch {
+        throw typeError('db.transaction', 'in a job run the result of the callback must be JSON: its key stores it')
+    }
+    return text === undefined ? 'null' : text
 }
 
 export const db = makeView('global', null, 'db')
@@ -700,9 +727,9 @@ export function reject(code, message, options) {
     return new FerrobaseError('rejected', StringConstructor(message), { reason: code, field })
 }
 
-/** A ULID that Rust makes (spec 6.7). */
+/** A ULID that Rust makes (spec 6.7); in a job run, the next id of the run (spec 11.4). */
 export function newId() {
-    return native.newId()
+    return makeId()
 }
 
 /** The `db` of a guard: `get` and `find`, which read as the user of the write. */
@@ -738,6 +765,8 @@ async function runCall(kind, index, input) {
     const context = JSONParse(input)
     // Read before the function runs: the function can change its context. Rust checks it again for each key.
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
+    jobRunId = jobRun ? context.job.id : null
+    nextJobId = 0
     defineValue(context, 'db', dbFor(kind))
     const value = await entry.run(context)
     const result = JSONStringify(value)

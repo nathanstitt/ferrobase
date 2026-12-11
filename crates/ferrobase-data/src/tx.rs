@@ -19,7 +19,7 @@ use crate::{
     database::{
         Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
         begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key, transaction_gone,
-        transaction_hash, write_storage,
+        write_storage,
     },
     names::CollectionName,
     raw_sql::{RawFailure, SqlValue, raw_on_writer},
@@ -321,8 +321,9 @@ pub(crate) enum Ended {
 
 /// Why the loop of an explicit transaction stopped.
 enum Stop {
-    /// The commit, with the claim of its request and the key of the transaction of a job run.
-    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>, Option<Keyed>),
+    /// The commit, with the claim of its request, and the key of the transaction of a job run with the JSON text of the
+    /// result of its callback (the answer that the key stores).
+    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>, Option<(Keyed, String)>),
     Rollback(Option<Sender<TxReply>>),
 }
 
@@ -382,7 +383,7 @@ pub(crate) fn serve_transaction(
         // With an injected timer the end on the timer's clock is checked when a request comes (`past_end`), so a
         // request after the end gets `hook_timeout` whether the writer began this wait before or after the timer moved.
         // With a held timer (`HookTimer::held`) no wait ends by real time: the end is checked at each request.
-        let message = if tools.timer.held() {
+        let message = if crate::database::timer_is_held(tools.timer.as_ref()) {
             requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
         } else {
             match end.real.checked_duration_since(Instant::now()) {
@@ -417,7 +418,7 @@ pub(crate) fn serve_transaction(
                     let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
                     let _ = reply.send(answer);
                 }
-                None => break Stop::Commit(reply, claim, key.map(|key| Keyed::job(&key, transaction_hash()))),
+                None => break Stop::Commit(reply, claim, key.map(|commit| (Keyed::job_transaction(&commit.key), commit.result))),
             },
             // A rollback after the end gets what it asks for: the transaction rolls back, and the answer is `Done`.
             TxRequest::Rollback => break Stop::Rollback(Some(reply)),
@@ -427,22 +428,25 @@ pub(crate) fn serve_transaction(
             }
         }
     };
-    // The key of the transaction of a job run is looked up at its commit, before the `beforeCommit` hooks (plan 2, Task
-    // 2B): a stored key rolls the transaction back and answers its stored number, or its stored refusal.
-    if let Stop::Commit(_, _, Some(keyed)) = &stop {
-        let stored = stored_key(&tx, keyed);
-        if !matches!(stored, Ok(None)) {
-            let Stop::Commit(reply, ..) = stop else { unreachable!("the stop is a commit: matched above") };
-            roll_back(tx, origin);
-            let answer = match stored {
-                Ok(Some(Ok(seq))) => TxReply::Committed(seq),
-                Ok(Some(Err(error))) | Err(error) => TxReply::Failed(DbError::from(&error)),
-                Ok(None) => unreachable!("a key that is not stored goes on to the commit"),
+    // The key of the transaction of a job run is looked up at its commit too, before the `beforeCommit` hooks (plan 2,
+    // Task 2B; the primitive looks it up at the begin first): a stored key rolls the transaction back and answers its
+    // stored number, or its stored refusal.
+    let stop = match stop {
+        Stop::Commit(reply, claim, Some((keyed, result))) => {
+            let stored = match stored_key(&tx, &keyed) {
+                Ok(None) => None,
+                Ok(Some(Ok(seq))) => Some(TxReply::Committed(seq)),
+                Ok(Some(Err(error))) | Err(error) => Some(TxReply::Failed(DbError::from(&error))),
             };
-            let _ = reply.send(answer);
-            return Ended::RolledBack;
+            if let Some(answer) = stored {
+                roll_back(tx, origin);
+                let _ = reply.send(answer);
+                return Ended::RolledBack;
+            }
+            Stop::Commit(reply, claim, Some((keyed, result)))
         }
-    }
+        stop => stop,
+    };
     // The `beforeCommit` hooks run at the commit, when there is a net change (`has_net_change`: changes that cancel
     // out are none); their time counts in `hooks_slow`.
     let refused = match &stop {
@@ -459,7 +463,7 @@ pub(crate) fn serve_transaction(
             tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
             roll_back(tx, origin);
             // A decided refusal is the answer of the key, as for a record write.
-            if let Some(keyed) = keyed.filter(|_| error.is_decided()) {
+            if let Some((keyed, _)) = keyed.filter(|_| error.is_decided()) {
                 store_keyed_refusal(conn, &keyed, at, &error);
             }
             let _ = reply.send(TxReply::Failed(DbError::from(&error)));
@@ -471,9 +475,8 @@ pub(crate) fn serve_transaction(
             roll_back(tx, origin);
             match u64::try_from(batch.seq - 1) {
                 Ok(seq) => {
-                    if let Some(keyed) = keyed {
-                        // The answer of a transaction is its number: it has no records.
-                        store_unchanged(conn, &keyed, seq, &[], at);
+                    if let Some((keyed, result)) = keyed {
+                        store_unchanged(conn, &keyed, seq, Some(&result), at);
                     }
                     Ended::Unchanged { seq, reply }
                 }
@@ -486,7 +489,9 @@ pub(crate) fn serve_transaction(
         }
         // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
         (Stop::Commit(reply, claim, keyed), None) => {
-            match finish_batch(tx, feed, batch.seq, at, keyed.as_ref(), &[], Some((end, tools.timer.as_ref())), claim.as_deref()) {
+            let (key, result) = keyed.map_or((None, None), |(keyed, result)| (Some(keyed), Some(result)));
+            let stamp_end = Some((end, tools.timer.as_ref()));
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), result.as_deref(), stamp_end, claim.as_deref()) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply }

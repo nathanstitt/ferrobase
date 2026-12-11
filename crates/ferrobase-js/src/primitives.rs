@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, JobWriteKey, NewJob, Op, OrderTerm, Origin, Row, RowId,
-    SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
+    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, JobCommit, JobWriteKey, NewJob, Op, OrderTerm, Origin, Row,
+    RowId, SqlValue, TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, WriteKey, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 
@@ -42,37 +42,55 @@ pub(crate) enum CallScope {
     },
 }
 
-/// The job run of a call (plan 2, Task 2B): the job id, and the order number of the next write of the attempt.
+/// The job run of a call (plan 2, Task 2B): the job id, the order number of the next write of the attempt, and whether
+/// the run stopped its replay.
 #[derive(Clone)]
 pub(crate) struct JobRun {
     /// The id of the job (`_jobs.id`).
     pub(crate) id: String,
     /// The order number of the next write: each record write outside a transaction and each `db.transaction` with no
     /// key of its own takes one, in the order in which their requests come.
-    pub(crate) next: Arc<AtomicU32>,
+    next: Arc<AtomicU32>,
+    /// True after a divergence (spec 11.4): the write at an order number was another write than the stored one. From
+    /// then on a write with no key of its own goes out as a new write, with no key and no number.
+    diverged: Arc<AtomicBool>,
 }
 
 impl JobRun {
     /// A run of the job `id` whose writes count from 0.
     pub(crate) fn new(id: String) -> JobRun {
-        JobRun { id, next: Arc::new(AtomicU32::new(0)) }
+        JobRun { id, next: Arc::new(AtomicU32::new(0)), diverged: Arc::new(AtomicBool::new(false)) }
     }
 
-    /// The key of the next write: the job's own key, or the next order number (an own key takes no number).
-    fn key(&self, own: Option<WriteKey>) -> JobWriteKey {
+    /// The key of the next write: the job's own key, or the next order number (an own key takes no number); no key
+    /// after a divergence.
+    fn key(&self, own: Option<WriteKey>) -> Option<JobWriteKey> {
         match own {
-            Some(key) => JobWriteKey::Own { job: self.id.clone(), key },
-            None => JobWriteKey::Order { job: self.id.clone(), number: self.next.fetch_add(1, Ordering::SeqCst) },
+            Some(key) => Some(JobWriteKey::Own { job: self.id.clone(), key }),
+            None if self.diverged.load(Ordering::SeqCst) => None,
+            None => Some(JobWriteKey::Order { job: self.id.clone(), number: self.next.fetch_add(1, Ordering::SeqCst) }),
         }
     }
-}
 
-/// The message of `key_reused` in a job run (plan 2, Task 2B).
-const JOB_KEY_REUSED: &str = "this run of the job made another write at this place: a run must make its writes in the same order; give a write whose values depend on the time or on chance its own key";
-
-/// A refusal of a write of a job run: `key_reused` gets the message of the rule of the job.
-fn job_refusal(refusal: DbError) -> DbError {
-    if refusal.code == "key_reused" { DbError { message: JOB_KEY_REUSED.to_string(), ..refusal } } else { refusal }
+    /// Takes `refusal`, the answer of the write with the key `key`: `key_reused` at an order number is a divergence
+    /// (spec 11.4), and gives true: the run stops its replay (the first divergence logs `job_replay_diverged`), and the
+    /// write goes out again as a new write with no key. A job never fails because of a key that does not match.
+    fn diverges(&self, key: &JobWriteKey, refusal: &DbError) -> bool {
+        let JobWriteKey::Order { number, .. } = key else {
+            return false;
+        };
+        if refusal.code != "key_reused" {
+            return false;
+        }
+        if !self.diverged.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                job_id = %self.id,
+                place = number,
+                "job_replay_diverged: a run again of the job made another write at this place; this write and each later write of the run are new writes"
+            );
+        }
+        true
+    }
 }
 
 /// What the primitives of a call on a shared thread use.
@@ -120,12 +138,14 @@ enum Request {
     Data(TxRequest),
 }
 
-/// A parsed request: the primitive's name, its view, the request, and the own key of a write of a job run.
+/// A parsed request: the primitive's name, its view, the request, the own key of a write of a job run, and for the
+/// commit of a transaction the JSON text of the result of its callback.
 struct Parsed {
     name: String,
     view: View,
     request: Request,
     key: Option<WriteKey>,
+    result: Option<String>,
 }
 
 fn error(code: &'static str, message: impl Into<String>) -> DbError {
@@ -343,7 +363,13 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
         }
         (Some(_), _) => return Err(invalid(&name, "only a write and a transaction have a key, and a key is text")),
     };
-    Ok(Parsed { name, view, request, key })
+    // The result of the callback of `db.transaction`, which the key of a job run stores as its answer (spec 11.4).
+    let result = match (message.get("result"), &request) {
+        (None | Some(Value::Null), _) => None,
+        (Some(Value::String(result)), Request::Commit) => Some(result.clone()),
+        (Some(_), _) => return Err(invalid(&name, "only a commit has a result, and a result is JSON text")),
+    };
+    Ok(Parsed { name, view, request, key, result })
 }
 
 /// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
@@ -391,20 +417,31 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> +
 /// Serves one request of a call on a shared thread, and changes `scope` at the begin and the end of a transaction.
 /// The answer is the JSON text for the JS half.
 pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
-    let reply = match parse(request) {
-        Ok(parsed) => serve_parsed(scope, outside, parsed).await,
-        Err(refusal) => TxReply::Failed(refusal),
-    };
-    reply_text(&reply)
+    match parse(request) {
+        Ok(parsed) => match serve_parsed(scope, outside, parsed).await {
+            Answer::Reply(reply) => reply_text(&reply),
+            Answer::Replayed(result) => json!({ "replayed": result }).to_string(),
+        },
+        Err(refusal) => reply_text(&TxReply::Failed(refusal)),
+    }
 }
 
-async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> TxReply {
-    let Parsed { name, view, request, key } = parsed;
+/// The answer to a request of a call outside a hook.
+enum Answer {
+    /// A reply of the database.
+    Reply(TxReply),
+    /// The begin of a `db.transaction` of a job run whose key holds an answer: the JSON text of the result of its
+    /// callback in the run that committed it. The callback does not run again (spec 11.4).
+    Replayed(String),
+}
+
+async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> Answer {
+    let Parsed { name, view, request, key, result } = parsed;
     let (in_transaction, transaction_key) = match scope {
         CallScope::InTransaction { tx, key } => (Some(tx.clone()), key.clone()),
         CallScope::Outside => (None, None),
         CallScope::Guard { .. } | CallScope::Hook => {
-            return TxReply::Failed(unavailable(&name, "a guard or a hook is served by its lease"));
+            return Answer::Reply(TxReply::Failed(unavailable(&name, "a guard or a hook is served by its lease")));
         }
     };
     // The writes of a job run that take a key (plan 2, Task 2B): a record write outside a transaction and the begin of
@@ -412,18 +449,15 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     let keyed =
         in_transaction.is_none() && view != View::Transaction && matches!(request, Request::Begin | Request::Data(TxRequest::Write { .. }));
     if key.is_some() && !(keyed && outside.job.is_some()) {
-        return TxReply::Failed(invalid(&name, "only a write or a transaction of a job run has a key"));
+        return Answer::Reply(TxReply::Failed(invalid(&name, "only a write or a transaction of a job run has a key")));
     }
-    let job_key = if keyed { outside.job.as_ref().map(|run| run.key(key)) } else { None };
-    match (in_transaction, view, request) {
+    let job_key = if keyed { outside.job.as_ref().and_then(|run| run.key(key)) } else { None };
+    let reply = match (in_transaction, view, request) {
         (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
             *scope = CallScope::Outside;
-            let keyed = transaction_key.is_some();
-            match on_handle(tx, TxRequest::Commit { key: transaction_key }, outside).await {
-                TxReply::Failed(refusal) if keyed => TxReply::Failed(job_refusal(refusal)),
-                answer => answer,
-            }
+            let commit = transaction_key.map(|key| JobCommit { key, result: result.unwrap_or_else(|| "null".to_string()) });
+            on_handle(tx, TxRequest::Commit { key: commit }, outside).await
         }
         (Some(tx), View::Transaction, Request::Rollback) => {
             *scope = CallScope::Outside;
@@ -433,14 +467,50 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         (None, View::Transaction, _) | (None, _, Request::Commit | Request::Rollback) => {
             TxReply::Failed(error("transaction_closed", format!("{name}: the transaction has ended")))
         }
-        (None, _, Request::Begin) => match begin(outside).await {
-            Ok(tx) => {
-                *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key };
-                TxReply::Done
+        (None, _, Request::Begin) => {
+            let job_key = match stored_transaction(outside, job_key).await {
+                Ok(Stored::Answer(result)) => return Answer::Replayed(result),
+                Ok(Stored::Begin(job_key)) => job_key,
+                Err(refusal) => return Answer::Reply(TxReply::Failed(refusal)),
+            };
+            match begin(outside).await {
+                Ok(tx) => {
+                    *scope = CallScope::InTransaction { tx: Arc::new(tx), key: job_key };
+                    TxReply::Done
+                }
+                Err(refusal) => TxReply::Failed(refusal),
             }
-            Err(refusal) => TxReply::Failed(refusal),
-        },
+        }
         (None, _, Request::Data(request)) => outside_request(outside, request, job_key).await,
+    };
+    Answer::Reply(reply)
+}
+
+/// What the key of a `db.transaction` of a job run holds at its begin.
+enum Stored {
+    /// The JSON text of the result of the callback: the transaction committed in an earlier run.
+    Answer(String),
+    /// Nothing for this transaction: it begins, with this key (none after a divergence).
+    Begin(Option<JobWriteKey>),
+}
+
+/// Looks the key of a `db.transaction` of a job run up at its begin, before its callback runs (spec 11.4), on a reader
+/// connection: a stored answer is the answer, and the callback does not run again; a stored refusal is the refusal; a
+/// record write at the order number is a divergence, and the transaction begins with no key.
+async fn stored_transaction(outside: &Outside, key: Option<JobWriteKey>) -> Result<Stored, DbError> {
+    let (Some(key), Some(run)) = (key, outside.job.clone()) else {
+        return Ok(Stored::Begin(None));
+    };
+    let database = outside.database.clone();
+    let looked = key.clone();
+    let stored = blocking(move || database.stored_job_transaction(&looked).map_err(|cause| DbError::from(&cause))).await?;
+    match stored {
+        None => Ok(Stored::Begin(Some(key))),
+        Some(Ok(result)) => Ok(Stored::Answer(result)),
+        Some(Err(refusal)) => {
+            let refusal = DbError::from(&refusal);
+            if run.diverges(&key, &refusal) { Ok(Stored::Begin(None)) } else { Err(refusal) }
+        }
     }
 }
 
@@ -568,7 +638,7 @@ async fn outside_request(outside: &Outside, request: TxRequest, key: Option<JobW
             // the claim.
             let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
-            let target = Target { authority, origin, ops, key };
+            let target = Target { authority, origin, ops, key, run: outside.job.clone() };
             let written = blocking(move || write(&pool, &database, target, ends, &held)).await;
             drop(claim);
             written
@@ -601,38 +671,34 @@ struct Target {
     origin: Origin,
     ops: Vec<Op>,
     key: Option<JobWriteKey>,
+    /// The job run of the call, for a write with a key.
+    run: Option<JobRun>,
 }
 
 /// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
 /// user, the guards; then the write. When the call gave `claim` up (it ended), nothing is written: before the session,
 /// before the write, and in the writer's queue. A write of a job run has a key (plan 2, Task 2B): a key that is stored
-/// gives its stored answer with no session and no guard; a refusal of a guard is stored with the key.
+/// gives its stored answer with no session and no guard; a refusal of a guard is stored with the key. A key whose
+/// order number holds another write is a divergence (spec 11.4): the write goes out as a new write with no key.
 fn write(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, claim: &Arc<WriteClaim>) -> Result<TxReply, DbError> {
-    let keyed = target.key.is_some();
-    match write_target(pool, database, target, ends, claim) {
-        Err(refusal) if keyed => Err(job_refusal(refusal)),
-        written => written,
-    }
-}
-
-/// `write`, before the message of `key_reused` of a job run.
-fn write_target(pool: &Arc<Pool>, database: &Database, target: Target, ends: Instant, claim: &Arc<WriteClaim>) -> Result<TxReply, DbError> {
-    let Target { authority, origin, ops, key } = target;
+    let Target { authority, origin, ops, key, run } = target;
     let authority = &authority;
     let ended = || error("hook_timeout", "the call ended before its write ran");
     if claim.is_gone() {
         return Err(ended());
     }
     // A run again: a stored refusal is the answer, and a stored commit goes to the writer with no session and no guard,
-    // and the writer gives its stored answer.
+    // and the writer gives its stored answer (the records as they were at the commit). Only this run writes the keys of
+    // its job, so the writer finds what this read finds.
     let stored = match &key {
-        Some(key) => database.stored_job_answer(key, &ops).map_err(|cause| DbError::from(&cause))?,
+        Some(key) => database.stored_job_answer(key, authority, &ops).map_err(|cause| DbError::from(&cause))?,
         None => None,
     };
-    let replayed = match stored {
-        Some(Err(refusal)) => return Err(DbError::from(&refusal)),
-        Some(Ok(_)) => true,
-        None => false,
+    let (key, replayed) = match (stored, key, run) {
+        (Some(Err(refusal)), Some(key), Some(run)) if run.diverges(&key, &DbError::from(&refusal)) => (None, false),
+        (Some(Err(refusal)), ..) => return Err(DbError::from(&refusal)),
+        (Some(Ok(_)), key, _) => (key, true),
+        (None, key, _) => (key, false),
     };
     let mut session = if replayed { None } else { pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))? };
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
@@ -655,7 +721,7 @@ fn write_target(pool: &Arc<Pool>, database: &Database, target: Target, ends: Ins
         if let Err(refusal) = pool.guard_until(lease, user, &ops, &old, ends) {
             // A decided refusal of a guard is the answer of the key (as for a client key, spec 8.4).
             let answer = match &key {
-                Some(key) => database.store_job_refusal(key, &ops, &refusal).err().unwrap_or(refusal),
+                Some(key) => database.store_job_refusal(key, authority, &ops, &refusal).err().unwrap_or(refusal),
                 None => refusal,
             };
             return Err(DbError::from(&answer));

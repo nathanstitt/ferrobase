@@ -2,8 +2,9 @@
 //! 9.1 and 16.1; Task 12): time, a promise that nothing resolves, memory, a throw, nested deadlines, the guards of an
 //! op, and the reads of a guard.
 //!
-//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each limit is a
-//! small setting with code that never ends. `HANG_GUARD` is a failure path only.
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. Each pool runs on a
+//! held timer: no limit comes by real time. A test about a limit has code that never ends, waits for its mark, and moves
+//! the timer past the limit. `HANG_GUARD` is a failure path only.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
@@ -12,16 +13,16 @@ mod support;
 mod data_support;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ferrobase_data::{
-    Authority, Database, Durability, HookError, HookLimits, HookReply, HookSession, Limit, Op, Options, ServerCode, Value, WriteError,
-    test_id,
+    Authority, Database, Durability, HookError, HookLimits, HookReply, HookSession, HookTimer, Limit, Op, Options, ServerCode, Value,
+    WriteError, test_id,
 };
 use ferrobase_js::{Lease, Pool, PoolSettings};
 use support::{
-    HANG_GUARD, MemoryTx, Nest, alice, before_at, before_commit_at, before_create, far, guard_at, note, notes, pool_schema, pool_settings,
-    pool_with,
+    MemoryTx, Nest, alice, before_at, before_commit_at, before_create, call_on_thread, far, guard_at, note, notes, on_thread, pool_schema,
+    pool_settings, pool_timed, pool_with, seen, within_guard,
 };
 
 /// A lease for the test; a refusal fails it.
@@ -29,21 +30,19 @@ fn lease(pool: &Arc<Pool>) -> Lease {
     pool.lease().unwrap_or_else(|_| panic!("the pool gave no lease"))
 }
 
-/// 30 ms from now: the deadline of a call whose code never ends.
-fn soon() -> Instant {
-    Instant::now() + Duration::from_millis(30)
-}
+/// The limit of a call whose code never ends: the test moves the held timer past it.
+const SHORT: Duration = Duration::from_millis(30);
 
 /// A guard (index 0) that ends at once: the call of the test that shows that the runtime serves calls.
 const QUICK_GUARD: &str = "hooks.guard('notes/notes', 'create', () => {})\n";
 
 #[test]
 fn a_loop_that_never_ends_times_out_in_each_kind_of_hook() {
-    let pool = pool_with(
+    let (pool, timer) = pool_timed(
         &format!(
-            "{QUICK_GUARD}hooks.guard('notes/notes', 'update', () => {{ for (;;) {{}} }})
-hooks.before('notes/notes', 'create', () => {{ for (;;) {{}} }})
-hooks.beforeCommit('notes/notes', () => {{ for (;;) {{}} }})
+            "{QUICK_GUARD}hooks.guard('notes/notes', 'update', () => {{ __test.mark('loop'); for (;;) {{}} }})
+hooks.before('notes/notes', 'create', () => {{ __test.mark('loop'); for (;;) {{}} }})
+hooks.beforeCommit('notes/notes', () => {{ __test.mark('loop'); for (;;) {{}} }})
 "
         ),
         pool_settings(1),
@@ -51,14 +50,18 @@ hooks.beforeCommit('notes/notes', () => {{ for (;;) {{}} }})
     let mut guard = guard_at(1, note("n", "x"));
     guard.operation = Some(ferrobase_data::Operation::Update);
     let calls = [guard, before_at(2, note("n", "x")), before_commit_at(3)];
-    for call in calls {
+    for (count, call) in calls.into_iter().enumerate() {
         let kind = call.kind;
-        let mut session = lease(&pool);
-        assert_eq!(session.call(call, &mut MemoryTx::default(), soon()), Err(HookError::Timeout), "{kind:?}");
+        let running = call_on_thread(lease(&pool), call, MemoryTx::default(), timer.now() + SHORT);
+        // The loop runs: the timer moves past the deadline of the call.
+        pool.wait_for_requests_for_tests("mark:loop", count + 1);
+        timer.advance(SHORT);
+        let (result, ..) = within_guard(&running, "the end of a loop");
+        assert_eq!(result, Err(HookError::Timeout), "{kind:?}");
     }
     // The runtime thread serves its mailbox in order, so this call ends after each loop stopped. A runtime whose loop
-    // never stops makes this call end at its deadline, not with its result.
-    let result = lease(&pool).call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), Instant::now() + HANG_GUARD);
+    // never stops makes this call end at its hang guard, not with its result.
+    let result = lease(&pool).call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
     assert_eq!(result, Ok(HookReply::Done), "the runtime did not serve a call after the loops");
     assert_eq!(pool.counts().write_recreations, 3);
 }
@@ -66,7 +69,7 @@ hooks.beforeCommit('notes/notes', () => {{ for (;;) {{}} }})
 #[test]
 fn a_call_that_awaits_a_promise_that_nothing_resolves_fails_at_once() {
     let pool = pool_with("hooks.before('notes/notes', 'create', async () => { await new Promise(() => {}) })\n", pool_settings(1));
-    // The deadline is one hour away: the result comes at once, or the test waits for the hour.
+    // The deadline does not come on the held timer: the result comes at once, or the call ends at its hang guard.
     let result = lease(&pool).call(before_create(note("n", "x")), &mut MemoryTx::default(), far());
     match result {
         Err(HookError::Failed(message)) => assert!(message.contains("nothing resolves"), "{message}"),
@@ -86,8 +89,8 @@ fn a_hook_that_fills_memory_gives_the_memory_error_and_a_recreated_runtime() {
         ),
         settings,
     );
-    // A short deadline: with no memory limit the fill would take the memory of the machine.
-    let result = lease(&pool).call(before_at(1, note("n", "x")), &mut MemoryTx::default(), Instant::now() + Duration::from_secs(2));
+    // The memory limit ends the fill; no time limit comes on the held timer.
+    let result = lease(&pool).call(before_at(1, note("n", "x")), &mut MemoryTx::default(), far());
     assert_eq!(result, Err(HookError::OutOfMemory));
     let next = lease(&pool).call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
     assert_eq!(next, Ok(HookReply::Done));
@@ -115,23 +118,27 @@ hooks.before('notes/notes', 'create', ({ record }) => { count++; throw new Error
 
 #[test]
 fn two_active_deadlines_the_earlier_one_stops_the_js() {
-    let pool = pool_with(
+    let (pool, timer) = pool_timed(
         "hooks.before('notes/notes', 'create', async ({ record }) => { await __test.wait('nest'); record.title = 'outer' })
-hooks.before('notes/notes', 'update', () => { for (;;) {} })
+hooks.before('notes/notes', 'update', () => { __test.mark('nested'); for (;;) {} })
 ",
         pool_settings(1),
     );
     let mut nested = before_at(1, note("n", "x"));
     nested.operation = Some(ferrobase_data::Operation::Update);
-    let mut tx = MemoryTx::with_nest(Nest { call: nested, within: Duration::from_millis(30) });
-    // The outer deadline is one hour away: the outer call ends at once, or the test waits for the hour.
-    let outer = lease(&pool).call(before_create(note("n", "x")), &mut tx, far());
+    let tx = MemoryTx::with_nest(Nest { call: nested, deadline: timer.now() + SHORT });
+    // The outer deadline does not come on the held timer: the outer call ends at once after the nested one, or at its
+    // hang guard. The nested loop runs: the timer moves past the nested deadline only.
+    let running = call_on_thread(lease(&pool), before_create(note("n", "x")), tx, far());
+    seen(&pool, "mark:nested");
+    timer.advance(SHORT);
+    let (outer, _, tx) = within_guard(&running, "the end of the outer call");
     assert_eq!(tx.nested(), vec![Err(HookError::Timeout)], "the nested call did not end at its own deadline");
     // A nested call stopped inside its turn ends each call of its write runtime, which is made again (spec 7.3): the
     // outer call does not go on (its write fails with `hook_timeout` in the writer too).
     assert_eq!(outer, Err(HookError::Timeout));
     assert_eq!(pool.counts().write_recreations, 1);
-    let next = lease(&pool).call(before_create(note("n", "y")), &mut MemoryTx::default(), Instant::now() + HANG_GUARD);
+    let next = lease(&pool).call(before_create(note("n", "y")), &mut MemoryTx::default(), far());
     match next {
         Ok(HookReply::Record(record)) => assert_eq!(record.get("title"), Some(&Value::Text("outer".to_string()))),
         other => panic!("the call on the runtime made again gave {other:?}"),
@@ -167,17 +174,23 @@ hooks.guard('notes/notes', 'delete', () => { throw rejectWith('no', 'refused') }
 
 #[test]
 fn the_guards_of_one_op_share_the_guard_limit() {
-    let settings =
-        PoolSettings { guard_limits: HookLimits { guard: Duration::from_millis(30), ..HookLimits::default() }, ..pool_settings(1) };
-    let pool = pool_with(
+    let settings = PoolSettings { guard_limits: HookLimits { guard: SHORT, ..HookLimits::default() }, ..pool_settings(1) };
+    let (pool, timer) = pool_timed(
         "hooks.guard('notes/notes', 'create', () => {})
-hooks.guard('notes/notes', 'create', () => { for (;;) {} })
+hooks.guard('notes/notes', 'create', () => { __test.mark('loop'); for (;;) {} })
 ",
         settings,
     );
-    let mut session = lease(&pool);
-    let result = pool.guard(&mut session, &alice(), &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None]);
-    assert_eq!(result, Err(WriteError::HookTimeout { limit: Limit::Guard }));
+    let session = lease(&pool);
+    let guards = pool.clone();
+    let running = on_thread(move || {
+        let mut session = session;
+        guards.guard(&mut session, &alice(), &[Op::Insert { collection: notes(), row: note("n", "x") }], &[None])
+    });
+    // The second guard loops: the timer moves past the one guard limit of the op.
+    seen(&pool, "mark:loop");
+    timer.advance(SHORT);
+    assert_eq!(within_guard(&running, "the end of the guards"), Err(WriteError::HookTimeout { limit: Limit::Guard }));
 }
 
 /// A database of the pool schema with two notes of bob: one that is not private and one that is.

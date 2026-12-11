@@ -298,6 +298,27 @@ pub fn new_ulid(now_ms: u64, random: [u8; 10]) -> String {
         .collect()
 }
 
+/// The id number `number` of a run of the job `job` (spec 11.4): a ULID whose time part is the time part of the job id
+/// (the time of its enqueue), and whose 80 random bits are the first 48 bits of the SHA-256 of the job id and then
+/// `number` (32 bits). So each run of the job makes the same ids in the same order, the ids of one run go up, and two
+/// jobs make other ids. `None` when `job` is not a ULID.
+#[must_use]
+pub fn job_ulid(job: &str, number: u32) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !is_ulid(job) {
+        return None;
+    }
+    let time = job.bytes().take(10).try_fold(0_u64, |time, byte| {
+        let index = ULID_ALPHABET.iter().position(|letter| *letter == byte)?;
+        u64::try_from(index).ok().map(|index| (time << 5) | index)
+    })?;
+    let hash = Sha256::digest(format!("ferrobase job ids {job}").as_bytes());
+    let mut random = [0_u8; 10];
+    random[..6].copy_from_slice(&hash[..6]);
+    random[6..].copy_from_slice(&number.to_be_bytes());
+    Some(new_ulid(time, random))
+}
+
 /// A maker of ULIDs that go up, as `newId` of the client makes them: a new millisecond draws new random bytes; the
 /// same millisecond, or a clock that went back, adds one to the random part of the last id.
 #[derive(Debug, Default)]
@@ -354,7 +375,21 @@ pub fn test_id(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{UlidMaker, is_ulid, new_ulid, test_id};
+    use super::{UlidMaker, is_ulid, job_ulid, new_ulid, test_id};
+
+    /// The ids of a job run keep the time part of the job id, go up with their number, differ between jobs, and need a
+    /// job id that is a ULID.
+    #[test]
+    fn the_ids_of_a_job_run_come_from_the_job_id() {
+        let job = new_ulid(1_700_000_000_000, [7; 10]);
+        let other = new_ulid(1_700_000_000_000, [8; 10]);
+        let (first, second) = (job_ulid(&job, 0).unwrap(), job_ulid(&job, 1).unwrap());
+        assert!(is_ulid(&first) && first[..10] == job[..10], "{first}");
+        assert!(first < second);
+        assert_eq!(job_ulid(&job, 0), Some(first.clone()));
+        assert_ne!(job_ulid(&other, 0), Some(first));
+        assert_eq!(job_ulid("not a ulid", 0), None);
+    }
 
     #[test]
     fn new_ulid_encodes_as_the_client_does_and_two_ids_of_one_millisecond_go_up() {

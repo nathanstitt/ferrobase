@@ -2,19 +2,20 @@
 //! Task 12): leases, the queue in arrival order, recreation, a slot whose thread ended, and the drop of the pool.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
-//! `Pool::wait_for_counts`, on a channel, or on the result of a call; a time limit is a small setting with code that
-//! never ends. `HANG_GUARD` is a failure path only.
+//! `Pool::wait_for_counts`, on a channel, or on the result of a call. Each pool runs on a held timer: a test about a
+//! limit moves the timer past it. `HANG_GUARD` is a failure path only.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ferrobase_data::{Busy, HookError, HookSession, TxRequest};
+use ferrobase_data::{Busy, HookError, HookSession, HookTimer, TxRequest};
 use ferrobase_js::{Lease, LoadError, Pool, PoolError, PoolSettings, abandoned_threads};
 use support::{
-    MemoryTx, before_create, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings, pool_with, within_guard,
+    MemoryTx, before_create, call_on_thread, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings, pool_timed,
+    pool_with, seen, within_guard,
 };
 
 /// The message of a rejection, or a failure of the test.
@@ -33,7 +34,7 @@ fn count_on(lease: &mut Lease) -> String {
 /// A bundle whose guard 0 rejects with its count, and whose guard 1 never ends.
 const COUNTER: &str = "let count = 0
 hooks.guard('notes/notes', 'create', () => { throw rejectWith('count', String(++count)) })
-hooks.guard('notes/notes', 'update', () => { for (;;) {} })
+hooks.guard('notes/notes', 'update', () => { __test.mark('loop'); for (;;) {} })
 ";
 
 /// A lease for the test; a refusal fails it.
@@ -119,9 +120,14 @@ fn waiting_sessions_get_a_runtime_in_arrival_order() {
 
 #[test]
 fn a_session_that_waits_longer_than_the_queue_wait_is_busy() {
-    let pool = pool_with(COUNTER, queued(2, 10, Duration::from_millis(20)));
+    let wait = Duration::from_millis(20);
+    let (pool, timer) = pool_timed(COUNTER, queued(2, 10, wait));
     let held = [lease(&pool), lease(&pool)];
-    assert!(matches!(pool.lease(), Err(Busy)), "a session got a lease while each runtime was held");
+    let third = lease_on_thread(&pool);
+    pool.wait_for_counts(|counts| counts.waiting_sessions == 1);
+    timer.advance(wait);
+    pool.wake_limits_for_tests();
+    assert!(matches!(within_guard(&third, "the end of the wait"), Err(Busy)), "a session got a lease while each runtime was held");
     assert_eq!(pool.counts().waiting_sessions, 0, "the session that gave up left the queue");
     drop(held);
     let mut free = lease(&pool);
@@ -130,13 +136,17 @@ fn a_session_that_waits_longer_than_the_queue_wait_is_busy() {
 
 #[test]
 fn a_recreated_runtime_has_fresh_state_and_the_next_call_works() {
-    let pool = pool_with(COUNTER, pool_settings(1));
+    let (pool, timer) = pool_timed(COUNTER, pool_settings(1));
     let mut session = lease(&pool);
     assert_eq!(count_on(&mut session), "1");
     assert_eq!(count_on(&mut session), "2");
     let mut update = guard_at(1, note("n", "x"));
     update.operation = Some(ferrobase_data::Operation::Update);
-    let timed_out = session.call(update, &mut MemoryTx::default(), Instant::now() + Duration::from_millis(30));
+    let limit = Duration::from_millis(30);
+    let running = call_on_thread(session, update, MemoryTx::default(), timer.now() + limit);
+    seen(&pool, "mark:loop");
+    timer.advance(limit);
+    let (timed_out, mut session, _) = within_guard(&running, "the end of the loop");
     assert_eq!(timed_out, Err(HookError::Timeout));
     // The runtime thread serves its mailbox in order: this call runs after the end of the call that timed out, so on
     // the runtime that was made again.
@@ -275,8 +285,8 @@ fn a_panic_that_unwinds_through_a_call_cuts_the_call() {
     let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.call(call, &mut Panics, far())));
     assert!(caught.is_err(), "the panic of the server did not unwind through the call");
     drop(session);
-    // The deadline is the hang guard: a runtime that the call still holds makes this call end at it.
-    let next = lease(&pool).call(guard_at(0, note("m", "b")), &mut MemoryTx::default(), Instant::now() + support::HANG_GUARD);
+    // A runtime that the call still holds makes this call end at the hang guard of the held wait.
+    let next = lease(&pool).call(guard_at(0, note("m", "b")), &mut MemoryTx::default(), far());
     assert_eq!(next, Ok(ferrobase_data::HookReply::Done), "the next lease of the slot did not get its runtime");
     assert_eq!(pool.counts().write_recreations, 1, "the cut call did not make its runtime again");
 }

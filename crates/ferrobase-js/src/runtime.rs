@@ -1080,6 +1080,13 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
+    // The ids of a job run (spec 11.4): the same in each run of the job.
+    natives.set(
+        "jobId",
+        Function::new(ctx.clone(), |job: String, number: u32| {
+            ferrobase_data::job_ulid(&job, number).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
+        })?,
+    )?;
     let calls = state.clone();
     // A load of a call runtime runs inside its call (spec 7.2), but a primitive does not work while the entry module
     // loads: each runtime must get the same table, and a load must make no request.

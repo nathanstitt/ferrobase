@@ -38,7 +38,7 @@ pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta,
     Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options, QueryError, RequestFault, Resume,
     ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteClaim, WriteError, WriterEnd, WriterError,
-    replace_database_id,
+    replace_database_id, timer_is_held,
 };
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
@@ -49,7 +49,7 @@ pub use jobs::{MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
-pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, new_ulid};
+pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, job_ulid, new_ulid};
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,
@@ -60,8 +60,8 @@ pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, Sto
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
-    Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, NoServerCode, Operation,
-    Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
+    Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, JobCommit, Limit, NoServerCode,
+    Operation, Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
 };
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};

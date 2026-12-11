@@ -3,10 +3,14 @@
 //! call and gives each database request of the hook to the transaction server of the writer.
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(not(feature = "test-support"))]
 use ferrobase_data::DbError;
+
+/// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
+/// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
+const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
 #[cfg(feature = "test-support")]
 use ferrobase_data::TxRequest;
 use ferrobase_data::{
@@ -107,12 +111,12 @@ impl Lease {
         deadline: Instant,
         scope: &CallScope,
     ) -> Waited {
-        // With a held timer (`HookTimer::held`) the deadline is on the timer's clock: the engine ends the call there,
-        // and the wait has no end on the real clock.
-        let held = self.shared.timer.held();
+        // With a held timer (`HookTimer::held`, tests only) the deadline is on the timer's clock: the engine ends the call
+        // there, and the wait ends on the real clock only at the hang guard of the tests, a failure path.
+        let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         loop {
             let event = if held {
-                events.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                events.recv_timeout(HELD_HANG_GUARD)
             } else {
                 let rest = deadline.saturating_duration_since(Instant::now());
                 if rest.is_zero() {
@@ -156,7 +160,7 @@ impl HookSession for Lease {
     /// returns `HookError::Timeout` with no wait for the JS to stop. With a held timer (`HookTimer::held`) the deadline
     /// is on the timer's clock, and the call gets it as it is.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError> {
-        let held = self.shared.timer.held();
+        let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
         let now = if held { self.shared.timer.now() } else { Instant::now() };
         if now >= deadline {
             return Err(HookError::Timeout);

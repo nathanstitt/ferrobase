@@ -2,8 +2,10 @@
 //! places from the two memory settings, the route of a call, the end of a thread, and a call whose caller is gone.
 //!
 //! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
-//! `Pool::wait_for_counts`, on a request that the pool's test server recorded, on a gate, or on the result of a call; a
-//! time limit is a small setting with code that never ends. `HANG_GUARD` is a failure path only.
+//! `Pool::wait_for_counts`, on a request that the pool's test server recorded, on a gate, or on the result of a call.
+//! The pools run on a held timer: a test about a limit sees the call at its point and moves the timer past the limit.
+//! The one stress test of the ends of a call runs on the real clock (its doc says why). `HANG_GUARD` is a failure path
+//! only.
 #[allow(dead_code, reason = "each test binary uses a part of the support module")]
 mod support;
 
@@ -28,8 +30,14 @@ jobs.define('ok', () => 'ok')
 hooks.guard('notes/notes', 'create', () => {})
 ";
 
+/// A pool of `WAITERS` and `body` on a held timer: no limit comes by real time.
 fn pool(body: &str, settings: PoolSettings) -> Arc<Pool> {
     pool_with(&format!("{WAITERS}{body}"), settings)
+}
+
+/// `pool`, and its held timer: a test about a limit moves it past the limit.
+fn timed_pool(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTimer>) {
+    support::pool_timed(&format!("{WAITERS}{body}"), settings)
 }
 
 /// The index of the first hook of `kind` for a create of `notes/notes`.
@@ -116,13 +124,16 @@ fn the_places_of_a_thread_come_from_the_two_memory_settings() {
 #[test]
 fn a_loop_on_a_shared_thread_holds_only_the_calls_of_that_thread_until_the_turn_limit() {
     let runtime = tokio_runtime();
-    let settings = PoolSettings { write_runtimes: 2, turn_limit: Duration::from_millis(30), ..shared_settings(1, 4) };
-    let pool = pool("jobs.define('loop', () => { for (;;) {} })\n", settings);
+    let turn_limit = Duration::from_millis(30);
+    let settings = PoolSettings { write_runtimes: 2, turn_limit, ..shared_settings(1, 4) };
+    let (pool, timer) = timed_pool("jobs.define('loop', () => { __test.mark('loop'); for (;;) {} })\n", settings);
     let a = spawn_job(&runtime, &pool, "wait-a", HOUR);
     seen(&pool, "wait:a");
     let b = spawn_job(&runtime, &pool, "loop", HOUR);
+    seen(&pool, "mark:loop");
     let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
     assert_eq!(lease.call(guard_call(&pool), &mut MemoryTx::default(), far()), Ok(HookReply::Done));
+    timer.advance(turn_limit);
     assert_eq!(job_result(&b, "the loop"), Err(CallError::Timeout(TimeoutOf::Turn)));
     pool.open_for_tests("a");
     assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
@@ -132,14 +143,17 @@ fn a_loop_on_a_shared_thread_holds_only_the_calls_of_that_thread_until_the_turn_
 #[test]
 fn a_job_that_a_stopped_call_left_does_not_run_in_the_next_call() {
     let runtime = tokio_runtime();
-    let settings = PoolSettings { turn_limit: Duration::from_millis(30), ..shared_settings(1, 4) };
-    let pool = pool(
-        "jobs.define('left', () => { Promise.resolve().then(() => __test.mark('late')); (async () => { for (;;) await null })(); for (;;) {} })
+    let turn_limit = Duration::from_millis(30);
+    let settings = PoolSettings { turn_limit, ..shared_settings(1, 4) };
+    let (pool, timer) = timed_pool(
+        "jobs.define('left', () => { Promise.resolve().then(() => __test.mark('late')); (async () => { for (;;) await null })(); __test.mark('loop'); for (;;) {} })
 jobs.define('next', async () => { await null; return 'b' })
 ",
         settings,
     );
     let a = spawn_job(&runtime, &pool, "left", HOUR);
+    seen(&pool, "mark:loop");
+    timer.advance(turn_limit);
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Turn)));
     let b = spawn_job(&runtime, &pool, "next", HOUR);
     assert_eq!(job_result(&b, "B"), Ok("\"b\"".to_string()));
@@ -177,16 +191,25 @@ hooks.before('notes/notes', 'create', async () => { await __test.wait('hook') })
 #[test]
 fn a_job_that_never_ends_times_out_and_frees_its_place() {
     let runtime = tokio_runtime();
-    let settings = PoolSettings { turn_limit: Duration::from_millis(30), ..shared_settings(1, 1) };
-    let pool =
-        pool("jobs.define('loop', () => { for (;;) {} })\njobs.define('never', async () => { await new Promise(() => {}) })\n", settings);
+    let short = Duration::from_millis(30);
+    let settings = PoolSettings { turn_limit: short, ..shared_settings(1, 1) };
+    let (pool, timer) = timed_pool(
+        "jobs.define('loop', () => { __test.mark('loop'); for (;;) {} })\njobs.define('never', async () => { await new Promise(() => {}) })\n",
+        settings,
+    );
+    // The loop and the wait: the test sees the call at its point, then moves the timer past its limit.
     let cases = [
-        ("loop", HOUR, CallError::Timeout(TimeoutOf::Turn)),
-        ("wait-a", Duration::from_millis(30), CallError::Timeout(TimeoutOf::Call)),
-        ("never", HOUR, CallError::NeverEnds),
+        ("loop", HOUR, Some("mark:loop"), CallError::Timeout(TimeoutOf::Turn)),
+        ("wait-a", short, Some("wait:a"), CallError::Timeout(TimeoutOf::Call)),
+        ("never", HOUR, None, CallError::NeverEnds),
     ];
-    for (name, limit, expected) in cases {
+    for (name, limit, point, expected) in cases {
         let call = spawn_job(&runtime, &pool, name, limit);
+        if let Some(point) = point {
+            seen(&pool, point);
+            timer.advance(short);
+            pool.wake_limits_for_tests();
+        }
         assert_eq!(job_result(&call, name), Err(expected), "{name}");
         wait_for(&pool, |counts| counts.shared_calls == 0);
         assert_eq!(pool.counts().shared_recreations, 0, "{name}");
@@ -633,10 +656,17 @@ fn churn(
     })
 }
 
+/// A stress test of the ends of a call: it races limits of a few milliseconds with drops of the caller at a few
+/// milliseconds on purpose, so it runs on the real clock. It asserts only what holds for each order of the ends: each
+/// place and each runtime is free at the end.
 #[test]
 fn each_end_of_a_call_frees_its_place_and_its_runtime() {
     let runtime = tokio_runtime();
-    let pool = pool(ENDS, PoolSettings { after_calls: 2, ..shared_settings(1, 4) });
+    let settings = PoolSettings { after_calls: 2, ..shared_settings(1, 4) };
+    let pool = match Pool::start(support::bundle(&format!("{POOL_PRELUDE}{WAITERS}{ENDS}")), Arc::new(pool_schema()), settings) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
     let mut handles = Vec::new();
     for round in 0..150 {
         let class = if round % 2 == 0 { Class::After } else { Class::Job };

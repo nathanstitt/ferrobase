@@ -109,8 +109,9 @@ declare module 'ferrobase:server' {
     }
     /**
      * The options of a write. `key` is the own write key of a write of a job run (spec section 11.4): 16 to 64
-     * characters of `[A-Za-z0-9_-]`. Give it to a write whose place or values depend on the time or on chance; such a
-     * write takes no order number. Outside a job run, and on a write inside a transaction, it is a `TypeError`.
+     * characters of `[A-Za-z0-9_-]`. Give it to a write that only some runs make; such a write takes no order number,
+     * and a run again with the key gets the stored answer, whatever its values are. Outside a job run, and on a write
+     * inside a transaction, it is a `TypeError`.
      */
     export interface WriteOptions {
         readonly key?: string
@@ -127,7 +128,10 @@ declare module 'ferrobase:server' {
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
     export interface Db extends Tx {
-        /** In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). */
+        /**
+         * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
+         * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
+         */
         transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
     }
 
@@ -272,7 +276,7 @@ declare module 'ferrobase:server' {
         error(context: string, message: string, extra?: unknown): void
     }
 
-    /** A new ULID. */
+    /** A new ULID. In a job run, the next id of the run: each run of the job makes the same ids (spec section 11.4). */
     export function newId(): string
 
     // Only the declarations above with `export` are the module's exports.

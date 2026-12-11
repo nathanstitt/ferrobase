@@ -33,7 +33,7 @@ use crate::{
     },
     stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
-    write_key::{JobWriteKey, PayloadHash, WriteKey, payload_hash},
+    write_key::{JobWriteKey, PayloadHash, WriteKey, job_write_hash, own_key_hash, payload_hash},
 };
 use sha2::{Digest, Sha256};
 
@@ -198,10 +198,29 @@ pub trait HookTimer: Send + Sync {
 
     /// True for a clock of tests whose limits are held: a limit comes only when the test moves the clock, never by
     /// real time. Then the end of a deadline that a session and the wait of a transaction get is the end on this
-    /// clock, and no wait of the writer or of a session ends by the real clock. The default is false.
+    /// clock, and no wait of the writer or of a session ends by the real clock. The default is false. Only in a build
+    /// with the feature `test-support`: read it through [`timer_is_held`].
+    #[cfg(any(test, feature = "test-support"))]
     fn held(&self) -> bool {
         false
     }
+}
+
+/// [`HookTimer::held`] of `timer`: always false in a build without the feature `test-support`, so that a release build
+/// has no branch of a held clock.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn timer_is_held(timer: &dyn HookTimer) -> bool {
+    timer.held()
+}
+
+/// [`HookTimer::held`] of `timer`: always false in a build without the feature `test-support`, so that a release build
+/// has no branch of a held clock.
+#[cfg(not(any(test, feature = "test-support")))]
+#[must_use]
+#[inline]
+pub const fn timer_is_held(_timer: &dyn HookTimer) -> bool {
+    false
 }
 
 /// A clock of tests (feature `test-support`) whose time does not move: each hook limit, call limit and turn limit on it
@@ -1354,7 +1373,7 @@ impl Deadline {
     /// (`HookTimer::held`) `real` is `at`: the session reads it on the timer's clock, and no wait ends by real time.
     pub(crate) fn after(timer: &dyn HookTimer, duration: Duration, limit: Limit) -> Deadline {
         let at = later(timer.now(), duration);
-        let real = if timer.held() { at } else { later(Instant::now(), duration) };
+        let real = if timer_is_held(timer) { at } else { later(Instant::now(), duration) };
         Deadline { at, real, limit }
     }
 }
@@ -1909,10 +1928,30 @@ pub(crate) struct Keyed {
 }
 
 impl Keyed {
-    /// The key of a job write of `ops` (plan 2, Task 2B): the user is the empty text, which no user id can be, so a job
-    /// key is never a client key.
-    pub(crate) fn job(key: &JobWriteKey, hash: PayloadHash) -> Keyed {
+    /// The key of a job write (plan 2, Task 2B) with the payload hash `hash`: the user is the empty text, which no user
+    /// id can be, so a job key is never a client key.
+    fn job(key: &JobWriteKey, hash: PayloadHash) -> Keyed {
         Keyed { user: User { id: "".into(), role: String::new() }, key: key.stored(), hash }
+    }
+
+    /// The key of a record write of a job run: an own key is checked by the key only (`own_key_hash`); an order number
+    /// by the authority and the ops of the write (`job_write_hash`).
+    pub(crate) fn job_write(key: &JobWriteKey, authority: &Authority, ops: &[Op]) -> Keyed {
+        let hash = match key {
+            JobWriteKey::Own { .. } => own_key_hash(),
+            JobWriteKey::Order { .. } => job_write_hash(authority, ops),
+        };
+        Keyed::job(key, hash)
+    }
+
+    /// The key of a `db.transaction` of a job run: an own key is checked by the key only; an order number by a fixed
+    /// hash (`transaction_hash`), so that a record write at its place is another write.
+    pub(crate) fn job_transaction(key: &JobWriteKey) -> Keyed {
+        let hash = match key {
+            JobWriteKey::Own { .. } => own_key_hash(),
+            JobWriteKey::Order { .. } => transaction_hash(),
+        };
+        Keyed::job(key, hash)
     }
 
     /// True for the key of a job write.
@@ -1940,8 +1979,9 @@ pub(crate) fn store_keyed_refusal(conn: &mut Connection, keyed: &Keyed, at: i64,
 
 /// The payload hash of the key of a `db.transaction` of a job run: a fixed value. What a transaction writes can depend on
 /// what it reads, which a run again changes (a row that the first run made), so the key of a transaction says only that
-/// it committed; a record write at the same place has another hash (`payload_hash` of its ops) and is `key_reused`.
-pub(crate) fn transaction_hash() -> PayloadHash {
+/// it committed; a record write at the same place has another hash (`job_write_hash`) and is `key_reused`, which the
+/// job run takes as a divergence (spec 11.4).
+fn transaction_hash() -> PayloadHash {
     Sha256::digest(b"ferrobase job transaction").into()
 }
 
@@ -1965,13 +2005,13 @@ struct StoredWrite {
     message: Option<String>,
     field: Option<String>,
     reason: Option<String>,
-    /// The JSON array of the records of the answer, for a job key of a record write.
-    records: Option<String>,
+    /// The answer of a job key, as JSON text: the records of a record write, or the result of a transaction's callback.
+    answer: Option<String>,
 }
 
 fn lookup_key(conn: &Connection, user: &User, key: &WriteKey) -> Result<Option<StoredWrite>, WriteError> {
     conn.query_row(
-        "SELECT hash, seq, code, message, field, reason, records FROM _writes WHERE user = ?1 AND key = ?2",
+        "SELECT hash, seq, code, message, field, reason, answer FROM _writes WHERE user = ?1 AND key = ?2",
         [user.id.as_str(), key.as_str()],
         |r| {
             Ok(StoredWrite {
@@ -1981,7 +2021,7 @@ fn lookup_key(conn: &Connection, user: &User, key: &WriteKey) -> Result<Option<S
                 message: r.get(3)?,
                 field: r.get(4)?,
                 reason: r.get(5)?,
-                records: r.get(6)?,
+                answer: r.get(6)?,
             })
         },
     )
@@ -2052,7 +2092,7 @@ fn write_batch(
     if let Some(keyed) = key.filter(|keyed| keyed.is_job())
         && let Some(stored) = lookup_key(conn, &keyed.user, &keyed.key)?
     {
-        let records = stored.records.clone();
+        let records = stored.answer.clone();
         let seq = match replay(stored, &keyed.hash)? {
             Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq) => seq,
         };
@@ -2109,23 +2149,29 @@ fn write_batch(
     }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
     let records: Vec<Row> = records.into_iter().map(|(_, record)| record).collect();
-    let seq = finish_batch(tx, feed, batch.seq, at, key, &records, None, claim)?;
+    let answer = job_answer(key, &records)?;
+    let seq = finish_batch(tx, feed, batch.seq, at, key, answer.as_deref(), None, claim)?;
     tools.wake_jobs(batch.jobs_added);
     Ok((Applied::Committed(seq), records))
 }
 
-/// The text that `_writes.records` stores for the answer `records` of a write with the key `keyed`: the JSON array of
-/// the records for a job key (a run again gets them as they were at the commit); `None` for a client key, which stores
-/// the number only.
-fn answer_records_text(keyed: &Keyed, records: &[Row]) -> Result<Option<String>, serde_json::Error> {
-    if keyed.is_job() { serde_json::to_string(records).map(Some) } else { Ok(None) }
+/// The text that `_writes.answer` stores for the answer `records` of a record write with the key `key`: the JSON array
+/// of the records for a job key (a run again gets them as they were at the commit); `None` for a client key, which
+/// stores the number only.
+fn job_answer(key: Option<&Keyed>, records: &[Row]) -> Result<Option<String>, WriteError> {
+    match key {
+        Some(keyed) if keyed.is_job() => {
+            serde_json::to_string(records).map(Some).map_err(|e| write_storage(format!("the answer of a job write key: {e}")))
+        }
+        _ => Ok(None),
+    }
 }
 
-/// The records of a stored job key (`_writes.records`): empty when the key stores none (the key of a transaction).
+/// The records of a stored job key (`_writes.answer`): empty when the key stores none.
 fn stored_answer_records(text: Option<&str>) -> Result<Vec<Row>, WriteError> {
     text.map_or_else(
         || Ok(Vec::new()),
-        |text| serde_json::from_str(text).map_err(|e| write_storage(format!("the stored records of a write key do not parse: {e}"))),
+        |text| serde_json::from_str(text).map_err(|e| write_storage(format!("the stored answer of a write key does not parse: {e}"))),
     )
 }
 
@@ -2144,9 +2190,10 @@ fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(Collec
 
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
 /// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
-/// the commit. `records` is the answer of the write: a job key stores it, as it is at the commit. `end` is the end of
-/// the time of an explicit transaction or of a raw statement: the stamp stops there. `claim` is the claim of a write of
-/// a call: the commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`).
+/// the commit. `answer` is the stored answer of a job key (`_writes.answer`): the JSON text of the records of a record
+/// write, or of the result of a transaction's callback, as it is at the commit. `end` is the end of the time of an
+/// explicit transaction or of a raw statement: the stamp stops there. `claim` is the claim of a write of a call: the
+/// commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`).
 #[expect(clippy::too_many_arguments, reason = "each argument is one part of the commit; a struct would only rename them")]
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
@@ -2154,7 +2201,7 @@ pub(crate) fn finish_batch(
     seq: i64,
     at: i64,
     key: Option<&Keyed>,
-    records: &[Row],
+    answer: Option<&str>,
     end: StampEnd<'_>,
     claim: Option<&WriteClaim>,
 ) -> Result<u64, WriteError> {
@@ -2168,11 +2215,9 @@ pub(crate) fn finish_batch(
     if stored != seq {
         return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
     }
-    if let Some(keyed) = key {
-        let Keyed { user, key, hash } = keyed;
-        let answer = answer_records_text(keyed, records).map_err(|e| write_storage(format!("the records of a write key: {e}")))?;
+    if let Some(Keyed { user, key, hash }) = key {
         tx.execute(
-            "INSERT INTO _writes (user, key, hash, seq, records, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO _writes (user, key, hash, seq, answer, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, at],
         )
         .map_err(write_storage)?;
@@ -2211,21 +2256,20 @@ fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &Payl
 }
 
 /// Stores the answer of a keyed batch with no net change (`Applied::Unchanged`): the key with its payload hash and the
-/// current number `seq` (and, for a job key, its answer `records`), in its own small transaction after the batch's
-/// rollback, as `store_refusal` does. So a resend
+/// current number `seq` (and, for a job key, its `answer`, as `finish_batch` stores it), in its own small transaction
+/// after the batch's rollback, as `store_refusal` does. So a resend
 /// of the key gets this answer and does not run again, and the key with another payload is `key_reused` (spec 2a
 /// section 9). It writes only `_writes`: no row of a collection, no new number, no stamp, no `Commit` (the capture
 /// skips tables whose name starts with `_`). The writer is one thread, so no command runs between the rollback and
 /// this. A failure is logged and the answer still goes to the caller; a resend then runs the batch again, which has
 /// no net change again unless another write came in between.
-pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, records: &[Row], at: i64) {
+pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, answer: Option<&str>, at: i64) {
     let Keyed { user, key, hash } = keyed;
     let stored = (|| {
         let seq = i64::try_from(seq).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        let answer = answer_records_text(keyed, records).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, records, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, answer, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, at],
         )?;
         tx.commit()
@@ -2557,7 +2601,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
-    for (table, column) in [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "records")] {
+    for (table, column) in [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "answer")] {
         let old: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)
@@ -2581,11 +2625,12 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS _tombstones_seq ON _tombstones (collection, seq);
          CREATE INDEX IF NOT EXISTS _tombstones_at ON _tombstones (at);
-         -- `field` and `reason` of a stored refusal give the same answer again (a `rejected` has both). `records`
-         -- is the answer of a job write as it was at its commit (a JSON array): a run again sees what the first run saw.
+         -- `field` and `reason` of a stored refusal give the same answer again (a `rejected` has both). `answer`
+         -- is the answer of a job key as it was at its commit (JSON text: the records of a record write, the result of a
+         -- transaction's callback): a run again of the job sees what the first run saw.
          CREATE TABLE IF NOT EXISTS _writes (
              user TEXT NOT NULL, key TEXT NOT NULL, hash BLOB NOT NULL,
-             seq INTEGER, code TEXT, message TEXT, field TEXT, reason TEXT, records TEXT, at INTEGER NOT NULL,
+             seq INTEGER, code TEXT, message TEXT, field TEXT, reason TEXT, answer TEXT, at INTEGER NOT NULL,
              PRIMARY KEY (user, key)
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS _writes_at ON _writes (at);
@@ -2816,7 +2861,11 @@ fn writer_loop(
                     Ok((Applied::Unchanged(seq), records)) => {
                         capture.clear();
                         if let Some(keyed) = &key {
-                            store_unchanged(&mut conn, keyed, seq, &records, now);
+                            match job_answer(Some(keyed), &records) {
+                                Ok(answer) => store_unchanged(&mut conn, keyed, seq, answer.as_deref(), now),
+                                // Not stored: a run again runs the batch again, which has no net change again.
+                                Err(error) => tracing::error!(error = %error, "the answer of a job write key was not stored"),
+                            }
                         }
                         Ok(Written { seq, records })
                     }
@@ -4752,13 +4801,14 @@ impl Database {
 
     /// [`Database::write_unless_gone`] with the key of a job write (plan 2, Task 2B; spec 11.4): a key that is stored
     /// gives its stored answer, as a client key does, and runs no hook and no commit; the answer then has the record of
-    /// each insert and update as it is stored now, so that a run again of the job gets the record of its write. Else
-    /// the write runs and its key is stored with its commit. A decided refusal is stored with the key.
+    /// each insert and update as it was at the commit, so that a run again of the job gets what the first run got. Else
+    /// the write runs and its key, with its answer, is stored with its commit. A decided refusal is stored with the key.
+    /// An order number is checked by the authority and the ops of the write; an own key by the key only.
     ///
     /// # Errors
     ///
-    /// As [`Database::write_unless_gone`], `KeyReused` when the key is stored with other ops, and a stored refusal as
-    /// [`WriteError::Stored`].
+    /// As [`Database::write_unless_gone`], `KeyReused` when the order number is stored with another write (the job run
+    /// takes it as a divergence), and a stored refusal as [`WriteError::Stored`].
     pub fn write_job_unless_gone(
         &self,
         authority: &Authority,
@@ -4768,8 +4818,8 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         claim: Arc<WriteClaim>,
     ) -> Result<Written, WriteError> {
+        let keyed = Keyed::job_write(key, authority, &ops);
         let authority = authority.clone();
-        let keyed = Keyed::job(key, payload_hash(&ops));
         let answer = self.enqueue(|reply| WriteCommand {
             authority,
             origin,
@@ -4784,26 +4834,56 @@ impl Database {
         answer.recv().map_err(|_| writer_gone())?
     }
 
-    /// The stored answer of the job key `key` for `ops`, read on a reader connection, as [`Database::stored_answer`]:
-    /// the primitive of a job reads it before the guards of a `db.as(user)` write, so that a run again runs no guard.
+    /// The stored answer of the job key `key` for a write of `ops` with `authority`, read on a reader connection, as
+    /// [`Database::stored_answer`] (the number, with no records): the primitive of a job reads it before the guards of
+    /// a `db.as(user)` write, so that a run again runs no guard.
     ///
     /// # Errors
     ///
     /// As [`Database::stored_answer`].
-    pub fn stored_job_answer(&self, key: &JobWriteKey, ops: &[Op]) -> Result<Option<Result<Written, WriteError>>, QueryError> {
-        let Keyed { user, key, .. } = Keyed::job(key, payload_hash(ops));
-        self.stored_answer(&user, &key, ops)
+    pub fn stored_job_answer(
+        &self,
+        key: &JobWriteKey,
+        authority: &Authority,
+        ops: &[Op],
+    ) -> Result<Option<Result<Written, WriteError>>, QueryError> {
+        let keyed = Keyed::job_write(key, authority, ops);
+        Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| match replay(stored, &keyed.hash) {
+            Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(Written { seq, records: Vec::new() }),
+            Err(error) => Err(error),
+        }))
     }
 
-    /// Stores `error`, a refusal of a guard of a job write, under the job key `key`, as
+    /// The stored answer of the key `key` of a `db.transaction` of a job run, read on a reader connection: `None` when
+    /// the key is not stored; else the JSON text of the result of the transaction's callback (`null` when none is
+    /// stored), or the stored refusal (as [`WriteError::Stored`]), or `KeyReused` when another write is stored at the
+    /// order number. The primitive reads it at the begin, so that a run again does not run the callback (spec 11.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::stored_answer`].
+    pub fn stored_job_transaction(&self, key: &JobWriteKey) -> Result<Option<Result<String, WriteError>>, QueryError> {
+        let keyed = Keyed::job_transaction(key);
+        Ok(self.read_stored(&keyed.user, &keyed.key)?.map(|stored| {
+            let result = stored.answer.clone().unwrap_or_else(|| "null".to_string());
+            replay(stored, &keyed.hash).map(|_| result)
+        }))
+    }
+
+    /// Stores `error`, a refusal of a guard of a job write of `ops` with `authority`, under the job key `key`, as
     /// [`Database::store_refusal_for`].
     ///
     /// # Errors
     ///
     /// As [`Database::store_refusal_for`].
-    pub fn store_job_refusal(&self, key: &JobWriteKey, ops: &[Op], error: &WriteError) -> Result<Written, WriteError> {
-        let Keyed { user, key, .. } = Keyed::job(key, payload_hash(ops));
-        self.store_refusal_for(&user, &key, ops, error)
+    pub fn store_job_refusal(
+        &self,
+        key: &JobWriteKey,
+        authority: &Authority,
+        ops: &[Op],
+        error: &WriteError,
+    ) -> Result<Written, WriteError> {
+        self.send_keyed_refusal(Keyed::job_write(key, authority, ops), error)
     }
 
     /// Puts the write in the writer's queue and returns the channel of its answer: when it returns, the command
@@ -4873,30 +4953,15 @@ impl Database {
     /// The read failed; [`QueryError::Stopped`] when a stop round of the writer stopped it.
     pub fn stored_answer(&self, user: &User, key: &WriteKey, ops: &[Op]) -> Result<Option<Result<Written, WriteError>>, QueryError> {
         let hash = payload_hash(ops);
-        let stored = self.with_reader(|conn| {
-            conn.query_row(
-                "SELECT hash, seq, code, message, field, reason FROM _writes WHERE user = ?1 AND key = ?2",
-                [user.id.as_str(), key.as_str()],
-                |r| {
-                    Ok(StoredWrite {
-                        hash: r.get(0)?,
-                        seq: r.get(1)?,
-                        code: r.get(2)?,
-                        message: r.get(3)?,
-                        field: r.get(4)?,
-                        reason: r.get(5)?,
-                        // The answer here is the number only: a job write that replays goes to the writer for its records.
-                        records: None,
-                    })
-                },
-            )
-            .optional()
-            .map_err(storage)
-        })?;
-        Ok(stored.map(|stored| match replay(stored, &hash) {
+        Ok(self.read_stored(user, key)?.map(|stored| match replay(stored, &hash) {
             Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(Written { seq, records: Vec::new() }),
             Err(error) => Err(error),
         }))
+    }
+
+    /// The row of `_writes` of the key `key` of `user`, read on a reader connection.
+    fn read_stored(&self, user: &User, key: &WriteKey) -> Result<Option<StoredWrite>, QueryError> {
+        self.with_reader(|conn| lookup_key(conn, user, key).map_err(|error| QueryError::Storage(error.to_string())))
     }
 
     /// Stores `error`, a refusal of `ops` that was decided before the transaction (a guard's), under the write key `key`
@@ -4909,10 +4974,14 @@ impl Database {
     ///
     /// The answer of the key, as above.
     pub fn store_refusal_for(&self, user: &User, key: &WriteKey, ops: &[Op], error: &WriteError) -> Result<Written, WriteError> {
+        self.send_keyed_refusal(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops) }, error)
+    }
+
+    /// `store_refusal_for` of the key `keyed`.
+    fn send_keyed_refusal(&self, keyed: Keyed, error: &WriteError) -> Result<Written, WriteError> {
         if !error.is_decided() {
             return Err(error.clone());
         }
-        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops) };
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::StoreRefusal { keyed, error: error.clone(), span: tracing::Span::current(), reply };
         self.writer.send(command).map_err(|_| writer_gone())?;
