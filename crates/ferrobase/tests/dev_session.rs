@@ -678,6 +678,79 @@ async fn a_page_whose_route_failed_reloads_with_a_new_build_number() {
     assert_eq!(frame["build"], build, "{frame}");
 }
 
+/// Review 26, item 1 (the reviewer's probe): a page whose route did not open, whose socket closes and connects again
+/// with its id (D34), still shows the error of its route (`ready` carries it), and the fix of the route reloads it. The
+/// error of the route stays with the page across the reconnect, as the rest of its state does.
+#[tokio::test]
+async fn a_page_whose_route_failed_keeps_the_error_across_a_reconnect_and_reloads_after_the_fix() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (mut page, _ready) = h.socket().await;
+    let client = page.client.clone();
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &client).await;
+    assert_failed_route(status, &code);
+    let shown = page.next_of("error").await.0;
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let shown = json!({"kind": shown["kind"], "errors": shown["errors"]});
+    assert_eq!(ready["error"], shown, "ready must carry the error of the route: {ready}");
+    h.send_one(h.write("app/about.tsx", "export default function About() { return null }\n"));
+    let (build, _) = built_for(&mut h, &["app/about.tsx"]).await;
+    let frame = again.next_of("reload").await.0;
+    assert_eq!(frame["reason"], "a route of the page did not open", "{frame}");
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+/// Review 26, item 2: a route that does not compile is a build error for the tools too: the `failed` event, with no
+/// changed path and the error of the route (README, "Develop"; spec 1). The page still gets the module that waits.
+#[tokio::test]
+async fn a_route_that_does_not_compile_gives_the_failed_event() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (page, _ready) = h.socket().await;
+    let client = page.client.clone();
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &client).await;
+    assert_failed_route(status, &code);
+    let errors = loop {
+        if let Event::Failed { changed, errors, .. } = h.event().await {
+            assert_eq!(changed, Vec::<String>::new());
+            break errors;
+        }
+    };
+    assert_eq!(errors.first().and_then(|e| e.file.as_deref()), Some("app/about.tsx"), "{errors:#?}");
+    assert_eq!(errors[0].code, "syntax_error", "{errors:#?}");
+}
+
+/// Review 26, item 1: a page whose route did not open and whose socket is closed during the good build that follows
+/// comes back to a reload, not to the old error.
+#[tokio::test]
+async fn a_page_whose_route_failed_and_that_is_away_during_the_fix_reloads_when_it_comes_back() {
+    let mut added = ADDED;
+    added[3] = ("app/about.tsx", "export default function About( {\n");
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
+    let (mut page, first) = h.socket().await;
+    let client = page.client.clone();
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &client).await;
+    assert_failed_route(status, &code);
+    page.next_of("error").await;
+    page.close().await;
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.clients.until_sockets(0)).await.expect("the socket stayed open");
+    h.send_one(h.write("app/about.tsx", "export default function About() { return null }\n"));
+    built_for(&mut h, &["app/about.tsx"]).await;
+    let (session, _) = h.page_meta().await;
+    let (mut again, ready) = h.socket_hello(&client, &session, first["build"].as_u64().unwrap()).await;
+    if ready["t"] == "ready" {
+        assert_eq!(ready["error"], Value::Null, "the page must not show the old error: {ready}");
+        again.next_of("reload").await;
+    } else {
+        assert_eq!(ready["t"], "reload", "{ready}");
+    }
+}
+
 /// Item 8: the end of the loop closes the dev sockets.
 #[tokio::test]
 async fn the_end_of_the_loop_closes_the_dev_sockets() {

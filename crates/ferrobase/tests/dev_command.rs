@@ -262,6 +262,36 @@ async fn an_unknown_lazy_id_gets_404() {
     assert_eq!(lazy("app%2Fnothing.tsx%3Frolldown-lazy%3D1").0, 404);
 }
 
+/// Review 26, item 2: a route that does not compile gives the `failed` event on stdout and an `error:` line on stderr
+/// (README, "Develop"), and the page still gets 200 with the module that waits.
+#[tokio::test]
+async fn a_route_that_does_not_compile_gives_the_failed_event_and_an_error_line() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    std::fs::write(app.join("app/about.tsx"), "export default function About( {\n").unwrap();
+    let mut server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    let client = "00000001-0000-4000-8000-000000000003";
+    let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": client, "session": server.ready["session"], "build": server.ready["build"]});
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
+    let (status, _) = raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id=app%2Fabout.tsx%3Frolldown-lazy%3D1&client={client}")));
+    assert_eq!(status, 200);
+    let failed = loop {
+        let event = server.next_event();
+        if event["event"] == "failed" {
+            break event;
+        }
+    };
+    assert_eq!(failed["changed"], json!([]), "{failed}");
+    assert_eq!(failed["errors"][0]["file"], "app/about.tsx", "{failed}");
+    server.wait_stderr(|line| line.contains("error: app/about.tsx:") && line.contains("code=syntax_error"));
+}
+
 #[test]
 fn the_listener_is_on_the_loopback_address() {
     let (_dir, app, data) = dev_copy();

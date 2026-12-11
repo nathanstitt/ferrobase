@@ -72,7 +72,7 @@ Stdout has one JSON line for each event; the log goes to stderr. A test or a too
 |---|---|---|
 | `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once. |
 | `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` | A change gave a good build. |
-| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error. |
+| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
 | `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
 | `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
 

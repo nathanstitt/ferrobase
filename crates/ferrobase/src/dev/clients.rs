@@ -65,6 +65,9 @@ pub struct PageState {
     pub build: u64,
     /// The current error, which `ready` carries.
     pub error: Option<ErrorBody>,
+    /// The error of the route that a page could not open, by its client id. `ready` of that page carries it when there
+    /// is no current error: a page that connects again keeps its state until the next build (D34, review 26).
+    pub route_errors: BTreeMap<String, ErrorBody>,
 }
 
 /// True for a client id that a page can have: a UUID as `crypto.randomUUID()` writes it (lower case, with its four
@@ -145,7 +148,7 @@ impl Clients {
         let clients = Clients {
             session,
             port,
-            state: watch::Sender::new(PageState { build: 1, error: None }),
+            state: watch::Sender::new(PageState { build: 1, error: None, route_errors: BTreeMap::new() }),
             pages: Mutex::default(),
             events,
             closing: watch::Sender::new(false),
@@ -167,6 +170,11 @@ impl Clients {
     /// The build and the error that a page that says `hello` gets.
     pub fn set_state(&self, state: PageState) {
         self.state.send_replace(state);
+    }
+
+    /// The errors of the routes that pages could not open ([`PageState::route_errors`]); the rest of the state stays.
+    pub fn set_route_errors(&self, route_errors: BTreeMap<String, ErrorBody>) {
+        self.state.send_modify(|state| state.route_errors = route_errors);
     }
 
     /// The ids of the pages after `hello`, sorted.
@@ -332,7 +340,8 @@ impl Clients {
             return;
         }
         let mut code = None;
-        if send(&mut socket, &ServerFrame::Ready { build: state.build, error: state.error }).await {
+        let error = state.error.or_else(|| state.route_errors.get(&client).cloned());
+        if send(&mut socket, &ServerFrame::Ready { build: state.build, error }).await {
             code = self.run(&mut socket, &client, &mut frames, &behind).await;
         }
         {

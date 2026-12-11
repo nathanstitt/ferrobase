@@ -150,7 +150,7 @@ async fn a_hello_of_the_current_build_is_registered_and_gets_ready() {
 #[tokio::test]
 async fn a_ready_frame_has_the_current_error() {
     let server = Server::start().await;
-    server.clients.set_state(PageState { build: 1, error: Some(build_error()) });
+    server.clients.set_state(PageState { build: 1, error: Some(build_error()), route_errors: Default::default() });
     let mut socket = server.socket().await;
     socket.hello(PAGE_A, SESSION, 1).await;
     let ready = socket.next().await;
@@ -162,7 +162,7 @@ async fn a_ready_frame_has_the_current_error() {
 #[tokio::test]
 async fn a_hello_with_an_old_build_gets_reload() {
     let mut server = Server::start().await;
-    server.clients.set_state(PageState { build: 5, error: None });
+    server.clients.set_state(PageState { build: 5, error: None, route_errors: Default::default() });
     let mut old = server.socket().await;
     old.hello(PAGE_A, SESSION, 3).await;
     assert_eq!(old.next().await, json!({"t": "reload", "build": 5, "reason": "another build"}));

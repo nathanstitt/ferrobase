@@ -338,8 +338,9 @@ pub struct DevSession {
     /// The clients that the engine dropped while their socket was closed: a page that comes back with such an id
     /// reloads.
     stale: BTreeSet<String>,
-    /// The pages whose route did not open: they reload after the next good build.
-    lazy_failed: BTreeSet<String>,
+    /// The pages whose route did not open, with the error of the route: they reload after the next good build. The entry
+    /// stays when the socket of the page closes, so a page that connects again shows the error again (D34, review 26).
+    lazy_failed: BTreeMap<String, ErrorBody>,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
@@ -394,6 +395,13 @@ fn start_panic_text(error: tokio::task::JoinError) -> String {
 }
 
 /// One `warning:` line on stderr for each warning of a build (spec 14: a warning is in the log), with its code.
+/// One `error:` line on stderr for each error (README, "Develop").
+fn log_errors(errors: &[Diagnostic]) {
+    for error in errors {
+        tracing::error!(code = %printable(&error.code), "error: {}", printable(&error.to_string()));
+    }
+}
+
 fn log_warnings(warnings: &[Diagnostic]) {
     for warning in warnings {
         tracing::warn!(code = %printable(&warning.code), "warning: {}", printable(&warning.to_string()));
@@ -478,7 +486,7 @@ impl DevSession {
             first: BuildState::Ok,
             pages: BTreeMap::new(),
             stale: BTreeSet::new(),
-            lazy_failed: BTreeSet::new(),
+            lazy_failed: BTreeMap::new(),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -720,6 +728,7 @@ impl DevSession {
                         web.register_client(&client).await;
                         self.pages.insert(client, true);
                     } else {
+                        self.lazy_failed.remove(&client);
                         self.stale.insert(client);
                     }
                 }
@@ -735,6 +744,7 @@ impl DevSession {
                     if connected {
                         self.pages.insert(client, true);
                     } else {
+                        self.lazy_failed.remove(&client);
                         self.stale.insert(client);
                     }
                 }
@@ -796,14 +806,12 @@ impl DevSession {
             .as_ref()
             .map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) })
             .or_else(|| self.backend_error.clone());
-        self.shared.clients.set_state(PageState { build: site.build(), error });
+        self.shared.clients.set_state(PageState { build: site.build(), error, route_errors: self.lazy_failed.clone() });
     }
 
     /// A failed batch (rule 1 of spec 10): the site keeps its files, each page gets the error, and the `failed` event.
     fn fail(&mut self, changed: Vec<String>, errors: Vec<Diagnostic>) {
-        for error in &errors {
-            tracing::error!(code = %printable(&error.code), "error: {}", printable(&error.to_string()));
-        }
+        log_errors(&errors);
         self.error = Some(errors.clone());
         self.publish();
         let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
@@ -1239,7 +1247,7 @@ impl DevSession {
                 };
                 // A page whose route did not open reloads after a good build. Its reload is part of the action, so
                 // that it carries a new build number (review of Task 23).
-                let decision = if self.lazy_failed.contains(&client) && !matches!(decision, Decision::Reload(_)) {
+                let decision = if self.lazy_failed.contains_key(&client) && !matches!(decision, Decision::Reload(_)) {
                     Decision::Reload(ROUTE_FAILED)
                 } else {
                     decision
@@ -1261,6 +1269,11 @@ impl DevSession {
         if bumped {
             self.build += 1;
         }
+        // Each open page whose route did not open gets its reload now; the error of its route is gone before `ready`
+        // of a later socket can carry it.
+        let route_failed: BTreeSet<String> =
+            decisions.iter().filter(|(client, ..)| self.lazy_failed.remove(client).is_some()).map(|(client, ..)| client.clone()).collect();
+        self.drop_away_pages(task, bumped).await;
         self.publish();
         let engine = self.engine;
         if let Some(task) = task {
@@ -1277,7 +1290,7 @@ impl DevSession {
             if was_error {
                 frames.push(ServerFrame::Clear { kind: ErrorKind::Build });
             }
-            if self.lazy_failed.remove(client) && !was_error {
+            if route_failed.contains(client) && !was_error {
                 // The page shows the error of its route.
                 frames.push(ServerFrame::Clear { kind: ErrorKind::Build });
             }
@@ -1304,7 +1317,6 @@ impl DevSession {
                 self.shared.clients.send(client, frame);
             }
         }
-        self.drop_away_pages(task, bumped).await;
         let mut warnings = task.map(|task| task.warnings.clone()).unwrap_or_default();
         warnings.extend(self.sheet.iter().filter(|_| css_changed).flat_map(|sheet| sheet.warnings.clone()));
         log_warnings(&warnings);
@@ -1321,7 +1333,8 @@ impl DevSession {
     }
 
     /// After a build (spec D34, review of Task 22): the engine drops each client whose socket is closed, when the build
-    /// number grew or the engine gave the client an update; the page reloads when it comes back.
+    /// number grew, the engine gave the client an update, or a route of the page did not open (the good build can be
+    /// the fix of that route, review 26); the page reloads when it comes back.
     async fn drop_away_pages(&mut self, task: Option<&Task>, bumped: bool) {
         let away: Vec<String> = self
             .pages
@@ -1329,6 +1342,7 @@ impl DevSession {
             .filter(|(client, connected)| {
                 !**connected
                     && (bumped
+                        || self.lazy_failed.contains_key(client.as_str())
                         || task.is_some_and(|task| {
                             task.updates
                                 .iter()
@@ -1342,6 +1356,7 @@ impl DevSession {
             if let Some(web) = &self.web {
                 web.remove_client(&client).await;
             }
+            self.lazy_failed.remove(&client);
             self.stale.insert(client);
         }
     }
@@ -1367,7 +1382,8 @@ impl DevSession {
                 if let Some(connected) = self.pages.get_mut(&client) {
                     *connected = false;
                 }
-                self.lazy_failed.remove(&client);
+                // The error of a route that did not open stays with the page until the next good build (D34, review
+                // 26): the page can connect again with its id, and `ready` then carries the error.
             }
             ClientEvent::Delivered { file } => {
                 if let Some(web) = &self.web {
@@ -1390,8 +1406,13 @@ impl DevSession {
             Err(LazyError::Failed(errors)) => {
                 let errors = blocked_by_another_route(id, &web.lazy_ids(), errors);
                 let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
-                self.shared.clients.send(client, ServerFrame::Error(body));
-                self.lazy_failed.insert(client.to_string());
+                self.shared.clients.send(client, ServerFrame::Error(body.clone()));
+                self.lazy_failed.insert(client.to_string(), body);
+                self.shared.clients.set_route_errors(self.lazy_failed.clone());
+                // A build error for the tools too (review 26): the `error:` lines and the `failed` event. The page gets
+                // the module that waits; the session's own state stays good, as the rest of the app builds.
+                log_errors(&errors);
+                self.emit(Event::failed(Vec::new(), errors));
                 return LazyAnswer::Failed;
             }
         };
