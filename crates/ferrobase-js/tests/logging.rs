@@ -404,7 +404,7 @@ hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'bo
     let refused = server.write("g7-reject", vec![insert_note("n1", "no")]);
     assert!(matches!(refused, Err(WriteError::Rejected { .. })), "{refused:?}");
     let logs = server.logs.captured();
-    let rejected = logs.events_named("hook_rejected");
+    let rejected = logs.events_named("rejected_by_hook");
     assert_eq!(rejected.len(), 1, "{:?}", logs.events);
     assert_eq!((rejected[0].level, rejected[0].field("reason")), (tracing::Level::DEBUG, Some("no_title")));
     assert_eq!(innermost(rejected[0]), "ferrobase.guard");

@@ -213,7 +213,7 @@ impl Lease {
             (_, Some(outcome)) => outcome,
             (Ok(_), None) => Outcome::OK,
             (Err(HookError::Rejected { reason, .. }), None) => {
-                tracing::debug!(reason = %reason, "hook_rejected: the hook rejected the write");
+                tracing::debug!(reason = %reason, "rejected_by_hook: the hook rejected the write");
                 Outcome::REJECTED
             }
             // A refusal of a rule or of a value that the hook did not catch: a normal answer to the client too.
