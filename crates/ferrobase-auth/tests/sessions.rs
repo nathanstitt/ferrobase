@@ -303,6 +303,25 @@ async fn an_old_generation_is_reuse_only_when_its_secret_verifies() {
     );
 }
 
+/// Review 11, item 1: the generation of a refresh token is decimal with no leading zero and no sign. A real token
+/// whose generation is written another way (`00`, `+0`) is unknown: `invalid_refresh`, and the session goes on.
+#[tokio::test]
+async fn a_generation_in_another_form_is_unknown() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let secret = signed.refresh_token.rsplit('.').next().expect("the secret").to_string();
+    for generation in ["00", "+0", "0 ", "-0"] {
+        let other = format!("fb_rt_{}.{generation}.{secret}", signed.session);
+        let reply = refresh(&auth, &other).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (401, "invalid_refresh"), "generation {generation:?}: {reply:?}");
+    }
+    let reuses = auth.events().into_iter().filter(|event| event.event == "session.reuse").count();
+    assert_eq!(reuses, 0, "another form of a generation ends no session");
+    // The positive control: the token as it was given rotates.
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+}
+
 /// Review 10, item 4: a sealed grace pair goes at the end of its grace time (the trim erases it), and a pair is never
 /// used after its grace time, also when the clock went back after the rotation.
 #[tokio::test]

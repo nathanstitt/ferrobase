@@ -295,8 +295,15 @@ fn named_in(token: &str) -> Option<(&str, i64, &str)> {
     if parts.next().is_some() || session.len() != 22 || secret.len() != 43 {
         return None;
     }
+    // One text for each generation (review 11, item 1): decimal digits only, and no leading zero.
+    let canonical = !generation.is_empty()
+        && generation.bytes().all(|byte| byte.is_ascii_digit())
+        && (generation == "0" || !generation.starts_with('0'));
+    if !canonical {
+        return None;
+    }
     let generation: i64 = generation.parse().ok()?;
-    (generation >= 0).then_some((session, generation, secret))
+    Some((session, generation, secret))
 }
 
 /// The table of the sessions: the associated data of a sealed grace pair, with the session id.

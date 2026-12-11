@@ -181,7 +181,8 @@ pub(crate) fn load_auth_settings_of(
         },
     };
     let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
-    let settings = AuthSettings::load(&sources).map_err(|error| anyhow::anyhow!(error.message))?;
+    // The error keeps its code, so that the CLI can answer it (review 11, item 6).
+    let settings = AuthSettings::load(&sources).map_err(anyhow::Error::new)?;
     Ok((settings, sources.env))
 }
 
@@ -219,6 +220,65 @@ async fn build_web(app: &Path, out: &Path, minify: bool, source_maps: SourceMaps
         cache_hits = report.cache_hits,
         cache_misses = report.cache_misses,
         "react compiler"
+    );
+    Ok(())
+}
+
+/// [`secure_data_dir_as`] for the effective user of this process. `serve` and the direct path of `ferrobase auth`
+/// call it before their first write.
+///
+/// # Errors
+///
+/// As [`secure_data_dir_as`].
+pub fn secure_data_dir(data: &Path) -> anyhow::Result<()> {
+    secure_data_dir_as(data, nix::unistd::geteuid().as_raw())
+}
+
+/// Makes the data directory private to the user `euid` (review 11, item 2): the database holds password hashes, and
+/// the directory holds the key file. It sets the umask of the process to 077, so that each file and directory that
+/// this process makes after it gets mode 0600 or 0700. A directory that does not exist is made with mode 0700. A
+/// directory whose mode lets the group or others in is set to 0700 when `euid` owns it, with a warn line.
+///
+/// # Errors
+///
+/// A path that is not a directory; a directory that lets the group or others in and that another user owns (its mode
+/// does not change); a directory that cannot be made, read or changed.
+pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    let meta = match std::fs::metadata(data) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(data)
+                .with_context(|| format!("cannot create the data directory {}", data.display()))?;
+            return Ok(());
+        }
+        Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read the data directory {}", data.display()))),
+    };
+    if !meta.is_dir() {
+        bail!("the data directory {} is not a directory", data.display());
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    if meta.uid() != euid {
+        bail!(
+            "the data directory {} has mode {mode:03o}, which lets other users in, and it belongs to the user {}, not to \
+             the user of this server ({euid}): give the directory to this user with mode 0700",
+            data.display(),
+            meta.uid()
+        );
+    }
+    std::fs::set_permissions(data, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot set the mode of the data directory {}", data.display()))?;
+    tracing::warn!(
+        data = %data.display(),
+        old_mode = %format!("{mode:03o}"),
+        "set the mode of the data directory to 0700: it let other users in, and it holds password hashes and the key file"
     );
     Ok(())
 }
@@ -368,6 +428,8 @@ pub async fn serve(
     settings: Settings,
 ) -> anyhow::Result<()> {
     let Settings { retention, mut sync, auth } = settings;
+    // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
+    secure_data_dir(data)?;
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");

@@ -378,8 +378,11 @@ impl AuthSettings {
         let public = match raw.get("http.publicUrl") {
             Some((value, source)) => parse_public_url(value, source)?,
             None => {
-                return Err(AuthError::storage(
-                    "serve needs the public URL (http.publicUrl): give --public-url <url>, or set FERROBASE_HTTP_PUBLIC_URL",
+                // A missing input of the operator, not a storage failure (review 11, item 6).
+                return Err(AuthError::new(
+                    "invalid_request",
+                    400,
+                    "the public URL (http.publicUrl) is not set: give --public-url <url>, or set FERROBASE_HTTP_PUBLIC_URL",
                 ));
             }
         };

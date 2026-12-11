@@ -283,3 +283,77 @@ fn cli_events() {
     let one = ok(&auth(data.path(), &["events", "--limit", "1", "--json"], ""));
     assert_eq!(one["events"].as_array().map(Vec::len), Some(1));
 }
+
+/// The mode bits of `path` that give the group or others access.
+fn open_bits(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::symlink_metadata(path).unwrap_or_else(|error| panic!("{}: {error}", path.display())).permissions().mode() & 0o077
+}
+
+/// Review 11, item 2: the data directory and each file and directory in it are for the server's user only. A new
+/// directory is made with mode 0700; a directory of the user with mode 0755 is set to 0700, with a warn line; the
+/// database, its directory and the lock file have no bit for the group or others.
+#[test]
+fn the_data_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let parent = tempfile::tempdir().expect("a directory");
+    let new = parent.path().join("new");
+    create(&new, "alice@example.test", "member");
+    let open = parent.path().join("open");
+    std::fs::create_dir(&open).expect("a directory");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).expect("the mode");
+    let output = auth(&open, &["create-user", "--email", "bob@example.test", "--role", "member", "--password-stdin", "--json"], PASSWORD);
+    ok(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("set the mode of the data directory to 0700"), "{output:?}");
+    for data in [&new, &open] {
+        for path in [data.clone(), data.join("db"), data.join("db/data.sqlite"), data.join("lock"), data.join("secret.key")] {
+            assert_eq!(open_bits(&path), 0, "{} is open to the group or others", path.display());
+        }
+    }
+}
+
+/// Review 11, item 2: a data directory that lets the group or others in and that belongs to another user stops the
+/// start, and its mode does not change. The positive control: the same directory of the server's own user is fixed.
+#[test]
+fn a_data_directory_of_another_user_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("a directory");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).expect("the mode");
+    let own = nix::unistd::geteuid().as_raw();
+    let refused = ferrobase::secure_data_dir_as(dir.path(), own.wrapping_add(1)).expect_err("another user's directory");
+    assert!(format!("{refused:#}").contains("belongs to the user"), "{refused:#}");
+    assert_eq!(open_bits(dir.path()), 0o050, "the mode did not change");
+    ferrobase::secure_data_dir_as(dir.path(), own).expect("the user's own directory");
+    assert_eq!(open_bits(dir.path()), 0);
+}
+
+/// Review 11, item 4: a file at `control.sock` that is not a socket (a stale file) means no server: the command works
+/// directly. A symbolic link at that path is refused, and nothing is written.
+#[test]
+fn a_stale_control_path_is_no_server_and_a_link_is_refused() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    std::fs::write(data.path().join("control.sock"), b"junk").expect("a stale file");
+    ok(&auth(data.path(), &["settings", "get", "--json"], ""));
+    std::fs::remove_file(data.path().join("control.sock")).expect("remove");
+    std::os::unix::fs::symlink("/nonexistent/x.sock", data.path().join("control.sock")).expect("a link");
+    let before = database_bytes(data.path());
+    let output = auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], "");
+    assert_eq!(failed(&output), "storage");
+    assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("symbolic link"), "{output:?}");
+    assert_eq!(database_bytes(data.path()), before, "nothing was written");
+}
+
+/// Review 11, item 6: the direct path with no `--app` warns that it uses the default password rules; with no public
+/// URL it answers `invalid_request` with a message that names `--public-url`.
+#[test]
+fn the_direct_path_names_its_missing_settings() {
+    let data = tempfile::tempdir().expect("data");
+    let output = auth(data.path(), &["settings", "get", "--json"], "");
+    ok(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("the default password rules"), "{output:?}");
+    let data_arg = data.path().to_str().expect("a path");
+    let output = exit_output(&mut ferrobase(&["auth", "settings", "get", "--data", data_arg, "--json"]));
+    assert_eq!(failed(&output), "invalid_request");
+    assert!(json_of(&output)["error"]["message"].as_str().unwrap_or_default().contains("--public-url"), "{output:?}");
+}

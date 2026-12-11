@@ -332,6 +332,10 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
     let (op, args) = request(&command)?;
     let common = command.common().clone();
     let line = json!({"v": control::VERSION, "op": op, "args": args});
+    // Before the lock file or the database can be made (review 11, item 2).
+    if let Err(error) = crate::secure_data_dir(&common.data) {
+        return Ok(outcome(&command, &failure("storage", &format!("{error:#}")), common.json));
+    }
     let answer = match control::reach(&common.data) {
         Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| failure(error.code, &error.message)),
         Ok(Reach::Direct(lock)) => match direct(&common, &line, lock).await {
@@ -380,7 +384,17 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
         flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
         env_file: common.env_file.clone(),
     };
-    let (settings, env) = crate::load_auth_settings_of(common.app.as_deref(), data, None, &start)?;
+    let (settings, env) = match crate::load_auth_settings_of(common.app.as_deref(), data, None, &start) {
+        Ok(loaded) => loaded,
+        // A settings error keeps its code (review 11, item 6): a missing public URL is `invalid_request`.
+        Err(error) => match error.downcast_ref::<ferrobase_auth::AuthError>() {
+            Some(refused) => return Ok(failure(refused.code, &refused.message)),
+            None => return Err(error),
+        },
+    };
+    if common.app.is_none() {
+        tracing::warn!("no --app: this command uses the default password rules and roles, not those of the app's package.json");
+    }
     ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
     let (master, _) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
     drop(env);

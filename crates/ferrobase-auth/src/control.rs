@@ -10,7 +10,10 @@ use std::{
     io::ErrorKind,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -19,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
-    sync::Semaphore,
+    sync::{Notify, Semaphore},
 };
 use zeroize::Zeroizing;
 
@@ -31,8 +34,9 @@ use crate::{
 /// The name of the socket file in the data directory.
 pub const CONTROL_SOCKET: &str = "control.sock";
 
-/// The name at which the server binds before it sets the mode (fact B13).
-const TEMPORARY: &str = "control.sock.tmp";
+/// The directory (mode 0700) in which the server binds before it sets the mode of the socket (fact B13; review 11,
+/// item 5).
+const BIND_DIR: &str = "control.sock.d";
 
 /// The longest request line, without its line feed (spec 26.2).
 pub const MAX_LINE: usize = 64 * 1024;
@@ -254,11 +258,82 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
     }
 }
 
+/// A level signal of the accept loop (review 11, item 7): true while the loop waits for a permit and none is free. A
+/// connection whose answer cannot be written (its client does not read) then gives its permit back.
+#[derive(Default)]
+struct Demand {
+    waiting: AtomicBool,
+    changed: Notify,
+}
+
+impl Demand {
+    fn set(&self, on: bool) {
+        self.waiting.store(on, Ordering::SeqCst);
+        if on {
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Ends when the accept loop waits for a permit with none free.
+    async fn wanted(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.waiting.load(Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+/// True for an accept error that says the process has no free descriptor or memory: it stays until a descriptor is
+/// free, so an accept again at once would fail again.
+fn out_of_descriptors(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if [nix::libc::EMFILE, nix::libc::ENFILE, nix::libc::ENOBUFS, nix::libc::ENOMEM].contains(&code))
+}
+
+/// The reserve descriptor of the accept loop: one open file that the loop closes to free a descriptor at an accept
+/// error (review 11, item 3).
+fn open_reserve(auth: &Auth) -> Option<std::fs::File> {
+    #[cfg(feature = "test-support")]
+    if auth.control_gate().is_some_and(|gate| gate.reserve_refused()) {
+        return None;
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = auth;
+    std::fs::File::open("/dev/null").ok()
+}
+
+/// The reserve descriptor, when the loop may use it now.
+fn take_reserve(auth: &Auth, reserve: &mut Option<std::fs::File>) -> Option<std::fs::File> {
+    #[cfg(feature = "test-support")]
+    if auth.control_gate().is_some_and(|gate| gate.reserve_refused()) {
+        return None;
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = auth;
+    reserve.take()
+}
+
+/// Answers `busy` on a connection that the loop took with its reserve descriptor, and closes it.
+async fn refuse_busy(mut stream: UnixStream) {
+    let answer = failure(&AuthError::new("busy", 503, "the server has no free file descriptor: try again"));
+    let mut line = answer.to_string().into_bytes();
+    line.push(b'\n');
+    let _ = stream.write_all(&line).await;
+    let _ = stream.shutdown().await;
+}
+
 /// Serves the control socket of `data` until `shutdown` ends (spec 26.2). It removes a socket file of an earlier
-/// process (the caller holds the lock of the data directory), binds at a temporary name, sets the mode 0600, and
-/// renames the file to [`CONTROL_SOCKET`]. A peer that is not the own uid or root gets `forbidden` (a connection can
-/// reach the temporary name before the mode is set). One task for each connection, at most [`MAX_CONNECTIONS`] at a
-/// time. At the end it removes its socket file.
+/// process (the caller holds the lock of the data directory), binds in a new directory of mode 0700, sets the mode
+/// 0600, and renames the file to [`CONTROL_SOCKET`]. A peer that is not the own uid or root gets `forbidden`. One task
+/// for each connection, at most [`MAX_CONNECTIONS`] at a time. At the end it removes its socket file.
+///
+/// An accept error with no free descriptor never makes the loop spin (review 11, item 3): the loop closes its reserve
+/// descriptor, takes the waiting connection, answers it `busy`, and opens the reserve again. With no reserve it waits
+/// until a control connection closes, an event that frees a descriptor.
 ///
 /// # Errors
 ///
@@ -268,9 +343,19 @@ pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = 
     let path = data.join(CONTROL_SOCKET);
     let own = own_uid();
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let demand = Arc::new(Demand::default());
+    let closed = Arc::new(Notify::new());
+    let mut reserve = open_reserve(&auth);
     tokio::pin!(shutdown);
     tracing::info!(path = %path.display(), "control socket listening");
     loop {
+        if permits.available_permits() == 0 {
+            demand.set(true);
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = auth.control_gate() {
+                gate.note_loop_wait();
+            }
+        }
         let permit = tokio::select! {
             () = &mut shutdown => break,
             permit = permits.clone().acquire_owned() => match permit {
@@ -278,25 +363,79 @@ pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = 
                 Err(_) => break,
             },
         };
-        let stream = tokio::select! {
+        demand.set(false);
+        let accepted = tokio::select! {
             () = &mut shutdown => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
-                Err(error) => {
-                    tracing::warn!(%error, "a control connection was not accepted");
+            accepted = accept(&auth, &listener) => accepted,
+        };
+        let stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) if out_of_descriptors(&error) => {
+                tracing::warn!(%error, "a control connection was not accepted: no free descriptor");
+                if let Some(file) = take_reserve(&auth, &mut reserve) {
+                    drop(file);
+                    let taken = tokio::select! {
+                        () = &mut shutdown => break,
+                        taken = accept(&auth, &listener) => taken,
+                    };
+                    if let Ok(stream) = taken {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            refuse_busy(stream).await;
+                        });
+                    }
+                    reserve = open_reserve(&auth);
                     continue;
                 }
-            },
+                drop(permit);
+                reserve = open_reserve(&auth);
+                if reserve.is_none() {
+                    // Only a close of a control connection is an event here that frees a descriptor.
+                    tokio::select! {
+                        () = &mut shutdown => break,
+                        () = closed.notified() => {}
+                    }
+                }
+                continue;
+            }
+            // The failed connection is gone; the next accept waits for a new one.
+            Err(error) => {
+                tracing::warn!(%error, "a control connection was not accepted");
+                continue;
+            }
         };
-        let auth = auth.clone();
+        let (auth, demand, closed) = (auth.clone(), demand.clone(), closed.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            connection(&auth, stream, own).await;
+            connection(&auth, stream, own, &demand).await;
+            closed.notify_one();
         });
     }
     remove(&path)?;
     tracing::info!("control socket closed");
     Ok(())
+}
+
+/// One accept of `listener`. With the feature `test-support`, the gate of the tests can make it fail first.
+async fn accept(auth: &Auth, listener: &UnixListener) -> std::io::Result<UnixStream> {
+    #[cfg(feature = "test-support")]
+    {
+        // The gate is read after a connection came, so a gate that a test set during the wait applies to it.
+        let held = auth.control_gate().and_then(|gate| gate.take_held());
+        let stream = match held {
+            Some(stream) => stream,
+            None => listener.accept().await?.0,
+        };
+        match auth.control_gate() {
+            Some(gate) => gate.check_accept(stream),
+            None => Ok(stream),
+        }
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = auth;
+        listener.accept().await.map(|(stream, _)| stream)
+    }
 }
 
 /// Removes the file at `path` when it exists.
@@ -308,22 +447,49 @@ fn remove(path: &Path) -> AuthResult<()> {
     }
 }
 
-/// The listener of `data`: the socket file of an earlier process goes, a new one is bound at the temporary name, gets
-/// the mode 0600, and takes the name [`CONTROL_SOCKET`].
+/// Removes what is at `path`: a directory with its files, or one file or link (a link is not followed).
+fn remove_any(path: &Path) -> AuthResult<()> {
+    let failed = |error: std::io::Error| AuthError::storage(format!("cannot remove {}: {error}", path.display()));
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path).map_err(failed),
+        Ok(_) => std::fs::remove_file(path).map_err(failed),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// The listener of `data`: the socket file of an earlier process goes; a new one is bound in a new directory of mode
+/// 0700 ([`BIND_DIR`]), gets the mode 0600 there, and takes the name [`CONTROL_SOCKET`]. No other user can reach the
+/// directory, so no link can take the place of the socket between the bind and the change of the mode (review 11,
+/// item 5).
 fn bind(data: &Path) -> AuthResult<UnixListener> {
-    let (path, temporary): (PathBuf, PathBuf) = (data.join(CONTROL_SOCKET), data.join(TEMPORARY));
+    use std::os::unix::fs::DirBuilderExt as _;
+    let (path, dir): (PathBuf, PathBuf) = (data.join(CONTROL_SOCKET), data.join(BIND_DIR));
+    let temporary = dir.join("socket");
     remove(&path)?;
-    remove(&temporary)?;
+    remove_any(&dir)?;
     let failed = |what: &str, error: std::io::Error| AuthError::storage(format!("the control socket {}: {what}: {error}", path.display()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|error| failed("cannot make its directory", error))?;
     let listener = UnixListener::bind(&temporary).map_err(|error| failed("cannot bind", error))?;
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).map_err(|error| failed("cannot set the mode", error))?;
     std::fs::rename(&temporary, &path).map_err(|error| failed("cannot rename", error))?;
+    std::fs::remove_dir(&dir).map_err(|error| failed("cannot remove its directory", error))?;
     Ok(listener)
 }
 
+/// Polls `future` one time: its output when it is ready at once.
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *future).poll(cx) {
+        std::task::Poll::Ready(output) => std::task::Poll::Ready(Some(output)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
+}
+
 /// One connection: the uid of the peer, one line in [`REQUEST_TIME`] of the clock, the answer, the close. The line is
-/// never logged.
-async fn connection(auth: &Auth, mut stream: UnixStream, own: u32) {
+/// never logged. A write of the answer that does not end at once gives its permit back when the accept loop needs one
+/// (review 11, item 7): its client does not read, and the connection is dropped with no answer.
+async fn connection(auth: &Auth, mut stream: UnixStream, own: u32, demand: &Demand) {
     let answer = match stream.peer_cred() {
         Ok(peer) if peer_allowed(peer.uid(), own) => match read_request(auth, &mut stream).await {
             Ok(request) => dispatch(auth, &Actor::Cli { uid: peer.uid() }, request).await,
@@ -343,7 +509,30 @@ async fn connection(auth: &Auth, mut stream: UnixStream, own: u32) {
     };
     let mut line = answer.to_string().into_bytes();
     line.push(b'\n');
-    let _ = stream.write_all(&line).await;
+    #[cfg(feature = "test-support")]
+    let gate = auth.control_gate();
+    let written = {
+        let write = async {
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = &gate {
+                gate.write_gate().await;
+            }
+            stream.write_all(&line).await
+        };
+        let mut write = Box::pin(write);
+        match poll_once(&mut write).await {
+            Some(_) => true,
+            None => tokio::select! {
+                biased;
+                () = demand.wanted() => false,
+                _ = &mut write => true,
+            },
+        }
+    };
+    if !written {
+        tracing::info!("dropped a control connection whose client does not read its answer: another client needs its place");
+        return;
+    }
     let _ = stream.shutdown().await;
 }
 
@@ -408,11 +597,28 @@ pub enum Reach {
 ///
 /// `storage` when the socket or the lock file fails in another way.
 pub fn reach(data: &Path) -> AuthResult<Reach> {
+    use std::os::unix::fs::FileTypeExt as _;
     let socket = data.join(CONTROL_SOCKET);
-    let connect = || match std::os::unix::net::UnixStream::connect(&socket) {
-        Ok(stream) => Ok(Some(stream)),
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-        Err(error) => Err(AuthError::storage(format!("cannot connect to {}: {error}", socket.display()))),
+    let connect = || {
+        // A link is refused: the CLI must not send a request, which can hold a password, to another place. A file that
+        // is not a socket is what a crash left: no server listens (review 11, item 4).
+        match std::fs::symlink_metadata(&socket) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AuthError::storage(format!(
+                    "{} is a symbolic link, not the control socket of a server: remove it",
+                    socket.display()
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_socket() => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(AuthError::storage(format!("cannot read {}: {error}", socket.display()))),
+        }
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(stream) => Ok(Some(stream)),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+            Err(error) => Err(AuthError::storage(format!("cannot connect to {}: {error}", socket.display()))),
+        }
     };
     if let Some(stream) = connect()? {
         return Ok(Reach::Socket(stream));
@@ -438,9 +644,30 @@ pub fn reach(data: &Path) -> AuthResult<Reach> {
 ///
 /// `server_unreachable` when the socket fails or the answer is not JSON.
 pub async fn call(stream: std::os::unix::net::UnixStream, request: &Value) -> AuthResult<Value> {
+    call_as(stream, request, own_uid()).await
+}
+
+/// [`call`] for a CLI that runs as `own`.
+///
+/// # Errors
+///
+/// As [`call`].
+pub async fn call_as(stream: std::os::unix::net::UnixStream, request: &Value, own: u32) -> AuthResult<Value> {
     let unreachable = |what: &str| AuthError::new("server_unreachable", 503, format!("the control socket {what}"));
     stream.set_nonblocking(true).map_err(|_| unreachable("cannot be used"))?;
     let mut stream = UnixStream::from_std(stream).map_err(|_| unreachable("cannot be used"))?;
+    // The request can hold a password: it goes only to a server of the same user or root (review 11, item 5).
+    let peer = stream
+        .peer_cred()
+        .map_err(|_| AuthError::new("forbidden", 403, "the uid of the server of the control socket cannot be read: nothing was sent"))?
+        .uid();
+    if !peer_allowed(peer, own) {
+        return Err(AuthError::new(
+            "forbidden",
+            403,
+            format!("the control socket belongs to the user {peer}, not to this user ({own}) or root: nothing was sent"),
+        ));
+    }
     let mut line = Zeroizing::new(request.to_string().into_bytes());
     line.push(b'\n');
     stream.write_all(&line).await.map_err(|_| unreachable("closed before the request was sent"))?;
@@ -458,21 +685,60 @@ pub struct ControlGate(Arc<GateInner>);
 #[cfg(feature = "test-support")]
 #[derive(Debug)]
 struct GateInner {
+    /// False for [`ControlGate::passing`]: requests do not wait in `dispatch`.
+    holds: bool,
     inside: std::sync::Mutex<usize>,
     changed: tokio::sync::Notify,
     open: tokio::sync::Semaphore,
+    /// The accepts that fail with `EMFILE` before the real accept runs (`usize::MAX`: each one).
+    accept_failures: std::sync::atomic::AtomicUsize,
+    /// The accepts that failed so far through `accept_failures`.
+    accepts_failed: std::sync::atomic::AtomicUsize,
+    /// The connection that an injected error left waiting.
+    held: std::sync::Mutex<Option<UnixStream>>,
+    /// True: the reserve descriptor cannot be opened.
+    no_reserve: std::sync::atomic::AtomicBool,
+    /// True: each answer waits at the write gate before its write (a client that does not read).
+    stall_writes: std::sync::atomic::AtomicBool,
+    /// The answers that reached the write gate.
+    stalled: std::sync::atomic::AtomicUsize,
+    write_open: tokio::sync::Semaphore,
+    /// The times that the accept loop waited for a permit with none free.
+    loop_waits: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(feature = "test-support")]
 impl Default for GateInner {
     fn default() -> GateInner {
-        GateInner { inside: std::sync::Mutex::default(), changed: tokio::sync::Notify::new(), open: tokio::sync::Semaphore::new(0) }
+        GateInner {
+            holds: true,
+            inside: std::sync::Mutex::default(),
+            changed: tokio::sync::Notify::new(),
+            open: tokio::sync::Semaphore::new(0),
+            accept_failures: std::sync::atomic::AtomicUsize::new(0),
+            accepts_failed: std::sync::atomic::AtomicUsize::new(0),
+            held: std::sync::Mutex::default(),
+            no_reserve: std::sync::atomic::AtomicBool::new(false),
+            stall_writes: std::sync::atomic::AtomicBool::new(false),
+            stalled: std::sync::atomic::AtomicUsize::new(0),
+            write_open: tokio::sync::Semaphore::new(0),
+            loop_waits: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 }
 
 #[cfg(feature = "test-support")]
 impl ControlGate {
+    /// A gate that does not hold requests in `dispatch`; its other hooks work.
+    #[must_use]
+    pub fn passing() -> ControlGate {
+        ControlGate(Arc::new(GateInner { holds: false, ..GateInner::default() }))
+    }
+
     pub(crate) async fn pass(&self) {
+        if !self.0.holds {
+            return;
+        }
         {
             let mut inside = self.0.inside.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *inside += 1;
@@ -481,6 +747,117 @@ impl ControlGate {
         if let Ok(permit) = self.0.open.acquire().await {
             permit.forget();
         }
+    }
+
+    /// Ends when `check` is true, after each change of the gate.
+    async fn until(&self, check: impl Fn(&GateInner) -> bool) {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if check(&self.0) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// An injected accept error, when one is due: `EMFILE`, as when the process has no free descriptor.
+    fn accept_error(&self) -> Option<std::io::Error> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut left = self.0.accept_failures.load(SeqCst);
+        loop {
+            if left == 0 {
+                return None;
+            }
+            let next = if left == usize::MAX { left } else { left - 1 };
+            match self.0.accept_failures.compare_exchange(left, next, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(now) => left = now,
+            }
+        }
+        self.0.accepts_failed.fetch_add(1, SeqCst);
+        self.0.changed.notify_waiters();
+        Some(std::io::Error::from_raw_os_error(nix::libc::EMFILE))
+    }
+
+    /// The connection that an injected error left waiting.
+    pub(crate) fn take_held(&self) -> Option<UnixStream> {
+        self.0.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// The injected errors of an accept: an error is due only when a connection waits, and that connection stays
+    /// waiting (as in the backlog of the socket) for the next accept.
+    pub(crate) fn check_accept(&self, stream: UnixStream) -> std::io::Result<UnixStream> {
+        match self.accept_error() {
+            Some(error) => {
+                *self.0.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream);
+                Err(error)
+            }
+            None => Ok(stream),
+        }
+    }
+
+    /// The next `count` accepts fail with `EMFILE` (`usize::MAX`: each one, until the next call).
+    pub fn fail_accepts(&self, count: usize) {
+        self.0.accept_failures.store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many accepts failed through [`ControlGate::fail_accepts`].
+    #[must_use]
+    pub fn accepts_failed(&self) -> usize {
+        self.0.accepts_failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends when `count` accepts failed through [`ControlGate::fail_accepts`].
+    pub async fn accepts_failed_reach(&self, count: usize) {
+        self.until(|inner| inner.accepts_failed.load(std::sync::atomic::Ordering::SeqCst) >= count).await;
+    }
+
+    /// With `true`, the reserve descriptor of the accept loop cannot be opened.
+    pub fn set_no_reserve(&self, on: bool) {
+        self.0.no_reserve.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn reserve_refused(&self) -> bool {
+        self.0.no_reserve.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// With `true`, each answer waits at the write gate before it is written, as for a client that does not read.
+    pub fn stall_writes(&self, on: bool) {
+        self.0.stall_writes.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The write gate of one answer: it ends when the test opens it, or at once when writes do not stall.
+    pub(crate) async fn write_gate(&self) {
+        if !self.0.stall_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.0.stalled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+        if let Ok(permit) = self.0.write_open.acquire().await {
+            permit.forget();
+        }
+    }
+
+    /// Ends when `count` answers wait at the write gate.
+    pub async fn stalled(&self, count: usize) {
+        self.until(|inner| inner.stalled.load(std::sync::atomic::Ordering::SeqCst) >= count).await;
+    }
+
+    /// Lets `count` more answers through the write gate.
+    pub fn open_writes(&self, count: usize) {
+        self.0.write_open.add_permits(count);
+    }
+
+    pub(crate) fn note_loop_wait(&self) {
+        self.0.loop_waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Ends when the accept loop has waited `count` times for a permit with none free.
+    pub async fn loop_waited(&self, count: usize) {
+        self.until(|inner| inner.loop_waits.load(std::sync::atomic::Ordering::SeqCst) >= count).await;
     }
 
     /// How many requests reached the gate so far.

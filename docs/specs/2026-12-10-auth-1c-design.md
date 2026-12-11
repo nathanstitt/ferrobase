@@ -12,6 +12,8 @@ The server knows who each caller is. A person signs in with a password, a mail c
 
 Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and server functions. It builds no page and no React component. The app owns each page.
 
+**The data directory is private (review of Task 11, item 2; the owner can veto).** The database holds password hashes, and the directory holds the key file. `serve` and the direct path of `ferrobase auth` set the umask of the process to 077 before their first write, so that each file and directory that they make in the data directory gets mode 0600 or 0700. A data directory that does not exist is made with mode 0700. At start, a data directory whose mode lets the group or others in is set to 0700, with a `warn` line, when the user of the server owns it; when another user owns it, the start stops with a message that names the owner and the mode.
+
 ## 2. Not in part 1c
 
 | Item | Where it goes |
@@ -950,7 +952,9 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 
 - **A server runs:** the command sends its request to the server through the control socket. The server makes the change through its normal path: the system write on the writer (change capture, `_seq`, subscribers), the hub (sockets close as section 29a says), the ended-session set, and the audit event, with the actor `cli`.
 - **No server runs:** the command takes the data-directory lock, opens the database itself, and calls the same functions of `ferrobase-auth` with the actor `cli`. The next start reads the result.
-- The CLI decides in this order. It connects to `<data>/control.sock`. If that works, it uses the socket. If there is no socket file or nothing listens, it takes the lock and works directly. If the lock is held and the socket does not answer, it fails with `server_unreachable` and writes nothing: it never writes beside a server.
+- The CLI decides in this order. It connects to `<data>/control.sock`. If that works, it uses the socket. If there is no socket file or nothing listens, it takes the lock and works directly. A file at that path that is not a socket (what a crash left) also means "no server" (review of Task 11, item 4); a symbolic link at that path is refused with `storage`, and nothing is written. If the lock is held and the socket does not answer, it fails with `server_unreachable` and writes nothing: it never writes beside a server.
+- The CLI reads the uid of the server through the peer credentials of the socket before it sends the request (review of Task 11, item 5). A server that is not of the CLI's own uid or root gets nothing: the CLI fails with `forbidden`.
+- With no `--app`, the direct path writes a `warn` line: it uses the default password rules and roles. With no public URL (`--public-url` or `FERROBASE_HTTP_PUBLIC_URL`), it fails with `invalid_request`, and the message names `--public-url` (review of Task 11, item 6).
 - **Authority.** Access to the data directory is the authority. There is no sign-in, no token and no step-up, so the path also works for recovery when no superuser can sign in. This is not a new power: a person who can write the data directory can already change the database and read the key file.
 
 ### 26.2 The control socket
@@ -958,7 +962,9 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 - A Unix domain socket, `<data>/control.sock`, with mode 0600. The server makes it after it holds the data-directory lock and before the HTTP listener opens. It removes a socket file of an earlier process first (the lock proves that no other server uses it), and removes its own at a clean exit.
 - The server also reads the uid of the peer (`peer_cred`). A peer that is not the server's own uid or root gets `forbidden`.
 - **One request for each connection.** The client sends one line of JSON, at most 64 KiB, that ends with a line feed. The server sends one line of JSON and closes. A request that is not complete after 10 s is closed (`timeout`; a relative wait of the `Timer`, so a change of the wall clock does not stretch it). At most 8 connections are served at a time; the next one waits (it is not accepted until a place is free). Bytes after the line feed are `invalid_request`, and a key given two times in one object is `invalid_request`.
-- The server binds at `<data>/control.sock.tmp`, sets the mode 0600, and renames the file to `control.sock`. At SIGINT or SIGTERM `serve` stops and removes the file.
+- **The write of an answer (review of Task 11, item 7).** An answer whose write does not end at once (its client does not read) keeps its place only while the accept loop does not need one: when all 8 places are taken and the loop waits for one, such a connection is dropped with no answer. A write that ends at once is never dropped. This is a bound by the places, not by a time.
+- **Accept errors (review of Task 11, item 3).** An accept error that says that the process has no free descriptor (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`) never makes the loop accept again at once. The loop keeps one reserve descriptor: it closes it, takes the waiting connection, answers it `busy`, and opens the reserve again. With no reserve, the loop waits until a control connection closes. Another accept error loses only its own connection.
+- The server binds in a new directory `<data>/control.sock.d` with mode 0700, sets the mode 0600 of the socket there, renames it to `<data>/control.sock`, and removes the directory. No other user can reach the directory, so no link can take the place of the socket between the bind and the change of the mode (review of Task 11, item 5). At SIGINT or SIGTERM `serve` stops and removes the file.
 
 ```json
 {"v":1,"op":"user.disable","args":{"user":"01JEXAMPLE0000000000000001"}}

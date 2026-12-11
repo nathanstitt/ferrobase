@@ -62,7 +62,7 @@ async fn control_socket_file() {
     let path = auth.data_dir().join(CONTROL_SOCKET);
     let mode = std::fs::symlink_metadata(&path).expect("the socket file").permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "the mode of {}", path.display());
-    assert!(!auth.data_dir().join("control.sock.tmp").exists(), "the temporary name is gone");
+    assert!(!auth.data_dir().join("control.sock.d").exists(), "the directory of the bind is gone");
     // A start on a directory with a file of an earlier process, and a clean exit.
     let dir = tempfile::tempdir().expect("dir");
     let stale = dir.path().join(CONTROL_SOCKET);
@@ -184,6 +184,9 @@ async fn control_serves_8_at_a_time() {
     gate.entered(8).await;
     let mut ninth = tokio::net::UnixStream::connect(&path).await.expect("the 9th connection");
     ninth.write_all(b"{\"v\":1,\"op\":\"ping\"}\n").await.expect("the 9th request");
+    // The held server step (review 11, item 7): the accept loop waits for a permit with none free, while the 8 stay
+    // in `dispatch`. So the 9th is not served: it never reached the gate, and it has no answer.
+    gate.loop_waited(1).await;
     let mut byte = [0_u8; 1];
     assert!(matches!(ninth.try_read(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock), "the 9th has no answer");
     assert_eq!(gate.inside(), 8);
@@ -196,6 +199,109 @@ async fn control_serves_8_at_a_time() {
     let mut answer = Vec::new();
     ninth.read_to_end(&mut answer).await.expect("the 9th answer");
     assert_eq!(serde_json::from_slice::<Value>(&answer).expect("JSON")["ok"], true);
+}
+
+/// The bytes of the answer to `line` on a new connection to `path`: empty when the server closed with no answer.
+async fn answer_bytes(path: &std::path::Path, line: &[u8]) -> Vec<u8> {
+    let mut stream = tokio::net::UnixStream::connect(path).await.expect("a connection");
+    stream.write_all(line).await.expect("the request");
+    let mut answer = Vec::new();
+    // A reset of a dropped connection is no answer too.
+    let _ = stream.read_to_end(&mut answer).await;
+    answer
+}
+
+/// Review 11, item 3: an accept error that stays (no free descriptor) does not make the accept loop spin. With no
+/// reserve descriptor, the loop waits until a control connection closes, then accepts again: one failed accept for
+/// the whole time of the error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_accept_error_waits_for_a_close() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let gate = ControlGate::default();
+    auth.set_control_gate(Some(gate.clone()));
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    let first = tokio::spawn({
+        let path = path.clone();
+        async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }
+    });
+    gate.entered(1).await;
+    gate.set_no_reserve(true);
+    gate.fail_accepts(usize::MAX);
+    let second = tokio::spawn({
+        let path = path.clone();
+        async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }
+    });
+    gate.accepts_failed_reach(1).await;
+    // The error goes; the first connection closes; the loop accepts the second.
+    gate.fail_accepts(0);
+    gate.open(1);
+    assert_eq!(first.await.expect("the first")["ok"], true);
+    gate.entered(2).await;
+    gate.open(1);
+    assert_eq!(second.await.expect("the second")["ok"], true);
+    assert_eq!(gate.accepts_failed(), 1, "the loop tried the accept again with no event between");
+}
+
+/// Review 11, item 3: with its reserve descriptor, the loop frees one descriptor at an accept error, takes the waiting
+/// connection, answers it `busy`, and goes on; the next connection is served.
+#[tokio::test]
+async fn control_accept_error_uses_the_reserve() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let gate = ControlGate::passing();
+    auth.set_control_gate(Some(gate.clone()));
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    gate.fail_accepts(1);
+    let refused = control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await;
+    assert_eq!(error_code(&refused), "busy");
+    assert_eq!(gate.accepts_failed(), 1);
+    assert_eq!(control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await["ok"], true, "the next connection is served");
+}
+
+/// Review 11, item 7: the write of an answer holds its permit only while no other client needs one. 8 clients that
+/// do not read hold the 8 permits in their writes; when the accept loop waits for a permit, those connections are
+/// dropped with no answer, and a 9th client is served.
+#[tokio::test]
+async fn control_a_client_that_does_not_read_loses_its_permit() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let gate = ControlGate::passing();
+    auth.set_control_gate(Some(gate.clone()));
+    gate.stall_writes(true);
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    let mut stuck = Vec::new();
+    for _ in 0..8 {
+        let path = path.clone();
+        stuck.push(tokio::spawn(async move { answer_bytes(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }));
+    }
+    gate.stalled(8).await;
+    gate.loop_waited(1).await;
+    gate.stall_writes(false);
+    gate.open_writes(8);
+    for task in stuck {
+        let answer = task.await.expect("the task");
+        assert!(answer.is_empty(), "a stuck write kept its permit: {}", String::from_utf8_lossy(&answer));
+    }
+    assert_eq!(control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await["ok"], true, "the 9th is served");
+}
+
+/// Review 11, item 5: the CLI checks the uid of the server through the peer credentials: a server of another user
+/// (not root) is refused. The positive control is the server of the own uid.
+#[tokio::test]
+async fn control_client_checks_the_server_uid() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    let ping = json!({"v": 1, "op": "ping"});
+    let stream = std::os::unix::net::UnixStream::connect(&path).expect("a connection");
+    let refused = control::call_as(stream, &ping, own_uid().wrapping_add(1)).await.expect_err("another uid");
+    assert_eq!(refused.code, "forbidden");
+    let stream = std::os::unix::net::UnixStream::connect(&path).expect("a connection");
+    assert_eq!(control::call_as(stream, &ping, own_uid()).await.expect("the own uid")["ok"], true);
+    // The socket is bound in a private directory, which goes after the rename (review 11, item 5).
+    let names: Vec<String> = std::fs::read_dir(auth.data_dir())
+        .expect("the directory")
+        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == CONTROL_SOCKET), "{names:?}");
+    assert!(!names.iter().any(|name| name.starts_with("control.sock.")), "{names:?}");
 }
 
 /// Plan Task 11: `OPS` is the list of this task, and each name gets an answer that is not `unknown_op`.
