@@ -87,6 +87,20 @@ impl Lists {
     }
 }
 
+/// The origin list of the sync hub of a session (Task 17 of 5e): the sync hub has one list for all listeners, so it
+/// gets the union of [`Lists::sync_origins`] of each listener, in the order of the listeners, each origin one time.
+/// The guard of each listener runs before the hub and applies the list of its own listener, also to `/ws`.
+#[must_use]
+pub fn sync_origins_of(listeners: &[Lists]) -> Vec<String> {
+    let mut origins: Vec<String> = Vec::new();
+    for origin in listeners.iter().flat_map(Lists::sync_origins) {
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    origins
+}
+
 /// 403 for a peer that is not in the list of a LAN listener (first, before the headers are read), for a `Host` that is
 /// not a host of the listener with its port (no port is port 80), for a `Sec-Fetch-Site` with a token that is not
 /// `same-origin` or `none`, and for an `Origin` that is not the dev server's own: `http` or `https`, a host of the
@@ -259,6 +273,17 @@ mod tests {
             let map = headers(&[(header::HOST, "localhost:4320"), (header::ORIGIN, &origin)]);
             assert_eq!(check(&map, &Lists::loopback(PORT, true), LOOPBACK), Ok(()), "{origin}");
         }
+    }
+
+    /// Task 17: the sync hub gets the union of the sync origins of the listeners, each origin one time.
+    #[test]
+    fn the_sync_origins_of_a_session_are_the_union_of_its_listeners() {
+        let loopback = Lists::loopback(PORT, true);
+        assert_eq!(sync_origins_of(std::slice::from_ref(&loopback)), loopback.sync_origins());
+        let mut expected = loopback.sync_origins();
+        expected.extend(lan().sync_origins());
+        assert_eq!(sync_origins_of(&[loopback.clone(), lan(), loopback.clone()]), expected);
+        assert_eq!(sync_origins_of(&[]), Vec::<String>::new());
     }
 
     /// The hosts of the loopback listener (spec 13).

@@ -8,6 +8,8 @@
 //! loop, which owns the engine.
 mod native;
 
+// Only the test hooks (feature `test-support`) name the gates outside the session.
+#[cfg(feature = "test-support")]
 pub(crate) use native::NativeGates;
 use native::{NativeRoutes, NativeSide};
 
@@ -933,8 +935,14 @@ impl DevSession {
         let mut layout = layout_of(&app)?;
         layout.server_read.clone_from(&inputs.read);
         let lists = Lists::loopback(port, platforms.iter().any(|(platform, _)| *platform == ClientPlatform::Android));
-        // The sync socket accepts the origins of the listener only (spec 13 of 5e): no loopback name with another port.
-        settings.sync.allowed_origins = lists.sync_origins().iter().filter_map(|origin| AllowedOrigin::parse(origin).ok()).collect();
+        // The sync socket accepts the origins of the listeners only (spec 13 of 5e): no loopback name with another port.
+        // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
+        // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
+        // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
+        settings.sync.allowed_origins = guard::sync_origins_of(std::slice::from_ref(&lists))
+            .iter()
+            .map(|origin| AllowedOrigin::parse(origin).with_context(|| format!("the sync origin {origin}")))
+            .collect::<anyhow::Result<_>>()?;
         settings.sync.local_origins = false;
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.

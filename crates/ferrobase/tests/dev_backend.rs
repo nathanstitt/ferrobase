@@ -23,6 +23,9 @@ const SCHEMA: &str = "packages/notes/schema.ts";
 const PRIVATE: &str = "private: bool({ required: true }),";
 /// The return of the hook of the example; the tests change it.
 const HOOK_RETURN: &str = "return { ...row, title }";
+/// The port of a session that a test starts with no listener. It only names the lists of the guard and the sync
+/// origins, so it must be a real port (1 to 65535): a session refuses an origin with port 0 (Task 17).
+const NO_LISTENER_PORT: u16 = 4999;
 
 fn example() -> PathBuf {
     repo().join("example")
@@ -477,7 +480,7 @@ async fn a_stop_during_the_first_start_waits_for_it_with_the_lock_held() {
     let (_dir, app, data) = dev::copy_app(&example(), &[]);
     let threads = BackendThreads::default();
     let (entered, release) = threads.hold_start();
-    let mut options = Harness::options(&app, &data, 0);
+    let mut options = Harness::options(&app, &data, NO_LISTENER_PORT);
     options.threads = threads.clone();
     let (_sender, source) = ChannelSource::new();
     let start = tokio::spawn(DevSession::start(options, Box::new(source)));
@@ -515,7 +518,7 @@ async fn a_stop_during_the_first_build_stops_the_backend_in_order() {
     let (_dir, app, data) = dev::copy_app(&example(), &[]);
     let threads = BackendThreads::default();
     let (entered, release) = threads.hold_first_build();
-    let mut options = Harness::options(&app, &data, 0);
+    let mut options = Harness::options(&app, &data, NO_LISTENER_PORT);
     options.threads = threads.clone();
     let (_sender, source) = ChannelSource::new();
     let start = tokio::spawn(DevSession::start(options, Box::new(source)));
@@ -538,7 +541,7 @@ async fn the_last_close_closes_the_database_of_a_start_that_runs() {
     let (_dir, app, data) = dev::copy_app(&example(), &[]);
     let threads = BackendThreads::default();
     let (entered, release) = threads.hold_start_after_open();
-    let mut options = Harness::options(&app, &data, 0);
+    let mut options = Harness::options(&app, &data, NO_LISTENER_PORT);
     options.threads = threads.clone();
     let (_sender, source) = ChannelSource::new();
     let start = tokio::spawn(DevSession::start(options, Box::new(source)));
@@ -602,4 +605,114 @@ async fn the_check_of_the_tables_does_not_hold_the_loop() {
     drop(held);
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Restarted, "{message:?}");
+}
+
+// The backend procedure for phones (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 18; Task 17 of 5e).
+
+/// The files of the notes package of `e2e/fixture-dev` (its schema, its server code and its migrations), as paths
+/// below the app and their text.
+fn notes_package() -> Vec<(String, String)> {
+    let package = repo().join("e2e/fixture-dev/packages/notes");
+    walkdir::WalkDir::new(&package)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            let relative = entry.path().strip_prefix(&package).unwrap().to_string_lossy().replace('\\', "/");
+            (format!("packages/notes/{relative}"), std::fs::read_to_string(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+/// A session with the Android engine on a copy of the native fixture with the notes package of `e2e/fixture-dev`, and
+/// the dev users alice and bob.
+async fn android_with_notes() -> Harness {
+    let files = notes_package();
+    let added: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    Harness::start_native(&[ferrobase_build::Platform::Android], &added, |options| {
+        options.dev_users = ["alice", "bob"].map(|user| DevUser::parse(&test_id(user)).unwrap()).to_vec();
+    })
+    .await
+}
+
+/// An upgrade of `/ws` on the loopback listener with the `Host` `host` and the `Origin` `origin`: `Ok` for 101, else
+/// the HTTP status. A wait for the answer is a hang, which the guard ends.
+async fn sync_upgrade(port: u16, host: &str, origin: &str) -> Result<(), u16> {
+    use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest, http::HeaderValue};
+    let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+    request.headers_mut().insert("host", HeaderValue::from_str(host).unwrap());
+    request.headers_mut().insert("origin", HeaderValue::from_str(origin).unwrap());
+    let answer = tokio::time::timeout(HANG_GUARD, tokio_tungstenite::connect_async(request))
+        .await
+        .expect("hang guard: the upgrade of /ws got no answer");
+    match answer {
+        Ok(_) => Ok(()),
+        Err(Error::Http(response)) => Err(response.status().as_u16()),
+        Err(other) => panic!("{other}"),
+    }
+}
+
+/// An upgrade of `/ws` as the Android emulator sends it: `Host` and `Origin` of `10.0.2.2` with the port.
+async fn emulator_upgrade(port: u16) -> Result<(), u16> {
+    sync_upgrade(port, &format!("10.0.2.2:{port}"), &format!("http://10.0.2.2:{port}")).await
+}
+
+#[tokio::test]
+async fn a_sync_upgrade_with_the_emulator_origin_is_accepted_with_native_android() {
+    let h = android_with_notes().await;
+    assert_eq!(emulator_upgrade(h.port).await, Ok(()));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_sync_upgrade_with_the_emulator_origin_is_refused_with_no_native_android() {
+    let h = start().await;
+    assert_eq!(emulator_upgrade(h.port).await, Err(403));
+    h.stop().await;
+}
+
+/// A phone's sync client sends no `Origin` (fact P7): a change of server code closes it with 1012, and it resumes.
+#[tokio::test]
+async fn a_phone_client_resumes_after_a_server_change() {
+    let mut h = android_with_notes().await;
+    let (mut client, ready) = alice(&h).await;
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
+    let (mut again, resumed) = Client::connect_resuming(h.port, &test_id("alice"), ready["session"].as_str()).await;
+    assert_eq!(resumed["resumed"], true, "{resumed}");
+    let result = again.write("w1", note("n1", "one")).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(titles(&h).await, [(test_id("n1"), "NEW:one".to_string())]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_schema_version_change_sends_reload_to_a_native_client() {
+    let mut h = android_with_notes().await;
+    let (mut phone, _, first) = h.phone("android").await;
+    assert_eq!(first["t"], "ready", "{first}");
+    let (_client, ready) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, "eq(user.role, 'admin')", "eq(user.role, 'owner')"));
+    let (state, version, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_ne!(version, ready["schemaVersion"].as_str().unwrap(), "a rule is part of the schema version");
+    let (frame, _) = phone.next_of("reload").await;
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+    h.stop().await;
+}
+
+/// The hub that the backend procedure makes after a restart gets the origins of the listener again: the emulator's
+/// origin is let in, and an origin of another port is not.
+#[tokio::test]
+async fn the_hub_of_a_restarted_backend_keeps_the_origin_list() {
+    let mut h = android_with_notes().await;
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(emulator_upgrade(h.port).await, Ok(()));
+    let other = h.port.wrapping_add(1);
+    assert_eq!(sync_upgrade(h.port, &format!("10.0.2.2:{}", h.port), &format!("http://10.0.2.2:{other}")).await, Err(403));
+    h.stop().await;
 }
