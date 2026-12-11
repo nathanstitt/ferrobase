@@ -60,10 +60,14 @@ impl SettingsPatch {
     }
 }
 
-/// The running server of a [`TestAuth`]: its task and the signal that stops it.
+pub use crate::control::ControlGate;
+
+/// The running server of a [`TestAuth`]: its task and the signal that stops it, and the same for its control socket.
 struct Running {
     task: tokio::task::JoinHandle<()>,
     stop: tokio::sync::oneshot::Sender<()>,
+    control: tokio::task::JoinHandle<()>,
+    stop_control: tokio::sync::oneshot::Sender<()>,
 }
 
 /// A server of `/api/auth` for a test. Dropping it stops the server.
@@ -221,6 +225,22 @@ impl TestAuth {
                 })
                 .await;
         });
+        let (stop_control, control_stopped) = tokio::sync::oneshot::channel::<()>();
+        // The socket exists when `start` returns: `serve` binds before its first await.
+        let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+        let control = tokio::spawn({
+            let (auth, data) = (auth.clone(), dir.path().to_path_buf());
+            async move {
+                let served = crate::control::serve(auth, &data, async move {
+                    let _ = bound.send(());
+                    let _ = control_stopped.await;
+                });
+                if let Err(error) = served.await {
+                    panic!("the control socket of the test server: {error}");
+                }
+            }
+        });
+        let _ = is_bound.await;
         TestAuth {
             address,
             clock,
@@ -231,7 +251,7 @@ impl TestAuth {
             mailer,
             user_changes,
             users_made: AtomicUsize::new(0),
-            server: Some(Running { task, stop }),
+            server: Some(Running { task, stop, control, stop_control }),
             dir: Some(dir),
         }
     }
@@ -244,9 +264,11 @@ impl TestAuth {
     ///
     /// As [`TestAuth::start`].
     pub async fn restart(mut self) -> TestAuth {
-        if let Some(Running { task, stop }) = self.server.take() {
+        if let Some(Running { task, stop, control, stop_control }) = self.server.take() {
             let _ = stop.send(());
             let _ = task.await;
+            let _ = stop_control.send(());
+            let _ = control.await;
         }
         let dir = self.dir.take().expect("the directory");
         let (clock, patch, with_test_routes) = (self.clock.clone(), self.patch.clone(), self.with_test_routes);
@@ -449,12 +471,55 @@ impl TestAuth {
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+
+    /// The data directory of the server: the database, the key file and the control socket are there.
+    ///
+    /// # Panics
+    ///
+    /// Never while the value lives: the directory goes only in [`TestAuth::restart`].
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        self.dir.as_ref().map(tempfile::TempDir::path).expect("the directory")
+    }
+
+    /// One request of `request` (one JSON line) on the control socket, and the answer.
+    ///
+    /// # Panics
+    ///
+    /// When the socket fails or the answer is not JSON.
+    pub async fn control(&self, request: &Value) -> Value {
+        let mut line = request.to_string().into_bytes();
+        line.push(b'\n');
+        self.control_bytes(&line).await
+    }
+
+    /// `bytes` as they are on the control socket, then the end of the writes, and the answer.
+    ///
+    /// # Panics
+    ///
+    /// As [`TestAuth::control`].
+    pub async fn control_bytes(&self, bytes: &[u8]) -> Value {
+        let path = self.data_dir().join(crate::control::CONTROL_SOCKET);
+        let mut stream = tokio::net::UnixStream::connect(&path).await.expect("a connection to the control socket");
+        // The server may answer before it read each byte (a line that is too long); the answer is read all the same.
+        let _ = stream.write_all(bytes).await;
+        let _ = stream.shutdown().await;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        serde_json::from_slice(&answer).unwrap_or_else(|_| panic!("no JSON answer: {}", String::from_utf8_lossy(&answer)))
+    }
+
+    /// Sets or clears a gate inside `control::dispatch`.
+    pub fn set_control_gate(&self, gate: Option<ControlGate>) {
+        self.auth.set_control_gate(gate);
+    }
 }
 
 impl Drop for TestAuth {
     fn drop(&mut self) {
         if let Some(running) = &self.server {
             running.task.abort();
+            running.control.abort();
         }
     }
 }

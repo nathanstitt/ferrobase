@@ -4,6 +4,7 @@
 //! reverse migrations and print schemas.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+pub mod auth_command;
 pub mod build_command;
 pub mod build_native_command;
 pub mod core_package;
@@ -150,6 +151,17 @@ fn ferrobase_environment() -> anyhow::Result<BTreeMap<String, String>> {
 /// Loads the start-time settings from the flags, the process env, the `.env` file and the app's `package.json`
 /// (spec section 24.1), and the `FERROBASE_` values of the env and the `.env` file (the master key reads them).
 fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &AuthStart) -> anyhow::Result<(AuthSettings, EnvValues)> {
+    load_auth_settings_of(Some(app), data, prebuilt, start)
+}
+
+/// As [`load_auth_settings`], for a command that may have no app directory (`ferrobase auth` with no `--app`): then
+/// no `package.json` is read.
+pub(crate) fn load_auth_settings_of(
+    app: Option<&Path>,
+    data: &Path,
+    prebuilt: Option<&Path>,
+    start: &AuthStart,
+) -> anyhow::Result<(AuthSettings, EnvValues)> {
     let process = ferrobase_environment()?;
     let default_file = data.join(".env");
     let env_file = match &start.env_file {
@@ -157,14 +169,16 @@ fn load_auth_settings(app: &Path, data: &Path, prebuilt: Option<&Path>, start: &
         None => std::fs::symlink_metadata(&default_file).is_ok().then_some(default_file),
     };
     let file = match env_file {
-        Some(path) => ferrobase_auth::envfile::read(&path, app, prebuilt).map_err(|error| anyhow::anyhow!(error.message))?,
+        Some(path) => ferrobase_auth::envfile::read_with(&path, app, prebuilt).map_err(|error| anyhow::anyhow!(error.message))?,
         None => BTreeMap::new(),
     };
-    let package_path = app.join("package.json");
-    let package_json = match std::fs::read_to_string(&package_path) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
-        Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+    let package_json = match app.map(|app| app.join("package.json")) {
+        None => serde_json::Value::Null,
+        Some(package_path) => match std::fs::read_to_string(&package_path) {
+            Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", package_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
+            Err(error) => return Err(anyhow::Error::new(error).context(format!("cannot read {}", package_path.display()))),
+        },
     };
     let sources = Sources { flags: start.flags.clone(), env: EnvValues::new(process, file), package_json };
     let settings = AuthSettings::load(&sources).map_err(|error| anyhow::anyhow!(error.message))?;
@@ -494,6 +508,9 @@ pub async fn serve(
         sockets: Arc::new(NoSockets),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    // The control socket (spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
+    // through it while the server runs.
+    let control = start_control(auth.clone(), data).await?;
     let auth_http = HttpState::new(auth, hub.clone());
 
     let listener =
@@ -504,8 +521,69 @@ pub async fn serve(
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
     let app = http::app_router(hub, auth_http, site).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(ferrobase_sync::server::listener(listener), app).await?;
+    tokio::select! {
+        served = axum::serve(ferrobase_sync::server::listener(listener), app) => served?,
+        () = stop_signal() => tracing::info!("stop signal: the server stops"),
+    }
+    // A clean exit removes the socket file.
+    control.stop().await;
     Ok(())
+}
+
+/// The control socket of a running server, and the signal that stops it.
+struct Control {
+    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Control {
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        let _ = self.task.await;
+    }
+}
+
+/// Starts the control socket of `data` and returns when its file is bound with mode 0600.
+async fn start_control(auth: Arc<Auth>, data: &Path) -> anyhow::Result<Control> {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+    let (failed, failure) = tokio::sync::oneshot::channel::<String>();
+    let data = data.to_path_buf();
+    let task = tokio::spawn(async move {
+        // `serve` polls its stop signal first right after the bind.
+        let served = ferrobase_auth::control::serve(auth, &data, async move {
+            let _ = bound.send(());
+            let _ = stopped.await;
+        })
+        .await;
+        if let Err(error) = served {
+            let _ = failed.send(error.message);
+        }
+    });
+    tokio::select! {
+        Ok(()) = is_bound => Ok(Control { task, stop }),
+        Ok(message) = failure => bail!("the control socket did not start: {message}"),
+        else => bail!("the control socket did not start"),
+    }
+}
+
+/// Ends at SIGINT or SIGTERM: the server then stops and removes its control socket.
+async fn stop_signal() {
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "SIGTERM cannot be caught; the server stops on SIGINT only");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        () = terminate => {},
+    }
 }
 
 #[cfg(test)]

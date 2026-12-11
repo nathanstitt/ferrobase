@@ -8,6 +8,7 @@ compile_error!(
 );
 
 pub mod account;
+pub mod control;
 pub mod envfile;
 pub mod error;
 pub mod events;
@@ -17,6 +18,7 @@ pub mod keys;
 pub mod mail;
 mod mfa;
 pub mod names;
+pub mod ops;
 pub mod password;
 pub mod random;
 pub mod schema;

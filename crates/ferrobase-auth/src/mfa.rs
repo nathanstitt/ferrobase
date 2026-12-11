@@ -16,6 +16,6 @@ use crate::{
 ///
 /// The errors of [`Auth::start_session`].
 pub(crate) fn after_first_factor(auth: &Auth, user: &UserId, method: &str, request: &Request<'_>) -> AuthResult<SignedIn> {
-    auth.start_session(Grant::FirstFactorDone, NewSession { user, kind: SessionKind::User, method, mfa: false, request })
+    auth.start_session(Grant::FirstFactorDone, NewSession { user, kind: SessionKind::User, method, mfa: false, request, actor: None })
         .map(SignedIn::Session)
 }

@@ -269,6 +269,9 @@ pub struct Auth {
     /// The timers of [`Auth::open`]; they stop when the service is dropped.
     pub(crate) timers: Mutex<Vec<Every>>,
     data: PathBuf,
+    /// The gate of the tests inside `control::dispatch`.
+    #[cfg(feature = "test-support")]
+    control_gate: Mutex<Option<crate::control::ControlGate>>,
 }
 
 impl fmt::Debug for Auth {
@@ -314,6 +317,8 @@ impl Auth {
             reports: tokio::sync::broadcast::channel(REPORTS).0,
             timers: Mutex::default(),
             data,
+            #[cfg(feature = "test-support")]
+            control_gate: Mutex::default(),
         });
         auth.fill_ended_set()?;
         auth.start_timers()?;
@@ -410,6 +415,18 @@ impl Auth {
     #[must_use]
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data
+    }
+
+    /// The gate of the tests inside `control::dispatch`, if one is set.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn control_gate(&self) -> Option<crate::control::ControlGate> {
+        self.control_gate.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Sets or clears the gate of the tests inside `control::dispatch`.
+    #[cfg(feature = "test-support")]
+    pub fn set_control_gate(&self, gate: Option<crate::control::ControlGate>) {
+        *self.control_gate.lock().unwrap_or_else(PoisonError::into_inner) = gate;
     }
 
     /// The longest life of a token that this server gives, in seconds: that of a session's access token, or that of an

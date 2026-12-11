@@ -85,9 +85,18 @@ fn unquoted(value: &str) -> &str {
 /// `storage`, with a message that names the file, when the file is inside `app` or `prebuilt`, fails a check of the
 /// module documentation, cannot be read, or has a line that is not `NAME=value` (the message names the line number).
 pub fn read(path: &Path, app: &Path, prebuilt: Option<&Path>) -> AuthResult<BTreeMap<String, String>> {
+    read_with(path, Some(app), prebuilt)
+}
+
+/// As [`read`], for a command that may have no app directory (`ferrobase auth` with no `--app`).
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_with(path: &Path, app: Option<&Path>, prebuilt: Option<&Path>) -> AuthResult<BTreeMap<String, String>> {
     let shown = path.display();
     let file = resolved(path);
-    for (dir, what) in [(Some(app), "the app directory"), (prebuilt, "the prebuilt directory")] {
+    for (dir, what) in [(app, "the app directory"), (prebuilt, "the prebuilt directory")] {
         if let Some(dir) = dir
             && file.starts_with(resolved(dir))
         {

@@ -113,6 +113,18 @@ impl KidReloads {
 pub(crate) enum Grant {
     /// The first factor is correct and no second factor is necessary. Only `mfa.rs` builds it.
     FirstFactorDone,
+    /// `ferrobase auth token` (spec 26.3): the CLI, whose authority is the data directory. Only `ops.rs` builds it.
+    Cli,
+}
+
+impl Grant {
+    /// The event that a session of this grant writes at its start (spec 23).
+    fn event(self) -> &'static str {
+        match self {
+            Grant::FirstFactorDone => "sign_in",
+            Grant::Cli => "token.cli",
+        }
+    }
 }
 
 /// A new session.
@@ -128,6 +140,8 @@ pub struct NewSession<'a> {
     pub mfa: bool,
     /// The request.
     pub request: &'a Request<'a>,
+    /// Who started the session, for its event; `None` for the user.
+    pub actor: Option<&'a Actor>,
 }
 
 /// Which sessions [`Auth::end_sessions`] ends. Only sessions that did not end yet.
@@ -427,9 +441,14 @@ impl Auth {
     /// # Errors
     ///
     /// `invalid_credentials` when the user is gone; `user_disabled`; `storage`.
-    pub(crate) fn start_session(&self, _grant: Grant, new: NewSession<'_>) -> AuthResult<SessionAnswer> {
+    pub(crate) fn start_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<SessionAnswer> {
         let now = self.timer.now_ms();
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
+        let (event, actor) = (grant.event(), new.actor.cloned());
+        let detail = match grant {
+            Grant::FirstFactorDone => json!({"method": new.method, "mfa": new.mfa}),
+            Grant::Cli => json!({"session": id}),
+        };
         let (refresh, hash) = new_refresh(&id, 0)?;
         let (access_token, expires_at) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
         let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
@@ -442,7 +461,7 @@ impl Auth {
             new.mfa.then_some(now),
             now.saturating_add(max_ms),
             source.clone(),
-            json!({"method": new.method, "mfa": new.mfa}),
+            detail,
         );
         let (_, found) = self
             .db
@@ -461,13 +480,13 @@ impl Auth {
                 let fields = EventFields {
                     at: now,
                     user: Some(&user_id),
-                    actor: None,
+                    actor: actor.as_ref(),
                     session: Some(&id),
                     api_token: None,
                     source: &source,
                     detail,
                 };
-                record_in(tx, "sign_in", fields)?;
+                record_in(tx, event, fields)?;
                 Ok(Some(Ok(user)))
             })
             .map_err(storage)?;

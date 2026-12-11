@@ -235,6 +235,13 @@ enum Command {
         #[command(subcommand)]
         command: DataCommand,
     },
+    /// Change users, sessions, keys and org settings. Through the control socket when a server runs on --data, else
+    /// directly under the lock of the data directory. A secret comes from stdin. Exit 0: done. Exit 1: an error; with
+    /// --json stdout holds {"ok": false, "error": {code, message}}. Exit 2: a usage error.
+    Auth {
+        #[command(subcommand)]
+        command: ferrobase::auth_command::AuthCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -373,6 +380,7 @@ impl Command {
                 | MigrateCommand::Down { json, .. } => *json,
             },
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
+            Command::Auth { command } => command.json(),
             _ => false,
         }
     }
@@ -382,7 +390,11 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } => "warn",
+            Command::Migrate { .. }
+            | Command::Schema { .. }
+            | Command::Data { .. }
+            | Command::Fingerprint { .. }
+            | Command::Auth { .. } => "warn",
         }
     }
 }
@@ -606,6 +618,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
+        Command::Auth { command } => ferrobase::auth_command::run(command).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),

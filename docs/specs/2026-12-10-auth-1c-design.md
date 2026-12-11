@@ -956,7 +956,8 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 
 - A Unix domain socket, `<data>/control.sock`, with mode 0600. The server makes it after it holds the data-directory lock and before the HTTP listener opens. It removes a socket file of an earlier process first (the lock proves that no other server uses it), and removes its own at a clean exit.
 - The server also reads the uid of the peer (`peer_cred`). A peer that is not the server's own uid or root gets `forbidden`.
-- **One request for each connection.** The client sends one line of JSON, at most 64 KiB, that ends with a line feed. The server sends one line of JSON and closes. A request that is not complete after 10 s is closed (`timeout`). At most 8 connections are served at a time; the next one waits.
+- **One request for each connection.** The client sends one line of JSON, at most 64 KiB, that ends with a line feed. The server sends one line of JSON and closes. A request that is not complete after 10 s is closed (`timeout`; a relative wait of the `Timer`, so a change of the wall clock does not stretch it). At most 8 connections are served at a time; the next one waits (it is not accepted until a place is free). Bytes after the line feed are `invalid_request`, and a key given two times in one object is `invalid_request`.
+- The server binds at `<data>/control.sock.tmp`, sets the mode 0600, and renames the file to `control.sock`. At SIGINT or SIGTERM `serve` stops and removes the file.
 
 ```json
 {"v":1,"op":"user.disable","args":{"user":"01JEXAMPLE0000000000000001"}}
@@ -993,7 +994,7 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 
 ### 26.3 The commands
 
-Each command takes `--data <dir>` and `--json`, and never prompts. A secret comes from stdin or a file, never from an argument. The exit code is 0 for success and 1 for an error; with `--json` the error is the JSON of the socket. "Both" means: through the socket when a server runs, else directly (26.1).
+Each command takes `--data <dir>` and `--json`, and never prompts. The direct path (no server) also reads `--app <dir>` (its `package.json` gives the start-time settings, such as the roles and the password rules), `--public-url <url>` (the issuer of the tokens of `auth token`; also `FERROBASE_HTTP_PUBLIC_URL`) and `--env-file <path>`, with the sources of section 24.1; through the socket the server's own settings apply (Task 11). The direct path runs the pending core migrations (with the checksum check of `serve`), `install`, and `Auth` with no sockets, and opens the database with the core schema only: it writes only `users` and the private tables. `--since` of `auth events` is in milliseconds since 1970. The value of `settings set` is read as JSON (`true`), else as text. A secret comes from stdin or a file, never from an argument. The exit code is 0 for success and 1 for an error; with `--json` the error is the JSON of the socket. "Both" means: through the socket when a server runs, else directly (26.1).
 
 | Command | Does | Mode |
 |---|---|---|

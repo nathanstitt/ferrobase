@@ -1,0 +1,482 @@
+//! The control socket (spec 26.1, 26.2, 28): the socket file and its mode, the uid of the peer, the bad requests, the
+//! bound of 8 connections, the list of ops, the user ops with the actor `cli`, the org settings, an imported hash, and
+//! no secret in a log line. No test waits on real time: the 10 s of a request is the `TestClock` of the server.
+use std::{
+    os::unix::fs::PermissionsExt as _,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use ferrobase_auth::{
+    control::{self, CONTROL_SOCKET, OPS},
+    test_support::{ControlGate, SettingsPatch, TestAuth, TestEvent},
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+/// The three timers of `Auth::open` sleep on the clock of the server.
+const TIMERS: usize = 3;
+
+fn own_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+fn error_code(answer: &Value) -> String {
+    assert_eq!(answer["ok"], false, "{answer}");
+    answer["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {answer}")).to_string()
+}
+
+fn result(answer: &Value) -> &Value {
+    assert_eq!(answer["ok"], true, "{answer}");
+    &answer["result"]
+}
+
+/// What a request could change: each `users` row, the events and the org settings.
+fn snapshot(auth: &TestAuth) -> String {
+    auth.database()
+        .auth_read(|conn| {
+            let mut text = String::new();
+            for sql in [
+                "SELECT json_group_array(json_array(id, role, superuser, disabled, _version)) FROM users",
+                "SELECT count(*) || '' FROM _auth_events",
+                "SELECT json_group_array(json_array(key, value)) FROM _settings",
+                "SELECT count(*) || '' FROM _credentials",
+            ] {
+                text.push_str(&conn.query_row(sql, [], |row| row.get::<_, String>(0))?);
+                text.push('|');
+            }
+            Ok(text)
+        })
+        .expect("the snapshot")
+}
+
+fn cli_events<'a>(events: &'a [TestEvent], name: &str) -> Vec<&'a TestEvent> {
+    events.iter().filter(|event| event.event == name).collect()
+}
+
+/// Spec 26.2 and spec 28 `control_socket_file`: the file is in the data directory with mode 0600; a start replaces a
+/// file of an earlier process; a clean exit removes it.
+#[tokio::test]
+async fn control_socket_file() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    let mode = std::fs::symlink_metadata(&path).expect("the socket file").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the mode of {}", path.display());
+    assert!(!auth.data_dir().join("control.sock.tmp").exists(), "the temporary name is gone");
+    // A start on a directory with a file of an earlier process, and a clean exit.
+    let dir = tempfile::tempdir().expect("dir");
+    let stale = dir.path().join(CONTROL_SOCKET);
+    std::fs::write(&stale, b"left by an earlier process").expect("a stale file");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    // `serve` polls its stop signal first after the bind: the test waits for that poll.
+    let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn({
+        let (auth, data) = (auth.auth().clone(), dir.path().to_path_buf());
+        async move {
+            control::serve(auth, &data, async move {
+                let _ = bound.send(());
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    is_bound.await.expect("the server bound its socket");
+    // The new socket answers: the stale file was replaced.
+    let answer = control_at(&stale, b"{\"v\":1,\"op\":\"ping\"}\n").await;
+    assert_eq!(result(&answer)["pid"], std::process::id());
+    stop.send(()).expect("the server runs");
+    server.await.expect("the task").expect("a clean exit");
+    assert!(!stale.exists(), "a clean exit removes the socket file");
+}
+
+/// One request on the socket at `path`, and its answer.
+async fn control_at(path: &std::path::Path, line: &[u8]) -> Value {
+    let mut stream = tokio::net::UnixStream::connect(path).await.expect("a connection");
+    stream.write_all(line).await.expect("the request");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("the answer");
+    serde_json::from_slice(&answer).unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&answer)))
+}
+
+/// Spec 26.2 and spec 28 `control_peer_uid`: the check takes the own uid and root, and refuses each other uid. The
+/// positive control is a request of the own uid.
+#[tokio::test]
+async fn control_peer_uid() {
+    let own = own_uid();
+    assert!(control::peer_allowed(own, own));
+    assert!(control::peer_allowed(0, own), "root");
+    assert!(!control::peer_allowed(own.wrapping_add(1), own));
+    assert!(!control::peer_allowed(65_534, 1000));
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    assert_eq!(auth.control(&json!({"v": 1, "op": "ping"})).await["ok"], true);
+}
+
+/// Spec 26.2: `ping` answers the version, the protocol and the process id.
+#[tokio::test]
+async fn control_ping() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let answer = auth.control(&json!({"v": 1, "op": "ping"})).await;
+    let answer = result(&answer);
+    assert_eq!(answer["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(answer["protocol"], ferrobase_sync::protocol::PROTOCOL_VERSION);
+    assert_eq!(answer["pid"], std::process::id());
+}
+
+/// Spec 26.2 and spec 28 `control_bad_requests`: each bad request gets its code or a close, and no row changes. The
+/// positive control is a right request, which changes a row.
+#[tokio::test]
+async fn control_bad_requests() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let before = snapshot(&auth);
+    let set = br#"{"v":1,"op":"settings.set","args":{"key":"requireMfa","value":true}}"#;
+    let mut long = Vec::from(&br#"{"v":1,"op":"ping","args":{"pad":""#[..]);
+    long.extend(std::iter::repeat_n(b'x', 65 * 1024));
+    long.extend_from_slice(b"\"}}\n");
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("no JSON", b"not json\n".to_vec(), "invalid_request"),
+        ("two lines", [&set[..], b"\n", &set[..], b"\n"].concat(), "invalid_request"),
+        ("an unknown op", b"{\"v\":1,\"op\":\"user.explode\",\"args\":{}}\n".to_vec(), "unknown_op"),
+        ("v 2", [&br#"{"v":2,"op":"settings.set","args":{"key":"requireMfa","value":true}}"#[..], b"\n"].concat(), "unsupported_version"),
+        ("a line of 65 KiB", long, "too_large"),
+        ("no v", b"{\"op\":\"ping\"}\n".to_vec(), "invalid_request"),
+        (
+            "a key two times",
+            [&br#"{"v":1,"op":"settings.set","op":"settings.set","args":{"key":"requireMfa","value":true}}"#[..], b"\n"].concat(),
+            "invalid_request",
+        ),
+        ("no line end", set.to_vec(), "invalid_request"),
+    ];
+    assert!(!cases.is_empty());
+    for (what, bytes, code) in cases {
+        let answer = auth.control_bytes(&bytes).await;
+        assert_eq!(error_code(&answer), code, "{what}: {answer}");
+        assert_eq!(snapshot(&auth), before, "{what}: no row changes");
+    }
+    // A request that never ends: the server closes it after 10 s of its clock, with `timeout`.
+    let mut stream = tokio::net::UnixStream::connect(auth.data_dir().join(CONTROL_SOCKET)).await.expect("a connection");
+    stream.write_all(br#"{"v":1,"op":"settings.set","#).await.expect("a part");
+    auth.clock().sleeping(TIMERS + 1).await;
+    auth.clock().advance(Duration::from_secs(10));
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.expect("the close");
+    let answer: Value = serde_json::from_slice(&answer).expect("an answer line");
+    assert_eq!(error_code(&answer), "timeout");
+    assert_eq!(snapshot(&auth), before, "the request that never ends changes nothing");
+    // The positive control.
+    let answer = auth.control_bytes(&[&set[..], b"\n"].concat()).await;
+    assert_eq!(result(&answer)["value"], true);
+    assert_ne!(snapshot(&auth), before, "a right request changes a row");
+}
+
+/// Spec 26.2 and plan Task 11: at most 8 connections are served at a time; the next one waits. Each request holds a
+/// gate inside `dispatch`: 8 are inside and the 9th has no answer; one gate opens, and the 9th goes in.
+#[tokio::test]
+async fn control_serves_8_at_a_time() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let gate = ControlGate::default();
+    auth.set_control_gate(Some(gate.clone()));
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let path = path.clone();
+        tasks.push(tokio::spawn(async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }));
+    }
+    gate.entered(8).await;
+    let mut ninth = tokio::net::UnixStream::connect(&path).await.expect("the 9th connection");
+    ninth.write_all(b"{\"v\":1,\"op\":\"ping\"}\n").await.expect("the 9th request");
+    let mut byte = [0_u8; 1];
+    assert!(matches!(ninth.try_read(&mut byte), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock), "the 9th has no answer");
+    assert_eq!(gate.inside(), 8);
+    gate.open(1);
+    gate.entered(9).await;
+    gate.open(8);
+    for task in tasks {
+        assert_eq!(task.await.expect("the task")["ok"], true);
+    }
+    let mut answer = Vec::new();
+    ninth.read_to_end(&mut answer).await.expect("the 9th answer");
+    assert_eq!(serde_json::from_slice::<Value>(&answer).expect("JSON")["ok"], true);
+}
+
+/// Plan Task 11: `OPS` is the list of this task, and each name gets an answer that is not `unknown_op`.
+#[tokio::test]
+async fn control_ops_list() {
+    let expected = [
+        "ping",
+        "user.create",
+        "user.set_password",
+        "user.set_role",
+        "user.set_superuser",
+        "user.disable",
+        "user.enable",
+        "user.delete",
+        "user.end_sessions",
+        "session.token",
+        "key.rotate",
+        "settings.get",
+        "settings.set",
+        "events.list",
+    ];
+    assert_eq!(OPS, expected);
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    for op in OPS {
+        let answer = auth.control(&json!({"v": 1, "op": op, "args": {}})).await;
+        if answer["ok"] == false {
+            assert_ne!(error_code(&answer), "unknown_op", "{op}");
+        }
+    }
+}
+
+/// Spec 26.2 and plan Task 11 `control_user_ops`: each user op writes its row and its event with the actor `cli` and
+/// the uid, and answers the count of the sessions that it ended.
+#[tokio::test]
+async fn control_user_ops() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let _keep = auth.make_superuser().await;
+    let uid = own_uid();
+    let password = "a long password of the cli user";
+    let created = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "Cli.User@Example.TEST", "role": "member", "password": password, "name": "Cli User"}}))
+        .await;
+    let created = result(&created).clone();
+    assert_eq!(created["created"], true);
+    let id = created["user"]["id"].as_str().expect("an id").to_string();
+    assert!(ferrobase_data::is_ulid(&id), "{id}");
+    assert_eq!(created["user"]["email"], "cli.user@example.test");
+    let test_user = ferrobase_auth::test_support::TestUser {
+        id: id.clone(),
+        email: "cli.user@example.test".into(),
+        username: None,
+        password: password.into(),
+    };
+    // The same values again: success with no change (N7); other values: `conflict`.
+    let again = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "cli.user@example.test", "role": "member", "password": password}}))
+        .await;
+    assert_eq!(result(&again)["created"], false);
+    let other = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "cli.user@example.test", "role": "admin", "password": password}}))
+        .await;
+    assert_eq!(error_code(&other), "conflict");
+
+    // set_password ends the sessions.
+    let first = auth.sign_in(&test_user).await;
+    auth.sign_in(&test_user).await;
+    let new_password = "another long password of the cli user";
+    let set = auth.control(&json!({"v": 1, "op": "user.set_password", "args": {"user": id, "password": new_password}})).await;
+    assert_eq!(result(&set)["sessionsEnded"], 2);
+    let reply = auth.http().with_bearer(&first.access_token).get("/api/auth/me").await;
+    assert_eq!(reply.json()["error"]["code"], "session_ended");
+    let test_user = ferrobase_auth::test_support::TestUser { password: new_password.into(), ..test_user };
+    let weak = auth.control(&json!({"v": 1, "op": "user.set_password", "args": {"user": id, "password": "short"}})).await;
+    assert_eq!(error_code(&weak), "weak_password");
+
+    // set_role, by email.
+    let role = auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": "cli.user@example.test", "role": "admin"}})).await;
+    assert_eq!(result(&role)["user"]["role"], "admin");
+    let bad_role = auth.control(&json!({"v": 1, "op": "user.set_role", "args": {"user": id, "role": "Not A Role"}})).await;
+    assert_eq!(error_code(&bad_role), "invalid_role");
+
+    // set_superuser on and off.
+    let on = auth.control(&json!({"v": 1, "op": "user.set_superuser", "args": {"user": id, "on": true}})).await;
+    assert_eq!(result(&on)["user"]["superuser"], true);
+    let off = auth.control(&json!({"v": 1, "op": "user.set_superuser", "args": {"user": id, "on": false}})).await;
+    assert_eq!(result(&off)["user"]["superuser"], false);
+
+    // disable ends the sessions; enable.
+    let signed = auth.sign_in(&test_user).await;
+    let disabled = auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": id}})).await;
+    assert_eq!(result(&disabled)["sessionsEnded"], 1);
+    assert_eq!(result(&disabled)["user"]["id"], id.as_str());
+    let reply = auth.http().with_bearer(&signed.access_token).get("/api/auth/me").await;
+    assert_eq!(reply.json()["error"]["code"], "session_ended");
+    let enabled = auth.control(&json!({"v": 1, "op": "user.enable", "args": {"user": id}})).await;
+    assert_eq!(result(&enabled)["sessionsEnded"], 0);
+
+    // end_sessions.
+    auth.sign_in(&test_user).await;
+    auth.sign_in(&test_user).await;
+    let ended = auth.control(&json!({"v": 1, "op": "user.end_sessions", "args": {"user": id}})).await;
+    assert_eq!(result(&ended)["sessionsEnded"], 2);
+
+    // session.token: a session with the method `cli`, without and with a refresh token.
+    let token = auth.control(&json!({"v": 1, "op": "session.token", "args": {"user": id}})).await;
+    let token = result(&token).clone();
+    assert!(token.get("refreshToken").is_none(), "{token}");
+    let me = auth.http().with_bearer(token["accessToken"].as_str().expect("accessToken")).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "{me:?}");
+    assert_eq!(me.json()["user"]["id"], id.as_str());
+    let with_refresh = auth.control(&json!({"v": 1, "op": "session.token", "args": {"user": id, "refresh": true}})).await;
+    assert!(result(&with_refresh)["refreshToken"].as_str().is_some_and(|text| text.starts_with("fb_rt_")));
+
+    // key.rotate.
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate"})).await;
+    let kid = result(&rotated)["kid"].as_str().expect("a kid").to_string();
+    assert_eq!(auth.auth().keys().signer_kid(), kid, "the server signs with the new key at once");
+
+    // events.list.
+    let listed = auth.control(&json!({"v": 1, "op": "events.list", "args": {"user": id, "limit": 5}})).await;
+    let listed = result(&listed)["events"].as_array().expect("events").clone();
+    assert!(!listed.is_empty() && listed.len() <= 5, "{listed:?}");
+
+    // delete: the access token fails at once.
+    let last = auth.sign_in(&test_user).await;
+    let deleted = auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": id}})).await;
+    assert_eq!(result(&deleted), &json!({}));
+    let reply = auth.http().with_bearer(&last.access_token).get("/api/auth/me").await;
+    assert_eq!(reply.json()["error"]["code"], "session_ended");
+    let gone = auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": id}})).await;
+    assert_eq!(error_code(&gone), "not_found");
+
+    // The events, each with the actor `cli` and the uid.
+    let events = auth.events();
+    for name in [
+        "password.set",
+        "user.role_changed",
+        "user.superuser_changed",
+        "user.disabled",
+        "user.enabled",
+        "sign_out.all",
+        "token.cli",
+        "key.rotated",
+        "user.deleted",
+    ] {
+        let rows = cli_events(&events, name);
+        assert!(!rows.is_empty(), "{name}: {events:?}");
+        for row in rows {
+            assert_eq!(row.actor.as_deref(), Some("cli"), "{name}");
+            assert_eq!(row.detail["uid"], uid, "{name}");
+        }
+    }
+    let changed = cli_events(&events, "user.role_changed");
+    assert_eq!((changed[0].detail["old"].as_str(), changed[0].detail["new"].as_str()), (Some("member"), Some("admin")));
+}
+
+/// Spec 26.2 and plan Task 11: the last superuser cannot lose the flag, be disabled or be deleted through the socket.
+#[tokio::test]
+async fn control_last_superuser() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let before = snapshot(&auth);
+    for (op, args) in [
+        ("user.set_superuser", json!({"user": root.id, "on": false})),
+        ("user.disable", json!({"user": root.id})),
+        ("user.delete", json!({"user": root.id})),
+    ] {
+        let answer = auth.control(&json!({"v": 1, "op": op, "args": args})).await;
+        assert_eq!(error_code(&answer), "last_superuser", "{op}");
+        assert_eq!(snapshot(&auth), before, "{op}");
+    }
+    // The positive control: with a second superuser, the first can go.
+    let second = auth.make_superuser().await;
+    assert_eq!(auth.control(&json!({"v": 1, "op": "user.disable", "args": {"user": root.id}})).await["ok"], true);
+    assert_eq!(auth.control(&json!({"v": 1, "op": "user.delete", "args": {"user": second.id}})).await["error"]["code"], "last_superuser");
+}
+
+/// Spec 26.2 and plan Task 11 `control_settings`: `settings.set requireMfa true` writes the row and the event
+/// `mfa.required_changed` with the actor `cli`. (The sign-in effect comes in Task 25.)
+#[tokio::test]
+async fn control_settings() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    assert_eq!(result(&auth.control(&json!({"v": 1, "op": "settings.get"})).await), &json!({"requireMfa": false}));
+    let set = auth.control(&json!({"v": 1, "op": "settings.set", "args": {"key": "requireMfa", "value": true}})).await;
+    assert_eq!(result(&set), &json!({"key": "requireMfa", "value": true}));
+    assert!(ferrobase_auth::settings::OrgSettings::require_mfa(auth.database()).expect("the setting"));
+    assert_eq!(result(&auth.control(&json!({"v": 1, "op": "settings.get"})).await), &json!({"requireMfa": true}));
+    let events = auth.events();
+    let changed = cli_events(&events, "mfa.required_changed");
+    assert_eq!(changed.len(), 1, "{events:?}");
+    assert_eq!(changed[0].actor.as_deref(), Some("cli"));
+    assert_eq!(changed[0].detail["value"], true);
+    for bad in [json!({"key": "requireMfa", "value": "yes"}), json!({"key": "otherKey", "value": true})] {
+        let answer = auth.control(&json!({"v": 1, "op": "settings.set", "args": bad})).await;
+        assert_eq!(error_code(&answer), "invalid_request", "{bad}");
+    }
+}
+
+/// Spec 26.2 and plan Task 11 `control_password_hash`: `user.create` with `passwordHash` of an Argon2id PHC text: the
+/// user signs in with that password; a bcrypt text is refused.
+#[tokio::test]
+async fn control_password_hash() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let password = "the imported password of this user";
+    let phc = auth.auth().hasher().hash(password).await.expect("a hash");
+    let created = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "imported@example.test", "role": "member", "passwordHash": phc}}))
+        .await;
+    let id = result(&created)["user"]["id"].as_str().expect("id").to_string();
+    let user =
+        ferrobase_auth::test_support::TestUser { id, email: "imported@example.test".into(), username: None, password: password.into() };
+    auth.sign_in(&user).await;
+    let bcrypt = "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW";
+    let refused = auth
+        .control(&json!({"v": 1, "op": "user.create", "args": {"email": "bcrypt@example.test", "role": "member", "passwordHash": bcrypt}}))
+        .await;
+    assert_eq!(error_code(&refused), "invalid_request");
+    let both = auth.control(&json!({"v": 1, "op": "user.create", "args": {"email": "both@example.test", "role": "member", "passwordHash": phc, "password": password}})).await;
+    assert_eq!(error_code(&both), "invalid_request", "one of password and passwordHash");
+}
+
+/// The log lines of this test binary: one subscriber for the whole process.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn log_lines() -> &'static Lines {
+    static LINES: OnceLock<Lines> = OnceLock::new();
+    LINES.get_or_init(|| {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber =
+            tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
+        lines
+    })
+}
+
+/// Spec 26.2 and spec 28 `control_no_secret_in_logs` (the `set-password` part): the log and the events have no
+/// password of a request.
+#[tokio::test]
+async fn control_no_secret_in_logs() {
+    let lines = log_lines();
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let marked = "MARKcli-password-5b4a3c2d1e0f";
+    let set = auth.control(&json!({"v": 1, "op": "user.set_password", "args": {"user": user.id, "password": marked}})).await;
+    assert_eq!(set["ok"], true, "{set}");
+    let refused = auth.control(&json!({"v": 1, "op": "user.set_password", "args": {"user": user.id, "password": "MARKshort"}})).await;
+    assert_eq!(error_code(&refused), "weak_password");
+    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    assert!(logged.contains("user.set_password"), "the op is logged: {logged}");
+    assert!(!logged.contains("MARK"), "a password in the log");
+    let events = format!("{:?}", auth.events());
+    assert!(events.contains("password.set"));
+    assert!(!events.contains("MARK"), "a password in an event");
+    assert!(!refused.to_string().contains("MARK"), "a password in the answer");
+}
+
+/// Fact B13 and plan Task 11, macOS only: the mode of the socket, `peer_cred`, and a path of the test's temporary
+/// directory below the 104 bytes of `sun_path`.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn control_socket_on_macos() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    assert!(path.as_os_str().len() < 104, "{}", path.display());
+    let mode = std::fs::symlink_metadata(&path).expect("the socket").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let stream = tokio::net::UnixStream::connect(&path).await.expect("a connection");
+    assert_eq!(stream.peer_cred().expect("peer_cred").uid(), own_uid());
+    drop(stream);
+    assert_eq!(auth.control(&json!({"v": 1, "op": "ping"})).await["ok"], true, "the server read the uid of the peer");
+}

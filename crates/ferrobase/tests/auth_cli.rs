@@ -1,0 +1,285 @@
+//! `ferrobase auth` with the real binary (spec 26): with no server it takes the lock and works directly; beside a
+//! server it goes through the control socket; with the lock held and no socket it writes nothing.
+mod common;
+
+use std::{
+    io::Write as _,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use common::{EXAMPLE, example_copy, exit_output, ferrobase, start_app};
+use serde_json::{Value, json};
+
+/// The public URL of the direct path: the one of the test servers.
+const PUBLIC_URL: &str = common::PUBLIC_URL;
+
+/// `ferrobase auth <args> --data <data> --public-url <url>`, with `stdin` as its standard input.
+fn auth(data: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut command: Command = ferrobase(&["auth"]);
+    command.args(args).args(["--data", data.to_str().expect("a path"), "--public-url", PUBLIC_URL]);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the command");
+    child.stdin.take().expect("stdin").write_all(stdin.as_bytes()).expect("the input");
+    child.wait_with_output().expect("the output")
+}
+
+/// The JSON line of a command with `--json`.
+fn json_of(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "not one JSON line: stdout {:?} stderr {:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// The result of a command with `--json` that succeeded.
+fn ok(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(0), "stderr {:?}", String::from_utf8_lossy(&output.stderr));
+    let answer = json_of(output);
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer["result"].clone()
+}
+
+/// The error code of a command with `--json` that failed: exit code 1 and the JSON of the socket.
+fn failed(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(1), "stderr {:?}", String::from_utf8_lossy(&output.stderr));
+    let answer = json_of(output);
+    assert_eq!(answer["ok"], false, "{answer}");
+    answer["error"]["code"].as_str().expect("a code").to_string()
+}
+
+const PASSWORD: &str = "a long password of a cli user";
+
+fn create(data: &Path, email: &str, role: &str) -> Value {
+    ok(&auth(data, &["create-user", "--email", email, "--role", role, "--password-stdin", "--json"], &format!("{PASSWORD}\n")))
+}
+
+/// A read-only connection to the database of `data`.
+fn read_db(data: &Path) -> rusqlite::Connection {
+    ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("the database")
+}
+
+/// The bytes of each file of the database directory.
+fn database_bytes(data: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(data.join("db"))
+        .expect("the database directory")
+        .map(|entry| {
+            let entry = entry.expect("an entry");
+            (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).expect("the file"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// `POST` of `body` as JSON; the status and the body.
+fn post(url: &str, body: &Value) -> (u16, Value) {
+    let answer = ureq::post(url).set("Content-Type", "application/json").send_string(&body.to_string());
+    let response = match answer {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{url}: {error}"),
+    };
+    let status = response.status();
+    (status, serde_json::from_str(&response.into_string().expect("a body")).expect("JSON"))
+}
+
+/// `GET` with a bearer; the status and the body.
+fn get_with(url: &str, token: &str) -> (u16, Value) {
+    let response = match ureq::get(url).set("Authorization", &format!("Bearer {token}")).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(error) => panic!("{url}: {error}"),
+    };
+    let status = response.status();
+    (status, serde_json::from_str(&response.into_string().expect("a body")).expect("JSON"))
+}
+
+/// Spec 26.1 and spec 28 `cli_without_server`: `create-user`, `disable` and `settings set` with no server. The rows
+/// have `_seq` and a tombstone as a system write gives; the events have the actor `cli`; a server that starts then
+/// serves the result.
+#[test]
+fn cli_without_server() {
+    let data = tempfile::tempdir().expect("data");
+    let alice = create(data.path(), "alice@example.test", "member");
+    let carol = create(data.path(), "carol@example.test", "member");
+    let bob = create(data.path(), "bob@example.test", "member");
+    let alice_id = alice["user"]["id"].as_str().expect("id").to_string();
+    let bob_id = bob["user"]["id"].as_str().expect("id").to_string();
+    assert_eq!(carol["created"], true);
+    ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
+    ok(&auth(data.path(), &["delete-user", "--user", &bob_id, "--json"], ""));
+    // `--app` gives the settings of the app's package.json on the direct path.
+    let app = example_copy();
+    ok(&auth(data.path(), &["settings", "set", "requireMfa", "true", "--json", "--app", app.path().to_str().expect("a path")], ""));
+    {
+        let db = read_db(data.path());
+        let (seq, disabled): (i64, bool) = db
+            .query_row("SELECT _seq, disabled FROM users WHERE id = ?1", [&alice_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("alice");
+        assert!(seq > 0, "the system write gave the row a _seq");
+        assert!(disabled);
+        let tombstones: i64 =
+            db.query_row("SELECT count(*) FROM _tombstones WHERE id = ?1", [&bob_id], |row| row.get(0)).expect("the tombstones");
+        assert_eq!(tombstones, 1, "the delete left a tombstone");
+        let actors: Vec<(String, Option<String>)> = db
+            .prepare("SELECT event, actor FROM _auth_events ORDER BY id")
+            .expect("events")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("events")
+            .collect::<rusqlite::Result<_>>()
+            .expect("events");
+        for name in ["password.set", "user.disabled", "user.deleted", "mfa.required_changed"] {
+            let rows: Vec<_> = actors.iter().filter(|(event, _)| event == name).collect();
+            assert!(!rows.is_empty(), "{name}: {actors:?}");
+            assert!(rows.iter().all(|(_, actor)| actor.as_deref() == Some("cli")), "{name}: {actors:?}");
+        }
+    }
+    let server = start_app(app.path(), data.path());
+    assert!(data.path().join("control.sock").exists(), "the server made the control socket");
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "carol@example.test", "password": PASSWORD}));
+    assert_eq!(status, 200, "{body}");
+    let (status, me) = get_with(&format!("{}/api/auth/me", server.url), body["accessToken"].as_str().expect("accessToken"));
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["mfa"]["required"], true, "the org setting of the CLI");
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    assert_eq!((status, body["error"]["code"].as_str()), (403, Some("user_disabled")));
+}
+
+/// Spec 26.1 and spec 28 `cli_lock_held_no_socket`: a process holds the lock and has no socket; the command exits 1
+/// with `server_unreachable`, and the database file is unchanged.
+#[test]
+fn cli_lock_held_no_socket() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    let before = database_bytes(data.path());
+    assert!(!before.is_empty());
+    let lock = std::fs::OpenOptions::new().write(true).open(data.path().join("lock")).expect("the lock file");
+    lock.try_lock().expect("the lock");
+    let output = auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], "");
+    assert_eq!(failed(&output), "server_unreachable");
+    assert_eq!(database_bytes(data.path()), before, "the database is unchanged");
+    // The positive control: with the lock free, the same command works.
+    drop(lock);
+    ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
+}
+
+/// Spec 26.3 (N7): `create-user` with the same values is success; other values are an error with no change.
+#[test]
+fn cli_create_user_is_idempotent() {
+    let data = tempfile::tempdir().expect("data");
+    let first = create(data.path(), "alice@example.test", "member");
+    assert_eq!(first["created"], true);
+    let again = create(data.path(), "Alice@Example.TEST", "member");
+    assert_eq!(again["created"], false);
+    assert_eq!(again["user"]["id"], first["user"]["id"]);
+    let other =
+        auth(data.path(), &["create-user", "--email", "alice@example.test", "--role", "admin", "--password-stdin", "--json"], PASSWORD);
+    assert_eq!(failed(&other), "conflict");
+    let role: String = read_db(data.path()).query_row("SELECT role FROM users", [], |row| row.get(0)).expect("the role");
+    assert_eq!(role, "member", "no change");
+}
+
+/// Spec 26.3: a secret comes from stdin, never from an argument: `--password x` is a usage error.
+#[test]
+fn cli_password_from_stdin_only() {
+    let data = tempfile::tempdir().expect("data");
+    let output = auth(data.path(), &["create-user", "--email", "a@example.test", "--role", "member", "--password", PASSWORD], "");
+    assert_eq!(output.status.code(), Some(2), "a usage error: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(!data.path().join("db").exists(), "nothing was written");
+    let data_arg = data.path().to_str().expect("a path");
+    let output = exit_output(&mut ferrobase(&["auth", "set-password", "--data", data_arg, "--user", "a@example.test", PASSWORD]));
+    assert_eq!(output.status.code(), Some(2), "a password as an argument");
+    // The positive control: the same command with the password on stdin works.
+    create(data.path(), "a@example.test", "member");
+    let output =
+        auth(data.path(), &["set-password", "--user", "a@example.test", "--password-stdin", "--json"], "another long password here\n");
+    assert_eq!(ok(&output)["sessionsEnded"], 0);
+}
+
+/// Spec 26.3: `--password-hash-stdin` takes an Argon2id PHC text; the user signs in with its password.
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_password_hash_stdin() {
+    let data = tempfile::tempdir().expect("data");
+    let settings = ferrobase_auth::settings::AuthSettings::load(&ferrobase_auth::settings::Sources {
+        flags: vec![("http.publicUrl".into(), PUBLIC_URL.into())],
+        env: ferrobase_auth::secrets::EnvValues::default(),
+        package_json: Value::Null,
+    })
+    .expect("the settings");
+    let hasher = ferrobase_auth::password::Hasher::new(&settings).expect("a hasher");
+    let phc = hasher.hash(PASSWORD).await.expect("a hash");
+    let created = ok(&auth(
+        data.path(),
+        &["create-user", "--email", "imported@example.test", "--role", "member", "--password-hash-stdin", "--json"],
+        &format!("{phc}\n"),
+    ));
+    assert_eq!(created["created"], true);
+    let refused = auth(
+        data.path(),
+        &["create-user", "--email", "bcrypt@example.test", "--role", "member", "--password-hash-stdin", "--json"],
+        "$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW\n",
+    );
+    assert_eq!(failed(&refused), "invalid_request");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "imported@example.test", "password": PASSWORD}));
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Spec 26.3 and plan Task 11 `cli_token_beside_server`: `auth token --user` beside a running `serve` goes through the
+/// socket and gives a token that `GET /api/auth/me` accepts.
+#[test]
+fn cli_token_beside_server() {
+    let data = tempfile::tempdir().expect("data");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let created = create(data.path(), "alice@example.test", "member");
+    let id = created["user"]["id"].as_str().expect("id").to_string();
+    let token = ok(&auth(data.path(), &["token", "--user", "alice@example.test", "--json"], ""));
+    let (status, me) = get_with(&format!("{}/api/auth/me", server.url), token["accessToken"].as_str().expect("accessToken"));
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["user"]["id"], id.as_str());
+    assert_eq!(me["session"]["kind"], "user");
+    // Without --json the command prints the access token alone.
+    let plain = auth(data.path(), &["token", "--user", &id], "");
+    assert_eq!(plain.status.code(), Some(0));
+    let text = String::from_utf8(plain.stdout).expect("text");
+    let (status, _) = get_with(&format!("http://127.0.0.1:{}/api/auth/me", server.port()), text.trim());
+    assert_eq!(status, 200);
+}
+
+/// Spec 26.3 `cli_json_errors`: an error is exit code 1, with `--json` the JSON of the socket on stdout, and without it
+/// a line on stderr.
+#[test]
+fn cli_json_errors() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    let output = auth(data.path(), &["disable", "--user", "nobody@example.test", "--json"], "");
+    assert_eq!(failed(&output), "not_found");
+    let output = auth(data.path(), &["set-role", "--user", "alice@example.test", "--role", "Not A Role", "--json"], "");
+    assert_eq!(failed(&output), "invalid_role");
+    let output = auth(data.path(), &["disable", "--user", "nobody@example.test"], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{:?}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not_found"));
+}
+
+/// Spec 26.3: `auth events` reads `_auth_events` with its filters.
+#[test]
+fn cli_events() {
+    let data = tempfile::tempdir().expect("data");
+    create(data.path(), "alice@example.test", "member");
+    create(data.path(), "bob@example.test", "member");
+    ok(&auth(data.path(), &["disable", "--user", "alice@example.test", "--json"], ""));
+    let all = ok(&auth(data.path(), &["events", "--user", "alice@example.test", "--json"], ""));
+    let names: Vec<&str> = all["events"].as_array().expect("events").iter().filter_map(|event| event["event"].as_str()).collect();
+    assert!(names.contains(&"user.disabled") && names.contains(&"password.set"), "{names:?}");
+    let only = ok(&auth(data.path(), &["events", "--event", "user.disabled", "--json"], ""));
+    let only = only["events"].as_array().expect("events");
+    assert_eq!(only.len(), 1, "{only:?}");
+    assert_eq!(only[0]["actor"], "cli");
+    let one = ok(&auth(data.path(), &["events", "--limit", "1", "--json"], ""));
+    assert_eq!(one["events"].as_array().map(Vec::len), Some(1));
+}

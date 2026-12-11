@@ -1,0 +1,422 @@
+//! `ferrobase auth` (spec 26): the commands that change users, sessions, keys and org settings. Each one builds one
+//! request of the control socket. A running server gets it through `<data>/control.sock`; with no server the command
+//! takes the lock of the data directory, opens the database itself and runs the same `dispatch` with the actor `cli`
+//! (spec 26.1). With the lock held and no socket it writes nothing and fails with `server_unreachable`.
+//!
+//! A secret (a password, a hash) comes from stdin, never from an argument. The exit code is 0 for success and 1 for an
+//! error; with `--json` stdout has the JSON line of the socket, also for an error.
+//!
+//! The direct path opens `Auth`, which starts its timers on the tokio runtime of the command (`main` runs each command
+//! in one). They stop when `Auth` is dropped at the end of the command.
+use std::{
+    io::Read as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::Context as _;
+use clap::{ArgGroup, Args, Subcommand};
+use ferrobase_auth::{
+    Actor, Auth, AuthParts,
+    control::{self, ControlRequest, Reach},
+    mail::CaptureMailer,
+    secrets::MasterKey,
+};
+use ferrobase_data::{Database, Options, PackageName, Schema};
+use ferrobase_sync::{auth::NoSockets, time::SystemTimer};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{AuthStart, core_package, migrate::Outcome};
+
+/// The arguments of each `auth` command.
+#[derive(Debug, Clone, Args)]
+pub struct Common {
+    /// The data directory of the server.
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Print one JSON line: the answer of the control socket, also for an error.
+    #[arg(long)]
+    pub json: bool,
+    /// With no server: the app directory, whose package.json gives settings (roles, password rules). Not read through
+    /// the socket.
+    #[arg(long, value_name = "DIR")]
+    pub app: Option<PathBuf>,
+    /// With no server: the public URL of the server (as `serve --public-url`), for the tokens of `auth token`. Also
+    /// FERROBASE_HTTP_PUBLIC_URL.
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
+    /// With no server: the .env file of the settings; the default is <data>/.env when it exists.
+    #[arg(long, value_name = "PATH")]
+    pub env_file: Option<PathBuf>,
+}
+
+/// The commands of `ferrobase auth`.
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Make a user. A user with this email and the same values is success; other values are an error with no change.
+    #[command(group(ArgGroup::new("secret").required(true).args(["password_stdin", "password_hash_stdin", "invite"])))]
+    CreateUser {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The email.
+        #[arg(long)]
+        email: String,
+        /// The role.
+        #[arg(long)]
+        role: String,
+        /// The id of the user (a ULID); a new one when absent.
+        #[arg(long)]
+        id: Option<String>,
+        /// The shown name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The username.
+        #[arg(long)]
+        username: Option<String>,
+        /// Make a superuser.
+        #[arg(long)]
+        superuser: bool,
+        /// Read the password from stdin.
+        #[arg(long)]
+        password_stdin: bool,
+        /// Read an Argon2id PHC text from stdin.
+        #[arg(long)]
+        password_hash_stdin: bool,
+        /// Make an invite in place of a password (a later version).
+        #[arg(long)]
+        invite: bool,
+    },
+    /// Set the password (read from stdin) and end the user's sessions.
+    SetPassword {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// Read the password from stdin.
+        #[arg(long, required = true)]
+        password_stdin: bool,
+    },
+    /// Set the role of a user. The sessions stay.
+    SetRole {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// The role.
+        #[arg(long)]
+        role: String,
+    },
+    /// Give or take the superuser flag.
+    #[command(group(ArgGroup::new("flag").required(true).args(["on", "off"])))]
+    SetSuperuser {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// Give the flag.
+        #[arg(long)]
+        on: bool,
+        /// Take the flag.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Disable a user: each session ends.
+    Disable {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Enable a user.
+    Enable {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Delete a user.
+    DeleteUser {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// End each session of a user.
+    EndSessions {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
+    /// Make a session with the method `cli` and print its access token (and its refresh token with --refresh).
+    Token {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+        /// Also print a refresh token.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Add a signing key; the old key verifies for 60 minutes more.
+    RotateKey {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Read or change the org settings.
+    Settings {
+        /// Get or set.
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
+    /// Read the audit events, newest first.
+    Events {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: Option<String>,
+        /// An event name, such as user.disabled.
+        #[arg(long)]
+        event: Option<String>,
+        /// The earliest time, in milliseconds since 1970.
+        #[arg(long, value_name = "MILLISECONDS")]
+        since: Option<i64>,
+        /// The most events (1 to 1000).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+
+/// The commands of `ferrobase auth settings`.
+#[derive(Debug, Subcommand)]
+pub enum SettingsCommand {
+    /// Print the org settings.
+    Get {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Change one org setting, such as `requireMfa true`.
+    Set {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// The key of the setting.
+        key: String,
+        /// A JSON value (true, false, a number) or a text.
+        value: String,
+    },
+}
+
+impl AuthCommand {
+    /// True when the command prints one JSON line.
+    #[must_use]
+    pub fn json(&self) -> bool {
+        self.common().json
+    }
+
+    fn common(&self) -> &Common {
+        match self {
+            AuthCommand::CreateUser { common, .. }
+            | AuthCommand::SetPassword { common, .. }
+            | AuthCommand::SetRole { common, .. }
+            | AuthCommand::SetSuperuser { common, .. }
+            | AuthCommand::Disable { common, .. }
+            | AuthCommand::Enable { common, .. }
+            | AuthCommand::DeleteUser { common, .. }
+            | AuthCommand::EndSessions { common, .. }
+            | AuthCommand::Token { common, .. }
+            | AuthCommand::RotateKey { common }
+            | AuthCommand::Events { common, .. }
+            | AuthCommand::Settings { command: SettingsCommand::Get { common } | SettingsCommand::Set { common, .. } } => common,
+        }
+    }
+}
+
+/// The secret on stdin: all of it, without one line end at the end.
+fn read_stdin(what: &str) -> anyhow::Result<Zeroizing<String>> {
+    let mut text = Zeroizing::new(String::new());
+    std::io::stdin().read_to_string(&mut text).with_context(|| format!("cannot read the {what} from stdin"))?;
+    let trimmed = text.strip_suffix('\n').map_or(text.as_str(), |rest| rest.strip_suffix('\r').unwrap_or(rest));
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+/// The op and the arguments of `command`, with the secrets of stdin.
+fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
+    let user_op = |op: &str, user: &str| Ok((op.to_string(), json!({"user": user})));
+    match command {
+        AuthCommand::CreateUser { email, role, id, name, username, superuser, password_stdin, password_hash_stdin, invite, .. } => {
+            let mut args = json!({"email": email, "role": role, "superuser": superuser});
+            for (key, value) in [("id", id), ("name", name), ("username", username)] {
+                if let Some(value) = value {
+                    args[key] = Value::from(value.as_str());
+                }
+            }
+            if *password_stdin {
+                args["password"] = Value::from(read_stdin("password")?.as_str());
+            } else if *password_hash_stdin {
+                args["passwordHash"] = Value::from(read_stdin("password hash")?.as_str());
+            } else if *invite {
+                args["invite"] = Value::Bool(true);
+            }
+            Ok(("user.create".into(), args))
+        }
+        AuthCommand::SetPassword { user, .. } => {
+            Ok(("user.set_password".into(), json!({"user": user, "password": read_stdin("password")?.as_str()})))
+        }
+        AuthCommand::SetRole { user, role, .. } => Ok(("user.set_role".into(), json!({"user": user, "role": role}))),
+        AuthCommand::SetSuperuser { user, on, .. } => Ok(("user.set_superuser".into(), json!({"user": user, "on": on}))),
+        AuthCommand::Disable { user, .. } => user_op("user.disable", user),
+        AuthCommand::Enable { user, .. } => user_op("user.enable", user),
+        AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),
+        AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
+        AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),
+        AuthCommand::RotateKey { .. } => Ok(("key.rotate".into(), json!({}))),
+        AuthCommand::Settings { command: SettingsCommand::Get { .. } } => Ok(("settings.get".into(), json!({}))),
+        AuthCommand::Settings { command: SettingsCommand::Set { key, value, .. } } => {
+            let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value.as_str()));
+            Ok(("settings.set".into(), json!({"key": key, "value": value})))
+        }
+        AuthCommand::Events { user, event, since, limit, .. } => {
+            let mut args = json!({});
+            if let Some(user) = user {
+                args["user"] = Value::from(user.as_str());
+            }
+            if let Some(event) = event {
+                args["event"] = Value::from(event.as_str());
+            }
+            if let Some(since) = since {
+                args["since"] = Value::from(*since);
+            }
+            if let Some(limit) = limit {
+                args["limit"] = Value::from(*limit);
+            }
+            Ok(("events.list".into(), args))
+        }
+    }
+}
+
+/// The answer of an error that the CLI makes itself.
+fn failure(code: &str, message: &str) -> Value {
+    json!({"ok": false, "error": {"code": code, "message": message}})
+}
+
+/// Runs `command` (spec 26.1): through the socket, directly, or not at all.
+///
+/// # Errors
+///
+/// A secret that cannot be read from stdin. Each other failure is an answer of the socket's form, with exit code 1.
+pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
+    let (op, args) = request(&command)?;
+    let common = command.common().clone();
+    let line = json!({"v": control::VERSION, "op": op, "args": args});
+    let answer = match control::reach(&common.data) {
+        Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| failure(error.code, &error.message)),
+        Ok(Reach::Direct(lock)) => match direct(&common, &line, lock).await {
+            Ok(answer) => answer,
+            Err(error) => failure("storage", &format!("{error:#}")),
+        },
+        Ok(Reach::Unreachable) => {
+            failure("server_unreachable", "a process holds the data directory, and its control socket does not answer; nothing was written")
+        }
+        Err(error) => failure(error.code, &error.message),
+    };
+    Ok(outcome(&command, &answer, common.json))
+}
+
+/// The exit code and the output of an answer.
+fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
+    let ok = answer["ok"] == true;
+    if json {
+        return Outcome { code: if ok { 0 } else { 1 }, stdout: format!("{answer}\n"), stderr: String::new() };
+    }
+    if !ok {
+        let (code, message) = (answer["error"]["code"].as_str().unwrap_or("storage"), answer["error"]["message"].as_str().unwrap_or(""));
+        return Outcome { code: 1, stdout: String::new(), stderr: format!("error: {code}: {message}\n") };
+    }
+    let result = &answer["result"];
+    let stdout = match command {
+        AuthCommand::Token { .. } => {
+            let mut text = format!("{}\n", result["accessToken"].as_str().unwrap_or_default());
+            if let Some(refresh) = result["refreshToken"].as_str() {
+                text.push_str(refresh);
+                text.push('\n');
+            }
+            text
+        }
+        _ => format!("{result}\n"),
+    };
+    Outcome { code: 0, stdout, stderr: String::new() }
+}
+
+/// The direct path (spec 26.1): under the lock, the settings, the master key, the database with the core schema, the
+/// pending core migrations (the check of `serve`: a changed migration stops it), the auth tables and the guard, then
+/// `Auth` with no sockets, and the same `dispatch` as the socket with the actor `cli`. The next start reads the result.
+async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::Result<Value> {
+    let data = common.data.as_path();
+    let start = AuthStart {
+        flags: common.public_url.iter().map(|url| ("http.publicUrl".to_string(), url.clone())).collect(),
+        env_file: common.env_file.clone(),
+    };
+    let (settings, env) = crate::load_auth_settings_of(common.app.as_deref(), data, None, &start)?;
+    ferrobase_auth::secrets::remove_stale_key_files(data).map_err(|error| anyhow::anyhow!(error.message))?;
+    let (master, _) = MasterKey::load(data, &env).map_err(|error| anyhow::anyhow!(error.message))?;
+    drop(env);
+    let database = open_database(data, &settings.manager_roles)?;
+    let auth = Auth::open(AuthParts {
+        db: Arc::new(database),
+        data: data.to_path_buf(),
+        settings,
+        master,
+        timer: Arc::new(SystemTimer),
+        mailer: Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?),
+        sockets: Arc::new(NoSockets),
+    })
+    .map_err(|error| anyhow::anyhow!(error.message))?;
+    let request: ControlRequest = serde_json::from_value(line.clone()).context("the request")?;
+    let answer = control::dispatch(&auth, &Actor::Cli { uid: control::own_uid() }, request).await;
+    // The database closes before the lock goes.
+    drop(auth);
+    drop(lock);
+    Ok(answer)
+}
+
+/// The database of `data` with the core schema, its pending core migrations run, and the auth tables and guard.
+fn open_database(data: &Path, manager_roles: &[String]) -> anyhow::Result<Database> {
+    let compiled = core_package::compiled_schema(manager_roles).context("the core schema")?;
+    let mut schema = Schema::from_compiled(&PackageName::core(), &compiled).context("the core schema")?;
+    schema.validate().context("the core schema")?;
+    let db_dir = data.join("db");
+    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
+    let database =
+        Database::open(&db_dir, schema, Options::default()).with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
+    let migrations = vec![core_package::migrations()];
+    database
+        .with_writer(move |conn| ferrobase_migrate::up(conn, &migrations))
+        .context("the migrations did not run")?
+        .with_context(|| format!("the core migrations of the database in {} failed", db_dir.display()))?;
+    ferrobase_auth::schema::install(&database).map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(database)
+}
