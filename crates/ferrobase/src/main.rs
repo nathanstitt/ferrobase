@@ -202,6 +202,19 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
+        /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
+        /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
+        /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
+        #[arg(long = "native", value_name = "PLATFORM", value_parser = parse_platform)]
+        native: Vec<ferrobase_build::Platform>,
+        /// The channel of the releases of --native and --prebuilt-native: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, value_name = "NAME", default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        native_channel: ferrobase::ota::Channel,
+        /// Release this native bundle (an output of `build-native --fingerprint`) at start, and build none for its
+        /// platform. Any number of times, one directory for each platform. The directory must verify, or the server does
+        /// not start.
+        #[arg(long = "prebuilt-native", value_name = "DIR")]
+        prebuilt_native: Vec<PathBuf>,
         /// A test setting: an update of the store that is plain JavaScript is served (a phone runs bytecode).
         #[arg(long, hide = true)]
         ota_allow_plain_js: bool,
@@ -539,6 +552,13 @@ fn main() -> ExitCode {
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
     }
+    // Before the runtime starts: a platform to build needs the compiler, as `build-native` does.
+    if let Command::Serve { native, prebuilt_native, .. } = &cli.command
+        && let Some(text) = ferrobase::ota::compiler_refusal(native, prebuilt_native, ferrobase::hermesc::embedded().is_some())
+    {
+        eprintln!("error: {text}");
+        return ExitCode::from(2);
+    }
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
@@ -655,6 +675,9 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
+            native,
+            native_channel,
+            prebuilt_native,
             ota_allow_plain_js,
         } => {
             if !insecure_dev_auth {
@@ -676,7 +699,12 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
-            let native = ferrobase::NativeServe { allow_plain_js: ota_allow_plain_js, ..ferrobase::NativeServe::default() };
+            let native = ferrobase::NativeServe {
+                platforms: native,
+                channel: Some(native_channel),
+                prebuilt: prebuilt_native,
+                allow_plain_js: ota_allow_plain_js,
+            };
             let settings = ferrobase::Settings { retention, sync, native };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }

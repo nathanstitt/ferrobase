@@ -250,6 +250,33 @@ async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
     .context("the web files were not loaded")?
 }
 
+/// The `updates` of the ready line: for each platform that `serve` released at start, its fingerprint and the update id
+/// and bundle id of the current release of its line. After a release rollback that is the release that the operator
+/// chose, not the bundle that this start built (a serve release never moves `current`).
+fn ready_updates(
+    service: &ota::OtaService,
+    native: &NativeServe,
+    released: &[ota::StartUpdate],
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let channel = native.channel.clone().unwrap_or_else(ota::Channel::production);
+    let mut updates = serde_json::Map::new();
+    for update in released {
+        let Some((update_id, bundle_id)) = service.current(&channel, update.platform, &update.fingerprint) else {
+            bail!(
+                "the update store has no line {} {} {} after its release at start",
+                channel.as_str(),
+                update.platform,
+                update.fingerprint
+            );
+        };
+        updates.insert(
+            update.platform.as_str().to_string(),
+            serde_json::json!({"fingerprint": update.fingerprint, "updateId": update_id, "bundleId": bundle_id}),
+        );
+    }
+    Ok(updates)
+}
+
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
 fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
     conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
@@ -259,7 +286,9 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
-/// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`.
+/// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...,"updates":{...}}` (`updates`: for each platform
+/// that `settings.native` released at start, `{"fingerprint","updateId","bundleId"}` of the current release of its
+/// line; `{}` with no native flag).
 ///
 /// With `prebuilt` (a directory made by `ferrobase build`), the web app is not built: the directory is
 /// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
@@ -269,7 +298,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// cache that the build refuses is one warning, and the build runs with no cache).
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
-/// build the server code; build the web app; open the database; run the pending migrations of core
+/// build the server code; build the web app; build or read the native bundles of `settings.native` and release them
+/// ([`ota::release_at_start`]); load the update store; open the database; run the pending migrations of core
 /// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
 /// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
 /// changed a row (those writes get no `_seq`); listen. Everything that can fail
@@ -347,6 +377,10 @@ pub async fn serve(
         write_key_retention: retention.write_keys,
         ..Options::default()
     };
+    // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
+    // build and before the database opens. A failure stops the start, as a failed web build does.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let released = ota::release_at_start(&app.dir, data, &native, now).await?;
     // The update store: an index or an update that does not verify stops the start, before the database opens.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
     let ota_service = ota::OtaService::load(data, plain_js).map_err(|error| {
@@ -357,6 +391,7 @@ pub async fn serve(
             build_command::printable(&error.to_string())
         )
     })?;
+    let updates = ready_updates(&ota_service, &native, &released)?;
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
     let database = Database::open(&db_dir, app.schema.clone(), options)
@@ -408,7 +443,7 @@ pub async fn serve(
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
+    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id, "updates": updates});
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
     axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site, ota_service)).await?;

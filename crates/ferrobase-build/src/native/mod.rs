@@ -113,6 +113,18 @@ impl std::str::FromStr for Platform {
     }
 }
 
+/// The fingerprint of a native build: the value of the binaries that the bundle is an update of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeFingerprint {
+    /// This value (`build-native --fingerprint`). An iOS build refuses a value that is not the fingerprint of the app
+    /// with the bundle's link set (`fingerprint_mismatch`).
+    Given(String),
+    /// The build computes the value after the bundle (`serve --native`): for iOS
+    /// [`crate::update_fingerprint`] with the bundle's link set, so no `ios/one-link-set.json` is read; for Android
+    /// [`crate::fingerprint`]. Both with [`BYTECODE_VERSION`].
+    OfApp,
+}
+
 /// What a native build gets.
 #[derive(Debug, Clone)]
 pub struct NativeOptions {
@@ -122,8 +134,9 @@ pub struct NativeOptions {
     pub minify: bool,
     /// The launch file: plain JavaScript (`bundle.js`) or Hermes bytecode (`bundle.hbc`).
     pub bytecode: Bytecode,
-    /// A fingerprint of the app's native code, written to the manifest and part of the bundle id.
-    pub fingerprint: Option<String>,
+    /// A fingerprint of the app's native code, written to the manifest and part of the bundle id; none for a bundle
+    /// that is no update.
+    pub fingerprint: Option<NativeFingerprint>,
     /// The environment of the build (see [`crate::BuildOptions::env`]): only the names that start with
     /// `FERROBASE_PUBLIC_` reach the bundle.
     pub env: BuildEnv,

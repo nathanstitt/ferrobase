@@ -14,7 +14,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ferrobase_build::{Bytecode, Cancel, CompileWatch, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform, UpdateError};
+use ferrobase_build::{
+    Bytecode, Cancel, CompileWatch, Diagnostic, HermesCompiler, NativeFingerprint, NativeOptions, NativeOutput, Platform, UpdateError,
+};
 
 use crate::build_command::{
     BuildFailure, Interrupt, Limits, Step, diagnostic_line, json_line, react_compiler_json, react_compiler_option, react_compiler_text,
@@ -99,7 +101,7 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         platform: args.platform,
         minify: args.minify,
         bytecode,
-        fingerprint: args.fingerprint.clone(),
+        fingerprint: args.fingerprint.clone().map(NativeFingerprint::Given),
         env: ferrobase_build::process_environment(),
         cancel: cancel.clone(),
         react_compiler: react_compiler_option(args.react_compiler),

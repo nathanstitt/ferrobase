@@ -45,10 +45,10 @@ pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifac
 
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, IosLinkSet, KnownBytecode, LinkCatalog, LinkUsage, LinkedSet,
-    NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions, NativeOutput, Platform, SdkManifest, UPDATE_CREATED_AT, UPDATE_FORMAT,
-    UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash, build_native, build_native_with_report,
-    bytecode_version, check_linked, check_update_fields, is_dom_component, read_native_manifest, read_native_manifest_allowing, update_id,
-    update_id_of, update_manifest, update_manifest_json,
+    NATIVE_FORMAT_VERSION, NativeFingerprint, NativeManifest, NativeOptions, NativeOutput, Platform, SdkManifest, UPDATE_CREATED_AT,
+    UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash, build_native,
+    build_native_with_report, bytecode_version, check_linked, check_update_fields, is_dom_component, read_native_manifest,
+    read_native_manifest_allowing, update_id, update_id_of, update_manifest, update_manifest_json,
 };
 
 /// One's member rewrite of the iOS bundle (`native::one_members`) on the module `id` with the code `code`, against

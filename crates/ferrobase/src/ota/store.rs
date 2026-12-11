@@ -23,7 +23,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
-    LinkedSet, ManifestError, NativeManifest, Platform, UpdateError, no_duplicate_keys, read_native_manifest,
+    KnownBytecode, LinkedSet, ManifestError, NativeManifest, Platform, UpdateError, no_duplicate_keys, read_native_manifest,
     read_native_manifest_allowing, update_manifest, update_manifest_json,
 };
 use serde::Serialize;
@@ -51,6 +51,8 @@ const AUDIT: &str = "audit.log";
 const GENERATION: &str = "generation";
 /// The directory of the link-set records of iOS binaries, below the store directory.
 const RECORDS: &str = "binaries/ios";
+/// The launch file of a bytecode bundle.
+const HBC_LAUNCH: &str = "bundle.hbc";
 
 /// A channel name: `[a-z][a-z0-9-]{0,31}`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -876,6 +878,41 @@ impl Store {
         }
     }
 
+    /// The bytecode file of each update of the store for `platform`, by bundle id (for `NativeOptions::known_bytecode`
+    /// of the build of `serve`: a start with no change runs no Hermes step, spec section 9 step 3). It reads only the
+    /// `native.json` of each update, under the shared lock. An update whose `native.json` does not read, or that is plain
+    /// JavaScript, is not listed: the build checks each file that it takes (size, SHA-256, bytecode version and source
+    /// hash), and compiles when none fits. A file that a later change sweeps is not usable either, with the same result.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::StoreInvalid`] when `updates/` is a symlink or no directory; [`OtaError::Io`] when it cannot be read.
+    pub fn known_bytecode(&self, platform: Platform) -> Result<Vec<KnownBytecode>, OtaError> {
+        let _shared = self.lock_shared()?;
+        let updates = self.updates_dir(false)?;
+        let entries = match std::fs::read_dir(&updates) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io("read", &updates)(error)),
+        };
+        let mut known = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io("read", &updates))?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str().filter(|name| is_update_id(name)) else { continue };
+            let dir = self.update_dir(id);
+            let Ok(text) = std::fs::read_to_string(dir.join("native.json")) else { continue };
+            let Ok(native) = serde_json::from_str::<NativeManifest>(&text) else { continue };
+            if native.platform != platform.as_str() || native.bytecode_version.is_none() || native.launch != HBC_LAUNCH {
+                continue;
+            }
+            let Some(file) = native.files.get(HBC_LAUNCH) else { continue };
+            known.push(KnownBytecode { bundle_id: native.bundle_id, file: dir.join(HBC_LAUNCH), entry: file.clone() });
+        }
+        known.sort_by(|a, b| (&a.bundle_id, &a.file).cmp(&(&b.bundle_id, &b.file)));
+        Ok(known)
+    }
+
     /// The index; an absent file is the empty index. It holds the shared lock of the store over the read and its checks,
     /// so no change can sweep an update that it names in between (review of Task 13).
     ///
@@ -1000,10 +1037,12 @@ impl Store {
     ///
     /// An update that is not in the list of its line is added at its end and becomes `current`; a list beyond
     /// [`MAX_RELEASES`] then loses its oldest release that is not `current`. A [`Source::Serve`] release that makes a
-    /// new line sets `active: false` on each other line of the channel and platform; a [`Source::Publish`] release
-    /// sets `active: true` on its own line. An update that is in the list: [`Source::Publish`] makes it `current` and
-    /// the line active; [`Source::Serve`] changes nothing, so a restart of the server never undoes a release
-    /// rollback. A change writes the index and then deletes each update that no list names, under the lock.
+    /// new line sets `active: false` on each other line of the channel and platform. A release of either source sets
+    /// `active: true` on its own line (`serve` owns the lines that it builds: ruling of 2026-12-10), also when the update
+    /// is in the list; a serve release that sets an inactive line active logs one warning, because it can undo
+    /// `ota retire`. An update that is in the list: [`Source::Publish`] makes it `current`; [`Source::Serve`] does not
+    /// move `current`, so a restart of the server never undoes a release rollback. A change writes the index and then
+    /// deletes each update that no list names, under the lock.
     ///
     /// An import and then a release are two changes: another process's release between them can sweep the update
     /// (then this call is [`OtaError::UnknownUpdate`]).
@@ -1034,21 +1073,29 @@ impl Store {
         }
         let lines = index.channels.entry(channel.as_str().to_string()).or_default().entry(platform.as_str().to_string()).or_default();
         let release = Release { update_id: update_id.to_string(), bundle_id: native.bundle_id, released_at: rfc3339(now), source };
+        // `serve` owns the lines that it builds (ruling of 2026-12-10): a release of either source sets its own line
+        // active. This can undo an operator's `ota retire`, so a serve release that does it says so.
+        let activate = |line: &mut Line| {
+            if !line.active && source == Source::Serve {
+                tracing::warn!("ota: serve set the line {} {platform} {fingerprint} active again", channel.as_str());
+            }
+            let was = line.active;
+            line.active = true;
+            !was
+        };
         let changed = match lines.get_mut(&fingerprint) {
             Some(line) if line.releases.iter().any(|listed| listed.update_id == update_id) => {
-                let moves = source == Source::Publish && (line.current != update_id || !line.active);
+                // Only a publish moves `current`: a restart of the server never undoes a release rollback.
+                let moves = source == Source::Publish && line.current != update_id;
                 if moves {
                     line.current = update_id.to_string();
-                    line.active = true;
                 }
-                moves
+                activate(line) || moves
             }
             Some(line) => {
                 line.releases.push(release);
                 line.current = update_id.to_string();
-                if source == Source::Publish {
-                    line.active = true;
-                }
+                activate(line);
                 while line.releases.len() > MAX_RELEASES {
                     let Some(oldest) = line.releases.iter().position(|listed| listed.update_id != line.current) else { break };
                     line.releases.remove(oldest);

@@ -147,7 +147,7 @@ fn options(platform: Platform, fingerprint: Option<String>) -> NativeOptions {
         platform,
         minify: false,
         bytecode: Bytecode::PlainJs,
-        fingerprint,
+        fingerprint: fingerprint.map(ferrobase_build::NativeFingerprint::Given),
         env: ferrobase_build::BuildEnv::new(),
         cancel: Cancel::new(),
         react_compiler: ferrobase_build::ReactCompiler::FromApp,

@@ -1010,3 +1010,85 @@ fn a_damaged_record_is_replaced_with_an_audit_line() {
     assert_eq!(store.replace_ios_binary(OTHER_FINGERPRINT, &LinkedSet::All).unwrap(), None);
     assert_eq!(std::fs::read_to_string(store.root().join("audit.log")).unwrap().lines().count(), 1);
 }
+
+/// A [`tracing`] subscriber whose lines go to a buffer, for the test of a warning.
+#[derive(Clone, Default)]
+struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogLines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `call` with a subscriber of its own and gives its result and the `WARN` lines that it logged.
+fn warnings<R>(call: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let lines = LogLines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
+    let result = tracing::subscriber::with_default(subscriber, call);
+    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    (result, text.lines().filter(|line| line.contains("WARN")).map(String::from).collect())
+}
+
+/// Ruling of 2026-12-10 (concern 2 of Task 12): `serve` owns the lines that it builds. A serve release of fingerprint
+/// X sets X's line active, also when its update is in the list; `current` still does not move, and the other lines
+/// keep their state. Each time that this sets an inactive line active is one warning, because it can undo `ota retire`.
+#[test]
+fn a_serve_release_sets_its_own_line_active_again() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let line = |fingerprint: &str| store.read_index().unwrap().channels["production"]["ios"][fingerprint].clone();
+    let warning = format!("ota: serve set the line production ios {FINGERPRINT} active again");
+    // A by serve, twice, and the operator rolls back to the first release of A.
+    let a1 = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a1", Source::Serve);
+    let a2 = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "a2", Source::Serve);
+    store.rollback(&production(), Platform::Ios, Some(FINGERPRINT), None).unwrap();
+    assert_eq!(line(FINGERPRINT).current, a1);
+    // B by serve: the new-line rule sets A inactive.
+    import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "b", Source::Serve);
+    assert!(!line(FINGERPRINT).active);
+    assert!(line(OTHER_FINGERPRINT).active);
+
+    // A's update again by serve (a server that builds A again): A is active, current of A stays, B stays active.
+    let (released, warned) = warnings(|| store.release(&production(), &a2, Source::Serve, NOW + 5).unwrap());
+    assert!(released.changed);
+    assert_eq!(released.current, a1, "a serve release never undoes a release rollback");
+    let a = line(FINGERPRINT);
+    assert!(a.active);
+    assert_eq!(a.current, a1);
+    assert_eq!(ids(&store.read_index().unwrap(), "production", "ios", FINGERPRINT), [a1.clone(), a2.clone()]);
+    assert!(line(OTHER_FINGERPRINT).active, "the other line keeps its state");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains(&warning), "{warned:?}");
+
+    // An active line: a serve release of a listed update changes nothing and warns nothing.
+    let (released, warned) = warnings(|| store.release(&production(), &a2, Source::Serve, NOW + 6).unwrap());
+    assert!(!released.changed);
+    assert!(warned.is_empty(), "{warned:?}");
+
+    // The operator retires A; a serve release to A sets it active again, with one warning.
+    store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap();
+    assert!(!line(FINGERPRINT).active);
+    let (released, warned) = warnings(|| store.release(&production(), &a1, Source::Serve, NOW + 7).unwrap());
+    assert!(released.changed);
+    assert!(line(FINGERPRINT).active);
+    assert_eq!(line(FINGERPRINT).current, a1);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains(&warning), "{warned:?}");
+
+    // A new release of serve into the retired line of A sets it active too, with one warning.
+    store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap();
+    let a3 = import(&store, work.path(), "ios", FINGERPRINT, "a3");
+    let (released, warned) = warnings(|| store.release(&production(), &a3, Source::Serve, NOW + 8).unwrap());
+    assert!(released.changed);
+    assert_eq!(released.current, a3);
+    assert!(line(FINGERPRINT).active);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains(&warning), "{warned:?}");
+}

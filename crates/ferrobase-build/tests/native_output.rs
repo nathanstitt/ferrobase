@@ -9,8 +9,8 @@ use std::{
 };
 
 use ferrobase_build::{
-    BuildError, Bytecode, Cancel, ManifestError, NATIVE_FORMAT_VERSION, NativeOptions, NativeOutput, Platform, build_native,
-    read_native_manifest,
+    BuildError, Bytecode, Cancel, ManifestError, NATIVE_FORMAT_VERSION, NativeFingerprint, NativeOptions, NativeOutput, Platform,
+    build_native, read_native_manifest,
 };
 use sha2::{Digest, Sha256};
 
@@ -539,7 +539,8 @@ async fn a_build_that_cannot_be_an_update_keeps_the_last_output() {
     let app = pixel_app(work.path());
     let out = work.path().join("out");
     // Android: an iOS build checks its fingerprint against the app's native tree (`native_link_set`).
-    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Android) };
+    let fingerprint =
+        |text: &str| NativeOptions { fingerprint: Some(NativeFingerprint::Given(text.to_string())), ..options(Platform::Android) };
     build_native(&app, &out, &fingerprint("0123456789abcdef0123")).await.unwrap();
     let before = read_tree(&out);
     let error = build_native(&app, &out, &fingerprint("ab\u{1}c")).await.unwrap_err();
@@ -558,7 +559,8 @@ async fn bundle_id_changes_with_the_platform_the_fingerprint_and_a_source_change
     assert_eq!(base, id(build_native(&app, &out, &options(Platform::Ios)).await.unwrap()), "one input gave two ids");
     let android = id(build_native(&app, &out, &options(Platform::Android)).await.unwrap());
     // Android: an iOS build checks its fingerprint against the app's native tree (`native_link_set`).
-    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Android) };
+    let fingerprint =
+        |text: &str| NativeOptions { fingerprint: Some(NativeFingerprint::Given(text.to_string())), ..options(Platform::Android) };
     let output = build_native(&app, &out, &fingerprint("abc")).await.unwrap();
     assert_eq!(output.manifest.fingerprint.as_deref(), Some("abc"));
     let abc = id(output);

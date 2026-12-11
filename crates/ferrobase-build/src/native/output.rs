@@ -24,7 +24,7 @@ use tracing::Instrument;
 
 use super::hermes::{self, BYTECODE_VERSION, HERMES_TAG, HermesCompiler};
 use super::{
-    NativeOptions, Platform,
+    NativeFingerprint, NativeOptions, Platform,
     assets::{NativeAsset, android_name_problem},
     bundle_native,
 };
@@ -269,7 +269,7 @@ async fn build_native_in_span(
     // The destination is refused before any work; `bundle_native` refuses the cache first.
     let destination = Destination::native_output(out, &app)?;
     let bundle = bundle_native(&app, options, &[out], collected).await?;
-    check_ios_fingerprint(&app, options, bundle.ios_link_set.as_ref())?;
+    let fingerprint = bundle_fingerprint(&app, options, bundle.ios_link_set.as_ref())?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
     // A failed step deletes the stage, so the output stays as it was. The one await from here on is the
@@ -286,7 +286,7 @@ async fn build_native_in_span(
     }
     // The bundle id comes before the launch file, which is no input of it: a known bundle id gives its bytecode.
     let mut files = digest_tree(dir)?;
-    let id = bundle_id(options, &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch);
+    let id = bundle_id(options, fingerprint.as_deref(), &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch);
     let launch_path = dir.join(launch);
     let bytecode_reused = write_launch(&destination, options, &id, &bundle.code, &launch_path).await?;
     files.insert(launch.to_string(), digest_file(&launch_path).map_err(io("read", &launch_path))?);
@@ -294,7 +294,7 @@ async fn build_native_in_span(
         bundle_id: id,
         bytecode_version: options.bytecode.version(),
         files,
-        fingerprint: options.fingerprint.clone(),
+        fingerprint,
         format_version: NATIVE_FORMAT_VERSION,
         ios_link_set: bundle.ios_link_set.clone(),
         launch: launch.to_string(),
@@ -324,20 +324,38 @@ async fn build_native_in_span(
     })
 }
 
-/// An iOS build with a fingerprint is an update of the binaries of that value: the value must be the fingerprint of
-/// the app's native tree with the link set of this bundle (spec F18). So a bundle that uses a group that the binary
-/// does not link is refused here, before any file is written.
+/// The fingerprint of the build, after the bundle (`link_set` is the bundle's iOS link set; none for Android).
+///
+/// An iOS build with a given fingerprint is an update of the binaries of that value: the value must be the fingerprint
+/// of the app's native tree with the link set of this bundle (spec F18). So a bundle that uses a group that the binary
+/// does not link is refused here, before any file is written. [`NativeFingerprint::OfApp`] is that computed value (for
+/// Android, the fingerprint of the app), so it needs no `ios/one-link-set.json`.
 ///
 /// # Errors
 ///
-/// A [`BuildError::FingerprintMismatch`], or the error of [`crate::fingerprint::update_fingerprint`].
-fn check_ios_fingerprint(app: &Path, options: &NativeOptions, link_set: Option<&super::link_set::IosLinkSet>) -> Result<(), BuildError> {
-    let (Some(given), Some(link_set)) = (&options.fingerprint, link_set) else { return Ok(()) };
-    let computed = crate::fingerprint::update_fingerprint(app, Platform::Ios, BYTECODE_VERSION, link_set)?;
-    if computed.value == *given {
-        return Ok(());
+/// A [`BuildError::FingerprintMismatch`], or the error of [`crate::fingerprint::update_fingerprint`] or
+/// [`crate::fingerprint::fingerprint`].
+fn bundle_fingerprint(
+    app: &Path,
+    options: &NativeOptions,
+    link_set: Option<&super::link_set::IosLinkSet>,
+) -> Result<Option<String>, BuildError> {
+    let computed = || match link_set {
+        Some(link_set) => crate::fingerprint::update_fingerprint(app, options.platform, BYTECODE_VERSION, link_set),
+        None => crate::fingerprint::fingerprint(app, options.platform, BYTECODE_VERSION),
+    };
+    match &options.fingerprint {
+        None => Ok(None),
+        Some(NativeFingerprint::OfApp) => computed().map(|found| Some(found.value)),
+        Some(NativeFingerprint::Given(given)) => {
+            let Some(link_set) = link_set else { return Ok(Some(given.clone())) };
+            let computed = computed()?;
+            if computed.value == *given {
+                return Ok(Some(given.clone()));
+            }
+            Err(BuildError::FingerprintMismatch { given: given.clone(), computed: computed.value, link_set: link_set.fingerprint_line() })
+        }
     }
-    Err(BuildError::FingerprintMismatch { given: given.clone(), computed: computed.value, link_set: link_set.fingerprint_line() })
 }
 
 /// The file of each asset scale in the output, with its source.
@@ -391,9 +409,17 @@ fn asset_copies(assets: &[NativeAsset], platform: Platform) -> Result<BTreeMap<S
     Ok(owners.into_iter().map(|(path, (asset, index))| (path, asset.files[index].clone())).collect())
 }
 
-/// The bundle id: see the module documentation. `files` are the files of the output; the launch file is
-/// not an input, `code` (the plain JavaScript) is. `react_compiler` is the React Compiler text of the build.
-fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &BTreeMap<String, FileEntry>, launch: &str) -> String {
+/// The bundle id: see the module documentation. `fingerprint` is the fingerprint text of the build. `files` are the
+/// files of the output; the launch file is not an input, `code` (the plain JavaScript) is. `react_compiler` is the
+/// React Compiler text of the build.
+fn bundle_id(
+    options: &NativeOptions,
+    fingerprint: Option<&str>,
+    react_compiler: &str,
+    code: &str,
+    files: &BTreeMap<String, FileEntry>,
+    launch: &str,
+) -> String {
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase native bundle id");
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -402,7 +428,7 @@ fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &
     put(&mut hasher, if options.minify { "minify" } else { "no minify" });
     put(&mut hasher, options.bytecode.tag());
     put(&mut hasher, react_compiler);
-    match &options.fingerprint {
+    match fingerprint {
         Some(text) => {
             put(&mut hasher, "fingerprint");
             put(&mut hasher, text);
@@ -467,12 +493,12 @@ mod tests {
     use super::*;
     use crate::{env::BuildEnv, output::Cancel};
 
-    fn options(fingerprint: Option<&str>) -> NativeOptions {
+    fn options() -> NativeOptions {
         NativeOptions {
             platform: Platform::Ios,
             minify: false,
             bytecode: Bytecode::PlainJs,
-            fingerprint: fingerprint.map(String::from),
+            fingerprint: None,
             env: BuildEnv::new(),
             cancel: Cancel::new(),
             react_compiler: crate::output::ReactCompiler::FromApp,
@@ -503,7 +529,7 @@ mod tests {
         // them; the id takes the files as an input of their own all the same.
         let code = "the same plain JavaScript";
         let files = |sha| BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/a.png".to_string(), entry(sha))]);
-        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(None), "no react compiler", code, files, "bundle.js");
+        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(), None, "no react compiler", code, files, "bundle.js");
         assert_ne!(id(&files('a')), id(&files('b')));
         let renamed = BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/b.png".to_string(), entry('a'))]);
         assert_ne!(id(&files('a')), id(&renamed));
@@ -515,7 +541,7 @@ mod tests {
     #[test]
     fn the_react_compiler_text_is_an_input_of_the_id() {
         let files = BTreeMap::new();
-        let id = |text: &str| bundle_id(&options(None), text, "code", &files, "bundle.js");
+        let id = |text: &str| bundle_id(&options(), None, text, "code", &files, "bundle.js");
         let on = crate::react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() };
         let off = crate::react_compiler::off_report("off (option)");
         assert_ne!(id(&on.id_text(Build::Native)), id(&off.id_text(Build::Native)));
@@ -531,7 +557,7 @@ mod tests {
     #[test]
     fn no_fingerprint_and_an_empty_fingerprint_are_two_ids() {
         let files = BTreeMap::new();
-        let id = |fingerprint| bundle_id(&options(fingerprint), "no react compiler", "code", &files, "bundle.js");
+        let id = |fingerprint| bundle_id(&options(), fingerprint, "no react compiler", "code", &files, "bundle.js");
         assert_ne!(id(None), id(Some("")));
         assert_ne!(id(Some("")), id(Some("no fingerprint")));
     }

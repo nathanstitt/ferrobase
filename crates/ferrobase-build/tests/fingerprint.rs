@@ -2,8 +2,8 @@
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
-    BYTECODE_VERSION, BuildError, Bytecode, Cancel, FINGERPRINT_MAX_DEPTH, Fingerprint, IosLinkSet, NativeOptions, Platform, build_native,
-    debug_fingerprint, fingerprint, update_fingerprint,
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, FINGERPRINT_MAX_DEPTH, Fingerprint, IosLinkSet, NativeFingerprint, NativeOptions,
+    Platform, build_native, debug_fingerprint, fingerprint, update_fingerprint,
 };
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
@@ -1750,7 +1750,7 @@ async fn the_binary_and_its_bundle_have_one_fingerprint() {
         platform: Platform::Ios,
         minify: true,
         bytecode: Bytecode::PlainJs,
-        fingerprint: Some(binary.value.clone()),
+        fingerprint: Some(NativeFingerprint::Given(binary.value.clone())),
         env: ferrobase_build::BuildEnv::new(),
         cancel: Cancel::new(),
         react_compiler: ferrobase_build::ReactCompiler::FromApp,
@@ -1762,4 +1762,45 @@ async fn the_binary_and_its_bundle_have_one_fingerprint() {
     let set = output.manifest.ios_link_set.expect("an iOS build records its link set");
     assert_eq!((set.groups.as_slice(), set.frameworks.as_slice()), (["maps".to_string()].as_slice(), [].as_slice()));
     assert_eq!(update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap(), binary);
+}
+
+/// `serve --native` (Task 15): the build computes the fingerprint of the app itself, after the bundle, so that the
+/// iOS value has the bundle's own link set (no `ios/one-link-set.json` is read). The value and the bundle id are those
+/// of a build that is given that value.
+#[tokio::test]
+async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
+    assert!(
+        fixture.join("node_modules/one/package.json").is_file(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    let out = tempfile::tempdir().unwrap();
+    let options = |platform, fingerprint| NativeOptions {
+        platform,
+        minify: true,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: Some(fingerprint),
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
+    };
+    for platform in [Platform::Ios, Platform::Android] {
+        let computed = build_native(&fixture, &out.path().join("computed"), &options(platform, NativeFingerprint::OfApp)).await.unwrap();
+        let value = computed.manifest.fingerprint.clone().expect("the build wrote the value that it computed");
+        let expected = match platform {
+            Platform::Ios => {
+                let set = computed.manifest.ios_link_set.clone().expect("an iOS build records its link set");
+                update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap().value
+            }
+            _ => fingerprint(&fixture, platform, BYTECODE_VERSION).unwrap().value,
+        };
+        assert_eq!(value, expected, "{platform}");
+        // The binary of the fixture links the bundle's set: the value is the binary's.
+        assert_eq!(value, fingerprint(&fixture, platform, BYTECODE_VERSION).unwrap().value, "{platform}");
+        let given = build_native(&fixture, &out.path().join("given"), &options(platform, NativeFingerprint::Given(value))).await.unwrap();
+        assert_eq!(given.manifest, computed.manifest, "{platform}: a computed value is a given value");
+    }
 }
