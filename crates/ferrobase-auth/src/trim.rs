@@ -196,11 +196,6 @@ impl Auth {
                     ended.extend(now_ended);
                 }
                 report.sessions_ended = ended.len();
-                tx.execute(
-                    "DELETE FROM _refresh_tokens WHERE session IN \
-                     (SELECT id FROM _sessions WHERE ended_at IS NOT NULL AND ended_at <= ?1)",
-                    [keep_cut],
-                )?;
                 report.sessions_deleted = tx.execute("DELETE FROM _sessions WHERE ended_at IS NOT NULL AND ended_at <= ?1", [keep_cut])?;
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
                 for sql in [

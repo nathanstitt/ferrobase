@@ -6,10 +6,13 @@
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use ferrobase_data::{UserId, WriteError};
 use ferrobase_sync::auth::{AuthRefusal, SessionKind};
+use hmac::{Hmac, Mac as _};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::Sha256;
 use std::sync::PoisonError;
+use subtle::ConstantTimeEq as _;
 
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -20,7 +23,7 @@ use crate::{
     mfa, names,
     password::{QueueKeys, Verified},
     random,
-    secrets::{MacLabel, WrapLabel},
+    secrets::{MacLabel, WrapKey, WrapLabel},
     service::{Actor, Auth, Caller, Request, SessionAnswer, SessionView, SignedIn, UserView},
     settings::SignInWith,
     throttle::{LimitClass, ThrottleKey},
@@ -33,10 +36,6 @@ pub const REFRESH_PREFIX: &str = "fb_rt_";
 /// The longest refresh token text that the server reads: the prefix, the session id (22 characters), the generation
 /// (at most 19 digits), two dots and 43 characters of base64url.
 pub const REFRESH_TOKEN_BYTES: usize = 6 + 22 + 1 + 19 + 1 + 43;
-
-/// The rotations of a session whose refresh token hashes the family keeps (review 10, item 3). A token of an older
-/// generation is still known by the generation in its text, so reuse detection stays exact.
-pub const FAMILY_KEPT: i64 = 50;
 
 /// How a refresh token came to R3. The replay limit of the grace time is per channel (spec 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,17 +255,40 @@ fn select_live(tx: &Transaction<'_>, which: Which<'_>) -> rusqlite::Result<Vec<(
     tx.prepare(sql)?.query_map(params![value_a, value_b], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
 }
 
-/// The parts of a new refresh token of `session` and its `generation`: the text and its hash. The text is
-/// `fb_rt_<session>.<generation>.<43 random characters>`, so that a token older than the kept rows of the family still
-/// names its session (review 10, item 3).
-fn new_refresh(session: &str, generation: i64) -> AuthResult<(Zeroizing<String>, [u8; 32])> {
-    let token = random::token(&format!("{REFRESH_PREFIX}{session}.{generation}."))?;
+/// The length of the family key of a session.
+const FAMILY_KEY_BYTES: usize = 32;
+
+/// The secret part of the refresh token of `generation`: HMAC-SHA-256 with the session's family key over the
+/// generation (8 bytes, big endian), in base64url with no padding (43 characters). Only the server holds the family
+/// key, so it can verify a token of each generation exactly with no stored hash (the ruling after Task 11).
+fn generation_secret(family: &[u8], generation: i64) -> AuthResult<Zeroizing<String>> {
+    let mut mac = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(family)
+        .map_err(|_| AuthError::storage("the family key of a session is not a MAC key"))?;
+    mac.update(&generation.to_be_bytes());
+    Ok(Zeroizing::new(BASE64URL_NOPAD.encode(&mac.finalize().into_bytes())))
+}
+
+/// The refresh token of `session` and its `generation`, from the session's family key: the text and its hash. The text
+/// is `fb_rt_<session>.<generation>.<the secret of the generation>`.
+fn new_refresh(family: &[u8], session: &str, generation: i64) -> AuthResult<(Zeroizing<String>, [u8; 32])> {
+    let secret = generation_secret(family, generation)?;
+    let mut token = Zeroizing::new(String::with_capacity(REFRESH_TOKEN_BYTES));
+    token.push_str(&format!("{REFRESH_PREFIX}{session}.{generation}."));
+    token.push_str(&secret);
     let hash = random::sha256(&token);
     Ok((token, hash))
 }
 
-/// The session and the generation that a refresh token names, when its text has the form of [`new_refresh`].
-fn named_in(token: &str) -> Option<(&str, i64)> {
+/// A new family key for a session, and the key sealed for its row of `_sessions`.
+fn new_family_key(wrap: &WrapKey, session: &str) -> AuthResult<(Zeroizing<[u8; FAMILY_KEY_BYTES]>, Vec<u8>)> {
+    let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
+    let sealed = wrap.seal(SESSIONS, session.as_bytes(), family.as_slice())?;
+    Ok((family, sealed))
+}
+
+/// The session, the generation and the secret that a refresh token names, when its text has the form of
+/// [`new_refresh`].
+fn named_in(token: &str) -> Option<(&str, i64, &str)> {
     let rest = token.strip_prefix(REFRESH_PREFIX)?;
     let mut parts = rest.split('.');
     let (session, generation, secret) = (parts.next()?, parts.next()?, parts.next()?);
@@ -274,7 +296,7 @@ fn named_in(token: &str) -> Option<(&str, i64)> {
         return None;
     }
     let generation: i64 = generation.parse().ok()?;
-    (generation >= 0).then_some((session, generation))
+    (generation >= 0).then_some((session, generation, secret))
 }
 
 /// The table of the sessions: the associated data of a sealed grace pair, with the session id.
@@ -319,7 +341,8 @@ impl Auth {
         let mut ended = Vec::with_capacity(live.len());
         for (id, user, tokens_until) in live {
             tx.execute(
-                "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2, grace_pair = NULL WHERE id = ?3 AND ended_at IS NULL",
+                "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2, grace_pair = NULL, family_key = NULL \
+                 WHERE id = ?3 AND ended_at IS NULL",
                 params![now, reason, id],
             )?;
             ended.push(EndedSession { forget_after: self.forget_after(now, tokens_until), id, user });
@@ -449,7 +472,8 @@ impl Auth {
             Grant::FirstFactorDone => json!({"method": new.method, "mfa": new.mfa}),
             Grant::Cli => json!({"session": id}),
         };
-        let (refresh, hash) = new_refresh(&id, 0)?;
+        let (family, sealed_family) = new_family_key(self.master.wrap_key(WrapLabel::RefreshFamily), &id)?;
+        let (refresh, hash) = new_refresh(family.as_slice(), &id, 0)?;
         let (access_token, expires_at) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
         let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
         let source = source_of(new.request);
@@ -473,10 +497,23 @@ impl Auth {
                 }
                 tx.execute(
                     "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
-                     expires_at, user_agent, ip, tokens_until) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![id, user_id, kind, method, now, mfa_at, hash.as_slice(), max, source.user_agent, source.ip, expires_at],
+                     expires_at, user_agent, ip, tokens_until, family_key) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        id,
+                        user_id,
+                        kind,
+                        method,
+                        now,
+                        mfa_at,
+                        hash.as_slice(),
+                        max,
+                        source.user_agent,
+                        source.ip,
+                        expires_at,
+                        sealed_family
+                    ],
                 )?;
-                tx.execute("INSERT INTO _refresh_tokens (hash, session) VALUES (?1, ?2)", params![hash.as_slice(), id])?;
                 let fields = EventFields {
                     at: now,
                     user: Some(&user_id),
@@ -507,9 +544,10 @@ impl Auth {
     /// R3: a new access token for the session of `refresh_token` (spec 8). The current token rotates, and the new pair
     /// is kept, sealed, for the grace time. The previous token before `prev_until` can replay up to the limit of its
     /// `channel` ([`Channel::grace_replays`]): each replay gets back exactly that pair (a lost answer, or tabs that race
-    /// on one cookie). Each other token of the session's family (the previous token after its grace time or past its
-    /// replays, an older token) is reuse: the session ends, with the event `session.reuse`. A session past its idle or
-    /// absolute limit ends with the event `session.expired`; a session of a disabled or deleted user ends.
+    /// on one cookie). Each other token whose secret verifies against the session's family key (the previous token
+    /// after its grace time or past its replays, an older generation) is reuse: the session ends, with the event
+    /// `session.reuse`. A token that does not verify changes nothing. A session past its idle or absolute limit ends
+    /// with the event `session.expired`; a session of a disabled or deleted user ends.
     ///
     /// # Errors
     ///
@@ -520,7 +558,9 @@ impl Auth {
         }
         let auth = self.arc()?;
         let hash = random::sha256(refresh_token);
-        let named = named_in(refresh_token).map(|(session, generation)| (session.to_string(), generation));
+        // The text names the session, the generation and its secret; a token of another form is unknown.
+        let Some((session, presented, secret)) = named_in(refresh_token) else { return Err(invalid_refresh()) };
+        let (id, secret) = (session.to_string(), Zeroizing::new(secret.to_string()));
         let now = self.timer.now_ms();
         let source = source_of(request);
         let day_ms: i64 = 24 * 60 * 60 * 1000;
@@ -530,16 +570,17 @@ impl Auth {
             .db
             .system_write(Vec::new(), move |tx| -> Result<Refreshed, WriteError> {
                 let refused = |error| Ok(Refreshed::Refused { error, ended: Vec::new() });
+                let sealing = |error: AuthError| WriteError::Storage(error.message);
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
-                // Each refresh token that a session gave is in its family (review 9, item 1).
-                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64, i64);
+                type Row =
+                    (String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64, i64, Option<Vec<u8>>);
                 let found: Option<Row> = tx
                     .query_row(
-                        "SELECT s.id, s.user, s.kind, s.mfa_at IS NOT NULL, s.proved_at, s.last_used_at, s.expires_at, s.ended_at, \
-                         s.prev_until, s.refresh_hash IS ?1, s.prev_hash IS ?1, s.grace_pair, s.grace_replays, s.generation \
-                         FROM _refresh_tokens f JOIN _sessions s ON s.id = f.session WHERE f.hash = ?1",
-                        [hash.as_slice()],
+                        "SELECT user, kind, mfa_at IS NOT NULL, proved_at, last_used_at, expires_at, ended_at, prev_until, \
+                         refresh_hash IS ?2, prev_hash IS ?2, grace_pair, grace_replays, generation, family_key \
+                         FROM _sessions WHERE id = ?1",
+                        params![id, hash.as_slice()],
                         |row| {
                             Ok((
                                 row.get(0)?,
@@ -560,35 +601,7 @@ impl Auth {
                         },
                     )
                     .optional()?;
-                let Some(found) = found else {
-                    // A token older than the kept rows of the family still names its session and its generation: its
-                    // use is reuse (review 10, item 3). A token that names no live session, or a generation inside the
-                    // kept rows that matches no row, is unknown, with no other effect.
-                    let Some((session, generation)) = named else { return refused(invalid_refresh()) };
-                    let live: Option<(String, i64)> = tx
-                        .query_row("SELECT user, generation FROM _sessions WHERE id = ?1 AND ended_at IS NULL", [&session], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })
-                        .optional()?;
-                    let Some((user_id, current)) = live else { return refused(invalid_refresh()) };
-                    if generation > current.saturating_sub(FAMILY_KEPT) {
-                        return refused(invalid_refresh());
-                    }
-                    let ended = auth.ended_in(tx, Which::One(&session), "reuse", now)?;
-                    let fields = EventFields {
-                        at: now,
-                        user: Some(&user_id),
-                        actor: None,
-                        session: Some(&session),
-                        api_token: None,
-                        source: &source,
-                        detail: json!({"session": session}),
-                    };
-                    record_in(tx, "session.reuse", fields)?;
-                    return Ok(Refreshed::Refused { error: invalid_refresh(), ended });
-                };
-                let (
-                    id,
+                let Some((
                     user_id,
                     kind,
                     mfa,
@@ -602,8 +615,35 @@ impl Auth {
                     grace_pair,
                     grace_replays,
                     generation,
-                ) = found;
+                    family_key,
+                )) = found
+                else {
+                    return refused(invalid_refresh());
+                };
                 if ended_at.is_some() {
+                    return refused(invalid_refresh());
+                }
+                // The secret of each generation comes from the session's family key, so a token of any generation is
+                // verified exactly (the ruling after Task 11). The current and the previous token also match their
+                // stored hashes, which still hold after a master key rotation erased the family key. A token that does
+                // not verify is unknown, with no other effect: the session id and the generation are public, the
+                // secret is not.
+                let family = match &family_key {
+                    Some(sealed) => {
+                        Some(auth.master.wrap_key(WrapLabel::RefreshFamily).open(SESSIONS, id.as_bytes(), sealed).map_err(sealing)?)
+                    }
+                    None => None,
+                };
+                let verified = current
+                    || previous
+                    || match &family {
+                        Some(family) => {
+                            let expected = generation_secret(family, presented).map_err(sealing)?;
+                            bool::from(expected.as_bytes().ct_eq(secret.as_bytes()))
+                        }
+                        None => false,
+                    };
+                if !verified {
                     return refused(invalid_refresh());
                 }
                 let end = |reason: &str, event: Option<(&str, Value)>, error: AuthError| -> Result<Refreshed, WriteError> {
@@ -623,8 +663,8 @@ impl Auth {
                     Ok(Refreshed::Refused { error, ended })
                 };
                 let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
-                // A token of the family that is not the current one, and not the previous one in its grace time with a
-                // replay left for its channel, is reuse.
+                // A verified token that is not the current one, and not the previous one in its grace time with a replay
+                // left for its channel, is reuse: an older generation, or the previous one past its grace time.
                 // The grace time runs from the rotation to `prev_until`: a clock that went back after the rotation does
                 // not stretch it (review 10, item 4).
                 let in_grace = previous
@@ -648,7 +688,6 @@ impl Auth {
                 let kind = if kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
                 let session = SessionView { id: id.clone(), kind: kind.as_str(), mfa, proved_at };
                 let wrap = auth.master.wrap_key(WrapLabel::RefreshGrace);
-                let sealing = |error: AuthError| WriteError::Storage(error.message);
                 if !current {
                     // A replay of the grace time: the pair that was made for this token. The count is kept, so one more
                     // replay than the channel allows is reuse.
@@ -669,8 +708,17 @@ impl Auth {
                     };
                     return Ok(Refreshed::Live(answer));
                 }
+                // A master key rotation erased the family key: the session gets a new one, and the tokens of the
+                // generations before it are unknown from now on (they no longer verify).
+                let (family, family_key) = match family {
+                    Some(family) => (family, family_key),
+                    None => {
+                        let (family, sealed) = new_family_key(auth.master.wrap_key(WrapLabel::RefreshFamily), &id).map_err(sealing)?;
+                        (Zeroizing::new(family.to_vec()), Some(sealed))
+                    }
+                };
                 let generation = generation.saturating_add(1);
-                let (token, new_hash) = new_refresh(&id, generation).map_err(sealing)?;
+                let (token, new_hash) = new_refresh(&family, &id, generation).map_err(sealing)?;
                 let (access_token, expires_at) = auth.access_token_of(&user.id, &id, kind, now);
                 let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
                 let sealed = if grace_ms > 0 {
@@ -684,18 +732,9 @@ impl Auth {
                 // `last_used_at` and `tokens_until` never go back, also when the clock does.
                 tx.execute(
                     "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
-                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) \
-                     WHERE id = ?6",
-                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation],
-                )?;
-                tx.execute(
-                    "INSERT INTO _refresh_tokens (hash, session, generation) VALUES (?1, ?2, ?3)",
-                    params![new_hash.as_slice(), id, generation],
-                )?;
-                // The family keeps the last rotations only; an older token is known by the generation in its text.
-                tx.execute(
-                    "DELETE FROM _refresh_tokens WHERE session = ?1 AND generation <= ?2",
-                    params![id, generation.saturating_sub(FAMILY_KEPT)],
+                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5), \
+                     family_key = ?8 WHERE id = ?6",
+                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation, family_key],
                 )?;
                 let answer = SessionAnswer { access_token, expires_at, refresh_token: Some(token.to_string()), user, session };
                 Ok(Refreshed::Live(answer))

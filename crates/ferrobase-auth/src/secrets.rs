@@ -139,10 +139,14 @@ pub enum WrapLabel {
     Oauth,
     /// Encrypts the pair of tokens of the last rotation of a session for the grace time (spec 8, review 9 item 2).
     RefreshGrace,
+    /// Encrypts the family key of a session, from which the secret of each generation of its refresh token comes
+    /// (spec 8, the ruling after Task 11).
+    RefreshFamily,
 }
 
 impl WrapLabel {
-    const ALL: [WrapLabel; 4] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace];
+    const ALL: [WrapLabel; 5] =
+        [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace, WrapLabel::RefreshFamily];
 
     fn index(self) -> usize {
         match self {
@@ -150,6 +154,7 @@ impl WrapLabel {
             WrapLabel::Totp => 1,
             WrapLabel::Oauth => 2,
             WrapLabel::RefreshGrace => 3,
+            WrapLabel::RefreshFamily => 4,
         }
     }
 
@@ -161,6 +166,7 @@ impl WrapLabel {
             WrapLabel::Totp => "ferrobase/1/wrap/totp",
             WrapLabel::Oauth => "ferrobase/1/wrap/oauth",
             WrapLabel::RefreshGrace => "ferrobase/1/wrap/refresh-grace",
+            WrapLabel::RefreshFamily => "ferrobase/1/wrap/refresh-family",
         }
     }
 }

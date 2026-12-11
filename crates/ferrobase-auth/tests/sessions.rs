@@ -233,10 +233,10 @@ fn count(auth: &TestAuth, sql: &'static str, value: &str) -> i64 {
     auth.database().auth_read(move |conn| conn.query_row(sql, [value], |row| row.get(0))).expect("the count")
 }
 
-/// Review 10, item 3 (probe F1): the family keeps the hashes of the last 50 rotations only, and still knows an older
-/// token of the session: its use is reuse, and the session ends.
+/// Review 10, item 3 (probe F1), with the ruling after Task 11: a session keeps no row for each rotation (its family key
+/// verifies each generation), and still knows a token of a long-gone generation: its use is reuse, and the session ends.
 #[tokio::test]
-async fn the_family_keeps_50_rotations_and_knows_older_tokens() {
+async fn the_family_keeps_no_row_per_rotation_and_knows_older_tokens() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
@@ -245,8 +245,9 @@ async fn the_family_keeps_50_rotations_and_knows_older_tokens() {
         let next = refresh_token_of(&refresh(&auth, tokens.last().expect("a token")).await);
         tokens.push(next);
     }
-    let family = count(&auth, "SELECT count(*) FROM _refresh_tokens WHERE session = ?1", &signed.session);
-    assert!(family <= 50, "the family has {family} rows");
+    let tables = count(&auth, "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1", "_refresh_tokens");
+    assert_eq!(tables, 0, "no table of per-generation rows");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE id = ?1", &signed.session), 1, "one row for the session");
     auth.clock().advance(Duration::from_secs(31));
     // The first token is older than the kept rows.
     let oldest = refresh(&auth, &tokens[0]).await;
@@ -256,6 +257,50 @@ async fn the_family_keeps_50_rotations_and_knows_older_tokens() {
     let reuses: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.reuse").collect();
     assert_eq!(reuses.len(), 1, "{reuses:?}");
     assert_eq!(reuses[0].session.as_deref(), Some(signed.session.as_str()));
+}
+
+/// The ruling after Task 11 (spec 8): the secret of each generation is derived from the session's family key, so the
+/// server verifies a token of any generation exactly. A made-up token (the session id and a generation are public, the
+/// secret is not) is `invalid_refresh` and the session goes on, also for a generation older than any bound. A real
+/// token of an old generation is reuse, and the session ends. The family key goes with the end of the session.
+#[tokio::test]
+async fn an_old_generation_is_reuse_only_when_its_secret_verifies() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let mut tokens = vec![signed.refresh_token.clone()];
+    for _ in 0..60 {
+        let next = refresh_token_of(&refresh(&auth, tokens.last().expect("a token")).await);
+        tokens.push(next);
+    }
+    auth.clock().advance(Duration::from_secs(31));
+    let reuses = |auth: &TestAuth| auth.events().into_iter().filter(|event| event.event == "session.reuse").count();
+    // Made-up tokens: generations 0 and 5 (older than 50 rotations), 30, 59 (the previous one), 60 (the current one)
+    // and 61 (a generation that the session never gave).
+    for generation in [0, 5, 30, 59, 60, 61] {
+        let made_up = format!("fb_rt_{}.{generation}.{}", signed.session, "A".repeat(43));
+        let reply = refresh(&auth, &made_up).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (401, "invalid_refresh"), "generation {generation}: {reply:?}");
+        assert_eq!(reuses(&auth), 0, "a made-up token of generation {generation} does not end the session");
+    }
+    let family_keys = |auth: &TestAuth| {
+        count(auth, "SELECT count(*) FROM _sessions WHERE id = ?1 AND family_key IS NOT NULL AND ended_at IS NULL", &signed.session)
+    };
+    assert_eq!(family_keys(&auth), 1, "the live session has its sealed family key");
+    // The session goes on: the current token rotates.
+    let current = refresh_token_of(&refresh(&auth, tokens.last().expect("a token")).await);
+    auth.clock().advance(Duration::from_secs(31));
+    // A real token of an old generation verifies: reuse, and the session ends.
+    let old = refresh(&auth, &tokens[3]).await;
+    assert_eq!((old.status, code(&old).as_str()), (401, "invalid_refresh"), "{old:?}");
+    assert_eq!(reuses(&auth), 1, "the real old token is reuse");
+    assert_eq!(code(&refresh(&auth, &current).await), "invalid_refresh", "the session ended");
+    assert_eq!(family_keys(&auth), 0, "the family key is erased with the session");
+    assert_eq!(
+        count(&auth, "SELECT count(*) FROM _sessions WHERE id = ?1 AND family_key IS NULL", &signed.session),
+        1,
+        "the ended row stays, with no family key"
+    );
 }
 
 /// Review 10, item 4: a sealed grace pair goes at the end of its grace time (the trim erases it), and a pair is never

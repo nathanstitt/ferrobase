@@ -17,7 +17,6 @@ use crate::{AuthError, AuthResult};
 pub const PRIVATE_TABLES: &[&str] = &[
     "_credentials",
     "_sessions",
-    "_refresh_tokens",
     "_auth_tokens",
     "_pending",
     "_otp",
@@ -46,7 +45,8 @@ CREATE TABLE IF NOT EXISTS "_sessions" (
     "method" TEXT NOT NULL, "created_at" INTEGER NOT NULL, "last_used_at" INTEGER NOT NULL, "proved_at" INTEGER NOT NULL,
     "mfa_at" INTEGER, "refresh_hash" BLOB, "prev_hash" BLOB, "prev_until" INTEGER, "expires_at" INTEGER NOT NULL,
     "ended_at" INTEGER, "ended_reason" TEXT, "user_agent" TEXT NOT NULL, "ip" TEXT NOT NULL, "grace_pair" BLOB,
-    "tokens_until" INTEGER NOT NULL, "grace_replays" INTEGER NOT NULL DEFAULT 0, "generation" INTEGER NOT NULL DEFAULT 0
+    "tokens_until" INTEGER NOT NULL, "grace_replays" INTEGER NOT NULL DEFAULT 0, "generation" INTEGER NOT NULL DEFAULT 0,
+    "family_key" BLOB
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS "_sessions_refresh_hash" ON "_sessions" ("refresh_hash");
 CREATE INDEX IF NOT EXISTS "_sessions_prev_hash" ON "_sessions" ("prev_hash");
@@ -54,10 +54,6 @@ CREATE INDEX IF NOT EXISTS "_sessions_user_ended_at" ON "_sessions" ("user", "en
 CREATE INDEX IF NOT EXISTS "_sessions_ended_at" ON "_sessions" ("ended_at");
 CREATE INDEX IF NOT EXISTS "_sessions_actor_session" ON "_sessions" ("actor_session");
 CREATE INDEX IF NOT EXISTS "_sessions_grace_pair" ON "_sessions" ("prev_until") WHERE "grace_pair" IS NOT NULL;
-CREATE TABLE IF NOT EXISTS "_refresh_tokens" (
-    "hash" BLOB PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "generation" INTEGER NOT NULL DEFAULT 0
-) STRICT;
-CREATE INDEX IF NOT EXISTS "_refresh_tokens_session" ON "_refresh_tokens" ("session", "generation");
 CREATE TABLE IF NOT EXISTS "_auth_tokens" (
     "hash" BLOB PRIMARY KEY NOT NULL, "kind" TEXT NOT NULL, "user" TEXT NOT NULL, "sent_to" TEXT NOT NULL, "new_email" TEXT,
     "created_by" TEXT, "created_at" INTEGER NOT NULL, "expires_at" INTEGER NOT NULL
@@ -175,9 +171,8 @@ BEGIN
  DELETE FROM "_recovery_codes" WHERE "user" = OLD."id";
  DELETE FROM "_api_tokens" WHERE "user" = OLD."id";
  DELETE FROM "_oauth_identities" WHERE "user" = OLD."id";
- DELETE FROM "_refresh_tokens" WHERE "session" IN (SELECT "id" FROM "_sessions" WHERE "user" = OLD."id");
- UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL
- WHERE "user" = OLD."id";
+ UPDATE "_sessions" SET "refresh_hash" = NULL, "prev_hash" = NULL, "prev_until" = NULL, "grace_pair" = NULL,
+ "family_key" = NULL WHERE "user" = OLD."id";
 END"#,
     ),
 ];
