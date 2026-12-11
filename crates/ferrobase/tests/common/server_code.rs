@@ -28,8 +28,13 @@ pub fn fixture_dir(name: &str) -> std::path::PathBuf {
 /// A copy of the fixture `fixture` with a link to the example's `node_modules` (the schema imports
 /// `@ferrobase/client/schema`).
 pub fn fixture_copy(fixture: &str) -> tempfile::TempDir {
+    fixture_copy_of(&fixture_dir(fixture))
+}
+
+/// A copy of the fixture app in the directory `dir`, as `fixture_copy`.
+pub fn fixture_copy_of(dir: &Path) -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
-    copy_dir(&fixture_dir(fixture), app.path());
+    copy_dir(dir, app.path());
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules").canonicalize().unwrap();
     std::os::unix::fs::symlink(modules, app.path().join("node_modules")).unwrap();
     app
@@ -67,7 +72,12 @@ pub async fn compiled_schema(app: &Path) -> String {
 /// pool, its `after` listener and its job runner. The limits of the pool and of the hooks are held (a frozen timer
 /// and `hold_limits_for_tests`): no limit comes by real time.
 pub async fn start_built(fixture: &str, pool: PoolSettings, jobs: JobSettings) -> Built {
-    let app = fixture_copy(fixture);
+    start_built_at(&fixture_dir(fixture), pool, jobs).await
+}
+
+/// As `start_built`, for the fixture app in the directory `dir` (a fixture of another crate).
+pub async fn start_built_at(dir: &Path, pool: PoolSettings, jobs: JobSettings) -> Built {
+    let app = fixture_copy_of(dir);
     let bundle = built_bundle(app.path()).await;
     let schema_json = compiled_schema(app.path()).await;
     let clock = Arc::new(TestClock::at(START_MS));
