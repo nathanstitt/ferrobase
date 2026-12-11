@@ -78,10 +78,14 @@ async fn refresh_reuse_ends_session() {
     let access = reply.json()["accessToken"].as_str().expect("accessToken").to_string();
     // The positive control: B works now (and gives C).
     let third = refresh_token_of(&refresh(&auth, &second).await);
+    // The socket part (plan Task 15): an open socket of the session.
+    let (mut socket, ready) = auth.socket(&access).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
     auth.clock().advance(Duration::from_secs(31));
     // B is now the previous token, after its grace time: reuse.
     let reuse = refresh(&auth, &second).await;
     assert_eq!((reuse.status, code(&reuse).as_str()), (401, "invalid_refresh"));
+    assert_eq!(socket.read_close().await.map(|(close, _)| close), Some(4003), "the open socket of the session closes");
     let current = refresh(&auth, &third).await;
     assert_eq!((current.status, code(&current).as_str()), (401, "invalid_refresh"), "the thief's token is refused too");
     let used = whoami(&auth, &access).await;
@@ -610,6 +614,11 @@ async fn ended_set_after_restart() {
     let refused = whoami(&auth, &ended.access_token).await;
     assert_eq!((refused.status, code(&refused).as_str()), (401, "session_ended"), "after the restart");
     assert_eq!(whoami(&auth, &live.access_token).await.status, 200, "the live session");
+    // The socket part (plan Task 15): a `hello` with the ended session's token is refused; the live one opens.
+    let (mut socket, answer) = auth.socket(&ended.access_token).await;
+    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("session_ended")), "{answer}");
+    assert_eq!(socket.close_code().await, Some(4003));
+    assert_eq!(auth.socket(&live.access_token).await.1["t"], "ready");
 }
 
 /// A writer for the log lines of one test.

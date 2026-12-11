@@ -1206,7 +1206,8 @@ async fn start_with_options(
 fn authenticate(hub: &Hub, database: &Arc<Database>) -> Arc<TestAuthenticator> {
     let authenticator = Arc::new(TestAuthenticator::default());
     authenticator.set_database(database);
-    hub.attach_authenticator(authenticator.clone());
+    // Its identities have no expiry, so the hub never waits on this clock.
+    hub.attach_authenticator(authenticator.clone(), Arc::new(crate::time::SystemTimer));
     authenticator
 }
 
@@ -1483,6 +1484,27 @@ impl Client {
                 Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
                 Message::Ping(_) | Message::Pong(_) => {}
                 other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The next message, or the close code (`None` for a close with no code or an end with no close frame) when the
+    /// socket closes first. Panics when nothing comes within `HANG_GUARD` (a hang).
+    ///
+    /// # Errors
+    ///
+    /// The close code when the socket closes before a message.
+    pub async fn next_or_close(&mut self) -> Result<Value, Option<u16>> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Ok(message);
+        }
+        loop {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
+                Some(Ok(Message::Text(text))) => return Ok(serde_json::from_str(text.as_str()).unwrap()),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => return Err(frame.map(|frame| u16::from(frame.code))),
+                None | Some(Err(_)) => return Err(None),
+                Some(Ok(other)) => panic!("unexpected frame {other:?}"),
             }
         }
     }

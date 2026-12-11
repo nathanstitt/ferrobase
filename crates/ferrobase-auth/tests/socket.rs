@@ -169,15 +169,16 @@ async fn hello_and_token_frame_refuse_a_session_at_its_idle_limit() {
     assert_refused(client, &answer, "session_ended", 4003).await;
 }
 
-/// Spec 9.3: the `hello` of a disabled user is `user_disabled`, and closes with 4003. The user is disabled by a
-/// system write with no auth function, so its session row stays live (Task 15 ends it at the commit): the `hello`
-/// reads the user row.
+/// Spec 9.3 and 29a: a disable ends the user's sessions. The user is disabled by a system write with no auth function;
+/// the commit reaches auth (plan Task 15, ruling R-c), which ends the session and closes its open socket with 4003. A
+/// new `hello` with the token is then `session_ended`, and closes with 4003.
 #[tokio::test]
 async fn hello_for_a_disabled_user() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
     let user = auth.make_user("member").await;
     let signed = auth.sign_in(&user).await;
-    assert_ready(&auth.socket(&signed.access_token).await.1, &user.id);
+    let (mut open, ready) = auth.socket(&signed.access_token).await;
+    assert_ready(&ready, &user.id);
     let id = user.id.clone();
     auth.database()
         .system_write(Vec::new(), move |tx| {
@@ -185,8 +186,9 @@ async fn hello_for_a_disabled_user() {
             Ok::<(), WriteError>(())
         })
         .expect("a disable");
+    assert_eq!(open.read_close().await.map(|(code, _)| code), Some(4003), "the open socket closes");
     let (client, answer) = auth.socket(&signed.access_token).await;
-    assert_refused(client, &answer, "user_disabled", 4003).await;
+    assert_refused(client, &answer, "session_ended", 4003).await;
 }
 
 /// Spec 9.2 (D11): the `token` frame gives a new access token of the session, which passes `GET /me`. It does not

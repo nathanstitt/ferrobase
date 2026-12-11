@@ -268,6 +268,57 @@ async fn the_server_takes_a_token_in_hello() {
     assert_eq!(client.close_code().await, Some(4002));
 }
 
+/// Spec 28 `control_disable_closes_sockets_and_audits` (plan Task 15): `auth disable` beside a running `serve` goes
+/// through the control socket. The user's open socket closes with 4003; a manager's socket stays open and gets the
+/// `change` frame of the disabled row; the event `user.disabled` has the actor `cli`. The real binary proves that
+/// `serve` gives the hub to the auth service as its `Sockets`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_disable_closes_sockets_and_audits() {
+    use ferrobase_sync::test_support::Client;
+    let data = tempfile::tempdir().expect("data");
+    let server =
+        common::start_app_with(Path::new(EXAMPLE), data.path(), &["--set", "auth.roles=admin,member", "--set", "auth.managerRoles=admin"]);
+    let alice = create(data.path(), "alice@example.test", "member")["user"]["id"].as_str().expect("id").to_string();
+    // A manager reads `disabled`, so the disable is a `change` for its subscription (a member sees only a `commit`).
+    create(data.path(), "bob@example.test", "admin");
+    let token_of = |email: &str| {
+        let answer = ok(&auth(data.path(), &["token", "--user", email, "--json"], ""));
+        answer["accessToken"].as_str().expect("accessToken").to_string()
+    };
+    let (alice_token, bob_token) = (token_of("alice@example.test"), token_of("bob@example.test"));
+    let port = server.port();
+    let subscribed = |token: String| async move {
+        let (mut client, ready) = Client::connect_with_token(port, &token).await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+        assert_eq!(client.next().await["t"], "snapshot");
+        client
+    };
+    let mut alice_socket = subscribed(alice_token.clone()).await;
+    let mut bob_socket = subscribed(bob_token).await;
+    let disabled = tokio::task::spawn_blocking({
+        let data = data.path().to_path_buf();
+        move || auth(&data, &["disable", "--user", "alice@example.test", "--json"], "")
+    })
+    .await
+    .expect("the command ends");
+    assert_eq!(ok(&disabled)["sessionsEnded"], 1);
+    assert_eq!(alice_socket.read_close().await.map(|(code, _)| code), Some(4003));
+    loop {
+        let frame = bob_socket.next().await;
+        if frame["t"] == "change" {
+            assert_eq!(frame["row"]["id"], alice.as_str(), "{frame}");
+            break;
+        }
+    }
+    let (status, me) = get_with(&format!("{}/api/auth/me", server.url), &alice_token);
+    assert_eq!((status, me["error"]["code"].as_str()), (401, Some("session_ended")), "{me}");
+    let events = ok(&auth(data.path(), &["events", "--event", "user.disabled", "--json"], ""));
+    let events = events["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["actor"], "cli");
+}
+
 /// Spec 26.3 `cli_json_errors`: an error is exit code 1, with `--json` the JSON of the socket on stdout, and without it
 /// a line on stderr.
 #[test]

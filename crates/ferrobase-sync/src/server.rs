@@ -73,7 +73,9 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
-    auth::{AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind},
+    auth::{
+        AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_CHANGED, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind, Sockets,
+    },
     expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
@@ -82,6 +84,7 @@ use crate::{
         ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth,
         ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
+    time::Timer,
 };
 
 /// The close code that follows the `unsupported_protocol` error: the `hello`'s protocol version is
@@ -231,8 +234,24 @@ struct Probe {
     gate: Arc<tokio::sync::RwLock<()>>,
     /// Each task takes a read guard just after it sent a close frame; `Hub::hold_closes` holds the write guard.
     closes: Arc<tokio::sync::RwLock<()>>,
+    /// Each `hello` takes a read guard between its read of the session and its join of the index;
+    /// `Hub::hold_hello_joins` holds the write guard.
+    joins: Arc<tokio::sync::RwLock<()>>,
+    /// The `hello`s that wait at that gate now.
+    at_join: AtomicUsize,
     tasks: AtomicUsize,
     changed: tokio::sync::Notify,
+}
+
+/// Waits while a test holds the gate of the joins (`Hub::hold_hello_joins`), and counts the wait.
+#[cfg(feature = "test-support")]
+async fn wait_at_join(hub: &Hub) {
+    let probe = &hub.slots.probe;
+    probe.at_join.fetch_add(1, Ordering::SeqCst);
+    hub.slots.changed();
+    drop(probe.joins.read().await);
+    probe.at_join.fetch_sub(1, Ordering::SeqCst);
+    hub.slots.changed();
 }
 
 /// One connection task in `Probe::tasks`, from the start of `serve` to its end (also a panic or a dropped future).
@@ -323,25 +342,115 @@ impl Places {
     }
 }
 
+/// Why the hub closed a connection (1c spec section 9.4): the close code and its reason text.
+#[derive(Debug, Clone, Copy)]
+struct HubClose {
+    code: u16,
+    reason: &'static str,
+}
+
+/// The close of an ended session, a disabled or a deleted user, an ended API token, or an expiry.
+const END: HubClose = HubClose { code: CLOSE_SESSION_ENDED, reason: "session_ended" };
+
+/// The close of a changed role or MFA state: the client connects again.
+const REFRESH: HubClose = HubClose { code: CLOSE_SESSION_CHANGED, reason: "session_changed" };
+
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
-    /// Dropped with the feed. The connection task then closes its socket: a hub that drops a
-    /// connection must not leave a client that waits for commits that never come.
-    _closer: oneshot::Sender<()>,
+    /// Takes the close of a revoke (1c spec section 9.4). Dropped with no value, as when the hub drops a connection
+    /// that fell behind, the connection task closes its socket with 1013: a hub that drops a connection must not
+    /// leave a client that waits for commits that never come.
+    closer: oneshot::Sender<HubClose>,
+    /// The user of the connection, for the index.
+    user: UserId,
+    /// The session or the API token of the connection; `None` for the dev path.
+    binding: Option<Binding>,
 }
 
 /// The receiving ends of a connection's `Feed`.
 struct FeedReceiver {
     commits: mpsc::Receiver<Arc<Commit>>,
-    closed: oneshot::Receiver<()>,
+    closed: oneshot::Receiver<HubClose>,
 }
 
-type Connections = Arc<Mutex<HashMap<u64, Feed>>>;
+/// The connections that receive commits, and the indexes of 1c spec section 9.4: from a session id, an API token id
+/// and a user id to their connections.
+#[derive(Default)]
+struct Index {
+    feeds: HashMap<u64, Feed>,
+    by_session: HashMap<String, HashSet<u64>>,
+    by_token: HashMap<String, HashSet<u64>>,
+    by_user: HashMap<UserId, HashSet<u64>>,
+    /// One more at each revoke that went through the index. A `hello` reads it before it reads the session and again
+    /// when it joins the index: a change means a revoke came between, and the `hello` reads the session again.
+    revokes: u64,
+}
 
-fn locked(connections: &Connections) -> MutexGuard<'_, HashMap<u64, Feed>> {
-    // The map has no invariant that a panic can break half way.
+/// Removes `id` from the set of `key` in `map`, and the set when it is empty.
+fn unlink<K: std::hash::Hash + Eq>(map: &mut HashMap<K, HashSet<u64>>, key: &K, id: u64) {
+    if let Some(set) = map.get_mut(key) {
+        set.remove(&id);
+        if set.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
+impl Index {
+    fn insert(&mut self, id: u64, feed: Feed) {
+        match &feed.binding {
+            Some(Binding::Session(session)) => {
+                self.by_session.entry(session.clone()).or_default().insert(id);
+            }
+            Some(Binding::ApiToken(token)) => {
+                self.by_token.entry(token.clone()).or_default().insert(id);
+            }
+            None => {}
+        }
+        self.by_user.entry(feed.user.clone()).or_default().insert(id);
+        self.feeds.insert(id, feed);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Feed> {
+        let feed = self.feeds.remove(&id)?;
+        match &feed.binding {
+            Some(Binding::Session(session)) => unlink(&mut self.by_session, session, id),
+            Some(Binding::ApiToken(token)) => unlink(&mut self.by_token, token, id),
+            None => {}
+        }
+        unlink(&mut self.by_user, &feed.user, id);
+        Some(feed)
+    }
+
+    /// Closes the connections `ids` with `close`: each leaves the index at once, so no later commit reaches it, and its
+    /// task sends the close frame through the one close function (`close`). Counts a revoke also when no connection
+    /// matched: a `hello` that is joining must see it.
+    fn close(&mut self, ids: Vec<u64>, close: HubClose) {
+        self.revokes += 1;
+        for id in ids {
+            if let Some(feed) = self.remove(id) {
+                // A task that has ended took its receiver with it: nothing is left to close.
+                let _ = feed.closer.send(close);
+            }
+        }
+    }
+}
+
+type Connections = Arc<Mutex<Index>>;
+
+fn locked(connections: &Connections) -> MutexGuard<'_, Index> {
+    // Each step of the index keeps it whole between two steps; a panic cannot break it half way.
     connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The ids of `key` in `map`.
+fn ids_of<K, Q>(map: &HashMap<K, HashSet<u64>>, key: &Q) -> Vec<u64>
+where
+    K: std::hash::Hash + Eq + std::borrow::Borrow<Q>,
+    Q: std::hash::Hash + Eq + ?Sized,
+{
+    map.get(key).map(|set| set.iter().copied().collect()).unwrap_or_default()
 }
 
 /// The connections of one server and the database they use. Each commit goes to every connection
@@ -369,6 +478,8 @@ pub struct Hub {
     /// Who a `hello` token is (1c spec section 9); set once by `attach_authenticator`. A hub with none refuses each
     /// token with `storage`.
     authenticator: OnceLock<Arc<dyn Authenticator>>,
+    /// The clock of the authenticator, for a close at `Identity::expires_at`; set with `authenticator`.
+    timer: OnceLock<Arc<dyn Timer>>,
     /// `HubConfig::dev_auth`: a `hello` may give a trusted `userId`.
     dev_auth: bool,
 }
@@ -562,6 +673,7 @@ impl Hub {
             counters: Arc::default(),
             slots: Arc::default(),
             authenticator: OnceLock::new(),
+            timer: OnceLock::new(),
             dev_auth,
         })
     }
@@ -647,6 +759,21 @@ impl Hub {
         self.slots.probe.closes.clone().write_owned().await
     }
 
+    /// Makes each `hello` wait between its read of the session and its join of the index, until the guard is dropped.
+    /// A test hook: a revoke in that gap must still reach the connection (1c spec section 9.4).
+    #[cfg(feature = "test-support")]
+    pub async fn hold_hello_joins(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.joins.clone().write_owned().await
+    }
+
+    /// The `hello`s that wait at the gate of [`Hub::hold_hello_joins`] now. A test reading; [`Hub::until`] sees each
+    /// change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hellos_at_join(&self) -> usize {
+        self.slots.probe.at_join.load(Ordering::SeqCst)
+    }
+
     /// The connection tasks that run now. A test reading.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -717,10 +844,17 @@ impl Hub {
         let counters = self.counters.clone();
         Box::new(move |commit| {
             counters.latest_commit.fetch_max(commit.seq, Ordering::Relaxed);
-            locked(&connections).retain(|_, feed| match feed.commits.try_send(commit.clone()) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false,
-            });
+            let mut index = locked(&connections);
+            let dropped: Vec<u64> = index
+                .feeds
+                .iter()
+                .filter(|(_, feed)| matches!(feed.commits.try_send(commit.clone()), Err(TrySendError::Full(_) | TrySendError::Closed(_))))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in dropped {
+                // The feed and its closer go with no value: the task closes with 1013 (`fell_behind`).
+                index.remove(id);
+            }
         })
     }
 
@@ -743,8 +877,13 @@ impl Hub {
     /// # Panics
     ///
     /// On a second call: a hub takes one authenticator.
-    pub fn attach_authenticator(&self, authenticator: Arc<dyn Authenticator>) {
+    ///
+    /// `timer` is the clock of the authenticator: a connection whose identity has an `expires_at` closes at that time
+    /// on it (an impersonation session; plan Task 15).
+    pub fn attach_authenticator(&self, authenticator: Arc<dyn Authenticator>, timer: Arc<dyn Timer>) {
         assert!(self.authenticator.set(authenticator).is_ok(), "a hub takes one authenticator");
+        // `set` of the authenticator succeeded, so this is the first call: the cell is empty.
+        let _ = self.timer.set(timer);
     }
 
     /// What the change feed of dependent subscriptions did so far.
@@ -795,18 +934,108 @@ impl Hub {
     /// The number of connections that receive commits: those after `hello` that the hub has not dropped.
     #[must_use]
     pub fn connection_count(&self) -> usize {
-        locked(&self.connections).len()
+        locked(&self.connections).feeds.len()
+    }
+
+    /// The connections that the hub holds for the session `id` now (1c spec section 9.4). A test and diagnostic
+    /// reading.
+    #[must_use]
+    pub fn session_connections(&self, id: &str) -> usize {
+        locked(&self.connections).by_session.get(id).map_or(0, HashSet::len)
+    }
+
+    /// The count of revokes so far (`Index::revokes`).
+    fn revokes(&self) -> u64 {
+        locked(&self.connections).revokes
     }
 
     fn next_connection_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register(self: &Arc<Self>, id: u64) -> (Registration, FeedReceiver) {
+    /// Puts the connection into the index, and returns the count of revokes at that moment.
+    fn register(self: &Arc<Self>, id: u64, user: &UserId, binding: Option<&Binding>) -> (Registration, FeedReceiver, u64) {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
-        locked(&self.connections).insert(id, Feed { commits, _closer: closer });
-        (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed })
+        let mut index = locked(&self.connections);
+        index.insert(id, Feed { commits, closer, user: user.clone(), binding: binding.cloned() });
+        let revokes = index.revokes;
+        drop(index);
+        (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }, revokes)
+    }
+
+    /// Closes each connection that `ids` finds in the index, under its lock, with `close`.
+    fn close_where(&self, close: HubClose, ids: impl FnOnce(&Index) -> Vec<u64>) {
+        let mut index = locked(&self.connections);
+        let found = ids(&index);
+        if !found.is_empty() {
+            tracing::debug!(connections = found.len(), code = close.code, reason = close.reason, "closing the connections of a revoke");
+        }
+        index.close(found, close);
+    }
+
+    /// The `Sockets` of this hub for the auth service: a weak hold (see `impl Sockets for Weak<Hub>`).
+    #[must_use]
+    pub fn sockets(self: &Arc<Self>) -> Arc<dyn Sockets> {
+        Arc::new(Arc::downgrade(self))
+    }
+}
+
+/// How a revoke reaches the sockets (1c spec section 9.4): each function closes the matching connections at once. A
+/// connection leaves the index before its close frame, so no later commit reaches it.
+impl Sockets for Hub {
+    fn end_sessions(&self, sessions: &[String]) {
+        self.close_where(END, |index| sessions.iter().flat_map(|id| ids_of(&index.by_session, id.as_str())).collect());
+    }
+
+    fn end_user(&self, user: &UserId) {
+        self.close_where(END, |index| ids_of(&index.by_user, user));
+    }
+
+    fn end_api_token(&self, id: &str) {
+        self.close_where(END, |index| ids_of(&index.by_token, id));
+    }
+
+    fn refresh_user(&self, user: &UserId) {
+        self.close_where(REFRESH, |index| ids_of(&index.by_user, user));
+    }
+
+    fn refresh_sessions(&self, sessions: &[String]) {
+        self.close_where(REFRESH, |index| sessions.iter().flat_map(|id| ids_of(&index.by_session, id.as_str())).collect());
+    }
+}
+
+/// The hub held weakly. The auth service holds its `Sockets` so: the hub holds the authenticator, which holds the auth
+/// service, and a strong hold both ways would keep both alive for ever. When the hub has gone, no socket is open.
+impl Sockets for std::sync::Weak<Hub> {
+    fn end_sessions(&self, sessions: &[String]) {
+        if let Some(hub) = self.upgrade() {
+            hub.end_sessions(sessions);
+        }
+    }
+
+    fn end_user(&self, user: &UserId) {
+        if let Some(hub) = self.upgrade() {
+            hub.end_user(user);
+        }
+    }
+
+    fn end_api_token(&self, id: &str) {
+        if let Some(hub) = self.upgrade() {
+            hub.end_api_token(id);
+        }
+    }
+
+    fn refresh_user(&self, user: &UserId) {
+        if let Some(hub) = self.upgrade() {
+            hub.refresh_user(user);
+        }
+    }
+
+    fn refresh_sessions(&self, sessions: &[String]) {
+        if let Some(hub) = self.upgrade() {
+            hub.refresh_sessions(sessions);
+        }
     }
 }
 
@@ -819,7 +1048,7 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        locked(&self.connections).remove(&self.id);
+        locked(&self.connections).remove(self.id);
     }
 }
 
@@ -1189,6 +1418,25 @@ enum Who {
     Dev(UserId),
 }
 
+/// The parts of an identity that a connection keeps, with the binding as an option (the dev path has none).
+type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Option<Binding>, Option<i64>);
+
+fn identity_parts(identity: Identity) -> IdentityParts {
+    let Identity { user, kind, mfa, scopes, binding, expires_at } = identity;
+    (user, kind, mfa, scopes, Some(binding), expires_at)
+}
+
+/// A wait that ends at the expiry of the connection's identity (an impersonation session).
+type Expiry = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
+/// Ends at the expiry of the connection; never when it has none.
+async fn expired(expiry: &mut Option<Expiry>) {
+    match expiry {
+        Some(wait) => wait.await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The state after `hello`.
 pub(crate) struct Session {
     /// The id and role, read from `users` once, at `hello`. The session keeps this role until the
@@ -1504,6 +1752,8 @@ pub(crate) struct Connection {
     places: Places,
     /// The place of the closing budget, from the close frame until the socket is dropped (`close`).
     close_place: Option<ClosePlace>,
+    /// The wait for the expiry of the identity of `hello` (`Identity::expires_at`), on the authenticator's clock.
+    expiry: Option<Expiry>,
     /// The message bucket of this connection.
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
@@ -1939,14 +2189,17 @@ impl Connection {
         let Some(schema_version) = self.hub.schema_version.get().cloned() else {
             return vec![error("storage", "the server has no schema version", None)];
         };
+        // A revoke between the read of the session and the join of the index finds no connection: the count of revokes,
+        // read before the session and again at the join, shows it (1c spec section 9.4).
+        let revokes = self.hub.revokes();
         // The dev path has no session to bind to.
-        let (user, kind, mfa, scopes, binding) = match who {
-            Who::Token(token) => match self.identity_of(token).await {
-                Ok(Identity { user, kind, mfa, scopes, binding, .. }) => (user, kind, mfa, scopes, Some(binding)),
+        let (token, (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at)) = match who {
+            Who::Token(token) => match self.identity_of(token.clone()).await {
+                Ok(identity) => (Some(token), identity_parts(identity)),
                 Err(refusal) => return refusal,
             },
             Who::Dev(user_id) => match self.dev_user(&database, user_id).await {
-                Ok(user) => (user, SessionKind::User, false, None, None),
+                Ok(user) => (None, (user, SessionKind::User, false, None, None, None)),
                 Err(refusal) => return refusal,
             },
         };
@@ -1956,7 +2209,29 @@ impl Connection {
             self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
             return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
         };
-        let (registration, commits) = self.hub.register(self.id);
+        #[cfg(feature = "test-support")]
+        wait_at_join(&self.hub).await;
+        let (registration, commits, joined_at) = self.hub.register(self.id, &user.id, binding.as_ref());
+        // A revoke came between: read the session again. A revoke after the join finds the connection in the index.
+        if let Some(token) = token
+            && joined_at != revokes
+        {
+            match self.identity_of(token).await {
+                Ok(identity) if identity.user.id == user.id && Some(&identity.binding) == binding.as_ref() => {
+                    (user, kind, mfa, scopes, _, expires_at) = identity_parts(identity);
+                }
+                Ok(_) => {
+                    tracing::error!("the token of a hello names another session at its second read");
+                    return vec![error("storage", "the session changed during the hello: connect again", None)];
+                }
+                // The registration and the user's place go with this return, before the error frame is sent.
+                Err(refusal) => return refusal,
+            }
+        }
+        if let (Some(at), Some(timer)) = (expires_at, self.hub.timer.get()) {
+            // The wait starts now: the time is fixed, whatever the connection does.
+            self.expiry = Some(timer.sleep_until(at));
+        }
         // The time is read after the sequence number: a write key that the client got before this `ready` has a
         // time at or before it.
         let read = blocking(move || {
@@ -3304,13 +3579,26 @@ async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Optio
     }
 }
 
-/// Ends when the hub has dropped the connection.
-async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<()>>) {
+/// Ends when the hub has dropped the connection: with the close of a revoke, or with none when the connection fell
+/// behind.
+async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<HubClose>>) -> Option<HubClose> {
     match closed {
-        Some(receiver) => {
-            let _ = receiver.await;
-        }
+        Some(receiver) => receiver.await.ok(),
         None => std::future::pending().await,
+    }
+}
+
+/// The close of a connection that the hub dropped: the code of a revoke, or 1013 for one that fell behind.
+async fn close_dropped(socket: &mut Socket, connection: &mut Connection, revoke: Option<HubClose>, commit_buffer: usize) {
+    match revoke {
+        Some(HubClose { code, reason }) => {
+            tracing::debug!(code, reason, "closing a connection of a revoke");
+            close(socket, connection, code, reason).await;
+        }
+        None => {
+            log_dropped(commit_buffer);
+            close(socket, connection, CLOSE_TRY_AGAIN, "fell_behind").await;
+        }
     }
 }
 
@@ -3421,6 +3709,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         close_with: None,
         places: Places { socket: Some(slot), user: None },
         close_place: None,
+        expiry: None,
         bucket,
         began,
     };
@@ -3476,9 +3765,13 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         } else {
             tokio::select! {
             biased;
-            () = dropped_by_hub(&mut closed) => {
-                log_dropped(commit_buffer);
-                close(&mut socket, &mut connection, CLOSE_TRY_AGAIN, "fell_behind").await;
+            revoke = dropped_by_hub(&mut closed) => {
+                close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
+                break;
+            }
+            () = expired(&mut connection.expiry), if connection.expiry.is_some() => {
+                tracing::debug!("closing a connection whose session expired");
+                close(&mut socket, &mut connection, CLOSE_SESSION_ENDED, "session_ended").await;
                 break;
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
@@ -3574,9 +3867,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile.
         let sent = tokio::select! {
-            () = dropped_by_hub(&mut closed) => {
-                log_dropped(commit_buffer);
-                close(&mut socket, &mut connection, CLOSE_TRY_AGAIN, "fell_behind").await;
+            revoke = dropped_by_hub(&mut closed) => {
+                close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
                 break;
             }
             sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,

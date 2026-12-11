@@ -14,7 +14,6 @@ use ferrobase_data::{
     Clock as _, CollectionName, Database, Op, Options, PackageName, Row, Schema, UserChange, Value as DataValue, test_id,
 };
 use ferrobase_sync::{
-    auth::NoSockets,
     limits::{AllowedOrigin, HubConfig},
     server::Hub,
     test_support::{CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestClock},
@@ -30,6 +29,7 @@ use crate::{
     secrets::{EnvValues, MasterKey},
     service::{Auth, AuthParts},
     settings::{AuthSettings, Sources},
+    user_changes::UserChanges,
 };
 
 /// The public URL of a test server when the patch gives none.
@@ -78,6 +78,7 @@ pub struct TestAuth {
     with_test_routes: bool,
     database: Arc<Database>,
     auth: Arc<Auth>,
+    hub: Arc<Hub>,
     mailer: Arc<CaptureMailer>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
     users_made: AtomicUsize,
@@ -271,9 +272,12 @@ impl TestAuth {
     ) -> Result<TestAuth, (String, tempfile::TempDir)> {
         let settings = patch.settings();
         let user_changes: Arc<Mutex<Vec<UserChange>>> = Arc::default();
-        let database = Arc::new(open_database(dir.path(), &clock, user_changes.clone()));
+        // As `serve`: each `users` change reaches the auth service through the cell (plan Task 15).
+        let cell = UserChanges::new();
         let origin = AllowedOrigin::parse(&settings.public_origin()).expect("the public origin");
         let hub = Hub::with_config(HubConfig { allowed_origins: vec![origin], ..HubConfig::default() });
+        // The commits reach the subscribed sockets, as in `serve`.
+        let database = Arc::new(open_database_with(dir.path(), &clock, user_changes.clone(), Some((cell.callback(), hub.on_commit()))));
         let timer: Arc<dyn ferrobase_sync::time::Timer> = Arc::new(clock.clone());
         let process = env_key.iter().map(|key| (crate::secrets::SECRET_KEY_ENV.to_string(), key.clone())).collect();
         let env = EnvValues::new(process, Default::default());
@@ -294,7 +298,7 @@ impl TestAuth {
             master,
             timer,
             mailer: mailer.clone(),
-            sockets: Arc::new(NoSockets),
+            sockets: hub.sockets(),
         });
         let auth = match opened {
             Ok(auth) => auth,
@@ -303,15 +307,17 @@ impl TestAuth {
                 return Err((error.message, dir));
             }
         };
+        cell.attach(&auth).expect("the user changes reach the auth service");
         // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
         // authenticator of the auth service.
         hub.attach(database.clone(), TEST_SCHEMA_VERSION.to_string());
-        hub.attach_authenticator(Arc::new(crate::authenticator::AuthAuthenticator::new(auth.clone())));
+        hub.attach_authenticator(Arc::new(crate::authenticator::AuthAuthenticator::new(auth.clone())), Arc::new(clock.clone()));
         let state = HttpState::new(auth.clone(), hub.clone());
         let extra = if with_test_routes { test_routes() } else { axum::Router::new() };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
         let address = listener.local_addr().expect("the address");
-        let service = api_with(state, extra).merge(ferrobase_sync::server::router(hub)).into_make_service_with_connect_info::<SocketAddr>();
+        let service =
+            api_with(state, extra).merge(ferrobase_sync::server::router(hub.clone())).into_make_service_with_connect_info::<SocketAddr>();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, service)
@@ -343,6 +349,7 @@ impl TestAuth {
             with_test_routes,
             database,
             auth,
+            hub,
             mailer,
             user_changes,
             users_made: AtomicUsize::new(0),
@@ -388,6 +395,12 @@ impl TestAuth {
     #[must_use]
     pub fn auth(&self) -> &Arc<Auth> {
         &self.auth
+    }
+
+    /// The hub of `/ws`.
+    #[must_use]
+    pub fn hub(&self) -> &Arc<Hub> {
+        &self.hub
     }
 
     /// The mails that the capture mailer kept (the last 100).
@@ -641,12 +654,33 @@ impl Drop for TestAuth {
 }
 
 fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<UserChange>>>) -> Database {
+    open_database_with(dir, clock, user_changes, None)
+}
+
+/// The callback of a [`UserChanges`] cell and the hub's `on_commit`, for a server's database.
+type ServerCallbacks = (Box<dyn Fn(Vec<UserChange>) + Send>, Box<dyn Fn(Arc<ferrobase_data::Commit>) + Send>);
+
+/// As [`open_database`]; with `server`, the changes also go to the cell and the commits to the hub.
+fn open_database_with(
+    dir: &Path,
+    clock: &TestClock,
+    user_changes: Arc<Mutex<Vec<UserChange>>>,
+    server: Option<ServerCallbacks>,
+) -> Database {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
     schema.validate().expect("a valid core schema");
+    let (forward, on_commit) = match server {
+        Some((forward, on_commit)) => (Some(forward), on_commit),
+        None => (None, Box::new(|_: Arc<ferrobase_data::Commit>| {}) as Box<dyn Fn(Arc<ferrobase_data::Commit>) + Send>),
+    };
     let options = Options {
+        on_commit,
         on_user_changes: Box::new(move |found| {
             if let Ok(mut changes) = user_changes.lock() {
-                changes.extend(found);
+                changes.extend(found.iter().cloned());
+            }
+            if let Some(forward) = &forward {
+                forward(found);
             }
         }),
         clock: Arc::new(clock.clone()),

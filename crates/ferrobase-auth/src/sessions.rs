@@ -156,6 +156,8 @@ pub enum Which<'a> {
     StartedBy(&'a str),
     /// Each impersonation session on the user.
     ImpersonationOn(&'a UserId),
+    /// Each impersonation session that the user started (the `actor` of the row).
+    ImpersonationBy(&'a UserId),
 }
 
 /// The event that an end records: one row, when a session ended (or always, with `always`).
@@ -248,6 +250,11 @@ fn select_live(tx: &Transaction<'_>, which: Which<'_>) -> rusqlite::Result<Vec<(
         }
         Which::ImpersonationOn(user) => (
             "SELECT id, user, tokens_until FROM _sessions WHERE user = ?1 AND kind = 'impersonation' AND ?2 = ?2 AND ended_at IS NULL",
+            user.as_str(),
+            "",
+        ),
+        Which::ImpersonationBy(user) => (
+            "SELECT id, user, tokens_until FROM _sessions WHERE actor = ?1 AND kind = 'impersonation' AND ?2 = ?2 AND ended_at IS NULL",
             user.as_str(),
             "",
         ),
@@ -1067,6 +1074,7 @@ enum OwnedWhich {
     AllOfExcept(UserId, String),
     StartedBy(String),
     ImpersonationOn(UserId),
+    ImpersonationBy(UserId),
 }
 
 impl OwnedWhich {
@@ -1077,6 +1085,7 @@ impl OwnedWhich {
             OwnedWhich::AllOfExcept(user, keep) => Which::AllOfExcept(user, keep),
             OwnedWhich::StartedBy(id) => Which::StartedBy(id),
             OwnedWhich::ImpersonationOn(user) => Which::ImpersonationOn(user),
+            OwnedWhich::ImpersonationBy(user) => Which::ImpersonationBy(user),
         }
     }
 }
@@ -1088,5 +1097,6 @@ fn owned_which(which: Which<'_>) -> OwnedWhich {
         Which::AllOfExcept(user, keep) => OwnedWhich::AllOfExcept(user.clone(), keep.to_string()),
         Which::StartedBy(id) => OwnedWhich::StartedBy(id.to_string()),
         Which::ImpersonationOn(user) => OwnedWhich::ImpersonationOn(user.clone()),
+        Which::ImpersonationBy(user) => OwnedWhich::ImpersonationBy(user.clone()),
     }
 }

@@ -1,7 +1,7 @@
 //! What the sync server knows of auth (part 1c, spec 9): an identity for a token ([`Authenticator`]), and the way a
 //! revoke reaches the sockets ([`Sockets`]). The sync crate has no dependency on the auth tables; the auth crate
-//! implements [`Authenticator`], and the hub implements [`Sockets`] (part 1c, Task 15). Until then [`NoSockets`]
-//! stands in.
+//! implements [`Authenticator`], and the hub implements [`Sockets`] (part 1c, Task 15). [`NoSockets`] stands in where
+//! no hub runs (the CLI with no server).
 use ferrobase_data::{User, UserId};
 
 /// The kind of a session (spec 22a, `session.kind`).
@@ -136,7 +136,7 @@ pub trait Sockets: Send + Sync {
     fn refresh_sessions(&self, sessions: &[String]);
 }
 
-/// [`Sockets`] that does nothing: the CLI with no server, and the server until the hub implements it.
+/// [`Sockets`] that does nothing: the CLI with no server, where no socket is open.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoSockets;
 

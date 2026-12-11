@@ -32,7 +32,7 @@ use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_auth::{
-    Auth, AuthParts,
+    Auth, AuthParts, UserChanges,
     http::HttpState,
     mail::CaptureMailer,
     secrets::{EnvValues, MasterKey},
@@ -43,7 +43,6 @@ use ferrobase_data::{CollectionName, Database, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
-    auth::NoSockets,
     limits::{AllowedOrigin, HubConfig, Limits},
     server::Hub,
     time::{SystemTimer, Timer},
@@ -646,11 +645,15 @@ pub async fn serve(
         dev_auth: true,
     });
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
+    // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f). The database opens before the
+    // service, so the cell keeps the changes until `attach`.
+    let user_changes = UserChanges::new();
     let options = Options {
         hooks,
         on_commit: hub.on_commit(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
+        on_user_changes: user_changes.callback(),
         ..Options::default()
     };
     let db_dir = data.join("db");
@@ -707,21 +710,23 @@ pub async fn serve(
     let database = Arc::new(database);
     hub.attach(database.clone(), version);
     let timer: Arc<dyn Timer> = Arc::new(SystemTimer);
-    // Before the listener opens: the key check, the signing keys, and the ended-session set (spec 9.4). The hub
-    // implements `Sockets` from Task 15; until then an end reaches no socket.
+    // Before the listener opens: the key check, the signing keys, and the ended-session set (spec 9.4). Each end
+    // reaches the hub's sockets.
     let mailer = Arc::new(CaptureMailer::new(data).map_err(|error| anyhow::anyhow!(error.message))?);
     let auth = Auth::open(AuthParts {
         db: database,
         data: data.to_path_buf(),
         settings: auth_settings,
         master,
-        timer,
+        timer: timer.clone(),
         mailer,
-        sockets: Arc::new(NoSockets),
+        sockets: hub.sockets(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    // Before the listener opens: the changes that a stop left end their sessions, so the ended-session set has them.
+    user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     // Before the listener opens: a `hello` token is checked by the auth service (1c spec section 9).
-    hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())));
+    hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())), timer);
     // The control socket (spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = start_control(auth.clone(), data).await?;

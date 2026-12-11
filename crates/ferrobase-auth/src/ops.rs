@@ -195,7 +195,13 @@ impl Auth {
     }
 
     /// Ends each session of `user` and each session that one of them started, and the user's pending steps, in `tx`.
-    fn end_all_in(&self, tx: &Transaction<'_>, user: &ferrobase_data::UserId, reason: &str, now: i64) -> Result<Ended, WriteError> {
+    pub(crate) fn end_all_in(
+        &self,
+        tx: &Transaction<'_>,
+        user: &ferrobase_data::UserId,
+        reason: &str,
+        now: i64,
+    ) -> Result<Ended, WriteError> {
         let mut ended = self.ended_in(tx, Which::AllOf(user), reason, now)?;
         let started: Vec<String> = ended.iter().map(|session| session.id.clone()).collect();
         for id in started {

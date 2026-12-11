@@ -33,7 +33,9 @@ pub mod test_support;
 pub mod throttle;
 pub mod token;
 pub mod trim;
+pub mod user_changes;
 
 pub use authenticator::AuthAuthenticator;
 pub use error::{AuthError, AuthResult};
 pub use service::{Actor, Auth, AuthParts, Caller, ConfigView, Request, SessionAnswer, SignedIn};
+pub use user_changes::UserChanges;
