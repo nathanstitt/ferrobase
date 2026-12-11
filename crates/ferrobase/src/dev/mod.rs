@@ -2,6 +2,7 @@
 //! file watcher that is the change source of the product, the rules of what goes to a page, the events, the frames of
 //! the dev socket, the checks of a request, the site in memory, the dev sockets, the session with its loop, and the
 //! command ([`dev`]).
+pub mod app_ids;
 pub mod change;
 pub mod classify;
 pub mod clients;

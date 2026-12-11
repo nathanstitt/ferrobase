@@ -78,10 +78,12 @@ impl MessageQuery {
         MessageQuery { platform, app }
     }
 
-    /// Whether a reload of `platform` goes to this socket: the socket has that platform or none, and its app is one
-    /// that asked for a bundle of `platform` (`apps`), when it names one and a bundle request named one.
+    /// Whether a reload of `platform` goes to this socket: the socket has that platform or none, and, when it names an
+    /// app, the app is one of `apps` (the app's native id that the session read at its start, and the apps of the bundle
+    /// requests of `platform`). A socket of another app never gets a reload (Review 16, item 2). A socket that names no
+    /// app (iOS sends only `role=ios`) gets each reload of its platform: an accepted limit (spec 16).
     fn takes(&self, platform: Platform, apps: &BTreeSet<String>) -> bool {
-        self.platform.is_none_or(|own| own == platform) && self.app.as_ref().is_none_or(|app| apps.is_empty() || apps.contains(app))
+        self.platform.is_none_or(|own| own == platform) && self.app.as_ref().is_none_or(|app| apps.contains(app))
     }
 }
 
@@ -201,9 +203,10 @@ impl StockSockets {
         })
     }
 
-    /// Records that the app `app` asked for a bundle of `platform` (the query value `app=` of the bundle request). A
-    /// reload of `platform` then goes only to the `/message` sockets of the apps that asked (spec 16: another app on the
-    /// same device can open `/message` on the same port).
+    /// Records that the app `app` is an app of the session on `platform`: the app's native id that the session read at
+    /// its start, or the query value `app=` of a bundle request. A reload of `platform` goes only to the `/message`
+    /// sockets of these apps, and to sockets that name no app (spec 16: another app on the same device can open
+    /// `/message` on the same port).
     pub fn bundle_asked(&self, platform: Platform, app: &str) {
         if app.is_empty() || app.len() > MAX_APP_ID {
             return;
@@ -509,6 +512,8 @@ mod tests {
         let mut other_app = open(port, "/message?device=d&app=org.other.app&clientid=BridgelessDevSupportManager").await.unwrap();
         let mut unknown = open(port, "/message").await.unwrap();
         sockets.until_message_sockets(4).await;
+        // Review 16, item 2: while no app id is known, a socket that names an app gets no reload; one with no app does.
+        assert_eq!(sockets.reload(Platform::Android), 1);
         sockets.bundle_asked(Platform::Android, "org.ferrobase.e2e.fixture");
         // The Android socket of the app, and the socket with no platform; not the other app, not iOS.
         assert_eq!(sockets.reload(Platform::Android), 2);
@@ -518,7 +523,9 @@ mod tests {
         assert_eq!(until_end(&mut ios).await, Vec::<String>::new());
         assert_eq!(until_end(&mut android).await, [RELOAD_FRAME]);
         assert_eq!(until_end(&mut other_app).await, Vec::<String>::new());
-        assert_eq!(until_end(&mut unknown).await, [RELOAD_FRAME]);
+        // Both reloads went to it: one frame or two (a second reload before the first went out changes nothing).
+        let frames = until_end(&mut unknown).await;
+        assert!(!frames.is_empty() && frames.len() <= 2 && frames.iter().all(|frame| frame == RELOAD_FRAME), "{frames:?}");
     }
 
     #[tokio::test]

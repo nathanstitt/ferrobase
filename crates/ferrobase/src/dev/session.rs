@@ -957,6 +957,15 @@ impl DevSession {
         let gates = native::gates(&platforms);
         #[cfg(feature = "test-support")]
         native_hooks.set_gates(gates.clone());
+        let stock = StockSockets::new();
+        // The app's native ids filter the reloads by `/message` from the first build, before a bundle request names the
+        // app (Review 16, item 2).
+        if !platforms.is_empty() {
+            for (platform, id) in super::app_ids::native_app_ids(&app) {
+                tracing::info!(id = %id, "the {platform} id of the app", platform = platform.as_str());
+                stock.bundle_asked(platform, &id);
+            }
+        }
         let native = NativeRoutes {
             gates,
             session: session.clone(),
@@ -964,7 +973,7 @@ impl DevSession {
             app: Arc::new(app.clone()),
             events: events.clone(),
             warned: Arc::default(),
-            stock: StockSockets::new(),
+            stock,
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };

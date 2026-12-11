@@ -410,3 +410,20 @@ async fn the_sync_socket_takes_the_origins_of_the_listener() {
     assert_eq!(upgrade(format!("localhost:{port}"), format!("http://localhost:{}", port.wrapping_add(1))).await, Err(403));
     h.stop().await;
 }
+
+/// Review 16, item 2: the session reads the app's native id at the start (the One config of the fixture), so before any
+/// bundle request a reload by `/message` goes to the app's socket and not to the socket of another app on the port.
+#[tokio::test]
+async fn before_a_bundle_request_a_reload_by_message_goes_only_to_the_app() {
+    let mut h = native(Platform::Android).await;
+    let other = h.stock_socket("/message?device=d&app=org.other.app&clientid=BridgelessDevSupportManager").await;
+    let own = h.stock_socket("/message?device=d&app=org.ferrobase.e2e.fixture&clientid=BridgelessDevSupportManager").await;
+    h.stock.until_message_sockets(2).await;
+    // A new route: a reload, and Android has no dev socket, so it goes by `/message`.
+    h.send_one(h.write("app/third.tsx", "export default function Third() {\n    return null\n}\n"));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { action: Action::Reload, .. })), "{events:?}");
+    assert_eq!(other.close_and_read().await, Vec::<String>::new());
+    assert_eq!(own.close_and_read().await, [RELOAD_FRAME]);
+    h.stop().await;
+}
