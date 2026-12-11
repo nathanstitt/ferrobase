@@ -234,6 +234,21 @@ async fn a_uniwind_entry_runs_the_adapter_again_only_for_a_css_change() {
     unchanged(styles.run(&app.root, std::slice::from_ref(&entry)).await);
 }
 
+/// Dev mode loads each route file (each layout too) when a page opens it, so the first build of a uniwind app has no CSS
+/// file yet: that is no stylesheet, not the error of an app with no uniwind entry. The entry then comes with the
+/// route that imports it.
+#[tokio::test]
+async fn a_uniwind_app_with_no_css_file_yet_has_no_stylesheet() {
+    let app = App::uniwind();
+    let mut styles = DevStyles::default();
+    match styles.run(&app.root, &[]).await {
+        Ok(StyleStep::Changed(None) | StyleStep::Unchanged) => {}
+        other => panic!("{:?}", other.map(|_| "a stylesheet")),
+    }
+    let entry = app.root.join("global.css");
+    changed(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+}
+
 /// The bytes of a small PNG file.
 const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
