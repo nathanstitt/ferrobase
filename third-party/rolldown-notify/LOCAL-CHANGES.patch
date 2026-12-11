@@ -1,6 +1,6 @@
 diff -ruN a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2026-12-10 10:15:06
-+++ b/Cargo.toml	2026-12-10 10:15:06
+--- a/Cargo.toml	2026-12-10 19:59:28
++++ b/Cargo.toml	2026-12-10 19:59:28
 @@ -159,6 +159,11 @@
      "Win32_System_IO",
  ]
@@ -13,9 +13,195 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  [lints.clippy]
  allow_attributes = "deny"
  case_sensitive_file_extension_comparisons = "allow"
+diff -ruN a/src/fsevent.rs b/src/fsevent.rs
+--- a/src/fsevent.rs	2026-12-10 19:59:28
++++ b/src/fsevent.rs	2026-12-10 19:59:28
+@@ -140,14 +140,24 @@
+ unsafe impl Sync for FsEventWatcher {}
+ 
+ #[expect(clippy::too_many_lines)]
+-fn translate_flags(flags: &StreamFlags, precise: bool, root_path_exists: bool) -> Vec<Event> {
++fn translate_flags(flags: &StreamFlags, precise: bool, path_exists: bool) -> Vec<Event> {
+     let mut evs = Vec::new();
+-    translate_flags_with(flags, precise, root_path_exists, |ev| evs.push(ev));
++    translate_flags_with(flags, precise, path_exists, |ev| evs.push(ev));
+     evs
+ }
+ 
++/// ferrobase patch (a removal of a path that exists): FSEvents repeats the earlier flags of a path, and gives a
++/// removal late. An event with `ITEM_REMOVED` of a path that exists now (`rm -rf d && mkdir d`, then a repeat of the
++/// removal's flags after the files of the new `d` were written) is a removal older than the path. Upstream emits
++/// `Create`, then `Remove`, so the last fact says that an existing path is gone. The debouncer then drops the
++/// `Create` and the events that wait below the path (`push_remove_event`), and no walk of the new directory comes:
++/// a file written in it gives no event at all. So for a path that exists the `Remove` goes first, then a `Create`.
++fn removed_before_create(flags: &StreamFlags, path_exists: bool) -> bool {
++    flags.contains(StreamFlags::ITEM_REMOVED) && !flags.contains(StreamFlags::ROOT_CHANGED) && path_exists
++}
++
+ // Keep this in sync with `translate_flags_with`; the callback uses it to avoid path clones.
+-fn translated_event_count(flags: &StreamFlags, precise: bool) -> usize {
++fn translated_event_count(flags: &StreamFlags, precise: bool, path_exists: bool) -> usize {
+     if flags.contains(StreamFlags::HISTORY_DONE) {
+         return 0;
+     }
+@@ -161,7 +171,10 @@
+     count += usize::from(root_changed);
+     count += usize::from(flags.contains(StreamFlags::MOUNT));
+     count += usize::from(flags.contains(StreamFlags::UNMOUNT));
+-    count += usize::from(flags.contains(StreamFlags::ITEM_CREATED));
++    // ferrobase patch (a removal of a path that exists): the `Create` after the `Remove`.
++    count += usize::from(
++        flags.contains(StreamFlags::ITEM_CREATED) || removed_before_create(flags, path_exists),
++    );
+     count += usize::from(flags.contains(StreamFlags::ITEM_RENAMED) && !root_changed);
+     count += usize::from(flags.contains(StreamFlags::INODE_META_MOD));
+     count += usize::from(flags.contains(StreamFlags::FINDER_INFO_MOD));
+@@ -175,7 +188,7 @@
+ fn translate_flags_with(
+     flags: &StreamFlags,
+     precise: bool,
+-    root_path_exists: bool,
++    path_exists: bool,
+     mut emit: impl FnMut(Event),
+ ) {
+     // «Denotes a sentinel event sent to mark the end of the "historical" events
+@@ -256,7 +269,7 @@
+         // When ROOT_CHANGED fires but the path still exists on disk, the
+         // remove is spurious (e.g. creating a previously non-existent watched
+         // path, or recreating a deleted one).
+-        if !kind.is_remove() || !root_path_exists {
++        if !kind.is_remove() || !path_exists {
+             emit_event(Event::new(kind).set_info("root changed"));
+         }
+     }
+@@ -271,7 +284,13 @@
+         emit_event(Event::new(EventKind::Remove(RemoveKind::Other)).set_info("mount"));
+     }
+ 
+-    if flags.contains(StreamFlags::ITEM_CREATED) {
++    // ferrobase patch (a removal of a path that exists): see `removed_before_create`.
++    let removed_first = removed_before_create(flags, path_exists);
++    if removed_first {
++        emit_event(remove_event(flags));
++    }
++
++    if flags.contains(StreamFlags::ITEM_CREATED) || removed_first {
+         emit_event(if flags.contains(StreamFlags::IS_DIR) {
+             Event::new(EventKind::Create(CreateKind::Folder))
+         } else if flags.contains(StreamFlags::IS_FILE) {
+@@ -336,23 +355,30 @@
+     }
+ 
+     // Avoid emitting duplicate events around a root change by checking `root_changed`.
+-    if flags.contains(StreamFlags::ITEM_REMOVED) && !root_changed {
+-        emit_event(if flags.contains(StreamFlags::IS_DIR) {
+-            Event::new(EventKind::Remove(RemoveKind::Folder))
+-        } else if flags.contains(StreamFlags::IS_FILE) {
+-            Event::new(EventKind::Remove(RemoveKind::File))
++    // ferrobase patch (a removal of a path that exists): not when the removal went first.
++    if flags.contains(StreamFlags::ITEM_REMOVED) && !root_changed && !removed_first {
++        emit_event(remove_event(flags));
++    }
++}
++
++/// The `Remove` event of `flags` (upstream's code, moved to a function by the ferrobase patch (a removal of a path
++/// that exists), which emits it in two places).
++fn remove_event(flags: &StreamFlags) -> Event {
++    if flags.contains(StreamFlags::IS_DIR) {
++        Event::new(EventKind::Remove(RemoveKind::Folder))
++    } else if flags.contains(StreamFlags::IS_FILE) {
++        Event::new(EventKind::Remove(RemoveKind::File))
++    } else {
++        let e = Event::new(EventKind::Remove(RemoveKind::Other));
++        if flags.contains(StreamFlags::IS_SYMLINK) {
++            e.set_info("is: symlink")
++        } else if flags.contains(StreamFlags::IS_HARDLINK) {
++            e.set_info("is: hardlink")
++        } else if flags.contains(StreamFlags::ITEM_CLONED) {
++            e.set_info("is: clone")
+         } else {
+-            let e = Event::new(EventKind::Remove(RemoveKind::Other));
+-            if flags.contains(StreamFlags::IS_SYMLINK) {
+-                e.set_info("is: symlink")
+-            } else if flags.contains(StreamFlags::IS_HARDLINK) {
+-                e.set_info("is: hardlink")
+-            } else if flags.contains(StreamFlags::ITEM_CLONED) {
+-                e.set_info("is: clone")
+-            } else {
+-                Event::new(EventKind::Remove(RemoveKind::Any))
+-            }
+-        });
++            Event::new(EventKind::Remove(RemoveKind::Any))
++        }
+     }
+ }
+ 
+@@ -793,13 +819,19 @@
+ 
+         tracing::trace!(?path, ?flag, "FSEvent event received");
+ 
+-        let translated_count = translated_event_count(&flag, true);
++        // ferrobase patch (a removal of a path that exists): the disk is read for a removal too. A link counts as the
++        // path (`symlink_metadata`): the event is of the link, not of its target.
++        let path_exists = if flag.contains(StreamFlags::ROOT_CHANGED) {
++            path.exists()
++        } else {
++            flag.contains(StreamFlags::ITEM_REMOVED) && path.symlink_metadata().is_ok()
++        };
++        let translated_count = translated_event_count(&flag, true, path_exists);
+         if translated_count == 0 {
+             continue;
+         }
+ 
+-        let root_path_exists = flag.contains(StreamFlags::ROOT_CHANGED) && path.exists();
+-        translate_flags_with(&flag, true, root_path_exists, |mut ev| {
++        translate_flags_with(&flag, true, path_exists, |mut ev| {
+             ev.paths.push(path.to_path_buf());
+ 
+             let event_handler =
+@@ -1122,6 +1154,39 @@
+             modify.iter().all(|e| e.info() == Some("is: clone")),
+             "all events should be annotated as clone-related: {modify:?}"
+         );
++    }
++
++    /// ferrobase patch (a removal of a path that exists): FSEvents repeats the flags of a path, so an event with
++    /// `ITEM_REMOVED` can come after the path was made again (`rm -rf d && mkdir d`). When the path exists, the
++    /// removal is older than the path: `Remove` first, then `Create`. When it does not exist, the order stays.
++    #[test]
++    fn a_removal_of_a_path_that_exists_is_followed_by_a_create() {
++        let kinds = |flags: StreamFlags, exists: bool| -> Vec<EventKind> {
++            translate_flags(&flags, true, exists).into_iter().map(|event| event.kind).collect()
++        };
++        let made_again = || StreamFlags::ITEM_CREATED | StreamFlags::ITEM_REMOVED | StreamFlags::IS_DIR;
++        assert_eq!(
++            kinds(made_again(), true),
++            [EventKind::Remove(RemoveKind::Folder), EventKind::Create(CreateKind::Folder)]
++        );
++        assert_eq!(
++            kinds(StreamFlags::ITEM_REMOVED | StreamFlags::IS_DIR, true),
++            [EventKind::Remove(RemoveKind::Folder), EventKind::Create(CreateKind::Folder)]
++        );
++        assert_eq!(
++            kinds(StreamFlags::ITEM_REMOVED | StreamFlags::ITEM_MODIFIED | StreamFlags::IS_FILE, true),
++            [
++                EventKind::Remove(RemoveKind::File),
++                EventKind::Create(CreateKind::File),
++                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
++            ]
++        );
++        // The path is gone: the removal is the last fact.
++        assert_eq!(
++            kinds(made_again(), false),
++            [EventKind::Create(CreateKind::Folder), EventKind::Remove(RemoveKind::Folder)]
++        );
++        assert_eq!(kinds(StreamFlags::ITEM_REMOVED | StreamFlags::IS_DIR, false), [EventKind::Remove(RemoveKind::Folder)]);
+     }
+ 
+     #[test]
 diff -ruN a/src/inotify.rs b/src/inotify.rs
---- a/src/inotify.rs	2026-12-10 10:15:06
-+++ b/src/inotify.rs	2026-12-10 10:15:06
+--- a/src/inotify.rs	2026-12-10 19:59:28
++++ b/src/inotify.rs	2026-12-10 19:59:28
 @@ -277,10 +277,13 @@
          let mut remove_watches = Vec::new();
          let mut remove_watches_no_syscall = Vec::new();

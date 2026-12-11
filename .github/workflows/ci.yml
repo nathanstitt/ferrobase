@@ -117,6 +117,10 @@ jobs:
             # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
             - run: cargo test -p rolldown_fs_watcher --lib
               if: matrix.part == 'rest'
+            # The copy of rolldown-notify has dev-dependencies, so `-p` cannot test it from the workspace: its own
+            # manifest and lock file. Its FSEvents patch is macOS code (third-party/rolldown-notify/PATCHED.md).
+            - run: cargo test --manifest-path third-party/rolldown-notify/Cargo.toml --locked --lib
+              if: matrix.part == 'rest' && runner.os == 'macOS'
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |

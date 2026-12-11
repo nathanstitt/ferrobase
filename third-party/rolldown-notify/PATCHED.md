@@ -1,7 +1,8 @@
 # Patched: `rolldown-notify` 11.0.1
 
 This directory is the crates.io package `rolldown-notify` 11.0.1 (Rolldown's fork of `notify`, which
-`rolldown_fs_watcher` 1.3.2 uses), with one local fix in two parts (a new directory, and a directory made again). The workspace uses it in place of the crates.io package
+`rolldown_fs_watcher` 1.3.2 uses), with two local fixes: the inotify race in two parts (a new directory, and a directory made
+again), and the order of a late FSEvents removal (macOS). The workspace uses it in place of the crates.io package
 through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 
 ## Source
@@ -15,9 +16,10 @@ through `[patch.crates-io]` in the root `Cargo.toml`. Do not edit it otherwise.
 ## The fix
 
 `LOCAL-CHANGES.patch` is the whole change (`patch -R -p1` in a copy of this directory, then the removal of the
-patch file and of this file, gives the package byte for byte). It changes two files:
+patch file and of this file, gives the package byte for byte). It changes three files:
 
 - `src/inotify.rs`: the fix below, in its two parts.
+- `src/fsevent.rs`: the fix of a late removal ("A removal of a path that exists", below).
 - `Cargo.toml`: `[lints.rust] warnings = "allow"`. Cargo caps the lints of a crates.io dependency but not of a path
   dependency, and the workspace builds with `CARGO_BUILD_WARNINGS=deny`: rustc 1.100 warns on this package's macOS
   code (a deprecated `fetch_update`, unused `upgrade_with`/`upgraded_with`). The table does for the copy what Cargo
@@ -60,10 +62,35 @@ Proof: `w1_a_directory_removed_and_made_again_is_watched` and `w2_a_directory_re
 (`crates/ferrobase/tests/dev_watcher.rs`; 300 directories each, a first file, then a second file in each). On Linux
 before this fix, each missed all 300 second files; after it, none.
 
+### A removal of a path that exists (macOS, FSEvents)
+
+FSEvents repeats the earlier flags of a path, and can give them late. After `rm -rf d && mkdir d` and a write in the
+new `d`, an event of `d` with the flags `ITEM_CREATED | ITEM_REMOVED` can come after the events of the files in `d`.
+Upstream translates the two flags to `Create`, then `Remove`. The debouncer (`rolldown-notify-debouncer-full` 0.8.1,
+`event_queues.rs`, `push_remove_event`) then keeps only the `Remove` of `d`, and drops the events that wait below `d`.
+So no walk of `d` comes (the `Create` of a directory makes `rolldown_fs_watcher` walk it), no event names a file that
+was written in `d` just before, and no rescan comes (FSEvents dropped nothing). The watcher of `ferrobase dev` also
+gets a `Delete` of a directory that exists.
+
+The fix: for an event with `ITEM_REMOVED` whose path exists now (`symlink_metadata`), the removal is older than the
+path. `Remove` goes first, then `Create` (also when the event has no `ITEM_CREATED`). The debouncer then gives
+`Remove`, then `Create`, and the walk of the directory names each file in it. A path that does not exist keeps the
+upstream order. Each changed place has a comment that starts with "ferrobase patch (a removal of a path that exists)".
+
+Evidence (macOS, 2026-12-10, a log of the raw FSEvents flags and of the debounced events, under load): in one run of
+`dev_watcher`, 190 of the 300 directories of w1 got a second event with `ITEM_CREATED | ITEM_REMOVED` after their
+first files were named (`d100` among them). Before the fix, such an event gave the debounced `Remove(Folder)` alone
+for a directory that existed; after it, `Remove(Folder)` and then `Create(Folder)`, and the handler got each file of
+the directory again.
+
+Proof: `fsevent::tests::a_removal_of_a_path_that_exists_is_followed_by_a_create` (run it in this directory with
+`cargo test --manifest-path Cargo.toml --lib fsevent` and a scratch `CARGO_TARGET_DIR`: the copy is not a member of
+the workspace), and `w1_a_directory_removed_and_made_again_is_watched` (`crates/ferrobase/tests/dev_watcher.rs`).
+
 `LOCAL-CHANGES.patch` is the output of `diff -ruN a b`, with `a` the files of the crates.io package and `b` the files
 of this copy that the change touches (the patch file is written by the command, not by an editor).
 
 ## When to remove it
 
-When a release of `rolldown_fs_watcher` depends on a `rolldown-notify` (or `notify`) with this fix: remove this
-directory, the `[patch.crates-io]` entry and `third-party` from the `exclude` list, and keep the test.
+When a release of `rolldown_fs_watcher` depends on a `rolldown-notify` (or `notify`) with both fixes: remove this
+directory, the `[patch.crates-io]` entry and `third-party` from the `exclude` list, and keep the tests.

@@ -7,8 +7,9 @@ members = ["crates/*"]
 # (third-party/rolldown-notify/PATCHED.md). It is not a member either: it keeps its own manifest and lints.
 exclude = ["spike", "vendor", "third-party"]
 
-# The fix of a race in the inotify watcher of `rolldown-notify` 11.0.1 (third-party/rolldown-notify/PATCHED.md).
-# Remove the entry, and the copy, when a release of `rolldown_fs_watcher` uses a `rolldown-notify` with the fix.
+# The fix of a race in the inotify watcher of `rolldown-notify` 11.0.1, and of the order of a late FSEvents removal
+# (third-party/rolldown-notify/PATCHED.md). Remove the entry, and the copy, when a release of `rolldown_fs_watcher` uses
+# a `rolldown-notify` with both fixes.
 [patch.crates-io]
 rolldown-notify = { path = "third-party/rolldown-notify" }
 # A rescan (events that the backend lost) goes to the handler of `ferrobase dev`'s watcher, which compares the files
