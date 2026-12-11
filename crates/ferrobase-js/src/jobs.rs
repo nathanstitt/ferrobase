@@ -257,10 +257,12 @@ async fn run_loop(inner: Arc<Inner>) {
                 let wait = backoff.map_or(CLAIM_BACKOFF_FIRST, |last: Duration| last.saturating_mul(2).min(CLAIM_BACKOFF_MAX));
                 backoff = Some(wait);
                 let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                // The end of the wait is read before the failure is counted: a test that sees the count and then moves
+                // the clock moves it past this end, never before it is read.
+                let at = inner.clock.now_ms().saturating_add(i64::try_from(wait_ms).unwrap_or(i64::MAX));
                 tracing::error!(error = %error, backoff_ms = wait_ms, "job_claim_failed: the claim of a job failed; the runner waits");
                 inner.claims_failed.fetch_add(1, Ordering::SeqCst);
                 inner.bump_state();
-                let at = inner.clock.now_ms().saturating_add(i64::try_from(wait_ms).unwrap_or(i64::MAX));
                 inner.clock.sleep_until(at).await;
                 continue;
             }

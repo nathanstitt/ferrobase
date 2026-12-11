@@ -665,11 +665,13 @@ async fn q1_a_retry_while_a_keyed_twin_waits_is_replaced_by_the_twin() {
     let replaced = server.events.named("job_replaced");
     assert_eq!(replaced.len(), 1, "{:?}", server.events.all());
     assert_eq!((replaced[0].field("job_id"), replaced[0].field("by")), (Some(first.as_str()), Some(twin.as_str())));
-    assert!(Jobs::start(server.pool.clone(), server.db.clone(), JobSettings::for_pool(&settings())).is_ok());
     server.advance(ms(60_000));
     server.idle().await;
     assert_eq!(server.runs(), 1);
     assert_eq!(row(&twin), None);
+    // A later start (its recovery) does not fail on the `replaced` row. It comes when no job is due: a second runner
+    // that started while the twin waited could claim the twin and then be dropped with it.
+    assert!(Jobs::start(server.pool.clone(), server.db.clone(), JobSettings::for_pool(&settings())).is_ok());
 }
 
 /// Q1, the form of a stop during the run: a stop left the keyed row `running` while its twin waits. The recovery of the
