@@ -12,7 +12,7 @@ use std::{
     fmt::Write as _,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     task::Poll,
     time::Instant,
 };
@@ -28,12 +28,12 @@ use ferrobase_build::{
     head_line, process_environment,
 };
 use futures_util::{Stream, StreamExt};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 use super::{DevSession, JOINED_DURING_A_BUILD, log_errors, log_warnings, page_update, write_site};
 use crate::build_command::printable;
 use crate::dev::classify::Classes;
-use crate::dev::clients::PageState;
+use crate::dev::clients::{Clients, PageState};
 use crate::dev::events::{BuildState, CompilerCounts, Event, NativeReady, NativeState};
 use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, ServerFrame, page_errors};
 use crate::dev::multipart::{PROGRESS_INTERVAL, boundary, multipart};
@@ -41,6 +41,7 @@ use crate::dev::native::{BundleAnswer, BundleErrorBody, STATUS_BODY, is_bundle_p
 use crate::dev::native_sockets::StockSockets;
 use crate::dev::rules::{Action, Decision, Facts, PageUpdate, decide};
 use crate::dev::secret::SessionSecret;
+use crate::dev::site::DevSite;
 use crate::static_files::{content_type, lookup_key};
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -82,6 +83,12 @@ impl NativeGate {
     #[cfg(feature = "test-support")]
     pub(crate) async fn lowerings(&self) -> usize {
         self.state.read().await.engine.as_ref().map_or(0, DevNative::lowerings)
+    }
+
+    /// `DevNative::hold_next_bundle` of the engine that runs; `None` with no engine.
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn hold_next_bundle(&self) -> Option<(tokio::sync::oneshot::Receiver<u64>, tokio::sync::oneshot::Sender<()>)> {
+        self.state.read().await.engine.as_ref().map(DevNative::hold_next_bundle)
     }
 }
 
@@ -349,8 +356,18 @@ impl NativeRoutes {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             body: BundleErrorBody::build_failed(errors, &self.app),
         };
-        let state = gate.state.read().await;
-        let Some(engine) = &state.engine else { return failed(&state.start_errors) };
+        // Review 15, item 3: the lock of the engine is held only to take a handle of the engine and its offset. A task
+        // that runs holds the lock, so the request waits for its end; the lowering step runs after the lock is let go,
+        // so the next task does not wait for it. A task that ends between the two raises the build that the handle
+        // takes. The offset changes only with a new engine or a schema version: the number of the old handle and the
+        // old offset is then older than the platform's, so a phone of that bundle gets one reload.
+        let (engine, offset) = {
+            let state = gate.state.read().await;
+            match &state.engine {
+                Some(engine) => (engine.clone(), state.offset),
+                None => return failed(&state.start_errors),
+            }
+        };
         let client = match client_id() {
             Ok(client) => client,
             Err(error) => return failed(&[Diagnostic::new("client_id", format!("cannot make a client id: {error}"))]),
@@ -360,8 +377,7 @@ impl NativeRoutes {
             Err(BundleError::NoGoodBuild(errors)) => return failed(&errors),
             Err(BundleError::Lower(error)) => return failed(&error.diagnostics()),
         };
-        let numbered =
-            NativeDevBundle { build: state.offset + bundle.build, build_text: bundle.build_text.clone(), map: bundle.map.clone() };
+        let numbered = NativeDevBundle { build: offset + bundle.build, build_text: bundle.build_text.clone(), map: bundle.map.clone() };
         let head = head_line(&self.session, &numbered, platform, &client, self.secret.expose());
         let bytes = (head.len() + numbered.build_text.len()) as u64;
         *sent.lock().unwrap_or_else(PoisonError::into_inner) = Some((numbered.build, bytes));
@@ -414,7 +430,62 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
-impl DevSession {
+/// The work of the native engines for one batch (Review 15, item 3): the loop sends it to the native worker after the
+/// web task, the backend procedure and the web frames of the batch, so the web never waits for a native task.
+pub(super) struct NativeJob {
+    classified: Vec<(FileChange, Classes)>,
+    classes: Classes,
+    changed: Vec<String>,
+    schema_changed: bool,
+    started: Instant,
+    /// The engine number of each new engine of a Config batch. The loop gives them: the numbers of the web and the
+    /// native engines of a session are one sequence.
+    numbers: BTreeMap<ClientPlatform, u64>,
+}
+
+/// The session's side of the native engines: the queue of the worker, and what the loop reads.
+#[derive(Default)]
+pub(super) struct NativeSide {
+    jobs: Option<mpsc::UnboundedSender<NativeJob>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    /// The native engines of the `ready` event (after their first builds).
+    ready: Vec<NativeReady>,
+    /// The errors of each first build that failed, for the `failed` events after `ready`.
+    first_failures: Vec<(ClientPlatform, Vec<Diagnostic>)>,
+    /// The module files of the native engines after their last tasks (the merge of a batch reads them).
+    modules: Arc<Mutex<BTreeMap<ClientPlatform, BTreeSet<PathBuf>>>>,
+}
+
+/// The native engines of a session, in a task of their own (Review 15, item 3): one task of one engine at a time, in
+/// the order of the batches and of spec 6 (`android`, then `ios`). The worker holds the lock of an engine while a task
+/// of the engine runs, so a bundle request gets the build of that task.
+pub(super) struct NativeWorker {
+    natives: BTreeMap<ClientPlatform, NativeEngine>,
+    app: PathBuf,
+    data: PathBuf,
+    site: Arc<RwLock<DevSite>>,
+    clients: Arc<Clients>,
+    stock: Arc<StockSockets>,
+    events: broadcast::Sender<Event>,
+    modules: Arc<Mutex<BTreeMap<ClientPlatform, BTreeSet<PathBuf>>>>,
+    #[cfg(feature = "test-support")]
+    hooks: NativeHooks,
+}
+
+impl NativeWorker {
+    fn emit(&self, event: Event) {
+        // No receiver is no error.
+        let _ = self.events.send(event);
+    }
+
+    /// Runs the jobs of `jobs` one at a time, until the session drops the sender.
+    async fn run(mut self, mut jobs: mpsc::UnboundedReceiver<NativeJob>) {
+        while let Some(job) = jobs.recv().await {
+            let work = self.native_work(&job.classified, job.classes, &job.numbers).await;
+            self.native_results(&job.changed, job.classes, work, job.schema_changed, job.started).await;
+        }
+    }
+
     /// The options of a new native engine of `platform` with the number `number`. Fast Refresh is off for a native
     /// engine in stage 1 (Task 23 turns it on).
     fn native_options(&self, platform: Platform, number: u64) -> NativeDevOptions {
@@ -430,26 +501,23 @@ impl DevSession {
         }
     }
 
-    /// Starts the native engines of the session and their first builds, after the first web build. A build error is
-    /// the state `failed` of the engine.
+    /// Starts the engine of `client` with the number `number` and its first build. A build error is the state `failed`
+    /// of the engine.
     ///
     /// # Errors
     ///
-    /// The setup of an engine failed.
-    pub(super) async fn start_native(&mut self, platforms: &[(ClientPlatform, Platform)]) -> anyhow::Result<()> {
-        for (client, platform) in platforms {
-            let Some(gate) = self.shared.native.gates.get(client).cloned() else { continue };
-            self.engine += 1;
-            let number = self.engine;
-            write_site(&self.shared.site).set_engine(*client, number);
+    /// The setup of the engine failed.
+    async fn start_engine(&mut self, gate: Arc<NativeGate>, client: ClientPlatform, platform: Platform, number: u64) -> anyhow::Result<()> {
+        {
+            write_site(&self.site).set_engine(client, number);
             let mut state = gate.state.write().await;
-            let (engine, task) = DevNative::start(&self.app, self.native_options(*platform, number))
+            let (engine, task) = DevNative::start(&self.app, self.native_options(platform, number))
                 .await
                 .map_err(|error| anyhow::anyhow!("the {platform} engine did not start: {}", printable(&error.to_string())))?;
             state.engine = Some(engine);
             let mut record = NativeEngine {
                 gate: gate.clone(),
-                platform: *platform,
+                platform,
                 good: 0,
                 offset: 0,
                 first: BuildState::Ok,
@@ -463,34 +531,10 @@ impl DevSession {
             if task.build.is_err() {
                 record.first = BuildState::Failed;
             }
-            self.natives.insert(*client, record);
-            self.after_native_task(*client, &mut state, Ok(&task));
+            self.natives.insert(client, record);
+            self.after_native_task(client, &mut state, Ok(&task));
         }
         Ok(())
-    }
-
-    /// The `failed` event of each native engine whose first build failed, after `ready`.
-    pub(super) fn native_first_failures(&self) {
-        for (platform, engine) in &self.natives {
-            if let Some(errors) = &engine.errors {
-                self.emit(Event::failed(*platform, Vec::new(), errors.clone()));
-            }
-        }
-    }
-
-    /// The native engines of the `ready` event.
-    pub(super) fn native_ready(&self) -> Vec<NativeReady> {
-        ORDER
-            .iter()
-            .filter_map(|platform| {
-                self.natives.get(platform).map(|engine| NativeReady { platform: *platform, build: engine.build(), state: engine.first })
-            })
-            .collect()
-    }
-
-    /// The module files of the native engines, for the merge of a batch.
-    pub(super) fn native_modules(&self) -> impl Iterator<Item = &PathBuf> {
-        self.natives.values().flat_map(|engine| engine.modules.iter())
     }
 
     /// The record of a task of the engine of `platform`, while the loop holds the lock of the engine: the count of
@@ -517,19 +561,21 @@ impl DevSession {
         state.offset = engine.offset;
         if let Some(dev) = &state.engine {
             engine.modules = dev.module_files();
+            self.modules.lock().unwrap_or_else(PoisonError::into_inner).insert(platform, engine.modules.clone());
         }
         let build = engine.build();
         let error = engine.errors.as_ref().map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) });
-        write_site(&self.shared.site).set_native_build(platform, build);
-        self.shared.clients.set_state(platform, PageState { build, error, route_errors: BTreeMap::new() });
+        write_site(&self.site).set_native_build(platform, build);
+        self.clients.set_state(platform, PageState { build, error, route_errors: BTreeMap::new() });
     }
 
     /// The tasks of the native engines for one batch, in the order of spec 6. The classes of 5d decide the work: Config
     /// makes a new engine, Routes is a full build, a Web or Style path is a change; Public and Server are no work.
-    pub(super) async fn native_work(
+    async fn native_work(
         &mut self,
         classified: &[(FileChange, Classes)],
         classes: Classes,
+        numbers: &BTreeMap<ClientPlatform, u64>,
     ) -> Vec<(ClientPlatform, NativeWork)> {
         let mut done = Vec::new();
         let platforms: Vec<ClientPlatform> = ORDER.iter().copied().filter(|platform| self.natives.contains_key(platform)).collect();
@@ -554,8 +600,9 @@ impl DevSession {
                 continue;
             }
             let mut state = gate.state.write().await;
-            let work = if classes.config {
-                self.new_native_engine(platform, native, &mut state).await
+            let number = numbers.get(&platform).copied();
+            let work = if let (true, Some(number)) = (classes.config, number) {
+                self.new_native_engine(platform, native, number, &mut state).await
             } else {
                 match &state.engine {
                     Some(dev) if classes.routes => match dev.full_build().await {
@@ -572,7 +619,7 @@ impl DevSession {
                 NativeWork::Nothing => {}
             }
             #[cfg(feature = "test-support")]
-            self.native_hooks.task_held(platform).await;
+            self.hooks.task_held(platform).await;
             drop(state);
             done.push((platform, work));
         }
@@ -580,15 +627,13 @@ impl DevSession {
     }
 
     /// Closes the engine of `platform` and starts a new one with its first build, while the loop holds the lock.
-    async fn new_native_engine(&mut self, platform: ClientPlatform, native: Platform, state: &mut GateState) -> NativeWork {
+    async fn new_native_engine(&mut self, platform: ClientPlatform, native: Platform, number: u64, state: &mut GateState) -> NativeWork {
         if let Some(old) = state.engine.take()
             && let Err(error) = old.close().await
         {
             tracing::warn!(error = %printable(&error.to_string()), "the {native} engine did not close cleanly");
         }
-        self.engine += 1;
-        let number = self.engine;
-        write_site(&self.shared.site).set_engine(platform, number);
+        write_site(&self.site).set_engine(platform, number);
         let options = self.native_options(native, number);
         if let Some(engine) = self.natives.get_mut(&platform) {
             // The new engine counts its good builds from 0: its numbers come after those of the old one.
@@ -609,7 +654,7 @@ impl DevSession {
     }
 
     /// The frames and the event of each native engine for a batch, after the backend procedure (`schema_changed`).
-    pub(super) async fn native_results(
+    async fn native_results(
         &mut self,
         changed: &[String],
         classes: Classes,
@@ -638,8 +683,8 @@ impl DevSession {
             engine.error_shown = true;
         }
         let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
-        for client in self.shared.clients.ids_of(platform) {
-            self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
+        for client in self.clients.ids_of(platform) {
+            self.clients.send(&client, ServerFrame::Error(body.clone()));
         }
         self.emit(Event::failed(platform, changed, errors));
     }
@@ -654,9 +699,9 @@ impl DevSession {
         self.after_native_task_offset(platform, &mut state);
         drop(state);
         let build = self.natives.get(&platform).map_or(0, NativeEngine::build);
-        let open = self.shared.clients.ids_of(platform);
+        let open = self.clients.ids_of(platform);
         for client in &open {
-            self.shared.clients.send(client, ServerFrame::Reload { build, reason: "schema version".to_string() });
+            self.clients.send(client, ServerFrame::Reload { build, reason: "schema version".to_string() });
         }
         if open.is_empty() {
             self.reload_by_message(platform);
@@ -667,7 +712,7 @@ impl DevSession {
     /// start (a red screen) or its socket is lost, so React Native's `/message` socket gets the reload frame.
     fn reload_by_message(&self, platform: ClientPlatform) {
         if let Some(native) = platform.native() {
-            let sockets = self.shared.native.stock.reload(native);
+            let sockets = self.stock.reload(native);
             tracing::debug!(sockets, "the {native} reload went by /message");
         }
     }
@@ -678,8 +723,8 @@ impl DevSession {
         state.offset = engine.offset;
         let build = engine.build();
         let error = engine.errors.as_ref().map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) });
-        write_site(&self.shared.site).set_native_build(platform, build);
-        self.shared.clients.set_state(platform, PageState { build, error, route_errors: BTreeMap::new() });
+        write_site(&self.site).set_native_build(platform, build);
+        self.clients.set_state(platform, PageState { build, error, route_errors: BTreeMap::new() });
     }
 
     /// A good task of the engine of `platform`: one frame to each client of the platform by the table of spec 10 (with
@@ -704,7 +749,7 @@ impl DevSession {
             fast_refresh: false,
             css_changed: false,
         };
-        let open = self.shared.clients.ids_of(platform);
+        let open = self.clients.ids_of(platform);
         let decisions: Vec<(String, Decision)> = open
             .iter()
             .map(|client| {
@@ -729,11 +774,11 @@ impl DevSession {
         };
         for (client, decision) in &decisions {
             if was_error {
-                self.shared.clients.send(client, ServerFrame::Clear { kind: ErrorKind::Build });
+                self.clients.send(client, ServerFrame::Clear { kind: ErrorKind::Build });
             }
             // Stage 1 has no Fast Refresh on native, so a decision is a reload or nothing (Task 23 adds the update).
             if let Decision::Reload(reason) = decision {
-                self.shared.clients.send(client, ServerFrame::Reload { build, reason: (*reason).to_string() });
+                self.clients.send(client, ServerFrame::Reload { build, reason: (*reason).to_string() });
             }
         }
         if open.is_empty() && action == Action::Reload {
@@ -763,6 +808,90 @@ impl DevSession {
             react_compiler: CompilerCounts::from(&task.react_compiler),
         });
     }
+}
+
+impl DevSession {
+    /// Starts the native engines of the session and their first builds, after the first web build, then the worker of
+    /// their later tasks. A build error is the state `failed` of the engine.
+    ///
+    /// # Errors
+    ///
+    /// The setup of an engine failed.
+    pub(super) async fn start_native(&mut self, platforms: &[(ClientPlatform, Platform)]) -> anyhow::Result<()> {
+        let mut worker = NativeWorker {
+            natives: BTreeMap::new(),
+            app: self.app.clone(),
+            data: self.data.clone(),
+            site: self.shared.site.clone(),
+            clients: self.shared.clients.clone(),
+            stock: self.shared.native.stock.clone(),
+            events: self.events.clone(),
+            modules: self.natives.modules.clone(),
+            #[cfg(feature = "test-support")]
+            hooks: self.native_hooks.clone(),
+        };
+        for (client, platform) in platforms {
+            let Some(gate) = self.shared.native.gates.get(client).cloned() else { continue };
+            self.engine += 1;
+            worker.start_engine(gate, *client, *platform, self.engine).await?;
+        }
+        self.natives.ready = ORDER
+            .iter()
+            .filter_map(|platform| {
+                worker.natives.get(platform).map(|engine| NativeReady { platform: *platform, build: engine.build(), state: engine.first })
+            })
+            .collect();
+        self.natives.first_failures =
+            worker.natives.iter().filter_map(|(platform, engine)| Some((*platform, engine.errors.clone()?))).collect();
+        if !worker.natives.is_empty() {
+            let (jobs, receiver) = mpsc::unbounded_channel();
+            self.natives.jobs = Some(jobs);
+            self.natives.worker = Some(tokio::spawn(worker.run(receiver)));
+        }
+        Ok(())
+    }
+
+    /// The `failed` event of each native engine whose first build failed, after `ready`.
+    pub(super) fn native_first_failures(&self) {
+        for (platform, errors) in &self.natives.first_failures {
+            self.emit(Event::failed(*platform, Vec::new(), errors.clone()));
+        }
+    }
+
+    /// The native engines of the `ready` event.
+    pub(super) fn native_ready(&self) -> Vec<NativeReady> {
+        self.natives.ready.clone()
+    }
+
+    /// The module files of the native engines after their last tasks, for the merge of a batch.
+    pub(super) fn native_modules(&self) -> Vec<PathBuf> {
+        self.natives.modules.lock().unwrap_or_else(PoisonError::into_inner).values().flatten().cloned().collect()
+    }
+
+    /// Gives the native worker the work of a batch, after the web frames of the batch (Review 15, item 3): a native task
+    /// never holds the web. A Config batch gets the number of each new engine here, so the numbers of a session stay
+    /// one sequence.
+    pub(super) fn native_job(
+        &mut self,
+        classified: Vec<(FileChange, Classes)>,
+        classes: Classes,
+        changed: Vec<String>,
+        schema_changed: bool,
+        started: Instant,
+    ) {
+        let Some(jobs) = &self.natives.jobs else { return };
+        let mut numbers = BTreeMap::new();
+        if classes.config {
+            for platform in ORDER.iter().filter(|platform| self.shared.native.gates.contains_key(platform)) {
+                self.engine += 1;
+                numbers.insert(*platform, self.engine);
+            }
+        }
+        // A worker that ended (a panic) takes no job; its engines stay at their last build.
+        if jobs.send(NativeJob { classified, classes, changed, schema_changed, started, numbers }).is_err() {
+            tracing::error!("the native engines stopped: a change is not built for a phone");
+        }
+    }
 
     /// A native client of `platform` connected (`connected`) or left.
     pub(super) fn native_client(&self, client: String, platform: ClientPlatform, state: NativeState, fingerprint: Option<String>) {
@@ -771,21 +900,28 @@ impl DevSession {
 
     /// A patch ran on a native client: its engine records it.
     pub(super) async fn native_delivered(&mut self, platform: ClientPlatform, file: &str) {
-        let Some(engine) = self.natives.get(&platform) else { return };
-        let state = engine.gate.state.read().await;
+        let Some(gate) = self.shared.native.gates.get(&platform).cloned() else { return };
+        let state = gate.state.read().await;
         if let Some(dev) = &state.engine {
             dev.delivered(file).await;
         }
     }
 
-    /// Closes each native engine at the end of the loop.
+    /// Stops the native worker (a task that runs is cancelled: its build, in a task of the engine, ends before the
+    /// engine closes) and closes each native engine at the end of the loop.
     pub(super) async fn close_native(&mut self) {
-        for engine in self.natives.values() {
-            let mut state = engine.gate.state.write().await;
+        drop(self.natives.jobs.take());
+        if let Some(worker) = self.natives.worker.take() {
+            worker.abort();
+            // A cancelled worker is the end that the stop asked for; a panic of it was logged by the runtime.
+            let _ = worker.await;
+        }
+        for (platform, gate) in self.shared.native.gates.iter() {
+            let mut state = gate.state.write().await;
             if let Some(dev) = state.engine.take()
                 && let Err(error) = dev.close().await
             {
-                tracing::warn!(error = %printable(&error.to_string()), "the {} engine did not close cleanly", engine.platform);
+                tracing::warn!(error = %printable(&error.to_string()), "the {} engine did not close cleanly", platform.as_str());
             }
         }
     }

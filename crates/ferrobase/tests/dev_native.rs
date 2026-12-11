@@ -723,3 +723,58 @@ async fn the_hot_socket_gets_no_frame() {
     assert_eq!(hot.close_and_read().await, Vec::<String>::new());
     h.stop().await;
 }
+
+/// The next `built` event of `platform` (the events before it are skipped).
+async fn built_of(h: &mut Harness, platform: ClientPlatform) -> Event {
+    loop {
+        let event = h.event().await;
+        if matches!(&event, Event::Built { platform: of, .. } if *of == platform) {
+            return event;
+        }
+    }
+}
+
+/// Review 15, item 3: a native task runs apart from the web engine's work. While a task of the iOS engine is held, the
+/// web task of the batch ends with its `built` event, and a lazy request of a page is answered.
+#[tokio::test]
+async fn a_held_native_task_holds_no_web_work() {
+    let mut h = ios().await;
+    let (page, _) = h.socket().await;
+    let (held, release) = h.native_hooks.hold_native_task(Platform::Ios);
+    h.send_one(change_home(&h, "MARKER_HELD"));
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the iOS task was not held").unwrap();
+    built_of(&mut h, ClientPlatform::Web).await;
+    let (status, text) = h.lazy("app/second.tsx?rolldown-lazy=1", &page.client).await;
+    assert!(status < 500, "{status} {text:.300}");
+    release.send(()).unwrap();
+    built_of(&mut h, ClientPlatform::Ios).await;
+    h.stop().await;
+}
+
+/// Review 15, item 3: the lowering step of a bundle request runs outside the lock of the engine, so the next task of
+/// the engine does not wait for it.
+#[tokio::test]
+async fn a_bundle_request_that_lowers_holds_no_native_task() {
+    let mut h = ios().await;
+    let (reached, release) = h.native_hooks.hold_next_bundle(Platform::Ios).await;
+    let url = format!("http://127.0.0.1:{}/index.bundle?platform=ios", h.port);
+    // The bundle is over the 10 MB of ureq's `into_string`: the whole body is read from its reader.
+    let request = tokio::task::spawn_blocking(move || {
+        let answer = ureq::get(&url).call().unwrap();
+        let status = answer.status();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut answer.into_reader(), &mut text).unwrap();
+        (status, text)
+    });
+    assert_eq!(tokio::time::timeout(HANG_GUARD, reached).await.expect("the request was not held").unwrap(), 1);
+    h.send_one(change_home(&h, "MARKER_WHILE_LOWERING"));
+    let built = built_of(&mut h, ClientPlatform::Ios).await;
+    assert!(matches!(built, Event::Built { build: 2, .. }), "{built:?}");
+    release.send(()).unwrap();
+    let (status, text) = request.await.unwrap();
+    assert_eq!(status, 200);
+    // The request took build 1 before the task: its head line and its text are of build 1.
+    assert_eq!(head_of(&text)["build"], 1);
+    assert!(text.contains(MARKER));
+    h.stop().await;
+}

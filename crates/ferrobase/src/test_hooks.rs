@@ -79,6 +79,20 @@ impl NativeHooks {
         gate.lowerings().await
     }
 
+    /// Holds the next bundle request of the engine of `platform` after it took its build and before its lowering step
+    /// (`DevNative::hold_next_bundle`): the receiver gets the build number, and the request goes on when the test sends
+    /// on (or drops) the sender.
+    ///
+    /// # Panics
+    ///
+    /// When the session has no engine of `platform` that runs.
+    pub async fn hold_next_bundle(&self, platform: Platform) -> (oneshot::Receiver<u64>, oneshot::Sender<()>) {
+        let gate = ClientPlatform::of(platform)
+            .and_then(|platform| self.gates.get()?.get(&platform).cloned())
+            .expect("the session has an engine of the platform");
+        gate.hold_next_bundle().await.expect("the engine runs")
+    }
+
     /// Gives the hooks the engines of the session.
     pub(crate) fn set_gates(&self, gates: NativeGates) {
         let _ = self.gates.set(gates);

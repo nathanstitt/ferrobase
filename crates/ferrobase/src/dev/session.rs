@@ -9,7 +9,7 @@
 mod native;
 
 pub(crate) use native::NativeGates;
-use native::{NativeEngine, NativeRoutes};
+use native::{NativeRoutes, NativeSide};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -734,8 +734,8 @@ pub struct DevSession {
     /// The pages whose route did not open, with the error of the route: they reload after the next good build. The entry
     /// stays when the socket of the page closes, so a page that connects again shows the error again (D34, review 26).
     lazy_failed: BTreeMap<String, ErrorBody>,
-    /// The native engine of each `--native` platform (5e).
-    natives: BTreeMap<ClientPlatform, NativeEngine>,
+    /// The native engines of the `--native` platforms (5e), in their worker.
+    natives: NativeSide,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
@@ -1009,7 +1009,7 @@ impl DevSession {
             pages: BTreeMap::new(),
             stale: BTreeSet::new(),
             lazy_failed: BTreeMap::new(),
-            natives: BTreeMap::new(),
+            natives: NativeSide::default(),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -1496,7 +1496,7 @@ impl DevSession {
         let mut known = self.web.as_ref().map(DevWeb::module_files).unwrap_or_default();
         known.extend(self.layout.server_read.iter().cloned());
         known.extend(self.layout.style_read.iter().cloned());
-        known.extend(self.native_modules().cloned());
+        known.extend(self.native_modules());
         known
     }
 
@@ -1523,8 +1523,6 @@ impl DevSession {
         // version is rule 3 of spec 10.
         let restart = if classes.server { self.backend_procedure().await } else { None };
         let web = self.work(&classified, classes).await;
-        // The tasks of the native engines (5e) after the web task, each with the lock of its engine held.
-        let native = self.native_work(&classified, classes).await;
         let schema_changed = match restart {
             Some(new) => self.restart(new).await,
             None => false,
@@ -1533,11 +1531,14 @@ impl DevSession {
             Ok((task, css_changed)) => self.good(changed.clone(), classes, task.as_ref(), css_changed, schema_changed, started).await,
             Err(errors) => self.fail(changed.clone(), errors),
         }
-        self.native_results(&changed, classes, native, schema_changed, started).await;
         // The event of the web task first, then that of the backend procedure (the order of the steps of spec 15).
         if let Some(event) = self.backend_event.take() {
             self.emit(event);
         }
+        // The tasks of the native engines (5e) run in their worker, after the web frames and the backend procedure
+        // (Review 15, item 3): the next turn of the loop (a lazy request, a socket event, the next batch's web task)
+        // does not wait for them.
+        self.native_job(classified, classes, changed, schema_changed, started);
         self.hooks_after_batch();
     }
 

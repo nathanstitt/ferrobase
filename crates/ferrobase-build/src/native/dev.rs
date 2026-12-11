@@ -147,6 +147,9 @@ struct Pending {
 ///
 /// Each call that runs the engine runs in a task of its own that the caller only waits for, as in
 /// [`crate::dev::DevWeb`]: a dropped call never stops a build half way.
+///
+/// A clone is a handle of the same engine (a bundle request lowers with a handle, outside the caller's lock).
+#[derive(Clone)]
 pub struct DevNative {
     core: Arc<Core>,
 }
