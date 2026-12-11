@@ -1,81 +1,19 @@
 import { c as _c } from "react/compiler-runtime";
 import '../global.css';
+import { opensScreens, type UpdateState } from '@ferrobase/client/updates';
 import { Slot } from 'one';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { failMode, log, logStart } from '../lib/app-log';
-import { runUpdateFlowAgain, startUpdateFlow } from '../lib/ota-spike';
+import { stateMessage, stateText, useUpdateGate } from '../lib/ota';
 logStart();
 
-// The bundles T and H of the OTA spikes (e2e-native/ota-spike.sh): a JavaScript error, or a JavaScript thread that
+// The bundles T and H of the flow `ota` (e2e-native/run.sh, Task 20): a JavaScript error, or a JavaScript thread that
 // never ends, before the root layout commits (so before One's launch proof). Other builds have no fail mode.
 if (failMode === 'throw') throw new Error('fixture: throw before the root layout');
 if (failMode === 'hang') {
   log('hang');
   for (;;) {}
-}
-
-// The end of the OTA spike's update flow, for its Maestro flows: `ota:end` when the flow of this JS context ended
-// with no reload. A tap runs the flow one more time (`ota:again:run`, then `ota:again:end`). The state is this
-// component's own, so that the layout and the screens do not render again.
-function OtaStatus() {
-  const $ = _c(7);
-  const [text, setText] = useState("ota:run");
-  let t0;
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = () => {
-      startUpdateFlow().then(() => setText("ota:end"));
-    };
-    t1 = [];
-    $[0] = t0;
-    $[1] = t1;
-  } else {
-    t0 = $[0];
-    t1 = $[1];
-  }
-  useEffect(t0, t1);
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = () => {
-      setText("ota:again:run");
-      runUpdateFlowAgain().then(() => setText("ota:again:end"));
-    };
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  const again = t2;
-  let t3;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
-      position: "absolute",
-      bottom: 8,
-      left: 8
-    };
-    $[3] = t3;
-  } else {
-    t3 = $[3];
-  }
-  let t4;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = {
-      fontSize: 10,
-      color: "#111827"
-    };
-    $[4] = t4;
-  } else {
-    t4 = $[4];
-  }
-  let t5;
-  if ($[5] !== text) {
-    t5 = <Pressable testID="ota-again" onPress={again} style={t3}><Text testID="ota-status" style={t4}>{text}</Text></Pressable>;
-    $[5] = text;
-    $[6] = t5;
-  } else {
-    t5 = $[6];
-  }
-  return t5;
 }
 
 // The step mark of the native e2e runner (e2e-native/run.sh), on every screen. A tap renders mark <n>; its effect
@@ -143,19 +81,179 @@ function MarkButton() {
   }
   return t6;
 }
+
+/** What the shell shows in place of the screens: the screens, a message of the updates module, or (during the gate) nothing. */
 function _temp(n) {
   return n + 1;
 }
-export default function Layout() {
-  const $ = _c(1);
-  let t0;
+type Content = {
+  kind: 'screens';
+} | {
+  kind: 'message';
+  text: string;
+} | {
+  kind: 'wait';
+};
+function contentOf(state: UpdateState | undefined): Content {
+  if (!state) return {
+    kind: 'wait'
+  };
+  if (state.status === 'disabled' || opensScreens(state)) return {
+    kind: 'screens'
+  };
+  return {
+    kind: 'message',
+    text: stateMessage(state)
+  };
+}
+function Message(t0) {
+  const $ = _c(4);
+  const {
+    text
+  } = t0;
+  let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={{
-      flex: 1
-    }}><Slot /><MarkButton /><OtaStatus /></View>;
-    $[0] = t0;
+    t1 = {
+      flex: 1,
+      alignItems: "center",
+      justifyContent: "center",
+      padding: 24
+    };
+    $[0] = t1;
   } else {
-    t0 = $[0];
+    t1 = $[0];
   }
-  return t0;
+  let t2;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = {
+      fontSize: 16,
+      color: "#111827",
+      textAlign: "center"
+    };
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  let t3;
+  if ($[2] !== text) {
+    t3 = <View testID="ota-message" style={t1}><Text style={t2}>{text}</Text></View>;
+    $[2] = text;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
+  }
+  return t3;
+}
+function Body(t0) {
+  const $ = _c(4);
+  const {
+    content
+  } = t0;
+  if (content.kind === "screens") {
+    let t1;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t1 = <Slot />;
+      $[0] = t1;
+    } else {
+      t1 = $[0];
+    }
+    return t1;
+  }
+  if (content.kind === "message") {
+    let t1;
+    if ($[1] !== content.text) {
+      t1 = <Message text={content.text} />;
+      $[1] = content.text;
+      $[2] = t1;
+    } else {
+      t1 = $[2];
+    }
+    return t1;
+  }
+  let t1;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <View style={{
+      flex: 1
+    }} />;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  return t1;
+}
+export default function Layout() {
+  const $ = _c(14);
+  const state = useUpdateGate();
+  let t0;
+  if ($[0] !== state) {
+    t0 = contentOf(state);
+    $[0] = state;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  const content = t0;
+  let t1;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      flex: 1
+    };
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  let t2;
+  if ($[3] !== content) {
+    t2 = <Body content={content} />;
+    $[3] = content;
+    $[4] = t2;
+  } else {
+    t2 = $[4];
+  }
+  let t3;
+  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = <MarkButton />;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  let t4;
+  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = {
+      position: "absolute",
+      bottom: 8,
+      left: 8,
+      fontSize: 10,
+      color: "#111827"
+    };
+    $[6] = t4;
+  } else {
+    t4 = $[6];
+  }
+  let t5;
+  if ($[7] !== state) {
+    t5 = stateText(state);
+    $[7] = state;
+    $[8] = t5;
+  } else {
+    t5 = $[8];
+  }
+  let t6;
+  if ($[9] !== t5) {
+    t6 = <Text testID="ota-state" style={t4}>{t5}</Text>;
+    $[9] = t5;
+    $[10] = t6;
+  } else {
+    t6 = $[10];
+  }
+  let t7;
+  if ($[11] !== t2 || $[12] !== t6) {
+    t7 = <View style={t1}>{t2}{t3}{t6}</View>;
+    $[11] = t2;
+    $[12] = t6;
+    $[13] = t7;
+  } else {
+    t7 = $[13];
+  }
+  return t7;
 }

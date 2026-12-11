@@ -2,10 +2,11 @@
 # iOS, "allow" on Android) and does not substitute variables there, so each platform has its own file.
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- setPermissions:
     permissions:
         location: allow
+- runFlow: open.yaml
 - setLocation:
     latitude: 52.37
     longitude: 4.9

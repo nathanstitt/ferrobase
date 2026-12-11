@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# The iOS simulator half of e2e-native/run.sh and e2e-native/ota-spike.sh (sourced; bash). Port of spike/scripts/ios-try.sh and the iOS parts of
+# The iOS simulator half of e2e-native/run.sh (sourced; bash). Port of spike/scripts/ios-try.sh and the iOS parts of
 # check-native.sh and q6-device.sh.
 #
 # Device: FERROBASE_E2E_IOS_DEVICE (a name or a UDID), default "iPhone 17 Pro Max" of the newest iOS runtime.
@@ -11,7 +11,7 @@ IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
 APP_END_PATTERN=
 # A fatal error of the app (the log has only the app's process and the runner's markers).
 APP_FATAL='FATAL'
-# The host's address as the app sees it (ota-spike.sh): a simulator app uses the Mac's network.
+# The host's address as the app sees it (the update servers of run.sh): a simulator app uses the Mac's network.
 OTA_SERVER_HOST=127.0.0.1
 
 platform_tools() {
@@ -34,26 +34,20 @@ tree_hashes() {
     (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256)
 }
 
-# prepare_binary <build-native out dir> <bundle id> <copy dir>: a copy of the release app in <copy dir> with the new
-# bundle, its assets and an embedded manifest whose id is the bundle id. The copy also allows landscape (the iPhone
-# build of One's prebuild is portrait only), for the breakpoint step. Each step is checked here (the caller runs this
-# in a `||` list, where `set -e` does not act), and the result is compared with the build output: the bundle byte for
-# byte, the assets by hash, the manifest id by value.
+# prepare_binary <build-native out dir> <embedded manifest> <copy dir>: a copy of the release app in <copy dir> with
+# the new bundle, its assets and the embedded manifest (the text of `ferrobase ota embed`, written as it is). The copy
+# also allows landscape (the iPhone build of One's prebuild is portrait only), for the breakpoint step. Each step is
+# checked here (the caller runs this in a `||` list, where `set -e` does not act), and the result is compared with
+# the build output: the bundle byte for byte, the assets by hash, the manifest byte for byte.
 prepare_binary() {
-    local bundle="$1" id="$2"
+    local bundle="$1" embedded="$2"
     local INSTALL_APP="$3/Fixture.app"
     rm -rf "$3" && mkdir -p "$3" || return 1
     cp -R "$BINARY" "$INSTALL_APP" || return 1
     cp "$bundle/bundle.hbc" "$INSTALL_APP/main.jsbundle" || return 1
     rm -rf "$INSTALL_APP/assets" || return 1
     if [ -d "$bundle/assets" ]; then cp -R "$bundle/assets" "$INSTALL_APP/" || return 1; fi
-    python3 -I - "$INSTALL_APP/one-updates-embedded.json" "$id" <<'PY' || return 1
-import json, sys
-path, bundle_id = sys.argv[1:]
-manifest = json.load(open(path))
-manifest['id'] = bundle_id
-open(path, 'w').write(json.dumps(manifest, separators=(',', ':')))
-PY
+    printf '%s' "$embedded" > "$INSTALL_APP/one-updates-embedded.json" || return 1
     plutil -replace UISupportedInterfaceOrientations -json \
         '["UIInterfaceOrientationPortrait","UIInterfaceOrientationLandscapeLeft","UIInterfaceOrientationLandscapeRight"]' \
         "$INSTALL_APP/Info.plist" || return 1
@@ -64,8 +58,8 @@ PY
     want=$(tree_hashes "$bundle/assets") || return 1
     got=$(tree_hashes "$INSTALL_APP/assets") || return 1
     [ "$want" = "$got" ] || { echo "the assets of the app copy are not those of the build" >&2; return 1; }
-    got=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$INSTALL_APP/one-updates-embedded.json") || return 1
-    [ "$got" = "$id" ] || { echo "the embedded manifest id is $got, not $id" >&2; return 1; }
+    got=$(cat "$INSTALL_APP/one-updates-embedded.json") || return 1
+    [ "$got" = "$embedded" ] || { echo "the embedded manifest is $got, not $embedded" >&2; return 1; }
 }
 
 # Finds the simulator. `simctl bootstatus -b` boots it when it is not booted (with no window: it does not open

@@ -1,39 +1,19 @@
 import '../global.css'
+import { opensScreens, type UpdateState } from '@ferrobase/client/updates'
 import { Slot } from 'one'
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { failMode, log, logStart } from '../lib/app-log'
-import { runUpdateFlowAgain, startUpdateFlow } from '../lib/ota-spike'
+import { stateMessage, stateText, useUpdateGate } from '../lib/ota'
 
 logStart()
 
-// The bundles T and H of the OTA spikes (e2e-native/ota-spike.sh): a JavaScript error, or a JavaScript thread that
+// The bundles T and H of the flow `ota` (e2e-native/run.sh, Task 20): a JavaScript error, or a JavaScript thread that
 // never ends, before the root layout commits (so before One's launch proof). Other builds have no fail mode.
 if (failMode === 'throw') throw new Error('fixture: throw before the root layout')
 if (failMode === 'hang') {
     log('hang')
     for (;;) {}
-}
-
-// The end of the OTA spike's update flow, for its Maestro flows: `ota:end` when the flow of this JS context ended
-// with no reload. A tap runs the flow one more time (`ota:again:run`, then `ota:again:end`). The state is this
-// component's own, so that the layout and the screens do not render again.
-function OtaStatus() {
-    const [text, setText] = useState('ota:run')
-    useEffect(() => {
-        startUpdateFlow().then(() => setText('ota:end'))
-    }, [])
-    const again = () => {
-        setText('ota:again:run')
-        runUpdateFlowAgain().then(() => setText('ota:again:end'))
-    }
-    return (
-        <Pressable testID="ota-again" onPress={again} style={{ position: 'absolute', bottom: 8, left: 8 }}>
-            <Text testID="ota-status" style={{ fontSize: 10, color: '#111827' }}>
-                {text}
-            </Text>
-        </Pressable>
-    )
 }
 
 // The step mark of the native e2e runner (e2e-native/run.sh), on every screen. A tap renders mark <n>; its effect
@@ -59,12 +39,39 @@ function MarkButton() {
     )
 }
 
+/** What the shell shows in place of the screens: the screens, a message of the updates module, or (during the gate) nothing. */
+type Content = { kind: 'screens' } | { kind: 'message'; text: string } | { kind: 'wait' }
+
+function contentOf(state: UpdateState | undefined): Content {
+    if (!state) return { kind: 'wait' }
+    if (state.status === 'disabled' || opensScreens(state)) return { kind: 'screens' }
+    return { kind: 'message', text: stateMessage(state) }
+}
+
+function Message({ text }: { text: string }) {
+    return (
+        <View testID="ota-message" style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+            <Text style={{ fontSize: 16, color: '#111827', textAlign: 'center' }}>{text}</Text>
+        </View>
+    )
+}
+
+function Body({ content }: { content: Content }) {
+    if (content.kind === 'screens') return <Slot />
+    if (content.kind === 'message') return <Message text={content.text} />
+    return <View style={{ flex: 1 }} />
+}
+
 export default function Layout() {
+    const state = useUpdateGate()
+    const content = contentOf(state)
     return (
         <View style={{ flex: 1 }}>
-            <Slot />
+            <Body content={content} />
             <MarkButton />
-            <OtaStatus />
+            <Text testID="ota-state" style={{ position: 'absolute', bottom: 8, left: 8, fontSize: 10, color: '#111827' }}>
+                {stateText(state)}
+            </Text>
         </View>
     )
 }

@@ -16,14 +16,14 @@ export const unsetEnv = String(process.env.FIXTURE_NOT_SET)
 // another value. A build without the value (build-binaries.sh) logs `undefined`.
 const buildNonce = String(process.env.FERROBASE_PUBLIC_E2E_NONCE)
 
-// The bundles of the OTA spikes (e2e-native/ota-spike.sh): the label names the bundle in the start line (A, T, H;
-// `undefined` in the other builds), and the fail mode makes app/_layout.tsx throw or hang before the root layout.
+// The bundles of the flow `ota` (e2e-native/run.sh, Task 20): the label names the bundle in the start line (E, A, B,
+// …; `undefined` in the other builds), and the fail mode makes app/_layout.tsx throw or hang before the root layout.
 const buildLabel = String(process.env.FERROBASE_PUBLIC_E2E_LABEL)
 export const failMode = String(process.env.FERROBASE_PUBLIC_E2E_FAIL)
 
 let started = false
 // One line at each start of a JS context. On an embedded launch, updateId is the `id` of the embedded manifest: the
-// update id of the bundle (build-binaries.sh), or the bundle id in a copy of run.sh.
+// update id of the bundle (`ferrobase ota embed`, in build-binaries.sh and in the copy of run.sh).
 export function logStart() {
     if (started) return
     started = true

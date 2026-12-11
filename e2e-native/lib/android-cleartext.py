@@ -2,7 +2,7 @@
 """android-cleartext.py set <AndroidManifest.xml> | check <aapt2 xmltree output>
 
 The cleartext setting of the fixture's Android binary (e2e-native/build-binaries.sh). It is for the local test
-server only: the spike server of e2e-native/ota-spike.sh is plain HTTP on the host (http://10.0.2.2:<port>), and a
+servers only: the `ferrobase serve` servers of e2e-native/run.sh are plain HTTP on the host (http://10.0.2.2:<port>), and a
 release build of React Native's template refuses cleartext traffic. A product binary does not get it.
 
   set     sets android:usesCleartextTraffic="true" on the one <application> element of the file: it replaces the

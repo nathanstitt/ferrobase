@@ -4,8 +4,8 @@
 # it does not prove how a library loads a non-drawable asset (a font, a sound).
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+- clearState
+- runFlow: open.yaml
 - tapOn:
     id: "go-assets"
 - extendedWaitUntil:

@@ -1094,16 +1094,7 @@
         {
             "kind": "compiled",
             "function": [
-                21,
-                1
-            ],
-            "name": "OtaStatus",
-            "memoSlots": 7
-        },
-        {
-            "kind": "compiled",
-            "function": [
-                43,
+                23,
                 1
             ],
             "name": "MarkButton",
@@ -1112,11 +1103,29 @@
         {
             "kind": "compiled",
             "function": [
-                62,
+                51,
+                1
+            ],
+            "name": "Message",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                59,
+                1
+            ],
+            "name": "Body",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                65,
                 16
             ],
             "name": "Layout",
-            "memoSlots": 1
+            "memoSlots": 14
         }
     ],
     "e2e-native/fixture/app/assets.tsx": [
@@ -1382,7 +1391,24 @@
     "e2e-native/fixture/lib/cycle-a.ts": [],
     "e2e-native/fixture/lib/cycle-b.ts": [],
     "e2e-native/fixture/lib/lazy.ts": [],
-    "e2e-native/fixture/lib/ota-spike.ts": [],
+    "e2e-native/fixture/lib/ota-test-hooks.ts": [],
+    "e2e-native/fixture/lib/ota.ts": [
+        {
+            "kind": "error",
+            "function": [
+                43,
+                8
+            ],
+            "category": "Todo",
+            "reason": "(BuildHIR::lowerExpression) Handle ??= operators in AssignmentExpression",
+            "places": [
+                [
+                    48,
+                    9
+                ]
+            ]
+        }
+    ],
     "e2e-native/fixture/lib/platform.native.ts": [],
     "e2e-native/fixture/lib/platform.web.ts": [],
     "e2e-native/fixture/lib/render-log.ts": [],

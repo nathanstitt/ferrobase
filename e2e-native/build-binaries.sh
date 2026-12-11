@@ -11,10 +11,10 @@
 # The binary embeds the bundle of `ferrobase build-native` (Hermes bytecode), not One's Metro bundle:
 #   iOS      bin/Fixture-release.app   (simulator, arm64 and x86_64; main.jsbundle = bundle.hbc)
 #   Android  bin/fixture-release.apk   (four ABIs, signed with the generated project's debug keystore)
-# Its runtimeVersion is `ferrobase fingerprint --platform <p>` of the fixture on a clean install. Its embedded
-# manifest (one-updates-embedded.json) has the `id` = the update id of the bundle (tools/ota-update-id.py, design 5c
-# section 6) and the `createdAt` 1970-01-01T00:00:00.000Z, so that a server that names this bundle names the
-# binary's own bundle (e2e-native/ota-spike.sh, N2).
+# Its runtimeVersion is `ferrobase fingerprint --platform <p>` of the fixture on a clean install, after `ferrobase ota
+# patch --check` proved that the installed One has the launcher patch. Its embedded manifest (one-updates-embedded.json)
+# is the output of `ferrobase ota embed` (design 5c, section 12): the `id` is the update id of the bundle and the
+# `createdAt` 1970-01-01T00:00:00.000Z, so that a server that names this bundle names the binary's own bundle (N2).
 # iOS: the fingerprint reads the committed ios/one-link-set.json (the One feature groups and SDK frameworks that the
 # Release pod links); `one prebuild` must write the same file again. `ferrobase ota embed` reads what the Release pod
 # compiled (ios/Pods/Target Support Files), refuses a compiled set that is not the set of that file or of the embedded
@@ -30,7 +30,7 @@
 # checks it. The scheme is `ferrobasefixture`, the bundle identifier `org.ferrobase.e2e.fixture`.
 # Not in this script: a build-time update URL (the app writes its URL at run time) and the Android network config
 # by build type (open decision). The Android binary allows cleartext HTTP (android:usesCleartextTraffic="true",
-# lib/android-cleartext.py) for the local test server of ota-spike.sh ONLY: that server is plain HTTP on the host.
+# lib/android-cleartext.py) for the local test servers of run.sh ONLY: they are plain HTTP on the host.
 # A product binary must not copy this setting.
 set -euo pipefail
 
@@ -111,7 +111,10 @@ restore_node_modules() {
 trap restore_node_modules EXIT
 trap 'exit 130' INT TERM
 
-step "fingerprint and bundle (no Node in the build: PATH has only the system directories)"
+step "ota patch --check, fingerprint and bundle (no Node in the build: PATH has only the system directories)"
+# The installed One must have the launcher patch (patchedDependencies of pnpm-workspace.yaml): else the binary has
+# One's own launcher, which does not read the URL file of the app.
+env PATH=/usr/bin:/bin "$FERROBASE" ota patch --app "$FIXTURE" --check
 RV=$(env PATH=/usr/bin:/bin "$FERROBASE" fingerprint --app "$FIXTURE" --platform "$PLATFORM")
 echo "fingerprint ($PLATFORM): $RV"
 env PATH=/usr/bin:/bin "$FERROBASE" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$OUT" \
@@ -120,11 +123,18 @@ BUNDLE_ID=$(sed -n 's/.*"bundleId":"\([0-9a-f]*\)".*/\1/p' "$OUT.json")
 [ -n "$BUNDLE_ID" ] || { echo "error: no bundleId in $OUT.json" >&2; exit 1; }
 [ -f "$OUT/bundle.hbc" ] || { echo "error: no $OUT/bundle.hbc" >&2; exit 1; }
 echo "bundle id ($PLATFORM): $BUNDLE_ID"
-# The embedded manifest of One.Updates; One's bundle phase would write a random UUID as the id.
-UPDATE_ID=$(python3 -I "$REPO/tools/ota-update-id.py" "$OUT")
-[ ${#UPDATE_ID} = 32 ] || { echo "error: no update id for $OUT" >&2; exit 1; }
+UPDATE_ID=$(sed -n 's/.*"updateId":"\([0-9a-f]*\)".*/\1/p' "$OUT.json")
+[ ${#UPDATE_ID} = 32 ] || { echo "error: no updateId in $OUT.json" >&2; exit 1; }
 echo "update id ($PLATFORM): $UPDATE_ID"
-EMBEDDED="{\"id\":\"$UPDATE_ID\",\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"runtimeVersion\":\"$RV\"}"
+# The embedded manifest of One.Updates (One's bundle phase would write a random UUID as the id) is the output of
+# `ota embed`. On iOS it reads what the Release pod compiled, so it runs after xcodebuild (below).
+if [ "$PLATFORM" = android ]; then
+    EMBEDDED=$(env PATH=/usr/bin:/bin "$FERROBASE" ota embed --app "$FIXTURE" --bundle "$OUT")
+    case "$EMBEDDED" in
+        *"\"id\":\"$UPDATE_ID\""*) ;;
+        *) echo "error: ota embed gives the manifest $EMBEDDED, whose id is not $UPDATE_ID" >&2; exit 1 ;;
+    esac
+fi
 
 step "one prebuild --platform $PLATFORM"
 # vite.config.ts reads the runtimeVersion from FIXTURE_RUNTIME_VERSION (the fingerprint hashes vite.config.ts).
@@ -160,14 +170,16 @@ if [ "$PLATFORM" = ios ]; then
     [ ! -e "$DST/main.jsbundle" ] || { echo "error: the bundle phase wrote main.jsbundle (SKIP_BUNDLING ignored)" >&2; exit 1; }
     cp "$OUT/bundle.hbc" "$DST/main.jsbundle"
     [ ! -d "$OUT/assets" ] || cp -R "$OUT/assets" "$DST/"
-    printf '%s' "$EMBEDDED" > "$DST/one-updates-embedded.json"
-    # The binary's link-set record (spec section 6): what the Release pod compiled. `ota embed` refuses it when it is
-    # not the set of ios/one-link-set.json or of the bundle that the binary embeds (ios_link_set_mismatch). Its
-    # embedded manifest must be the one above.
-    EMBED_OUT=$(env PATH=/usr/bin:/bin "$FERROBASE" ota embed --app "$FIXTURE" --bundle "$OUT" \
+    # The embedded manifest and the binary's link-set record (spec section 6): what the Release pod compiled. `ota
+    # embed` refuses it when it is not the set of ios/one-link-set.json or of the bundle that the binary embeds
+    # (ios_link_set_mismatch).
+    EMBEDDED=$(env PATH=/usr/bin:/bin "$FERROBASE" ota embed --app "$FIXTURE" --bundle "$OUT" \
         --record-out "$DST/ferrobase-link-set.json")
-    [ "$EMBED_OUT" = "$EMBEDDED" ] \
-        || { echo "error: ota embed gives the manifest $EMBED_OUT, not $EMBEDDED" >&2; exit 1; }
+    case "$EMBEDDED" in
+        *"\"id\":\"$UPDATE_ID\""*) ;;
+        *) echo "error: ota embed gives the manifest $EMBEDDED, whose id is not $UPDATE_ID" >&2; exit 1 ;;
+    esac
+    printf '%s' "$EMBEDDED" > "$DST/one-updates-embedded.json"
     LINKED=$(cat "$DST/ferrobase-link-set.json")
     echo "link set (ios): $LINKED"
     # The files above changed the app after Xcode signed it: sign it again (ad hoc, as Xcode does for the simulator).

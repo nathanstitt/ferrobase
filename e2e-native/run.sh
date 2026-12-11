@@ -9,8 +9,9 @@
 # Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 (q6 = the 13 uniwind
 # steps; memo = the React Compiler lab page with the compiler on, then with the compiler off).
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
-# node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), and the release binary of
-# e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
+# node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example app's node_modules (the default
+# update server is `ferrobase serve --app example`), and the release binary of e2e-native/build-binaries.sh
+# <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
 #
 # What it does:
 #  1. Builds target/release/ferrobase when a source of crates/ or the Hermes compiler is newer than it.
@@ -25,13 +26,20 @@
 #     side) and, on Android, the path and SHA-256 of each drawable-*/ and raw/ file (resources of the APK). Also the
 #     binary's own runtime version must be the fingerprint. Else it stops and names `e2e-native/build-binaries.sh
 #     <platform>`. A change of JavaScript only needs no new binary: step 4 puts the new bundle in.
-#  4. Puts bundle.hbc (and on iOS the assets) into a copy of the binary, with an embedded manifest whose id is the new
-#     bundle id. Each step of the copy is checked, and the copy is compared with the build output: the bundle byte for
-#     byte, the iOS assets by hash, the manifest id by value. The manifest id alone does not prove the bundle (the
-#     runner writes it); the nonce of the start line does.
-#  5. Starts the device from the command line with no window when none runs (and shuts it down at the end), installs
+#  4. Puts bundle.hbc (and on iOS the assets) into a copy of the binary, with the embedded manifest of `ferrobase ota
+#     embed` (its id is the update id of the new bundle). Each step of the copy is checked, and the copy is compared
+#     with the build output: the bundle byte for byte, the iOS assets by hash, the manifest byte for byte. The
+#     manifest alone does not prove the bundle (the runner writes it); the nonce of the start line does.
+#  5. The default update server: a binary with no data has no server (the updates module's state is `no-server`, and
+#     the screens are closed). The runner starts `ferrobase serve --app example --prebuilt-native <this run's bundle>`
+#     on a free port (with the bundle of the compiler off published to the channel `compiler-off`, and on iOS the
+#     binary's link-set record registered), and each flow opens the app with the start link
+#     `ferrobasefixture:///?server=<url>` (maestro/open.yaml): the server names the bundle that the copy embeds, so the
+#     state is `current` and the app downloads nothing.
+#  6. Starts the device from the command line with no window when none runs (and shuts it down at the end), installs
 #     the copy clean, writes a begin marker into the device log, and runs the flows. The flow memo installs the copy
-#     with the bundle of the compiler off for its step memo-off, and then the first copy again.
+#     with the bundle of the compiler off for its step memo-off (start link with `&channel=compiler-off`), and then the
+#     first copy again.
 # Each flow ends with a mark (maestro/mark.yaml): the app writes `[fixture] mark <n>` after every line of the step and
 # before it shows `mark:<n>`. After the flow, the runner writes its own end marker into the device log and then reads
 # the log: iOS from the simulator's log store with `log show`, which ends by itself (the app's lines are console.error,
@@ -61,8 +69,8 @@ ASSERT=(python3 -I "$HERE/lib/assert-log.py")
 # caught, a crash of the app (APP_FATAL, from the platform's file: on Android the log also has other processes).
 ERRORS='View config (not found|getter)|both static and native view config are missing|Failed to find native component|Unhandled JS'
 # The build warnings that the fixture has on purpose or from a dependency; any other warning is a failed check.
-# lib/app-log.ts reads three names that this build does not set: FIXTURE_NOT_SET, and the two values of the OTA spike
-# bundles (FERROBASE_PUBLIC_E2E_LABEL and FERROBASE_PUBLIC_E2E_FAIL, e2e-native/ota-spike.sh).
+# lib/app-log.ts reads three names that this build does not set: FIXTURE_NOT_SET, and the two values of the bundles
+# of the flow `ota` (FERROBASE_PUBLIC_E2E_LABEL and FERROBASE_PUBLIC_E2E_FAIL).
 EXPECTED_WARNINGS='eval node_modules/react-native-worklets/src/memory/valueUnpacker.native.ts
 env_not_public lib/app-log.ts
 env_not_public lib/app-log.ts
@@ -99,9 +107,10 @@ expected_checks() {
 }
 ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6)
 EXPECTED_STEPS_ALL=24
-# 8 checks before the device (bytecode, native.json, warnings, React Compiler on, the build with the compiler off,
-# binary record, the copy, the copy with the compiler off), 198 of the 24 steps, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=210
+# 10 checks before the device (ota patch --check, bytecode, native.json, warnings, React Compiler on, the build with
+# the compiler off, binary record, the copy, the copy with the compiler off, the default server is ready), 198 of the
+# 24 steps, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=212
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -135,6 +144,7 @@ done
 [ -d "$FIXTURE/node_modules" ] || fail_setup "no $FIXTURE/node_modules: run 'pnpm install --frozen-lockfile' there"
 PATCHED=$(find "$FIXTURE/node_modules" -name '*.vxrn.original' -print -quit)
 [ -z "$PATCHED" ] || fail_setup "$FIXTURE/node_modules is patched ($PATCHED): run 'rm -rf node_modules && pnpm install --frozen-lockfile' there"
+[ -d "$REPO/example/node_modules" ] || fail_setup "no $REPO/example/node_modules (the default update server serves the example app): run 'pnpm install --frozen-lockfile' there"
 
 echo "== ferrobase (release)"
 if [ ! -x "$FB" ] || [ -n "$(find "$REPO/crates" -path '*/tests' -prune -o -type f -newer "$FB" -print -quit)" ] \
@@ -149,6 +159,12 @@ echo "== fingerprint and build-native (PATH=/usr/bin:/bin, no Node)"
 NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 [ ${#NONCE} = 16 ] || fail_setup "no nonce from /dev/urandom"
 BUILD_ENV=(env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" FERROBASE_PUBLIC_E2E_NONCE="$NONCE")
+# The installed One has the launcher patch: else the binary's launcher would not read the app's URL file.
+if "${BUILD_ENV[@]}" "$FB" ota patch --app "$FIXTURE" --check > "$RUN/ota-patch-check.out" 2>&1; then
+    record ok "ota patch --check: $(tail -1 "$RUN/ota-patch-check.out")"
+else
+    record FAIL "ota patch --check: $(tail -1 "$RUN/ota-patch-check.out")"
+fi
 RV=$("${BUILD_ENV[@]}" "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM" 2> "$RUN/fingerprint.err") \
     || fail_setup "ferrobase fingerprint failed: $(cat "$RUN/fingerprint.err")"
 "${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle" \
@@ -157,14 +173,14 @@ RV=$("${BUILD_ENV[@]}" "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM"
 BUILD_FACTS=$(python3 -I - "$RUN/build.json" "$RUN/bundle/native.json" <<'PY'
 import json, sys
 result, manifest = (json.load(open(path)) for path in sys.argv[1:])
-print(result['bundleId'], result['bytecodeVersion'], manifest['bundleId'], manifest.get('fingerprint'))
+print(result['bundleId'], result['bytecodeVersion'], manifest['bundleId'], manifest.get('fingerprint'), result['updateId'])
 for warning in result['warnings']:
     print('warning', warning['code'], warning.get('file', '-'))
 PY
 )
-read -r BUNDLE_ID BYTECODE MANIFEST_ID MANIFEST_RV <<< "$(head -1 <<< "$BUILD_FACTS")"
+read -r BUNDLE_ID BYTECODE MANIFEST_ID MANIFEST_RV UPDATE_ID <<< "$(head -1 <<< "$BUILD_FACTS")"
 WARNINGS=$(grep '^warning ' <<< "$BUILD_FACTS" | cut -d' ' -f2- | sort || true)
-echo "fingerprint $RV, bundle id $BUNDLE_ID, bytecode $BYTECODE, nonce $NONCE"
+echo "fingerprint $RV, bundle id $BUNDLE_ID, update id $UPDATE_ID, bytecode $BYTECODE, nonce $NONCE"
 if [ "$BYTECODE" = 99 ]; then
     record ok "build-native: bytecode 99"
 else
@@ -184,8 +200,8 @@ fi
 "${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle-off" \
     --fingerprint "$RV" --no-react-compiler --json > "$RUN/build-off.json" 2> "$RUN/build-off.err" \
     || fail_setup "ferrobase build-native --no-react-compiler failed: $(grep -E '^error' "$RUN/build-off.err" | head -5)"
-# Two lines: the result of the check of each build's React Compiler report (`ok <text>` or `FAIL <text>`), then the
-# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly five functions:
+# Three lines: the result of the check of each build's React Compiler report (`ok <text>` or `FAIL <text>`), then the
+# update id of the build with the compiler off. With the compiler on, the compiler skips exactly five functions:
 # Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import), Q6 (a ref in render), and
 # Depfix and LocationScreen (each uses a catch parameter: the stale-catch guard of crates/ferrobase-react-compiler).
 # So the components of app/worklet.tsx and the other parents of the lab page are compiled.
@@ -208,14 +224,14 @@ if off_report['state'] == 'off (option)' and off_report['compiledFiles'] == 0 an
 else:
     print(f"FAIL build-native --no-react-compiler: state {off_report['state']!r}, {off_report['compiledFiles']} files, "
           f"bundle id {off['bundleId']} (on: {on['bundleId']}), warnings {warnings(off)} (on: {warnings(on)})")
-print(off['bundleId'])
+print(off['updateId'])
 PY
 ) || fail_setup "cannot read the React Compiler reports of $RUN/build.json and $RUN/build-off.json"
 for line in 1 2; do
     fact=$(sed -n "${line}p" <<< "$COMPILER_FACTS")
     record "${fact%% *}" "${fact#* }"
 done
-OFF_BUNDLE_ID=$(sed -n 3p <<< "$COMPILER_FACTS")
+OFF_UPDATE_ID=$(sed -n 3p <<< "$COMPILER_FACTS")
 
 echo "== the release binary"
 BINARY_RV=$(binary_runtime_version) || fail_setup "cannot read the runtime version of $BINARY"
@@ -230,19 +246,78 @@ fi
 [ "$BINARY_RV" = "$RV" ] \
     || fail_setup "the release binary is stale: its runtime version is $BINARY_RV, the fingerprint of the sources is $RV; run e2e-native/build-binaries.sh $PLATFORM"
 record ok "the binary record equals this build's (fingerprint $RV$([ "$PLATFORM" = android ] && echo ", $(grep -c '^asset ' "$RUN/binary.record") assets"))"
+# The embedded manifest of each copy: the output of `ota embed` (on iOS it also checks the bundle's link set against
+# what the Release pod compiled).
+EMBEDDED=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle" 2> "$RUN/embed.err") \
+    || fail_setup "ferrobase ota embed failed: $(tail -3 "$RUN/embed.err")"
+EMBEDDED_OFF=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle-off" 2> "$RUN/embed-off.err") \
+    || fail_setup "ferrobase ota embed (compiler off) failed: $(tail -3 "$RUN/embed-off.err")"
 # prepare_binary checks each of its steps itself: in a `||` or `!` context, `set -e` does not act inside a function.
-if ! prepare_binary "$RUN/bundle" "$BUNDLE_ID" "$RUN/copy" > "$RUN/prepare.log" 2>&1; then
+if ! prepare_binary "$RUN/bundle" "$EMBEDDED" "$RUN/copy" > "$RUN/prepare.log" 2>&1; then
     fail_setup "the copy of the binary failed: $(tail -3 "$RUN/prepare.log" | tr '\n' ' ') (see $RUN/prepare.log)"
 fi
-record ok "the copy holds this run's bundle.hbc (byte for byte), its assets and the bundle id $BUNDLE_ID"
-if ! prepare_binary "$RUN/bundle-off" "$OFF_BUNDLE_ID" "$RUN/copy-off" > "$RUN/prepare-off.log" 2>&1; then
+case "$EMBEDDED" in
+    *"\"id\":\"$UPDATE_ID\""*) record ok "the copy holds this run's bundle.hbc (byte for byte), its assets and the update id $UPDATE_ID" ;;
+    *) record FAIL "the embedded manifest of the copy is $EMBEDDED, whose id is not the update id $UPDATE_ID" ;;
+esac
+if ! prepare_binary "$RUN/bundle-off" "$EMBEDDED_OFF" "$RUN/copy-off" > "$RUN/prepare-off.log" 2>&1; then
     fail_setup "the copy of the binary with the compiler off failed: $(tail -3 "$RUN/prepare-off.log" | tr '\n' ' ') (see $RUN/prepare-off.log)"
 fi
-record ok "the copy with the compiler off holds its bundle.hbc (byte for byte), its assets and the bundle id $OFF_BUNDLE_ID"
+case "$EMBEDDED_OFF" in
+    *"\"id\":\"$OFF_UPDATE_ID\""*) record ok "the copy with the compiler off holds its bundle.hbc (byte for byte), its assets and the update id $OFF_UPDATE_ID" ;;
+    *) record FAIL "the embedded manifest of the copy with the compiler off is $EMBEDDED_OFF, whose id is not $OFF_UPDATE_ID" ;;
+esac
+
+echo "== the default update server"
+# A binary with no data has no server: each flow opens the app with a start link to this server, which names the
+# bundle that the copy embeds (state `current`, no download). The bundle of the compiler off is in the channel
+# `compiler-off` of the same store, for the step memo-off.
+SERVER_DATA="$RUN/server-data"
+SERVER_PID=
+stop_server() {
+    [ -n "$SERVER_PID" ] || return 0
+    kill "$SERVER_PID" 2> /dev/null || true
+    wait "$SERVER_PID" 2> /dev/null || true
+    SERVER_PID=
+}
+mkdir -p "$SERVER_DATA"
+if [ "$PLATFORM" = ios ]; then
+    # The store imports an iOS update only for a fingerprint with the binary's link-set record (spec section 6).
+    "$FB" ota register --data "$SERVER_DATA" --fingerprint "$RV" --record "$BINARY/ferrobase-link-set.json" \
+        > "$RUN/server-register.log" 2>&1 || fail_setup "ota register failed: $(tail -3 "$RUN/server-register.log")"
+fi
+"$FB" ota publish --data "$SERVER_DATA" --bundle "$RUN/bundle-off" --channel compiler-off > "$RUN/server-publish.log" 2>&1 \
+    || fail_setup "ota publish of the bundle of the compiler off failed: $(tail -3 "$RUN/server-publish.log")"
+: > "$RUN/server.out"
+(cd "$REPO" && exec "$FB" serve --app example --data "$SERVER_DATA" --port 0 --insecure-dev-auth \
+    --prebuilt-native "$RUN/bundle" > "$RUN/server.out" 2> "$RUN/server.log") &
+SERVER_PID=$!
+trap stop_server EXIT
+# The first line on stdout is the ready line; the end of the process first is a failure.
+"${ASSERT[@]}" wait "$RUN/server.out" 0 '"event":"ready"' "$SERVER_PID" > /dev/null 2> "$RUN/server-wait.err" \
+    || { SERVER_PID=; fail_setup "the default update server ended before its ready line: $(tail -3 "$RUN/server.log")"; }
+SERVER_FACTS=$(python3 -I - "$RUN/server.out" "$PLATFORM" <<'PY'
+import json, sys
+from urllib.parse import urlsplit
+ready = json.loads(open(sys.argv[1]).readline())
+update = ready.get('updates', {}).get(sys.argv[2], {})
+print(urlsplit(ready['url']).port, update.get('updateId', 'none'))
+PY
+) || fail_setup "cannot read the ready line of the default update server ($RUN/server.out)"
+read -r SERVER_PORT SERVED_ID <<< "$SERVER_FACTS"
+SERVER_URL="http://$OTA_SERVER_HOST:$SERVER_PORT"
+# The start link's query (maestro/open.yaml): the server URL, percent-encoded.
+QUERY="?server=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SERVER_URL")"
+if [ "$SERVED_ID" = "$UPDATE_ID" ]; then
+    record ok "the default server is ready at $SERVER_URL and names the update $UPDATE_ID for $PLATFORM"
+else
+    record FAIL "the default server names the update $SERVED_ID for $PLATFORM, not $UPDATE_ID (see $RUN/server.out)"
+fi
 
 echo "== device"
 cleanup() {
     log_reader_stop
+    stop_server
     if [ -n "${DEVICE:-}" ]; then
         appearance light 2> /dev/null || true
         orientation_restore 2> /dev/null || true
@@ -267,13 +342,13 @@ PREV_MARKER="e2e-runner begin $NONCE"
 PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
-start_line() { # start_line <bundle id>: the start line of a launch of that bundle (a regex)
+start_line() { # start_line <update id>: the start line of an embedded launch of that bundle (a regex)
     echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE label=undefined\$"
 }
 # The start line of a step that launches the app: of the installed copy (memo_steps changes it for memo-off).
-START_LINE=$(start_line "$BUNDLE_ID")
+START_LINE=$(start_line "$UPDATE_ID")
 # Every start line of the run is one of the two bundles'.
-ANY_START_LINE=$(start_line "($BUNDLE_ID|$OFF_BUNDLE_ID)")
+ANY_START_LINE=$(start_line "($UPDATE_ID|$OFF_UPDATE_ID)")
 MARK=0
 LAUNCHES=0
 STEPS_RUN=0
@@ -316,17 +391,22 @@ read_window() {
 }
 
 # step <name> <flow> <launches: 0|1> [NAME=value ...] -- <check ...>
+# Each flow gets QUERY, the query of the start link (maestro/open.yaml); QUERY=<text> sets it for the step only.
 # SCHEME=<light|dark> also sets the device's appearance at the start of the step (after the previous end marker):
 # the lines that the change makes belong to the step. Each step checks its own mark line: a positive control that
 # the window was read and the app was logging, so a `noline:` check cannot pass on an empty window.
 step() {
     [ -z "$STOPPED" ] || return 0
-    local name="$1" flow="$2" launches="$3" status scheme=
+    local name="$1" flow="$2" launches="$3" status scheme='' query="$QUERY"
     shift 3
     local envs=()
     while [ "$1" != -- ]; do
-        case "$1" in SCHEME=*) scheme=${1#SCHEME=} ;; esac
-        envs+=(-e "$1")
+        case "$1" in
+            SCHEME=*) scheme=${1#SCHEME=}; envs+=(-e "$1") ;;
+            # The start link's query of the step (default: the default server, channel production).
+            QUERY=*) query=${1#QUERY=} ;;
+            *) envs+=(-e "$1") ;;
+        esac
         shift
     done
     shift
@@ -346,7 +426,7 @@ step() {
     [ -z "$scheme" ] || appearance "$scheme"
     local began
     began=$(date +%s)
-    if (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} "$file") \
+    if (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test -e APP_ID="$APP_ID" -e MARK="$MARK" -e QUERY="$query" ${envs[@]+"${envs[@]}"} "$file") \
         > "$RUN/maestro-$name.log" 2>&1; then
         record ok "$name: Maestro flow $flow ($(($(date +%s) - began)) s)"
     else
@@ -444,10 +524,11 @@ memo_steps() {
         STOPPED=1
         return 0
     fi
-    START_LINE=$(start_line "$OFF_BUNDLE_ID")
-    step memo-off memo 1 FIXED_FIRST=4 CHANGING_FIRST=4 FIXED_SECOND=6 CHANGING_SECOND=6 -- \
+    START_LINE=$(start_line "$OFF_UPDATE_ID")
+    # The channel compiler-off of the default server names the bundle of this copy.
+    step memo-off memo 1 "QUERY=$QUERY&channel=compiler-off" FIXED_FIRST=4 CHANGING_FIRST=4 FIXED_SECOND=6 CHANGING_SECOND=6 -- \
         'line:^\[fixture\] memo compiled fixed=4 changing=4$' 'line:^\[fixture\] memo compiled fixed=6 changing=6$' "${same[@]}"
-    START_LINE=$(start_line "$BUNDLE_ID")
+    START_LINE=$(start_line "$UPDATE_ID")
     [ -z "$STOPPED" ] || return 0
     if ! install_clean "$RUN/copy" > "$RUN/install-on.log" 2>&1; then
         record FAIL "memo-off: the install of the copy with the compiler on failed (see $RUN/install-on.log); the run stops"

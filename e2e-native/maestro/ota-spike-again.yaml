@@ -1,9 +1,0 @@
-# OTA spike (e2e-native/ota-spike.sh): run the update flow one more time in the running JS context (a tap on the
-# status text, fixture/app/_layout.tsx), and wait until that flow ended with no reload (`ota:again:end`).
-appId: ${APP_ID}
----
-- tapOn:
-    id: "ota-again"
-- extendedWaitUntil:
-    visible: "ota:again:end"
-    timeout: 60000

@@ -98,7 +98,8 @@ e2e-native/fixture/lib/build-label.ts
 e2e-native/fixture/lib/cycle-a.ts
 e2e-native/fixture/lib/cycle-b.ts
 e2e-native/fixture/lib/lazy.ts
-e2e-native/fixture/lib/ota-spike.ts
+e2e-native/fixture/lib/ota-test-hooks.ts
+e2e-native/fixture/lib/ota.ts
 e2e-native/fixture/lib/platform.native.ts
 e2e-native/fixture/lib/platform.web.ts
 e2e-native/fixture/lib/render-log.ts

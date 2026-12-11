@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# The Android emulator half of e2e-native/run.sh and e2e-native/ota-spike.sh (sourced; bash). Port of spike/scripts/android-try.sh and the
+# The Android emulator half of e2e-native/run.sh (sourced; bash). Port of spike/scripts/android-try.sh and the
 # Android parts of check-native.sh and q6-device.sh.
 #
 # Device: the running emulator (FERROBASE_E2E_ANDROID_SERIAL, default the first `emulator-*` of `adb devices`), or
@@ -17,7 +17,8 @@ APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPT
 # run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
 # Native's own fatal lines by their tag.
 APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
-# The host's address as the app sees it (ota-spike.sh): the emulator's alias of the host's loopback interface.
+# The host's address as the app sees it (the update servers of run.sh): the emulator's alias of the host's loopback
+# interface.
 OTA_SERVER_HOST=10.0.2.2
 
 platform_tools() {
@@ -34,8 +35,8 @@ platform_tools() {
     usage=$("$BUILD_TOOLS/zipalign" 2>&1 || true)
     grep -q -- '-P <pagesize_kb>' <<< "$usage" \
         || fail_setup "$BUILD_TOOLS/zipalign has no -P (16 KB pages of .so files): install build-tools 35 or newer"
-    # One's prebuild writes the keystore: ota-spike.sh builds the binary after this check, so prepare_binary (its
-    # user) checks that it exists.
+    # One's prebuild writes the keystore, which can come after this check: prepare_binary (its user) checks that it
+    # exists.
     KEYSTORE="$FIXTURE/android/app/debug.keystore"
 }
 
@@ -53,24 +54,17 @@ binary_embedded_id() {
     unzip -p "$BINARY" assets/one-updates-embedded.json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])'
 }
 
-# prepare_binary <build-native out dir> <bundle id> <copy dir>: a copy of the release APK in <copy dir> with the new
-# bundle and an embedded manifest whose id is the bundle id, both stored (not compressed), aligned (16 KB pages for
-# the .so files) and signed with the debug keystore. Each step is checked here (the caller runs this in a `||` list,
-# where `set -e` does not act), and the result is compared with the build output.
+# prepare_binary <build-native out dir> <embedded manifest> <copy dir>: a copy of the release APK in <copy dir> with
+# the new bundle and the embedded manifest (the text of `ferrobase ota embed`, written as it is), both stored (not
+# compressed), aligned (16 KB pages for the .so files) and signed with the debug keystore. Each step is checked here
+# (the caller runs this in a `||` list, where `set -e` does not act), and the result is compared with the build output.
 prepare_binary() {
-    local bundle="$1" id="$2" copy="$3"
+    local bundle="$1" embedded="$2" copy="$3"
     local work="$copy/apk"
     [ -f "$KEYSTORE" ] || { echo "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android" >&2; return 1; }
     rm -rf "$copy" && mkdir -p "$work/assets" || return 1
     cp "$bundle/bundle.hbc" "$work/assets/index.android.bundle" || return 1
-    unzip -p "$BINARY" assets/one-updates-embedded.json > "$work/embedded.json" || return 1
-    python3 -I - "$work/embedded.json" "$id" "$work/assets/one-updates-embedded.json" <<'PY' || return 1
-import json, sys
-source, bundle_id, target = sys.argv[1:]
-manifest = json.load(open(source))
-manifest['id'] = bundle_id
-open(target, 'w').write(json.dumps(manifest, separators=(',', ':')))
-PY
+    printf '%s' "$embedded" > "$work/assets/one-updates-embedded.json" || return 1
     cp "$BINARY" "$copy/fixture.apk" || return 1
     (cd "$work" && zip -q -0 "$copy/fixture.apk" assets/index.android.bundle assets/one-updates-embedded.json) || return 1
     local INSTALL_APK="$copy/fixture-aligned.apk"
@@ -80,8 +74,8 @@ PY
     unzip -p "$INSTALL_APK" assets/index.android.bundle | cmp - "$bundle/bundle.hbc" \
         || { echo "the APK copy does not hold this run's bundle.hbc" >&2; return 1; }
     local got
-    got=$(unzip -p "$INSTALL_APK" assets/one-updates-embedded.json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])') || return 1
-    [ "$got" = "$id" ] || { echo "the embedded manifest id is $got, not $id" >&2; return 1; }
+    got=$(unzip -p "$INSTALL_APK" assets/one-updates-embedded.json) || return 1
+    [ "$got" = "$embedded" ] || { echo "the embedded manifest is $got, not $embedded" >&2; return 1; }
 }
 
 device_start() {

@@ -374,6 +374,8 @@ Not read: a package's own `react-native.config.js` (it is JavaScript, and the bu
 
 ### Styles on native
 
+A bare import is looked up in the `node_modules` directories from the importing file up, and then in the app's own `node_modules`, as Metro's `nodeModulesPaths` of a workspace. The second place changes only an import that the first does not find: that of a package that the app links from a directory out of the app (pnpm's `link:`), for example `react-native` in `@ferrobase/client/updates`.
+
 With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
 
 - Tailwind compiles with the version that uniwind's own `@tailwindcss/node` depends on (4.3.3 for uniwind 1.14.0), not the app's `tailwindcss`. It scans the directory of the CSS entry, as uniwind does. The scan, for native and for web, does not read a directory that holds a `native.json` or a `build.json` at its top: an earlier output of `build-native` or `build` in the app does not change the next build.
@@ -406,12 +408,12 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 ```
 
 - `build-binaries.sh` builds the fixture's release binary with Xcode or Gradle. It embeds the bundle of `build-native`, not a Metro bundle. It needs about 18 GB of free disk.
-- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
+- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. The fixture uses `@ferrobase/client/updates`: a binary with no data has no update server and keeps its screens closed, so `run.sh` starts `ferrobase serve --app example --prebuilt-native <the run's bundle>` (it needs `pnpm install --frozen-lockfile` in `example/`) and each flow opens the app with the start link `ferrobasefixture:///?server=<url>`. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
 
-Result: a whole run is 24 steps and 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
+Result: a whole run is 24 steps and 212 checks (with the two runner checks of the updates module: `ota patch --check` and the default server). The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);

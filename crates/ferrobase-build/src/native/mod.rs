@@ -794,7 +794,7 @@ fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
         define: Some(defines.iter().cloned().collect()),
         // React Native and many packages ship JSX in `.js` files (`crate::syntax`).
         module_types: Some(crate::syntax::module_types()),
-        resolve: Some(resolve::native_resolve_options(options.platform)),
+        resolve: Some(resolve::native_resolve_options(options.platform, app)),
         // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
         tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
         transform: Some(BundlerTransformOptions {

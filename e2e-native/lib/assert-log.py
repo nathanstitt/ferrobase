@@ -175,7 +175,7 @@ PARTS = re.compile(r'^parts=(\d+)$')
 def message_text(lines, at, rest):
     """The message of an error line: `message=<text>` inline, or `parts=<n>` and then the lines
     `[fixture-ota] error-part <i> <text>` for i = 1..n, the next n part lines of the app (the device logs cut a long
-    line: os_log near 1 KB, logcat near 4 KB; fixture/lib/ota-spike.ts writes a long message in parts). None when the
+    line: os_log near 1 KB, logcat near 4 KB; the OTA spike app wrote a long message in parts). None when the
     parts are not complete or not in order."""
     if rest.startswith('message='):
         return rest[len('message='):]
