@@ -1,5 +1,9 @@
 //! The schema of an app: each package's `schema.ts`, bundled, evaluated in the pure context and merged.
-use std::{path::Path, time::Instant};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::Context;
 use ferrobase_data::{PackageName, Schema};
@@ -26,6 +30,16 @@ pub(crate) async fn schema_of(app: &Path, packages: &[Package]) -> anyhow::Resul
 /// As `load_schema`, and also the compiled schema (JSON text, as `schema.ts` gives it) of each package
 /// that has a `schema.ts`, in package-name order.
 pub(crate) async fn compiled_schemas(app: &Path, packages: &[Package]) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
+    compiled_schemas_with_files(app, packages, &mut BTreeSet::new()).await
+}
+
+/// As `compiled_schemas`; `read` gets each file that the schema bundles read (canonical), also when a schema fails:
+/// the dev session watches them, so that their fix loads the schemas again.
+pub(crate) async fn compiled_schemas_with_files(
+    app: &Path,
+    packages: &[Package],
+    read: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<(Schema, Vec<(PackageName, String)>)> {
     let mut schema = crate::core_package::schema().context("the core schema compiled into ferrobase is not valid")?;
     let mut texts = Vec::new();
     for package in packages {
@@ -33,7 +47,7 @@ pub(crate) async fn compiled_schemas(app: &Path, packages: &[Package]) -> anyhow
         if !package.dir.join("schema.ts").is_file() {
             continue;
         }
-        let compiled = evaluate(app, package, &file).await?;
+        let compiled = evaluate(app, package, &file, read).await?;
         let part = Schema::from_compiled(&package.name, &compiled).with_context(|| format!("the schema {file} is not valid"))?;
         schema.merge(part).with_context(|| format!("the schema {file} cannot be merged with the schemas before it"))?;
         texts.push((package.name.clone(), compiled));
@@ -42,9 +56,12 @@ pub(crate) async fn compiled_schemas(app: &Path, packages: &[Package]) -> anyhow
     Ok((schema, texts))
 }
 
-/// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text.
-async fn evaluate(app: &Path, package: &Package, file: &str) -> anyhow::Result<String> {
-    let bundle = ferrobase_build::build_schema_bundle(app, package.name.as_str()).await?;
+/// Builds and evaluates one package's `schema.ts`; the result is the compiled schema's JSON text. `read` gets the
+/// files that the bundle read, also when it fails.
+async fn evaluate(app: &Path, package: &Package, file: &str, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<String> {
+    let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app, package.name.as_str()).await;
+    read.extend(files);
+    let bundle = bundle?;
     let span = tracing::info_span!(
         "schema_evaluation",
         package = %package.name,
@@ -54,6 +71,8 @@ async fn evaluate(app: &Path, package: &Package, file: &str) -> anyhow::Result<S
     // QuickJS blocks for up to the load limit; keep it off the async worker threads. The span lives on that thread,
     // so it closes when the evaluation ends: a build that a limit stopped drops its wait, not the evaluation.
     let result = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "test-support")]
+        crate::test_hooks::hold_schema_evaluation(&bundle);
         let started = Instant::now();
         let result = ferrobase_js::evaluate_pure(&bundle, ferrobase_js::LOAD_LIMIT);
         span.record("duration_us", u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));

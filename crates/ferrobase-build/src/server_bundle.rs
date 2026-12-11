@@ -2,13 +2,14 @@
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
     },
 };
 
@@ -17,6 +18,7 @@ use tracing::Instrument;
 use crate::{
     diagnostic::Diagnostic,
     error::{BuildError, io},
+    schema_bundle::Reads,
 };
 
 const ENTRY: &str = "virtual:ferrobase-hooks";
@@ -120,9 +122,14 @@ for (const [pkg, hooks] of sources) {
 globalThis.__ferrobaseHooks = table
 ";
 
+/// The extensions of the resolve options of the server bundle.
+const EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
+
 #[derive(Debug)]
 struct ServerPlugin {
     entry_code: String,
+    /// What the bundle read (`schema_bundle::read_files`).
+    reads: Arc<Reads>,
 }
 
 impl Plugin for ServerPlugin {
@@ -130,11 +137,22 @@ impl Plugin for ServerPlugin {
         "ferrobase:server-bundle".into()
     }
 
-    async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+    async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let resolved = match args.specifier {
             ENTRY => ENTRY_RESOLVED,
             SERVER_MODULE => SERVER_MODULE_RESOLVED,
-            _ => return Ok(None),
+            specifier => {
+                // A relative import that the resolver cannot resolve: the paths that would resolve it are watched.
+                // Rolldown then resolves the import itself and reports it.
+                if specifier.starts_with('.') {
+                    let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+                    if ctx.resolve(specifier, args.importer, Some(options)).await?.is_err() {
+                        let resolver = ctx.resolver().clone_default_resolver();
+                        self.reads.missing_import(args.importer, specifier, resolver.options());
+                    }
+                }
+                return Ok(None);
+            }
         };
         Ok(Some(HookResolveIdOutput::from_id(resolved)))
     }
@@ -143,7 +161,10 @@ impl Plugin for ServerPlugin {
         let code = match args.id {
             ENTRY_RESOLVED => self.entry_code.clone(),
             SERVER_MODULE_RESOLVED => SERVER_MODULE_CODE.to_string(),
-            _ => return Ok(None),
+            _ => {
+                self.reads.load(args.id);
+                return Ok(None);
+            }
         };
         Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
     }
@@ -179,17 +200,35 @@ fn server_bundle_error<D: std::borrow::Borrow<rolldown_error::BuildDiagnostic>>(
 /// A missing app directory, a file that cannot be read, or a Rolldown error or warning about an
 /// import (`BuildError::ServerBundle`, with the import named).
 pub async fn build_server_bundle(app: &Path) -> Result<String, BuildError> {
+    build_server_bundle_with_files(app).await.0
+}
+
+/// As [`build_server_bundle`], and each file that the bundle read (canonical, sorted; no virtual module; see
+/// `schema_bundle::read_files`). The list is there also when the bundle failed: the dev session watches the files of
+/// a failed bundle, so that their fix builds it again.
+pub async fn build_server_bundle_with_files(app: &Path) -> (Result<String, BuildError>, Vec<PathBuf>) {
     let span =
         tracing::info_span!("server_bundle", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_server_bundle_in_span(app, &span).instrument(span.clone()).await;
+    let app = match app.canonicalize() {
+        Ok(app) => app,
+        Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
+    };
+    let reads = Arc::new(Reads::default());
+    let mut watched = Vec::new();
+    let result = build_server_bundle_in_span(&app, &span, &reads, &mut watched).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    result
+    (result, crate::schema_bundle::read_files(&app, &reads, &watched))
 }
 
-async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result<String, BuildError> {
-    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let app = app.as_path();
+/// The bundle of `build_server_bundle_with_files` for the canonical `app`. The plugin records what it read in
+/// `reads`, and `watched` gets the files that Rolldown watches for the bundle, also when it fails.
+async fn build_server_bundle_in_span(
+    app: &Path,
+    span: &tracing::Span,
+    reads: &Arc<Reads>,
+    watched: &mut Vec<String>,
+) -> Result<String, BuildError> {
     let files = server_files(app)?;
     let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
     let options = BundlerOptions {
@@ -200,7 +239,7 @@ async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result
         format: Some(OutputFormat::Iife),
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
         resolve: Some(ResolveOptions {
-            extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
+            extensions: Some(EXTENSIONS.map(String::from).to_vec()),
             condition_names: Some(["import", "default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             ..Default::default()
@@ -213,9 +252,11 @@ async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result
         }),
         ..Default::default()
     };
-    let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files) });
+    let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files), reads: reads.clone() });
     let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)]).map_err(BuildError::Bundler)?;
-    let output = bundler.write().await.map_err(|errors| server_bundle_error(&errors.into_vec(), app))?;
+    let written = bundler.write().await;
+    watched.extend(bundler.watch_files().iter().map(|id| id.to_string()));
+    let output = written.map_err(|errors| server_bundle_error(&errors.into_vec(), app))?;
     span.record("warnings", output.warnings.len());
     let fatal: Vec<_> =
         output.warnings.iter().filter(|w| matches!(w.kind().to_string().as_str(), "UNRESOLVED_IMPORT" | "MISSING_EXPORT")).collect();

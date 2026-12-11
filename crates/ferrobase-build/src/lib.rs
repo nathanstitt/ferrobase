@@ -5,6 +5,7 @@ mod assets;
 pub mod compiler_bounds;
 mod css;
 mod depfix;
+pub mod dev;
 mod diagnostic;
 mod env;
 mod error;
@@ -34,11 +35,12 @@ pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
     read_manifest,
 };
+pub use public::public_files;
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
-pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
-pub use server_bundle::build_server_bundle;
+pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
+pub use server_bundle::{build_server_bundle, build_server_bundle_with_files};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{

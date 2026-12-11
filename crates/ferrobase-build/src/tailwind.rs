@@ -121,6 +121,9 @@ pub(crate) struct Stylesheets<'a> {
     /// The files read, in order, and the first refusal or failure.
     read: RefCell<Vec<PathBuf>>,
     failure: RefCell<Option<String>>,
+    /// Each file read from disk, by its canonical path and by its resolved path, with its canonical path and its bytes
+    /// as the compile read them (the digest of dev mode).
+    bytes: RefCell<crate::css::Inputs>,
 }
 
 impl<'a> Stylesheets<'a> {
@@ -141,12 +144,26 @@ impl<'a> Stylesheets<'a> {
             main_fields: vec!["style".into()],
             ..ResolveOptions::default()
         });
-        Self { app, overlay, marks, version, resolver, read: RefCell::new(Vec::new()), failure: RefCell::new(None) }
+        Self {
+            app,
+            overlay,
+            marks,
+            version,
+            resolver,
+            read: RefCell::new(Vec::new()),
+            failure: RefCell::new(None),
+            bytes: RefCell::default(),
+        }
     }
 
     /// The files read so far.
     pub(crate) fn files(&self) -> Vec<PathBuf> {
         self.read.borrow().clone()
+    }
+
+    /// Each file read from disk so far, by its canonical path and by its resolved path.
+    pub(crate) fn inputs(&self) -> crate::css::Inputs {
+        self.bytes.borrow().clone()
     }
 
     fn resolve(&self, id: &str, base: &Path) -> Result<PathBuf, String> {
@@ -160,8 +177,10 @@ impl<'a> Stylesheets<'a> {
 
     fn load(&self, id: &str, base: &str) -> Result<tailwind::Stylesheet, String> {
         let path = self.resolve(id, Path::new(base))?;
-        let content = match self.overlay.get(&path) {
-            Some(text) => text.clone(),
+        // The file that was read: its directory is the base of its own imports (for a link, its target's, as in the
+        // CSS step, `crate::css`).
+        let (content, real) = match self.overlay.get(&path) {
+            Some(text) => (text.clone(), path.clone()),
             None => {
                 // The read rule of `crate::sources`, with the stylesheet in `base` as the importer: an app
                 // file reads app files and packages by name, a package file its own package.
@@ -170,17 +189,24 @@ impl<'a> Stylesheets<'a> {
                 check_not_hidden(self.app, &canonical).map_err(|refusal| format!("the @import \"{id}\": {refusal}"))?;
                 let text =
                     std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?;
+                // By the resolved path too (a link of the app is not followed there): a link with another target is a
+                // change for the digest of dev mode.
+                let mut bytes = self.bytes.borrow_mut();
+                bytes.entry(canonical.clone()).or_insert_with(|| (canonical.clone(), text.as_bytes().to_vec()));
+                bytes.entry(path.clone()).or_insert_with(|| (canonical.clone(), text.as_bytes().to_vec()));
+                drop(bytes);
                 crate::css::check_no_marks(&text).map_err(|reason| format!("{}: {reason}", display(self.app, &canonical)))?;
                 // The compiled entry holds this text: for the web's CSS step its relative `url()`s keep the file that
                 // they belong to.
-                match self.marks {
+                let content = match self.marks {
                     Some(marks) => crate::css::rebase_urls(&text, marks, &canonical),
                     None => text,
-                }
+                };
+                (content, canonical)
             }
         };
         self.read.borrow_mut().push(path.clone());
-        let dir = path.parent().unwrap_or(self.app).display().to_string();
+        let dir = real.parent().unwrap_or(self.app).display().to_string();
         Ok(tailwind::Stylesheet { path: path.display().to_string(), base: dir, content })
     }
 
@@ -329,21 +355,72 @@ pub(crate) fn compile_entry(
     marks: Option<&crate::css::UrlMarks>,
     settings: &TailwindSettings,
 ) -> Result<String, BuildError> {
+    Ok(scan_entry(app, entry, overlay, marks, settings)?.build())
+}
+
+/// The class candidates of a Tailwind entry (sorted, each once), the files that its compile read, and the
+/// directories of its class scan: the part of [`compile_entry`] before Tailwind makes the CSS. Dev mode compares the
+/// candidates and the files with those of its last stylesheet, and builds only when they differ.
+pub(crate) struct EntryScan {
+    /// The class candidates of the scan, sorted, each once.
+    pub(crate) candidates: Vec<String>,
+    /// The base directories of the scan sources that are not negated, sorted, each once.
+    pub(crate) scan_dirs: Vec<PathBuf>,
+    /// Each file that the compile read from disk (the entry too), by its canonical path and by its resolved path, with
+    /// its canonical path and its bytes as it read them.
+    pub(crate) inputs: crate::css::Inputs,
+    compiler: tailwind::Compiler,
+}
+
+impl EntryScan {
+    /// The CSS of the entry for its candidates, as [`compile_entry`] gives it.
+    pub(crate) fn build(mut self) -> String {
+        self.compiler.build(&self.candidates)
+    }
+}
+
+/// The scan of the Tailwind entry `entry`; see [`compile_entry`].
+///
+/// # Errors
+///
+/// As [`compile_entry`].
+pub(crate) fn scan_entry(
+    app: &Path,
+    entry: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    marks: Option<&crate::css::UrlMarks>,
+    settings: &TailwindSettings,
+) -> Result<EntryScan, BuildError> {
     let file = display(app, entry);
     let fail = |reason: String| BuildError::Tailwind { file: file.clone(), reason };
-    let css = std::fs::read_to_string(entry).map_err(io("read", entry))?;
+    // The target of the entry comes from the file that was read (a link of the entry can change during the scan).
+    let (css, canonical) = crate::sources::read_with_target(entry).map_err(io("read", entry))?;
     crate::css::check_no_marks(&css).map_err(fail)?;
     let stylesheets = Stylesheets::new(app, overlay, marks, settings.version);
-    let mut compiler = stylesheets.compile(&css, entry.parent().unwrap_or(app)).map_err(fail)?;
+    // The imports of the entry resolve from the directory of the file that was read (for a link, its target's).
+    let compiler = stylesheets.compile(&css, canonical.parent().unwrap_or(app)).map_err(fail)?;
     if compiler.features & tailwind::FEATURES_JS_PLUGIN_COMPAT != 0 {
         return Err(fail("@plugin and @config are not supported in this version: they run JavaScript of a package".into()));
     }
     let sources = scan_sources(app, entry, &compiler, settings.sources, &file)?;
+    let mut scan_dirs: Vec<PathBuf> = sources
+        .iter()
+        .filter(|source| !source.negated)
+        .map(|source| {
+            let base = Path::new(&source.base);
+            base.canonicalize().unwrap_or_else(|_| base.to_path_buf())
+        })
+        .collect();
+    scan_dirs.sort();
+    scan_dirs.dedup();
     check_scanner_environment(std::env::var("DEBUG").ok().as_deref(), &file)?;
     let mut candidates = tailwindcss_oxide::Scanner::new(sources).scan();
     candidates.sort();
     candidates.dedup();
-    Ok(compiler.build(&candidates))
+    let mut inputs = stylesheets.inputs();
+    inputs.insert(canonical.clone(), (canonical.clone(), css.as_bytes().to_vec()));
+    inputs.insert(entry.to_path_buf(), (canonical, css.into_bytes()));
+    Ok(EntryScan { candidates, scan_dirs, inputs, compiler })
 }
 
 const fn version(major: u32, minor: u32) -> Option<u32> {
