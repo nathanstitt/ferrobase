@@ -165,6 +165,15 @@ impl Index {
                         if !is_update_id(&release.update_id) || !seen.insert(release.update_id.as_str()) {
                             return Err(format!("{at}: the update id {:?} is not valid or is in the list twice", release.update_id));
                         }
+                        if !is_lower_hex(&release.bundle_id, 20) {
+                            return Err(format!("{at}: the bundle id {:?} does not have the form [0-9a-f]{{20}}", release.bundle_id));
+                        }
+                        if parse_rfc3339(&release.released_at).is_none() {
+                            return Err(format!(
+                                "{at}: releasedAt {:?} is not a time of the form 2026-12-07T09:30:00Z",
+                                release.released_at
+                            ));
+                        }
                     }
                     if !seen.contains(line.current.as_str()) {
                         return Err(format!("{at}: the current update {:?} is not in the list", line.current));
@@ -228,6 +237,39 @@ pub fn rfc3339(seconds: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", time / 3600, time % 3600 / 60, time % 60)
 }
 
+/// The seconds since 1970 of a time that [`rfc3339`] writes, or none for any other text (another form, a day or a time
+/// that does not exist, a year before 1970).
+fn parse_rfc3339(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let form = bytes.len() == 20
+        && bytes.iter().enumerate().all(|(at, b)| match at {
+            4 | 7 => *b == b'-',
+            10 => *b == b'T',
+            13 | 16 => *b == b':',
+            19 => *b == b'Z',
+            _ => b.is_ascii_digit(),
+        });
+    if !form {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| text[range].parse::<u64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // H. Hinnant's `days_from_civil`: eras of 400 years that start on 1 March.
+    let shifted = if month <= 2 { year.checked_sub(1)? } else { year };
+    let era = shifted / 400;
+    let year_of_era = shifted % 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = (era * 146_097 + day_of_era).checked_sub(719_468)?;
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+    // 30 February gives another date: the text must be the one that the time gives.
+    (rfc3339(seconds) == text).then_some(seconds)
+}
+
 /// The steps of a change after which a test can stop it, as a killed process stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -239,6 +281,10 @@ enum Step {
     IndexTempWritten,
     /// The new index is `index.json`; the sweep has not run.
     IndexRenamed,
+    /// The repair of a damaged update: the new copy is in its `tmp-` directory, verified and on the disk.
+    RepairCopied,
+    /// The repair of a damaged update: the first file of the new copy has replaced its file in the update directory.
+    RepairFileReplaced,
 }
 
 #[cfg(test)]
@@ -251,6 +297,8 @@ thread_local! {
     static FAIL_AFTER: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
     /// Each path that this thread synced, in order.
     static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A path whose sync fails in this thread.
+    static FAIL_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// In a test: `Err(OtaError::Io { action: "stop", .. })` when the test stops the change after `step`, as a killed
@@ -280,15 +328,22 @@ fn stop_after(_step: Step, _path: &Path) -> Result<(), OtaError> {
     Ok(())
 }
 
-/// In a test: records a sync.
+/// In a test: records a sync, and fails it for the path of `FAIL_SYNC`.
 #[cfg(test)]
-fn record_sync(path: &Path) {
+fn sync_hook(path: &Path) -> Result<(), OtaError> {
     SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
+    if FAIL_SYNC.with_borrow(|fail| fail.as_deref() == Some(path)) {
+        return Err(OtaError::Io { action: "sync", path: path.to_path_buf(), source: std::io::Error::other("the test fails this sync") });
+    }
+    Ok(())
 }
 
+/// Outside the tests a sync has no hook.
 #[cfg(not(test))]
 #[inline]
-fn record_sync(_path: &Path) {}
+fn sync_hook(_path: &Path) -> Result<(), OtaError> {
+    Ok(())
+}
 
 /// Whether the store takes a plain JavaScript bundle (only the test flag allows it: a phone runs bytecode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,7 +559,13 @@ impl Store {
 
     /// Takes the exclusive lock of the store; it is released when the file is dropped.
     fn lock(&self) -> Result<std::fs::File, OtaError> {
-        std::fs::create_dir_all(&self.root).map_err(io("create", &self.root))?;
+        if std::fs::symlink_metadata(&self.root).is_err() {
+            std::fs::create_dir_all(&self.root).map_err(io("create", &self.root))?;
+            // The new entry of the data directory is on the disk before the store is used.
+            if let Some(data) = self.root.parent() {
+                sync(data)?;
+            }
+        }
         let path = self.root.join("lock");
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io("open", &path))?;
         file.lock().map_err(io("lock", &path))?;
@@ -612,11 +673,15 @@ impl Store {
         };
         let updates = self.updates_dir(true)?;
         let target = updates.join(&id);
+        // A damaged copy of this id (a power loss, a hand edit): the bundle proves the content of the id, so the import
+        // makes the copy again. A damaged directory is repaired in place after the new copy verifies, so that the
+        // directory that the index names is never absent; a file or a link there is no update, and is deleted. A read
+        // never repairs.
+        let mut repair = false;
         match std::fs::symlink_metadata(&target) {
-            Ok(_) => match self.verify_update(&id) {
+            Ok(meta) => match self.verify_update(&id) {
                 Ok(_) => return Ok(imported(false)),
-                // A damaged copy of this id (a power loss, a hand edit): the bundle proves the content of the id, so
-                // the import deletes the copy and makes it again. A read never repairs.
+                Err(OtaError::StoreInvalid { .. }) if meta.is_dir() => repair = true,
                 Err(OtaError::StoreInvalid { .. }) => remove_entry(&target)?,
                 Err(other) => return Err(other),
             },
@@ -654,6 +719,18 @@ impl Store {
         // loss leaves the update complete or absent.
         for dir in dirs.iter().rev() {
             sync(dir)?;
+        }
+        if repair {
+            let replaced = stop_after(Step::RepairCopied, &tmp_path).and_then(|()| replace_in_place(&tmp_path, &target));
+            if let Err(error) = replaced {
+                if matches!(error, OtaError::Io { action: "stop", .. }) {
+                    tmp.keep();
+                }
+                return Err(error);
+            }
+            // The copy's files are in the update directory now; its empty directories go with `tmp`.
+            drop(tmp);
+            return Ok(imported(true));
         }
         if let Err(error) = stop_after(Step::Copied, &tmp_path) {
             if matches!(error, OtaError::Io { action: "stop", .. }) {
@@ -729,8 +806,44 @@ impl Store {
         };
         no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
         let index: Index = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
-        index.check().map_err(invalid)?;
+        index.check().map_err(&invalid)?;
+        self.check_filed(&index).map_err(invalid)?;
         Ok(index)
+    }
+
+    /// Each release of the index names an update of the store whose `native.json` has the platform and the
+    /// fingerprint of its line and the bundle id of the release. Reads each `native.json`, and no other file: the files
+    /// of an update are verified where they are served ([`Store::verify_update`]).
+    fn check_filed(&self, index: &Index) -> Result<(), String> {
+        for platforms in index.channels.values() {
+            for (platform, lines) in platforms {
+                for (fingerprint, line) in lines {
+                    for release in &line.releases {
+                        let id = &release.update_id;
+                        let path = self.update_dir(id).join("native.json");
+                        let text = std::fs::read_to_string(&path).map_err(|error| {
+                            format!("{platform} {fingerprint} names the update {id}, which the store does not hold ({error})")
+                        })?;
+                        let native: NativeManifest = serde_json::from_str(&text)
+                            .map_err(|error| format!("the native.json of the update {id} does not read: {error}"))?;
+                        if native.platform != *platform || native.fingerprint.as_deref() != Some(fingerprint.as_str()) {
+                            return Err(format!(
+                                "the update {id} is filed under {platform} {fingerprint}, but it is a bundle of {} {}",
+                                native.platform,
+                                native.fingerprint.as_deref().unwrap_or("no fingerprint")
+                            ));
+                        }
+                        if native.bundle_id != release.bundle_id {
+                            return Err(format!(
+                                "the release of {id} has the bundle id {}, its native.json {}",
+                                release.bundle_id, native.bundle_id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Releases an update of the store to `channel` (section 8, "Release"). `now` is the release time in seconds since
@@ -991,7 +1104,11 @@ impl Store {
         sync(&tmp)?;
         stop_after(Step::IndexTempWritten, &tmp)?;
         std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
-        sync(&self.root)?;
+        // After the rename the new index is live: a reader sees it. A failed sync of the rename does not undo that, so
+        // the change is reported as done (with a warning), and the caller sweeps by the new index.
+        if let Err(error) = sync(&self.root) {
+            tracing::warn!(index = %path.display(), %error, "the new index is live, but its rename may not be on the disk yet");
+        }
         stop_after(Step::IndexRenamed, &path)
     }
 
@@ -1010,6 +1127,77 @@ impl Store {
             tracing::warn!(store = %self.root.display(), %error, "the sweep of the update store left an entry; the next change sweeps again");
         }
     }
+}
+
+/// Each entry below `dir` (a link is not followed), as its path below `dir` and whether it is a directory.
+fn entries_below(dir: &Path) -> Result<Vec<(PathBuf, bool)>, OtaError> {
+    fn walk(base: &Path, relative: &Path, out: &mut Vec<(PathBuf, bool)>) -> Result<(), OtaError> {
+        let dir = base.join(relative);
+        for (name, path) in entries(&dir)? {
+            let is_dir = std::fs::symlink_metadata(&path).map_err(io("read", &path))?.is_dir();
+            let below = relative.join(name);
+            out.push((below.clone(), is_dir));
+            if is_dir {
+                walk(base, &below, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(dir, Path::new(""), &mut out)?;
+    Ok(out)
+}
+
+/// The repair of a damaged update directory `to` by the verified copy `from` (section 8, "Import"): each file of the
+/// copy replaces its file of `to` by a rename (one rename is atomic), then each entry of `to` that the copy does not
+/// have is deleted, and each directory of `to` is synced. So `to` exists at each moment, and a stop leaves it
+/// damaged or repaired: the next import repairs it again.
+fn replace_in_place(from: &Path, to: &Path) -> Result<(), OtaError> {
+    let new = entries_below(from)?;
+    let mut keep = std::collections::BTreeSet::new();
+    let mut first = true;
+    for (relative, is_dir) in &new {
+        keep.insert(relative.clone());
+        if *is_dir {
+            continue;
+        }
+        // A file or a link where the copy has a directory is no part of the update.
+        for ancestor in relative.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty()).collect::<Vec<_>>().into_iter().rev() {
+            let path = to.join(ancestor);
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_dir()) {
+                remove_entry(&path)?;
+            }
+        }
+        let target = to.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(io("create", parent))?;
+        }
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+            remove_entry(&target)?;
+        }
+        std::fs::rename(from.join(relative), &target).map_err(io("rename", &target))?;
+        if first {
+            first = false;
+            stop_after(Step::RepairFileReplaced, &target)?;
+        }
+    }
+    // Deepest first, so that a directory is deleted after what is in it, and synced after what changed in it.
+    let mut old = entries_below(to)?;
+    old.sort_by_key(|(relative, _)| std::cmp::Reverse(relative.components().count()));
+    for (relative, _) in &old {
+        if !keep.contains(relative) {
+            let path = to.join(relative);
+            if std::fs::symlink_metadata(&path).is_ok() {
+                remove_entry(&path)?;
+            }
+        }
+    }
+    let mut dirs: Vec<&PathBuf> = new.iter().filter(|(_, is_dir)| *is_dir).map(|(relative, _)| relative).collect();
+    dirs.sort_by_key(|relative| std::cmp::Reverse(relative.components().count()));
+    for relative in dirs {
+        sync(&to.join(relative))?;
+    }
+    sync(to)
 }
 
 /// Deletes each entry of `dir` whose name is `doomed`, and then syncs `dir` when it deleted one. Each failure goes to
@@ -1044,7 +1232,7 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, OtaError> {
 
 /// Writes the file or directory `path` to the disk (`fsync`).
 fn sync(path: &Path) -> Result<(), OtaError> {
-    record_sync(path);
+    sync_hook(path)?;
     std::fs::File::open(path).and_then(|file| file.sync_all()).map_err(io("sync", path))
 }
 
@@ -1230,5 +1418,109 @@ mod tests {
         let renamed = synced.iter().position(|path| path == store.root()).expect("the rename of the index is synced");
         let after: Vec<&Path> = synced[renamed + 1..].iter().map(PathBuf::as_path).collect();
         assert_eq!(after, [store.root().join("updates").as_path(), store.root()], "{synced:?}");
+    }
+
+    /// Review of Task 12, finding 5: `<data>/ota` is on the disk before the store is used.
+    #[test]
+    fn the_first_change_syncs_the_data_directory_after_it_makes_the_store() {
+        let work = tempfile::tempdir().unwrap();
+        let data = work.path().join("data");
+        let store = Store::open(&data);
+        let (dir, _) = bundle(work.path(), "first");
+        take_synced();
+        store.import(&dir, PlainJs::Refuse).unwrap();
+        let synced = take_synced();
+        let made = synced.iter().position(|path| *path == data).expect("the data directory is synced");
+        let first_copy = synced.iter().position(|path| path.starts_with(store.root()) && path != store.root()).unwrap();
+        assert!(made < first_copy, "{synced:?}");
+        let (dir, _) = bundle(work.path(), "second");
+        store.import(&dir, PlainJs::Refuse).unwrap();
+        assert!(!take_synced().contains(&data), "the store exists: no sync of the data directory");
+    }
+
+    /// A [`tracing`] subscriber whose lines go to a buffer, for the test of a warning.
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// Review of Task 12, finding 4: when the sync after the rename of the index fails, the new index is live: the
+    /// release reports it, with a warning, and sweeps.
+    #[test]
+    fn a_failed_sync_after_the_rename_reports_the_new_index_and_sweeps() {
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open(&work.path().join("data"));
+        let (first_dir, first) = bundle(work.path(), "first");
+        store.import(&first_dir, PlainJs::Refuse).unwrap();
+        let (second_dir, second) = bundle(work.path(), "second");
+        store.import(&second_dir, PlainJs::Refuse).unwrap();
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish();
+        FAIL_SYNC.set(Some(store.root().to_path_buf()));
+        let released = tracing::subscriber::with_default(subscriber, || store.release(&Channel::production(), &second, Source::Serve, 1));
+        FAIL_SYNC.set(None);
+        let released = released.unwrap();
+        assert!(released.changed);
+        assert_eq!(released.current, second);
+        assert_eq!(named(&store.read_index().unwrap()), std::slice::from_ref(&second));
+        assert_eq!(names(&store.root().join("updates")), [second], "the sweep ran: {first} is gone");
+        let text = lines.text();
+        assert!(text.contains("WARN") && text.contains("index.json"), "{text}");
+    }
+
+    /// Review of Task 12, finding 3: the repair of a damaged update copies first and then replaces the files in place,
+    /// so the update directory that the index names is never absent, also when the repair stops.
+    #[test]
+    fn a_repair_that_stops_leaves_the_update_directory_in_place() {
+        for step in [Step::RepairCopied, Step::RepairFileReplaced] {
+            let work = tempfile::tempdir().unwrap();
+            let store = Store::open(&work.path().join("data"));
+            let (dir, id) = bundle(work.path(), "first");
+            store.import(&dir, PlainJs::Refuse).unwrap();
+            store.release(&Channel::production(), &id, Source::Serve, 1).unwrap();
+            let launch = store.update_dir(&id).join("bundle.hbc");
+            let mut bytes = std::fs::read(&launch).unwrap();
+            bytes[20] ^= 0xff;
+            std::fs::write(&launch, &bytes).unwrap();
+            assert_eq!(store.verify_update(&id).unwrap_err().code(), "ota_store_invalid");
+
+            STOP_AFTER.set(Some(step));
+            let error = store.import(&dir, PlainJs::Refuse).unwrap_err();
+            STOP_AFTER.set(None);
+            assert!(matches!(error, OtaError::Io { action: "stop", .. }), "{step:?}: {error:?}");
+            assert!(store.update_dir(&id).join("native.json").is_file(), "{step:?}: the update directory is in place");
+            store.read_index().unwrap_or_else(|e| panic!("{step:?}: {e}"));
+
+            // After the first step the directory is still damaged, and the import copies again. After the second the
+            // replaced file can be the damaged one (the order of the files is the order of the directory).
+            let again = store.import(&dir, PlainJs::Refuse).unwrap();
+            if step == Step::RepairCopied {
+                assert!(again.copied, "{step:?}");
+            }
+            store.verify_update(&id).unwrap_or_else(|e| panic!("{step:?}: {e}"));
+            // The next change sweeps what the stopped repair left.
+            let (third_dir, third) = bundle(work.path(), "third");
+            store.import(&third_dir, PlainJs::Refuse).unwrap();
+            store.release(&Channel::production(), &third, Source::Publish, 2).unwrap();
+            assert_eq!(names(store.root()), ["index.json", "lock", "updates"], "{step:?}");
+            store.verify_update(&id).unwrap();
+        }
+        assert_eq!(STOPPED.get(), 2, "each step was reached");
     }
 }

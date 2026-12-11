@@ -542,6 +542,43 @@ fn an_index_that_does_not_parse_is_ota_store_invalid() {
     }
 }
 
+/// Review of Task 12, finding 2: each release of the index names an update of the store that is filed under its own
+/// platform and fingerprint, with its own bundle id, and `releasedAt` and `bundleId` have their strict forms.
+#[test]
+fn an_index_that_names_a_missing_or_misfiled_update_is_ota_store_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let id = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "one", Source::Serve);
+    let path = store.root().join("index.json");
+    let good = std::fs::read_to_string(&path).unwrap();
+    let bundle_id = store.read_index().unwrap().channels["production"]["android"][FINGERPRINT].releases[0].bundle_id.clone();
+    let bad = [
+        ("another fingerprint", good.replace(FINGERPRINT, OTHER_FINGERPRINT)),
+        ("another platform", good.replace("\"android\"", "\"ios\"")),
+        ("another bundle id", good.replace(&bundle_id, "0123456789abcdef0123")),
+        ("a bundle id of another form", good.replace(&bundle_id, "0123456789ABCDEF0123")),
+        ("a short bundle id", good.replace(&bundle_id, "0123")),
+        ("a time with a space", good.replace("2026-12-07T09:30:00Z", "2026-12-07 09:30:00Z")),
+        ("a time with no zone", good.replace("2026-12-07T09:30:00Z", "2026-12-07T09:30:00")),
+        ("a day that does not exist", good.replace("2026-12-07T09:30:00Z", "2026-02-30T09:30:00Z")),
+        ("an hour that does not exist", good.replace("2026-12-07T09:30:00Z", "2026-12-07T24:30:00Z")),
+        ("fractions of a second", good.replace("2026-12-07T09:30:00Z", "2026-12-07T09:30:00.5Z")),
+    ];
+    for (what, text) in bad {
+        assert_ne!(text, good, "{what}: the test changed nothing");
+        std::fs::write(&path, &text).unwrap();
+        let error = store.read_index().unwrap_err();
+        assert_eq!(error.code(), "ota_store_invalid", "{what}: {error}");
+    }
+    std::fs::write(&path, &good).unwrap();
+    store.read_index().unwrap();
+    // An update that the index names and the store does not hold.
+    std::fs::remove_dir_all(store.update_dir(&id)).unwrap();
+    let error = store.read_index().unwrap_err();
+    assert_eq!(error.code(), "ota_store_invalid", "{error}");
+    assert!(error.to_string().contains(&id), "{error}");
+}
+
 #[test]
 fn an_index_of_format_2_is_ota_store_invalid() {
     let work = tempfile::tempdir().unwrap();
