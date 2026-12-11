@@ -32,8 +32,67 @@ export interface Proxy {
      * server sent an answer and before the browser got it. New connections are not frozen.
      */
     freezeReplies(): void
+    /**
+     * Resolves when the browsers have sent `count` WebSocket pong frames through the proxy since it started (a browser
+     * answers each ping of the server with a pong by itself; Playwright does not show control frames).
+     */
+    untilPongs(count: number): Promise<void>
+    /** The count of the pong frames that the browsers have sent through the proxy so far. */
+    pongs(): number
     /** Destroys every socket and stops listening. */
     close(): Promise<void>
+}
+
+/** The WebSocket opcode of a pong (RFC 6455, section 5.5.3). */
+const PONG = 0xa
+
+/**
+ * Reads the bytes that a browser sends on a connection: the head of its request, then (on a WebSocket only) the head of
+ * each frame (RFC 6455, section 5.2), whose opcode goes to `onFrame`. It skips the payloads.
+ */
+function frameReader(onFrame: (opcode: number) => void): (chunk: Buffer) => void {
+    let buffer = Buffer.alloc(0)
+    let state: 'head' | 'frames' | 'off' = 'head'
+    let skip = 0
+    return (chunk) => {
+        if (state === 'off') return
+        buffer = Buffer.concat([buffer, chunk])
+        if (state === 'head') {
+            const end = buffer.indexOf(HEAD_END)
+            if (end === -1) return
+            if (!isWebSocketHead(buffer.subarray(0, end))) {
+                state = 'off'
+                buffer = Buffer.alloc(0)
+                return
+            }
+            state = 'frames'
+            buffer = buffer.subarray(end + HEAD_END.length)
+        }
+        for (;;) {
+            const skipped = Math.min(skip, buffer.length)
+            buffer = buffer.subarray(skipped)
+            skip -= skipped
+            if (skip > 0 || buffer.length < 2) return
+            const [first = 0, second = 0] = buffer
+            let length = second & 0x7f
+            let at = 2
+            if (length === 126) {
+                if (buffer.length < 4) return
+                length = buffer.readUInt16BE(2)
+                at = 4
+            } else if (length === 127) {
+                if (buffer.length < 10) return
+                length = Number(buffer.readBigUInt64BE(2))
+                at = 10
+            }
+            // A frame of the browser is masked: a key of 4 bytes.
+            if ((second & 0x80) !== 0) at += 4
+            if (buffer.length < at) return
+            onFrame(first & 0x0f)
+            buffer = buffer.subarray(at)
+            skip = length
+        }
+    }
 }
 
 /** The end of the head of an HTTP request. */
@@ -55,6 +114,21 @@ export function startProxy(targetPort: number): Promise<Proxy> {
     const heldUplinks = new Map<Socket, Socket>()
     let holding = false
     let holdingSockets = false
+    let pongs = 0
+    const pongWaiters: { count: number; resolve: () => void }[] = []
+
+    function onFrame(opcode: number) {
+        if (opcode !== PONG) {
+            return
+        }
+        pongs += 1
+        for (const waiter of [...pongWaiters]) {
+            if (pongs >= waiter.count) {
+                pongWaiters.splice(pongWaiters.indexOf(waiter), 1)
+                waiter.resolve()
+            }
+        }
+    }
 
     function track(socket: Socket) {
         open.add(socket)
@@ -77,9 +151,12 @@ export function startProxy(targetPort: number): Promise<Proxy> {
             heldUplinks.delete(client)
             client.destroy()
         })
+        const read = frameReader(onFrame)
         if (head.length > 0) {
             upstream.write(head)
+            read(head)
         }
+        client.on('data', read)
         client.pipe(upstream)
         upstream.pipe(client)
     }
@@ -164,6 +241,13 @@ export function startProxy(targetPort: number): Promise<Proxy> {
                         upstream.unpipe(client)
                         upstream.pause()
                     }
+                },
+                pongs: () => pongs,
+                untilPongs(count) {
+                    if (pongs >= count) {
+                        return Promise.resolve()
+                    }
+                    return new Promise<void>((resolve) => pongWaiters.push({ count, resolve }))
                 },
                 close() {
                     for (const socket of open) {
