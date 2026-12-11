@@ -157,6 +157,13 @@ impl TestClock {
         self.0.sleepers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// How many waits of `sleep_until` wait on this clock now (a wait whose future was dropped does not count). A
+    /// reading, with no wait: [`TestClock::sleeping`] waits for a count.
+    #[must_use]
+    pub fn waits(&self) -> usize {
+        self.waiting()
+    }
+
     /// The waits whose future is still alive.
     fn waiting(&self) -> usize {
         let mut sleepers = self.sleepers();

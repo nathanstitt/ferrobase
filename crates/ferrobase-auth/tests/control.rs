@@ -257,6 +257,32 @@ async fn control_accept_error_uses_the_reserve() {
     assert_eq!(control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await["ok"], true, "the next connection is served");
 }
 
+/// Review 12, item 3 (probe R7): the accept loop never stops for good. One accept fails with no free descriptor while
+/// the reserve cannot open, and no control connection is in flight to close; then the shortage ends. The loop waits
+/// on the clock (`ACCEPT_RETRY`) and tries the accept again: the waiting client and a new one are served.
+#[tokio::test]
+async fn control_accept_loop_retries_after_a_shortage() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let gate = ControlGate::passing();
+    auth.set_control_gate(Some(gate.clone()));
+    let path = auth.data_dir().join(CONTROL_SOCKET);
+    gate.set_no_reserve(true);
+    gate.fail_accepts(1);
+    let held = tokio::spawn({
+        let path = path.clone();
+        async move { control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await }
+    });
+    gate.reserve_waited(1).await;
+    assert_eq!(auth.clock().waits(), TIMERS + 1, "the loop waits on the clock, not only for a close that may never come");
+    // The shortage is over: the reserve opens again, and no accept fails.
+    gate.set_no_reserve(false);
+    gate.fail_accepts(0);
+    auth.clock().advance(control::ACCEPT_RETRY);
+    assert_eq!(held.await.expect("the task")["ok"], true, "the waiting client is served");
+    assert_eq!(control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await["ok"], true, "a new client is served");
+    assert_eq!(gate.accepts_failed(), 1);
+}
+
 /// Review 11, item 7: the write of an answer holds its permit only while no other client needs one. 8 clients that
 /// do not read hold the 8 permits in their writes; when the accept loop waits for a permit, those connections are
 /// dropped with no answer, and a 9th client is served.

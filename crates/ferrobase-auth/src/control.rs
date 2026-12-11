@@ -69,6 +69,10 @@ pub const OPS: &[&str] = &[
     "events.list",
 ];
 
+/// How long the accept loop waits, after an accept error with no free descriptor and no reserve, before it tries the
+/// accept again (review 12, item 3), when no control connection closes first.
+pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One request.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,7 +374,8 @@ async fn refuse_busy(auth: &Auth, mut stream: UnixStream) {
 ///
 /// An accept error with no free descriptor never makes the loop spin (review 11, item 3): the loop closes its reserve
 /// descriptor, takes the waiting connection, answers it `busy`, and opens the reserve again. With no reserve it waits
-/// until a control connection closes, an event that frees a descriptor.
+/// until a control connection or a busy answer ends, or for [`ACCEPT_RETRY`], and then tries the accept again: it never
+/// stops for good (review 12, item 3).
 ///
 /// # Errors
 ///
@@ -416,10 +421,12 @@ pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = 
                         taken = accept(&auth, &listener) => taken,
                     };
                     if let Ok(stream) = taken {
-                        let auth = auth.clone();
+                        let (auth, closed) = (auth.clone(), closed.clone());
                         tokio::spawn(async move {
                             let _permit = permit;
                             refuse_busy(&auth, stream).await;
+                            // The end of a busy answer frees a descriptor and a place: it wakes the loop too.
+                            closed.notify_one();
                         });
                     }
                     reserve = open_reserve(&auth);
@@ -428,10 +435,18 @@ pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = 
                 drop(permit);
                 reserve = open_reserve(&auth);
                 if reserve.is_none() {
-                    // Only a close of a control connection is an event here that frees a descriptor.
+                    // A close of a control connection frees a descriptor; a descriptor that another part of the
+                    // process frees sends no event here, so the loop also tries again after `ACCEPT_RETRY` (review
+                    // 12, item 3). After each wake it tries the accept again: it never stops for good.
+                    let retry = auth.timer.sleep(ACCEPT_RETRY);
+                    #[cfg(feature = "test-support")]
+                    if let Some(gate) = auth.control_gate() {
+                        gate.note_reserve_wait();
+                    }
                     tokio::select! {
                         () = &mut shutdown => break,
                         () = closed.notified() => {}
+                        () = retry => {}
                     }
                 }
                 continue;
@@ -760,6 +775,8 @@ struct GateInner {
     loop_waits: std::sync::atomic::AtomicUsize,
     /// The uid that the server reads for each peer in place of the real one.
     peer_uid: std::sync::Mutex<Option<u32>>,
+    /// The times that the accept loop waited after an accept error with no reserve descriptor.
+    reserve_waits: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(feature = "test-support")]
@@ -779,6 +796,7 @@ impl Default for GateInner {
             write_open: tokio::sync::Semaphore::new(0),
             loop_waits: std::sync::atomic::AtomicUsize::new(0),
             peer_uid: std::sync::Mutex::default(),
+            reserve_waits: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -948,5 +966,15 @@ impl ControlGate {
 
     pub(crate) fn peer_uid(&self) -> Option<u32> {
         *self.0.peer_uid.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn note_reserve_wait(&self) {
+        self.0.reserve_waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Ends when the accept loop has waited `count` times after an accept error with no reserve descriptor.
+    pub async fn reserve_waited(&self, count: usize) {
+        self.until(|inner| inner.reserve_waits.load(std::sync::atomic::Ordering::SeqCst) >= count).await;
     }
 }
