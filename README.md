@@ -1485,6 +1485,7 @@ A search collection (see "Search") follows the same rules. A live search that pa
 ```bash
 cargo test --workspace
 cargo build --release -p ferrobase
+cargo build --release -p ferrobase --features test-support --bin ferrobase-test
 ./target/release/ferrobase migrate check --app example
 (cd client && pnpm exec vitest run && pnpm exec tsc --noEmit)
 (cd example && pnpm exec tsc --noEmit)
@@ -1492,6 +1493,8 @@ cargo build --release -p ferrobase
 ```
 
 Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary.
+
+The client's auth tests also need `target/release/ferrobase-test`. It is a test binary: `serve` with the route `POST /api/auth/_test/clock`, which lets any client move the server's clock. Never run it in production. It writes a warning line to stderr at each start, and CI keeps it in its own artifact, apart from the artifact of `ferrobase`.
 
 The client's tests need Node 26 or later (`engines` in `client/package.json`): the tests of the SQL queue use Node's built-in SQLite, which prints a warning before Node 25, and on macOS the undici of Node 25 throws an uncaught `setTypeOfService EINVAL` when a test server restarts. On an older Node the test set-up stops at once with "the client needs Node 26 or later; this is Node X". With an older system Node, run the suite with a newer one through npx: `(cd client && npx -y node@26 node_modules/vitest/vitest.mjs run)`. Each client run (also on a Mac, and also a run of one test file) needs the release binary `target/release/ferrobase`: the test set-up runs it to make the migrations of the test packages. Build it first with `cargo build --release -p ferrobase`. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
 

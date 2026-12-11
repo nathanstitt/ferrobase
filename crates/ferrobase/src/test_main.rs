@@ -75,6 +75,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing();
+    // At each start, whatever the log level: the test clock route lets any client move the server's clock (review of
+    // Task 16).
+    eprintln!("warning: ferrobase-test is a test binary: never run in production (its test route moves the server's clock)");
     let result = tokio::runtime::Runtime::new().map_err(anyhow::Error::from).and_then(|runtime| runtime.block_on(run(cli.command)));
     let _ = std::io::stdout().flush();
     match result {

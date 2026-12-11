@@ -52,16 +52,42 @@ export interface AuthServer {
     cli(args: readonly string[], stdin?: string): Promise<CliAnswer>
     /** Moves the server's clock by `ms` (`POST /api/auth/_test/clock`) and gives the new time. */
     advanceClock(ms: number): Promise<number>
+    /** What the server wrote to stderr so far (it also goes to the stderr of the test run). */
+    stderr(): string
+    /** Resolves when the stderr of the server holds `text`: at once, or when the server writes it. */
+    untilStderr(text: string): Promise<void>
     stop(): Promise<void>
 }
 
-function launch(dataDir: string, release: boolean, set: readonly string[]): Promise<{ child: ChildProcess; url: string }> {
+/** The stderr of a server: kept, passed on to the test run's stderr, and watched for a text. */
+interface StderrLog {
+    text(): string
+    until(text: string): Promise<void>
+}
+
+function launch(dataDir: string, release: boolean, set: readonly string[]): Promise<{ child: ChildProcess; url: string; log: StderrLog }> {
     const settings = set.flatMap((pair) => ['--set', pair])
     const args = ['serve', '--app', exampleApp(), '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings]
     // The binary of the product takes a `hello` with a token too, but starts only with the dev flag until Task 19.
-    const child = spawn(release ? BINARY : TEST_BINARY, release ? [...args, '--insecure-dev-auth'] : args, { stdio: ['ignore', 'pipe', 'inherit'] })
+    const child = spawn(release ? BINARY : TEST_BINARY, release ? [...args, '--insecure-dev-auth'] : args, { stdio: ['ignore', 'pipe', 'pipe'] })
     running.add(child)
     child.once('exit', () => running.delete(child))
+    let written = ''
+    const waiters: { text: string; resolve: () => void }[] = []
+    child.stderr?.on('data', (chunk: Buffer) => {
+        process.stderr.write(chunk)
+        written += chunk.toString('utf8')
+        for (const waiter of [...waiters]) {
+            if (written.includes(waiter.text)) {
+                waiters.splice(waiters.indexOf(waiter), 1)
+                waiter.resolve()
+            }
+        }
+    })
+    const log: StderrLog = {
+        text: () => written,
+        until: (text) => (written.includes(text) ? Promise.resolve() : new Promise((resolve) => waiters.push({ text, resolve }))),
+    }
     return new Promise((resolveStart, rejectStart) => {
         child.once('exit', (code, signal) => rejectStart(new Error(`ferrobase-test exited before it was ready (code ${code}, signal ${signal})`)))
         const lines = createInterface({ input: child.stdout ?? undefined })
@@ -69,7 +95,7 @@ function launch(dataDir: string, release: boolean, set: readonly string[]): Prom
             const event: unknown = JSON.parse(line)
             if (typeof event === 'object' && event !== null && 'event' in event && event.event === 'ready' && 'url' in event && typeof event.url === 'string') {
                 lines.close()
-                resolveStart({ child, url: event.url })
+                resolveStart({ child, url: event.url, log })
             }
         })
     })
@@ -96,7 +122,7 @@ export function run(binary: string, args: readonly string[], stdin?: string): Pr
  */
 export async function startAuthServer(options: { release?: boolean; set?: readonly string[] } = {}): Promise<AuthServer> {
     const data = mkdtempSync(join(tmpdir(), 'ferrobase-auth-test-'))
-    const { child, url } = await launch(data, options.release === true, options.set ?? [])
+    const { child, url, log } = await launch(data, options.release === true, options.set ?? [])
     const port = new URL(url).port
     const cli = async (args: readonly string[], stdin?: string): Promise<CliAnswer> => {
         const { stdout } = await run(BINARY, ['auth', ...args, '--data', data, '--json'], stdin)
@@ -122,6 +148,8 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
             return result.accessToken
         },
         cli,
+        stderr: () => log.text(),
+        untilStderr: (text) => log.until(text),
         async advanceClock(ms) {
             const response = await fetch(`http://127.0.0.1:${port}/api/auth/_test/clock`, {
                 method: 'POST',

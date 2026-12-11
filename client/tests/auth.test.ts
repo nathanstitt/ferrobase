@@ -214,6 +214,14 @@ describe('the keys of the stores', () => {
     })
 })
 
+describe('the test binary', () => {
+    it('warns at its start that it is a test binary', async () => {
+        // An event wait: the line comes before the ready line, on the other pipe.
+        await server.untilStderr('a test binary: never run in production')
+        expect(server.stderr()).toContain('ferrobase-test')
+    })
+})
+
 describe('the release binary', () => {
     it('has no test route', async () => {
         const release = await startAuthServer({ release: true })
@@ -225,6 +233,8 @@ describe('the release binary', () => {
             })
             expect(answer.status).toBe(404)
             expect(((await answer.json()) as { error: { code: string } }).error.code).toBe('not_found')
+            // The binary of the product has no warning of a test binary.
+            expect(release.stderr()).not.toContain('never run in production')
             // Positive control: ferrobase-test has it.
             expect(typeof (await server.advanceClock(0))).toBe('number')
         } finally {

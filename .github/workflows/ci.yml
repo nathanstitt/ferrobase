@@ -170,22 +170,31 @@ jobs:
                       exit 1
                   fi
             # The binary of the product, for the client and browser tests of this platform, and the test binary of the
-            # client's auth tests, with their SHA-256. A job that downloads them checks each binary against this file: a
-            # download step once ended with success but did not finish (no digest line), and the server then exited at
-            # once with no message.
+            # client's auth tests, each with its SHA-256. A job that downloads them checks each binary against its file:
+            # a download step once ended with success but did not finish (no digest line), and the server then exited
+            # at once with no message. The test binary is in its own artifact, apart from the binary of the product
+            # (review of Task 16): it must never be taken for a release.
             - name: The SHA-256 of the binaries
               working-directory: target/release
               run: |
-                  shasum -a 256 ferrobase ferrobase-test > ferrobase.sha256
+                  shasum -a 256 ferrobase > ferrobase.sha256
+                  shasum -a 256 ferrobase-test > ferrobase-test.sha256
                   ls -l ferrobase ferrobase-test
-                  cat ferrobase.sha256
+                  cat ferrobase.sha256 ferrobase-test.sha256
             - uses: actions/upload-artifact@v4
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: |
                       target/release/ferrobase
-                      target/release/ferrobase-test
                       target/release/ferrobase.sha256
+                  retention-days: 1
+                  if-no-files-found: error
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: ferrobase-test-binary-${{ matrix.os }}
+                  path: |
+                      target/release/ferrobase-test
+                      target/release/ferrobase-test.sha256
                   retention-days: 1
                   if-no-files-found: error
     build-numbers:
@@ -276,6 +285,10 @@ jobs:
               with:
                   name: ferrobase-${{ matrix.os }}
                   path: target/release
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-test-binary-${{ matrix.os }}
+                  path: target/release
             # The binaries must be those that the release job uploaded (see its SHA-256 step). An artifact does not keep
             # the mode bits. This job does not build: the auth tests run `ferrobase-test` of the release job.
             - name: Check the downloaded binaries
@@ -283,6 +296,7 @@ jobs:
               run: |
                   ls -l
                   shasum -a 256 -c ferrobase.sha256
+                  shasum -a 256 -c ferrobase-test.sha256
                   chmod +x ferrobase ferrobase-test
                   ./ferrobase --version
                   ./ferrobase-test --version
@@ -329,12 +343,17 @@ jobs:
               with:
                   name: ferrobase-ubuntu-24.04
                   path: target/release
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-test-binary-ubuntu-24.04
+                  path: target/release
             # The suite also runs the auth tests, on `ferrobase-test` of the release job.
             - name: Check the downloaded binaries
               working-directory: target/release
               run: |
                   ls -l
                   shasum -a 256 -c ferrobase.sha256
+                  shasum -a 256 -c ferrobase-test.sha256
                   chmod +x ferrobase ferrobase-test
                   ./ferrobase --version
                   ./ferrobase-test --version
