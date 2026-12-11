@@ -21,6 +21,23 @@ use crate::{error::BuildError, native::Platform, sources::display};
 /// The entry script of the native run: the artifact step, then uniwind's native style compiler (`__uniwindNative`).
 const NATIVE_ENTRY: &str = include_str!("native_entry.js");
 
+/// How the style module is made: as uniwind's Metro transformer makes it for a production build or for a dev build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StyleMode {
+    /// A production build.
+    Production,
+    /// A dev build: the `require` lines of Metro's dev mode. With `hot`, the module accepts itself, so a new text of it
+    /// is a refresh and not a reload (Fast Refresh).
+    Dev {
+        /// Whether the module ends with the `accept` call.
+        hot: bool,
+    },
+}
+
+/// The last statement of a hot style module. uniwind's store takes a second registration (`__reinit` of Metro's dev
+/// mode), so the module that runs again gives the store its new styles.
+const ACCEPT: &str = "import.meta.hot.accept();";
+
 /// uniwind's native style module of a CSS entry, and uniwind's console lines.
 #[derive(Debug)]
 pub(crate) struct NativeStyles {
@@ -60,7 +77,13 @@ impl Uniwind {
     /// fails (`BuildError::Uniwind`, `BuildError::BuildScript`), a read is refused, Tailwind fails
     /// (`BuildError::Tailwind`), or the CSS has a shape that uniwind's Lightning CSS cannot read: the error names the
     /// entry, the shape and its rule.
-    pub(crate) async fn native_module(&self, app: &Path, entry: &Path, platform: Platform, dev: bool) -> Result<NativeStyles, BuildError> {
+    pub(crate) async fn native_module(
+        &self,
+        app: &Path,
+        entry: &Path,
+        platform: Platform,
+        mode: StyleMode,
+    ) -> Result<NativeStyles, BuildError> {
         let in_entry = |error: BuildError| match error {
             BuildError::Uniwind { reason } => {
                 BuildError::Uniwind { reason: format!("the native styles of {}: {reason}", display(app, entry)) }
@@ -69,11 +92,12 @@ impl Uniwind {
         };
         let run = UniwindRun::start(self, app, NATIVE_ENTRY, self.native_tailwind_settings()?, CssAstForm::Npm).await.map_err(in_entry)?;
         run.artifact(entry, Some(platform)).map_err(in_entry)?;
-        self.module_of(&run, entry, dev).map_err(in_entry)
+        self.module_of(&run, entry, mode).map_err(in_entry)
     }
 
     /// Steps 2 to 4 of a run whose artifact step ran.
-    fn module_of(&self, run: &UniwindRun, entry: &Path, dev: bool) -> Result<NativeStyles, BuildError> {
+    fn module_of(&self, run: &UniwindRun, entry: &Path, mode: StyleMode) -> Result<NativeStyles, BuildError> {
+        let dev = mode != StyleMode::Production;
         let scan = run.scan(entry, None).map_err(|error| with_place(entry, error))?;
         let mut inputs: BTreeSet<PathBuf> = scan.inputs.keys().cloned().collect();
         inputs.extend(scan.scan_dirs.iter().cloned());
@@ -97,8 +121,10 @@ impl Uniwind {
         hash.update(b"\0");
         hash.update(themes.as_bytes());
         let fingerprint: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        let module =
-            format!("{requires}const {{ Uniwind }} = require('uniwind');Uniwind.__reinit(rt => {code}, {themes}, '{fingerprint}');");
+        let accept = if mode == (StyleMode::Dev { hot: true }) { ACCEPT } else { "" };
+        let module = format!(
+            "{requires}const {{ Uniwind }} = require('uniwind');Uniwind.__reinit(rt => {code}, {themes}, '{fingerprint}');{accept}"
+        );
         Ok(NativeStyles { module, warnings: run.warnings(), inputs: inputs.into_iter().collect(), candidates, sources, read })
     }
 
@@ -221,7 +247,7 @@ mod tests {
             UniwindRun::start(&uniwind, &app, NATIVE_ENTRY, uniwind.native_tailwind_settings().unwrap(), CssAstForm::Npm).await.unwrap();
         run.artifact(&entry, Some(Platform::Ios)).unwrap();
         let in_memory = run.host.written.borrow().get(&artifact).cloned();
-        let module = uniwind.module_of(&run, &entry, false).unwrap().module;
+        let module = uniwind.module_of(&run, &entry, StyleMode::Production).unwrap().module;
         assert_eq!(std::fs::read_to_string(&artifact).unwrap(), disk, "the disk file changed");
         (in_memory.is_some(), in_memory.unwrap_or_default(), module)
     }
@@ -260,8 +286,8 @@ mod tests {
         let css = css.replacen("@import 'uniwind';", "@import 'uniwind';\n@import './styles/b-extra.css';\n@import './a-first.css';", 1);
         std::fs::write(&entry, css).unwrap();
         let uniwind = Uniwind::detect(&app).unwrap().unwrap();
-        let production = uniwind.native_module(&app, &entry, Platform::Ios, false).await.unwrap();
-        let dev = uniwind.native_module(&app, &entry, Platform::Ios, true).await.unwrap();
+        let production = uniwind.native_module(&app, &entry, Platform::Ios, StyleMode::Production).await.unwrap();
+        let dev = uniwind.native_module(&app, &entry, Platform::Ios, StyleMode::Dev { hot: false }).await.unwrap();
         let requires = r#"require("./a-first.css");require("./styles/b-extra.css");require("./styles/nested.css");"#;
         let head = &dev.module[..dev.module.find("const { Uniwind }").unwrap_or(0)];
         assert_eq!(head, requires);

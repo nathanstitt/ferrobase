@@ -43,7 +43,7 @@ use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
-use crate::uniwind::{NativeStyles, Uniwind};
+use crate::uniwind::{NativeStyles, StyleMode, Uniwind};
 use crate::web::{
     SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
 };
@@ -375,6 +375,10 @@ impl NativePlugin {
         self.css_entries.lock().unwrap_or_else(PoisonError::into_inner).insert(file.clone());
         let Some(uniwind) = &self.uniwind else { return Ok(String::new()) };
         let dev = matches!(self.mode, NativeMode::Dev { .. });
+        let style_mode = match self.mode {
+            NativeMode::Production => StyleMode::Production,
+            NativeMode::Dev { fast_refresh } => StyleMode::Dev { hot: fast_refresh },
+        };
         let watch = |styles: &NativeStyles| {
             if dev {
                 for input in &styles.inputs {
@@ -387,7 +391,7 @@ impl NativePlugin {
             return Ok(styles.module.clone());
         }
         let styles = uniwind
-            .native_module(&self.app, &file, self.platform, dev)
+            .native_module(&self.app, &file, self.platform, style_mode)
             .await
             .map_err(|error| self.fail(display(&self.app, &file), error))?;
         watch(&styles);

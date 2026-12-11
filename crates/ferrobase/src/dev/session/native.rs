@@ -819,7 +819,11 @@ impl NativeWorker {
                     self.clients.send(client, ServerFrame::Reload { build, reason: (*reason).to_string() });
                 }
                 (Decision::Update { js: true, .. }, Some(ClientUpdate::Patch { patch, .. })) => {
-                    let js = JsUpdate { url: payload_url(number, &patch.file), seq: patch.seq, changed_ids: patch.changed_ids.clone() };
+                    let js = JsUpdate {
+                        url: payload_url(number, &patch.file),
+                        seq: patch.seq,
+                        changed_ids: style_module_runs_first(&patch.changed_ids),
+                    };
                     self.clients.send(client, ServerFrame::Update { build, js: Some(js), css: None });
                 }
                 _ => {}
@@ -970,5 +974,35 @@ impl DevSession {
                 tracing::warn!(error = %printable(&error.to_string()), "the {} engine did not close cleanly", platform.as_str());
             }
         }
+    }
+}
+
+/// The changed ids of a native patch as the phone gets them. The style module (a CSS entry, which is a module of
+/// uniwind's styles on native) has to run before the components that use it, and the runtime's walk takes the last
+/// changed id first, so the style module goes last. Other ids keep their order.
+fn style_module_runs_first(ids: &[String]) -> Vec<String> {
+    let mut sorted = ids.to_vec();
+    sorted.sort_by_key(|id| id.ends_with(".css"));
+    sorted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::style_module_runs_first;
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    #[test]
+    fn the_style_module_is_last_in_changed_ids_so_the_runtime_runs_it_first() {
+        let sorted = style_module_runs_first(&ids(&["global.css", "app/a.tsx", "app/b.tsx"]));
+        assert_eq!(sorted, ids(&["app/a.tsx", "app/b.tsx", "global.css"]));
+    }
+
+    #[test]
+    fn ids_with_no_style_module_keep_their_order() {
+        let given = ids(&["app/b.tsx", "app/a.tsx"]);
+        assert_eq!(style_module_runs_first(&given), given);
     }
 }

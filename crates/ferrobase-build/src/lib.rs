@@ -139,7 +139,7 @@ pub async fn native_dev_style_costs_for_tests(
 ) -> Result<(std::time::Duration, std::time::Duration), BuildError> {
     let uniwind = uniwind::Uniwind::detect(app)?.ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind".into() })?;
     let started = std::time::Instant::now();
-    let styles = uniwind.native_module(app, entry, platform, true).await?;
+    let styles = uniwind.native_module(app, entry, platform, uniwind::StyleMode::Dev { hot: false }).await?;
     let made = started.elapsed();
     let started = std::time::Instant::now();
     let current = styles.still_current();

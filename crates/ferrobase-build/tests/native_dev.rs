@@ -565,6 +565,39 @@ async fn a_new_class_in_a_component_makes_the_style_module_again() {
     dev.close().await.unwrap();
 }
 
+/// Spec C3, stage 2: with Fast Refresh the style module ends with the call that makes it a boundary, after uniwind's
+/// registration call; with no Fast Refresh (and in production) it has no such call. The chunk of the build holds the
+/// call in the factory of the style module.
+#[tokio::test]
+async fn the_style_module_accepts_itself() {
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    let module = dev.style_module_for_tests().unwrap();
+    assert!(module.ends_with("');import.meta.hot.accept();"), "the style module ends with: {}", &module[module.len().saturating_sub(80)..]);
+    assert_eq!(module.matches("import.meta.hot.accept()").count(), 1);
+    let chunk = chunk(Platform::Ios, &task);
+    let at = chunk.find("Uniwind.__reinit(").expect("the chunk has the registration of the style module");
+    assert!(chunk[at..].contains("hot.accept()"), "the factory of the style module has no accept call");
+    dev.close().await.unwrap();
+    let (dev, _) = DevNative::start(&app.root, refresh_options(false)).await.unwrap();
+    assert!(!dev.style_module_for_tests().unwrap().contains("hot.accept"), "a build with no Fast Refresh has an accept call");
+    dev.close().await.unwrap();
+}
+
+/// A new class gives a client a patch, and the page change is code (a refresh), not a reload: no update is a reload.
+#[tokio::test]
+async fn a_new_class_is_refresh_not_reload() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let styled = app.write("app/styled.tsx", app.read("app/styled.tsx").replace("h-24 w-24", "h-24 w-24 pt-[41px]"));
+    let task = dev.change(&[update(styled)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!(task.page_change, PageChange::Code, "{:?}", task.updates);
+    assert!(style_id(&patch_of(&task, "c1").changed_ids).is_some());
+    dev.close().await.unwrap();
+}
+
 /// A guard (no red run: the same text gives no update, 5d fact R4): a change with no new class makes the style module
 /// again with the text that it had, so the patch has no style module.
 #[tokio::test]

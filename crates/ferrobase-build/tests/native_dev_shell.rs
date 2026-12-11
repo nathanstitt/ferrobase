@@ -2,6 +2,9 @@
 //! phase 2 (`dev_shell.js`, the module `virtual:ferrobase-dev-native-shell`), with stand-ins for React Native's parts: a
 //! `FakeSocket` that records what was sent and lets the test call `onopen`, `onmessage` and `onclose`, a `fetch` that
 //! answers from a map, a `setTimeout` that only records, and `DevSettings` and `LogBox` that count calls.
+#[path = "support/generate_app.rs"]
+#[expect(dead_code, reason = "these tests take only link_node_modules of the proof app's support")]
+mod generate_app;
 #[path = "support/native_app.rs"]
 mod native_app;
 
@@ -1042,4 +1045,157 @@ async fn a_patch_with_a_loop_closure_runs_as_lowered_text() {
     live.phone.frame(0, &frame);
     assert_eq!(live.phone.json("__loop"), "0,1,2");
     live.dev.close().await.unwrap();
+}
+
+/// Spec C3, stage 2, on the real chunk and the real dev runtime: a new class changes the style module and a component in
+/// one update. The update is a refresh (the style module is a boundary), the style module runs before the component
+/// (the walk of the runtime takes the last of `changedIds` first, and the session puts the style module last), and the app does not start again.
+/// `uniwind`'s own runtime is a stand-in that records its registrations: the real one needs React Native.
+#[tokio::test]
+async fn an_update_with_the_style_module_and_a_component_runs_the_style_module_first() {
+    let app = App::new();
+    app.write(
+        "node_modules/uniwind/src/index.ts",
+        "export const Uniwind = { __reinit() { (globalThis.__order ??= []).push('style'); } };\n",
+    );
+    let widget = |class: &str| {
+        format!("(globalThis.__order ??= []).push('widget');\nexport function Widget() {{ return <view className=\"{class}\" />; }}\n")
+    };
+    app.write("widget.jsx", widget("p-4"));
+    app.write("entry.js", "import './global.css';\nimport './widget.jsx';\n");
+    let options = NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, task) = DevNative::start_plain_for_tests(&app.root, "entry.js", options).await.unwrap();
+    let chunk = match &task.build {
+        Ok(output) => output.chunk.clone(),
+        Err(errors) => panic!("the build failed: {errors:#?}"),
+    };
+    dev.register_client("c-1").await;
+    let phone = Phone::with_chunk(&lower(&chunk).unwrap());
+    phone.run(
+        "globalThis.__refreshes = 0; globalThis.__ferrobase_refresh__.performReactRefresh = () => { __refreshes += 1; };\
+         globalThis.__mark = 7; globalThis.order.length = 0;",
+    );
+    phone.open(0);
+    assert_eq!(phone.json("__order"), serde_json::json!(["style", "widget"]));
+    phone.run("globalThis.__order = [];");
+
+    let file = app.write("widget.jsx", widget("p-4 pt-[37px]"));
+    let task = dev.change(&[FileChange { path: file, kind: ChangeKind::Update }]).await;
+    let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("one patch: {:#?}", task.updates) };
+    // The session's order: a CSS module last, because the runtime's walk takes the last changed id first.
+    let mut ids = patch.changed_ids.clone();
+    ids.sort_by_key(|id| id.ends_with(".css"));
+    assert!(ids[1].ends_with("global.css") && ids.len() == 2, "{ids:?}");
+    let url = payload_url(1, &patch.file);
+    phone.run(&format!(
+        "answers['http://127.0.0.1:8081{url}'] = {{ status: 200, text: {} }}",
+        serde_json::Value::String(patch.code.clone())
+    ));
+    phone.frame(0, &serde_json::json!({ "t": "update", "build": 5, "js": { "url": url, "seq": patch.seq, "changedIds": ids } }));
+    let applied = phone.sent(0).into_iter().rfind(|frame| frame["t"] == "applied").expect("no applied frame");
+    assert_eq!(applied, serde_json::json!({ "t": "applied", "build": 5, "result": "refresh" }), "reloads: {}", phone.json("reloads"));
+    assert_eq!(phone.json("__order"), serde_json::json!(["style", "widget"]));
+    assert_eq!(phone.json("__refreshes"), 1);
+    assert_eq!(phone.json("__mark"), 7);
+    assert_eq!(phone.json("reloads.length"), 0);
+    dev.close().await.unwrap();
+}
+
+/// A CommonJS loader over `FILES` (the text of uniwind's `dist/common`), with stand-ins for React Native and `culori`.
+const UNIWIND_LOADER: &str = r"
+globalThis.__DEV__ = true;
+const stand_ins = {
+    'react-native': {
+        Platform: { OS: 'ios', isTV: false, constants: {} },
+        Dimensions: { get: () => ({ width: 400, height: 800 }), addEventListener() {} },
+        Appearance: { getColorScheme: () => 'light', addChangeListener() {}, setColorScheme() {} },
+        PixelRatio: { get: () => 2, getFontScale: () => 1 },
+        StyleSheet: { hairlineWidth: 1 },
+        I18nManager: { isRTL: false },
+    },
+    culori: { parse() {}, formatHex() {}, formatHex8() {}, interpolate() {} },
+    react: { createContext: (value) => ({ value }) },
+};
+const cache = {};
+const resolve = (from, request) => {
+    const parts = from.split('/'); parts.pop();
+    for (const part of request.split('/')) {
+        if (part === '..') { parts.pop(); } else if (part !== '.') { parts.push(part); }
+    }
+    const base = parts.join('/');
+    return [base + '.js', base + '/index.js'].find((file) => file in FILES);
+};
+function load(file) {
+    if (cache[file]) { return cache[file].exports; }
+    const module = { exports: {} };
+    cache[file] = module;
+    try { new Function('require', 'module', 'exports', FILES[file])((request) => requireFrom(file, request), module, module.exports); }
+    catch (error) { throw new Error(file + ': ' + error.message); }
+    return module.exports;
+}
+function requireFrom(from, request) {
+    if (request in stand_ins) { return stand_ins[request]; }
+    // The app's `require('uniwind')`: the native runtime of the package.
+    if (request === 'uniwind') { return load('core/config/config.native.js'); }
+    return load(resolve(from, request));
+}
+globalThis.runStyleModule = (code) => { new Function('require', code)((request) => requireFrom('', request)); };
+globalThis.store = () => load('core/native/store.js').UniwindStore;
+";
+
+/// Copies the sources of `from` (no `node_modules`) to `to`, with the `node_modules` of the example (React Native, One).
+fn copy_app_with_links(from: &std::path::Path, to: &std::path::Path) {
+    for entry in walkdir::WalkDir::new(from).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+    generate_app::link_node_modules(to, &native_app::repo()).unwrap();
+}
+
+/// The facts file, "uniwind: a second registration": uniwind's native runtime takes the style module of build 2 after
+/// the one of build 1 (`__reinit` of Metro's dev mode): the store resolves the new class and the old one.
+#[tokio::test]
+async fn uniwinds_native_runtime_takes_a_second_registration() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    std::fs::create_dir(&app).unwrap();
+    copy_app_with_links(&fixture, &app);
+    let first = ferrobase_build::uniwind_native_dev_module_for_tests(&app, Platform::Ios).await.unwrap();
+    std::fs::write(app.join("app/extra.tsx"), "export default () => <View className=\"pt-[37px]\" />\n").unwrap();
+    let second = ferrobase_build::uniwind_native_dev_module_for_tests(&app, Platform::Ios).await.unwrap();
+    assert_ne!(first, second, "the new class changed nothing in the style module");
+
+    let dist = fixture.join("node_modules/uniwind/dist/common");
+    let files: serde_json::Map<String, serde_json::Value> = walkdir::WalkDir::new(&dist)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "js"))
+        .map(|e| {
+            let name = e.path().strip_prefix(&dist).unwrap().to_string_lossy().into_owned();
+            (name, serde_json::Value::String(std::fs::read_to_string(e.path()).unwrap()))
+        })
+        .collect();
+    let runtime = Runtime::new().unwrap();
+    let context = Context::full(&runtime).unwrap();
+    context.with(|ctx| {
+        ctx.eval::<(), _>(format!("globalThis.FILES = {};", serde_json::Value::Object(files))).catch(&ctx).unwrap();
+        ctx.eval::<(), _>(UNIWIND_LOADER).catch(&ctx).unwrap();
+        let styles = |class: &str| {
+            let code =
+                format!("JSON.stringify(store().getStyles('{class}', {{}}, undefined, {{ scopedTheme: null, variables: null }}).styles)");
+            ctx.eval::<String, _>(code).catch(&ctx).unwrap()
+        };
+        ctx.eval::<(), _>(format!("runStyleModule({});", serde_json::Value::String(first))).catch(&ctx).unwrap();
+        assert_eq!(styles("pt-[37px]"), "{}", "build 1 resolves a class that it does not have");
+        assert_eq!(styles("p-4"), r#"{"padding":16}"#);
+        ctx.eval::<(), _>(format!("runStyleModule({});", serde_json::Value::String(second))).catch(&ctx).unwrap();
+        assert_eq!(styles("pt-[37px]"), r#"{"paddingTop":37}"#);
+        assert_eq!(styles("p-4"), r#"{"padding":16}"#);
+    });
 }

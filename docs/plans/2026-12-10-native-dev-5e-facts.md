@@ -149,7 +149,8 @@ Consequence: none. Stage 3 stays (Tasks 26 and 27).
 - The TLS crates: each name and version that Task 31 Step 1 added to the vendored registry (the pins are `rustls` 0.23.48, `tokio-rustls` 0.26.6, `ring` 0.17.14, `rustls-webpki` 0.103.17, `rustls-pki-types` 1.16.0, `time` 0.3.47, `rcgen` 0.14.12, `x509-parser` 0.18.1; the other crates come from the scratch lock file).
 - The commit id of `web-dev-5d` at each merge (the section `## Base`, which Task 1 adds).
 - Each test that is a guard with no red run (Tasks 8, 10, 17).
-- uniwind: if its native runtime takes a second registration (Task 24).
+- uniwind: its native runtime takes a second registration (Task 24, 2026-12-11). State: Proved. `native_dev_shell.rs` `uniwinds_native_runtime_takes_a_second_registration` runs uniwind 1.14.0's own `dist/common` runtime in QuickJS (stand-ins for React Native, `culori` and `react`) with the dev style module of build 1, then of build 2 (one more class, `pt-[37px]`): the store resolves the new class and the old one (`p-4`). The cause: `Uniwind.__reinit` of dev mode takes a new fingerprint and `UniwindStore.reinit` replaces the stylesheet and notifies all listeners (`__DEV__`). The module with the same fingerprint is a no-op. The test passed at once (a fact test).
+- The order of a hot update (Task 24): the walk of the dev runtime (`runtime.js` `walk`) pops its starts from the end, so the module that runs first is the LAST of `changedIds`. The plan said "the order of `changedIds`" and "the style module first". The session puts the style module last (`style_module_runs_first` in `session/native.rs`), which makes it run first.
 
 ## Base
 
