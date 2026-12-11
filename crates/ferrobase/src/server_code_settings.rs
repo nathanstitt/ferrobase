@@ -15,6 +15,21 @@ use ferrobase_js::{JobSettings, PoolSettings, RuntimeSettings};
 /// One MiB.
 const MIB: usize = 1024 * 1024;
 
+/// The largest `--write-runtimes`: each one is an OS thread with a heap of up to its memory.
+pub const MAX_WRITE_RUNTIMES: usize = 1024;
+/// The largest `--shared-threads`.
+pub const MAX_SHARED_THREADS: usize = 256;
+/// The largest `--shared-idle-runtimes`.
+pub const MAX_IDLE_RUNTIMES: usize = 1024;
+/// The largest `--after-hook-concurrency`, also as a default that follows the places.
+pub const MAX_AFTER_HOOK_CONCURRENCY: usize = 1_000_000;
+/// The largest `--runtime-queue-limit`.
+pub const MAX_RUNTIME_QUEUE_LIMIT: usize = 1_000_000;
+/// The largest `--after-hook-backlog`.
+pub const MAX_AFTER_HOOK_BACKLOG: usize = 10_000_000;
+/// The largest `--job-concurrency`, also as a default that follows the shared threads (the permits of a semaphore).
+pub const MAX_JOB_CONCURRENCY: usize = 100_000;
+
 /// Each limit and setting of server code (spec section 13), in the order of its table. It is not named
 /// `RuntimeSettings`: `ferrobase_js::RuntimeSettings` (the limits of one runtime) has that name (E11).
 #[derive(Debug, Clone, PartialEq)]
@@ -201,7 +216,7 @@ pub struct ServerCodeFlags {
     #[arg(long, value_name = "N", value_parser = count())]
     pub job_concurrency: Option<usize>,
     /// The runs of a job before it fails, when its definition gives none (default 5).
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=i64::from(ferrobase_js::MAX_JOB_ATTEMPTS)))]
     pub job_attempts: Option<u32>,
     /// The delay before the second run of a job, in ms; each later delay is twice the one before (default 10000).
     #[arg(long, value_name = "MS", value_parser = millis())]
@@ -231,7 +246,8 @@ impl ServerCodeFlags {
     ///
     /// A `--shared-thread-memory-mb` below `--shared-call-memory-mb`: a shared thread would have no place for a call. A
     /// `--job-retry-base-ms` above `--job-retry-max-ms` (the given values or their defaults): the first retry delay would
-    /// be above the largest.
+    /// be above the largest. A count above its largest value (`MAX_WRITE_RUNTIMES` and the others), given or derived. A
+    /// `--server-sessions` that is not below `--write-runtimes`.
     pub fn settings(&self) -> anyhow::Result<ServerCodeSettings> {
         let settings = self.resolve();
         if settings.shared_thread_memory_mb < settings.shared_call_memory_mb {
@@ -246,6 +262,31 @@ impl ServerCodeFlags {
                 "--job-retry-base-ms ({}) is above --job-retry-max-ms ({}): the first retry delay would be above the largest",
                 settings.job_retry_base.as_millis(),
                 settings.job_retry_max.as_millis()
+            );
+        }
+        // Each count has a largest value (spec 13), also as a default that follows other values (review 6 of 3a,
+        // item 2): a larger job concurrency panicked in the semaphore of the runner.
+        let counts = [
+            ("--write-runtimes", settings.write_runtimes, MAX_WRITE_RUNTIMES),
+            ("--shared-threads", settings.shared_threads, MAX_SHARED_THREADS),
+            ("--shared-idle-runtimes", settings.shared_idle_runtimes, MAX_IDLE_RUNTIMES),
+            ("--after-hook-concurrency", settings.after_hook_concurrency, MAX_AFTER_HOOK_CONCURRENCY),
+            ("--runtime-queue-limit", settings.runtime_queue_limit, MAX_RUNTIME_QUEUE_LIMIT),
+            ("--after-hook-backlog", settings.after_hook_backlog, MAX_AFTER_HOOK_BACKLOG),
+            ("--job-concurrency", settings.job_concurrency, MAX_JOB_CONCURRENCY),
+        ];
+        for (flag, value, largest) in counts {
+            if value > largest {
+                bail!("{flag} ({value}, given or derived from other settings) is above its largest value, {largest}");
+            }
+        }
+        // One write runtime always stays free of server sessions, for the sessions of client batches (review 6 of 3a,
+        // item 4).
+        if settings.server_sessions >= settings.write_runtimes {
+            bail!(
+                "--server-sessions ({}) is not below --write-runtimes ({}): one write runtime must stay free for the writes of clients",
+                settings.server_sessions,
+                settings.write_runtimes
             );
         }
         Ok(settings)

@@ -380,8 +380,9 @@ impl Command {
 /// `Command::default_log_filter`).
 ///
 /// Text: one line for each event; a span's fields (a build's duration, a write's result) show on the line that closes
-/// it. JSON (spec 12.2 item 7): one object for each event, with the current span and the span list. Each span passes
-/// the filter, so that an event has the fields of its spans also when `RUST_LOG` names only the target of the event.
+/// it. JSON (spec 12.2 item 7): one object for each event, with the current span and the span list, and one object at
+/// the end of each span with its fields. Each span of Ferrobase passes the filter, so that an event has the fields of
+/// its spans also when `RUST_LOG` names only the target of the event.
 fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     use std::io::IsTerminal;
     use tracing_subscriber::layer::SubscriberExt;
@@ -403,6 +404,9 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
                 .json()
                 .with_current_span(true)
                 .with_span_list(true)
+                // The same span events as the text format: the end of a span is an object with its fields
+                // (`duration_us`, `outcome`), which the span records at its end (review 6 of 3a, item 1).
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
                 .with_writer(std::io::stderr)
                 .with_filter(filter.or(spans));
             tracing_subscriber::registry().with(layer).init();
@@ -410,9 +414,10 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     }
 }
 
-/// The filter that lets each span pass, in the JSON format.
+/// The filter that lets each span of Ferrobase pass, in the JSON format. The spans of other crates (the trace spans of
+/// the bundler) stay under `RUST_LOG`: each span that passes writes one object at its end.
 fn is_span(meta: &tracing::Metadata<'_>) -> bool {
-    meta.is_span()
+    meta.is_span() && meta.target().starts_with("ferrobase")
 }
 
 /// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.

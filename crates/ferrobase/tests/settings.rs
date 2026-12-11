@@ -171,17 +171,69 @@ fn a_retry_base_above_the_retry_max_is_refused() {
     assert_eq!((equal.job_retry_base, equal.job_retry_max), (ms(4000), ms(4000)));
 }
 
+/// Review 6 of 3a, item 2: each count has a largest value (spec 13), and a value above it is refused at start with a
+/// message that names the flag; also a derived default (the job concurrency of many shared threads). A large job
+/// concurrency panicked in the semaphore of tokio before. The twins: each largest value passes.
+#[test]
+fn a_count_above_its_largest_value_is_refused_with_its_name() {
+    let largest: [(&str, usize, &[&str]); 8] = [
+        ("--write-runtimes", ferrobase::MAX_WRITE_RUNTIMES, &[]),
+        ("--shared-threads", ferrobase::MAX_SHARED_THREADS, &[]),
+        ("--shared-idle-runtimes", ferrobase::MAX_IDLE_RUNTIMES, &[]),
+        ("--after-hook-concurrency", ferrobase::MAX_AFTER_HOOK_CONCURRENCY, &[]),
+        ("--runtime-queue-limit", ferrobase::MAX_RUNTIME_QUEUE_LIMIT, &[]),
+        ("--after-hook-backlog", ferrobase::MAX_AFTER_HOOK_BACKLOG, &[]),
+        ("--job-concurrency", ferrobase::MAX_JOB_CONCURRENCY, &[]),
+        ("--server-sessions", ferrobase::MAX_WRITE_RUNTIMES - 1, &["--write-runtimes", "1024"]),
+    ];
+    for (flag, max, more) in largest {
+        let (at, above) = (max.to_string(), (max + 1).to_string());
+        let passes = parse(&[&[flag, at.as_str()], more].concat()).unwrap().settings();
+        assert!(passes.is_ok(), "{flag} {at}: {passes:?}");
+        let refused = parse(&[&[flag, above.as_str()], more].concat()).map(|flags| flags.settings());
+        let error = match refused {
+            Ok(Err(error)) => format!("{error:#}"),
+            Ok(Ok(settings)) => panic!("{flag} {above} passed: {settings:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(flag), "{flag} {above}: {error}");
+    }
+    let huge = parse(&["--job-concurrency", &usize::MAX.to_string()]).unwrap().settings();
+    assert!(huge.is_err(), "{huge:?}");
+    let attempts = parse(&["--job-attempts", "101"]).map(|flags| flags.settings().is_err());
+    assert!(!matches!(attempts, Ok(false)), "--job-attempts 101 passed");
+    // A derived default above its largest value is refused too, with the name of its flag: 256 threads of 1,048,576
+    // places give a default of 134,217,728 `after` runs at one time.
+    let derived = parse(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]).unwrap();
+    let error = format!("{:#}", derived.settings().unwrap_err());
+    assert!(error.contains("--after-hook-concurrency"), "{error}");
+}
+
+/// Review 6 of 3a, item 4: one write runtime always stays free of server sessions. The twin: one less passes.
+#[test]
+fn server_sessions_at_or_above_the_write_runtimes_are_refused() {
+    for sessions in ["4", "5"] {
+        let flags = parse(&["--write-runtimes", "4", "--server-sessions", sessions]).unwrap();
+        let error = format!("{:#}", flags.settings().unwrap_err());
+        assert!(error.contains("--server-sessions") && error.contains("--write-runtimes"), "{error}");
+    }
+    assert_eq!(settings_of(&["--write-runtimes", "4", "--server-sessions", "3"]).server_sessions, 3);
+    // One write runtime leaves no room for a server session.
+    assert!(parse(&["--write-runtimes", "1"]).unwrap().settings().is_err(), "one write runtime passed");
+    assert_eq!(settings_of(&["--write-runtimes", "2"]).server_sessions, 1);
+}
+
 #[test]
 fn each_flag_sets_its_field() {
     let values = [
-        "3", "5", "7", "9", "99", "11", "2", "13", "15", "17", "19", "21", "23", "25", "27", "29", "4", "31", "33", "35", "37", "39", "41",
-        "43", "45",
+        "47", "5", "7", "9", "99", "11", "2", "13", "15", "17", "19", "21", "23", "25", "27", "29", "4", "31", "33", "35", "37", "39",
+        "41", "43", "45",
     ];
     let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
     let settings = settings_of(&args);
     let day = Duration::from_secs(24 * 3600);
     let expected = ServerCodeSettings {
-        write_runtimes: 3,
+        write_runtimes: 47,
         shared_threads: 5,
         runtime_memory_mb: 7,
         shared_call_memory_mb: 9,
@@ -211,8 +263,13 @@ fn each_flag_sets_its_field() {
     // Each value differs from its default.
     let defaults = ServerCodeSettings::default();
     for (flag, value) in FLAGS.iter().zip(values) {
-        // A largest retry delay of 43 ms needs a first delay that is not above it.
-        let base: &[&str] = if *flag == "--job-retry-max-ms" { &["--job-retry-base-ms", "41"] } else { &[] };
+        // A largest retry delay of 43 ms needs a first delay that is not above it; 13 server sessions need more write
+        // runtimes than the default of a small machine.
+        let base: &[&str] = match *flag {
+            "--job-retry-max-ms" => &["--job-retry-base-ms", "41"],
+            "--server-sessions" => &["--write-runtimes", "47"],
+            _ => &[],
+        };
         let alone = settings_of(&[&[*flag, value], base].concat());
         assert_ne!(alone, defaults, "{flag} {value} changes nothing");
     }
@@ -355,15 +412,17 @@ fn spawn_serve(app: &Path, data: &Path, more: &[&str], rust_log: &str) -> (Serve
     (Server { child, url: ready["url"].as_str().unwrap().to_string() }, stderr)
 }
 
-/// Reads lines of `stderr` on a thread until `found` holds for one; that line. `HANG_GUARD` is a failure path only.
+/// Reads lines of `stderr` on a thread until `found` holds for one; that line. The thread then reads the rest of
+/// stderr, so that a full pipe never holds the server. `HANG_GUARD` is a failure path only.
 fn line_where(stderr: BufReader<std::process::ChildStderr>, found: impl Fn(&str) -> bool + Send + 'static) -> String {
     let (sent, got) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut read = Vec::new();
-        for line in stderr.lines() {
-            let Ok(line) = line else { break };
+        let mut lines = stderr.lines();
+        while let Some(Ok(line)) = lines.next() {
             if found(&line) {
                 let _ = sent.send(Ok(line));
+                lines.for_each(drop);
                 return;
             }
             read.push(line);
@@ -419,6 +478,27 @@ async fn log_format_json_writes_one_object_for_each_event_with_its_spans() {
         assert!(spans.contains(&name), "{name} is not in {spans:?}: {event}");
     }
     assert_eq!(event["span"]["name"], "ferrobase.before", "{event}");
+}
+
+/// Review 6 of 3a, item 1: the JSON format has the span events of the text format. The end of the span of a hook is
+/// one object with the fields that the span records at its end, `outcome` and `duration_us`. Mutation: the JSON layer
+/// has no `with_span_events(FmtSpan::CLOSE)` (the code before the fix) → no such object comes.
+#[tokio::test]
+async fn log_format_json_has_the_end_of_a_span_with_its_outcome_and_duration() {
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let (server, stderr) =
+        spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let written = tokio::time::timeout(HANG_GUARD, alice.write("w1", note("n1", "a note"))).await.expect("no write result");
+    assert_eq!(written["ok"], true, "{written}");
+    let line = line_where(stderr, |line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|event| event["span"]["name"] == "ferrobase.before" && event["fields"]["message"] == "close")
+    });
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
+    assert_eq!(event["span"]["outcome"], "ok", "{event}");
+    assert!(event["span"]["duration_us"].as_u64().is_some(), "{event}");
 }
 
 /// A held timer that only the test moves.
