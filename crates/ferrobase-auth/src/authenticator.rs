@@ -5,8 +5,14 @@ use std::sync::Arc;
 use ferrobase_data::{User, UserId, WriteError};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind};
 use rusqlite::OptionalExtension as _;
+use serde_json::json;
 
-use crate::{service::Auth, token::verify_access};
+use crate::{
+    events::{EventFields, Source, record_in},
+    service::{Actor, Auth},
+    sessions::{Ended, Which},
+    token::verify_access,
+};
 
 /// The [`Authenticator`] of the auth service.
 pub struct AuthAuthenticator(Arc<Auth>);
@@ -60,25 +66,81 @@ fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Optio
     .optional()
 }
 
-/// The role of the user of a live session row, or the refusal: the session ended or is at a limit, the user is gone or
-/// disabled. A session at its absolute limit or at its idle limit is ended for a socket, as it is for refresh (spec 8,
-/// review 13); the trim ends the row later. The last use is the later of the row and the use that the timer did not
-/// write yet.
-fn check(auth: &Auth, id: &str, row: &SessionRow, now: i64) -> Result<String, AuthRefusal> {
-    if row.ended {
-        return Err(AuthRefusal::SessionEnded);
-    }
+/// The limit that a live session row is at, with the order of refresh: `idle`, then `absolute`. The last use is the
+/// later of the row and the use that the timer did not write yet.
+fn limit_of(auth: &Auth, id: &str, row: &SessionRow, now: i64) -> Option<&'static str> {
     let idle_ms = i64::from(auth.settings().session_idle_days) * 24 * 60 * 60 * 1000;
     let last_used_at = row.last_used_at.max(auth.pending_use_of(id).unwrap_or(i64::MIN));
-    if now >= row.expires_at || now.saturating_sub(last_used_at) >= idle_ms {
-        return Err(AuthRefusal::SessionEnded);
+    if now.saturating_sub(last_used_at) >= idle_ms {
+        Some("idle")
+    } else if now >= row.expires_at {
+        Some("absolute")
+    } else {
+        None
+    }
+}
+
+/// Why a session row is refused.
+enum Refused {
+    /// The session is at a limit: the caller ends the row (review 14, item 3), which reads the limit again.
+    AtLimit,
+    /// Any other refusal.
+    Other(AuthRefusal),
+}
+
+/// The role of the user of a live session row, or the refusal: the session ended or is at a limit, the user is gone or
+/// disabled. A session at its absolute limit or at its idle limit is ended for a socket, as it is for refresh (spec 8,
+/// review 13).
+fn check(auth: &Auth, id: &str, row: &SessionRow, now: i64) -> Result<String, Refused> {
+    if row.ended {
+        return Err(Refused::Other(AuthRefusal::SessionEnded));
+    }
+    if limit_of(auth, id, row, now).is_some() {
+        return Err(Refused::AtLimit);
     }
     match &row.account {
         // A token of a user that no longer exists names no user (spec 9.3).
-        None => Err(AuthRefusal::InvalidToken),
-        Some((_, true)) => Err(AuthRefusal::UserDisabled),
+        None => Err(Refused::Other(AuthRefusal::InvalidToken)),
+        Some((_, true)) => Err(Refused::Other(AuthRefusal::UserDisabled)),
         Some((role, false)) => Ok(role.clone()),
     }
+}
+
+/// Ends the session `id` in `tx` when its row is still at a limit, as refresh does: the reason and the event
+/// `session.expired` (review 14, item 3). The row is read again in the transaction, so a use or an end that came after
+/// the first read decides.
+fn end_at_limit_in(auth: &Auth, tx: &rusqlite::Transaction<'_>, id: &str, now: i64) -> Result<Ended, WriteError> {
+    let Some(row) = read_session(tx, id)? else { return Ok(Vec::new()) };
+    if row.ended {
+        return Ok(Vec::new());
+    }
+    let Some(reason) = limit_of(auth, id, &row, now) else { return Ok(Vec::new()) };
+    let ended = auth.ended_in(tx, Which::One(id), reason, now)?;
+    if !ended.is_empty() {
+        let source = Source::default();
+        let fields = EventFields {
+            at: now,
+            user: Some(&row.user),
+            actor: Some(&Actor::System),
+            session: Some(id),
+            api_token: None,
+            source: &source,
+            detail: json!({"reason": reason}),
+        };
+        record_in(tx, "session.expired", fields)?;
+    }
+    Ok(ended)
+}
+
+/// [`end_at_limit_in`] in a system write of its own, then the ended-session set and the sockets.
+fn end_at_limit(auth: &Arc<Auth>, id: &str, now: i64) -> AuthRefusal {
+    let (service, session) = (auth.clone(), id.to_string());
+    match auth.db.system_write(Vec::new(), move |tx| end_at_limit_in(&service, tx, &session, now)) {
+        Ok((_, ended)) => auth.after_end(ended),
+        // The session is at its limit all the same: the refusal stands, and the trim ends the row later.
+        Err(error) => tracing::error!(error = %error, "a session at its limit was not ended"),
+    }
+    AuthRefusal::SessionEnded
 }
 
 impl Authenticator for AuthAuthenticator {
@@ -108,7 +170,11 @@ impl Authenticator for AuthAuthenticator {
         if row.user != claims.sub || row.kind != claims.knd {
             return Err(AuthRefusal::InvalidToken);
         }
-        let role = check(auth, &claims.sid, &row, now)?;
+        let role = match check(auth, &claims.sid, &row, now) {
+            Ok(role) => role,
+            Err(Refused::AtLimit) => return Err(end_at_limit(auth, &claims.sid, now)),
+            Err(Refused::Other(refusal)) => return Err(refusal),
+        };
         auth.note_use(&claims.sid, now);
         let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
         // An impersonation session has no refresh: its socket ends with the session (Task 15 closes it then).
@@ -134,22 +200,27 @@ impl Authenticator for AuthAuthenticator {
         }
         let now = auth.timer.now_ms();
         let (service, id) = (auth.clone(), sid.clone());
-        let (_, outcome) = auth
+        type Outcome = (Result<(String, i64), AuthRefusal>, Ended);
+        let (_, (outcome, ended)) = auth
             .db
-            .system_write(Vec::new(), move |tx| -> Result<Result<(String, i64), AuthRefusal>, WriteError> {
-                let Some(row) = read_session(tx, &id)? else { return Ok(Err(AuthRefusal::InvalidToken)) };
-                // A refusal returns before `note_use`, so a session past its idle limit gets no new use.
-                if let Err(refusal) = check(&service, &id, &row, now) {
-                    return Ok(Err(refusal));
+            .system_write(Vec::new(), move |tx| -> Result<Outcome, WriteError> {
+                let Some(row) = read_session(tx, &id)? else { return Ok((Err(AuthRefusal::InvalidToken), Vec::new())) };
+                // A refusal returns before `note_use`, so a session past its idle limit gets no new use. A session at
+                // a limit ends here, in this transaction (review 14, item 3).
+                match check(&service, &id, &row, now) {
+                    Ok(_) => {}
+                    Err(Refused::AtLimit) => return Ok((Err(AuthRefusal::SessionEnded), end_at_limit_in(&service, tx, &id, now)?)),
+                    Err(Refused::Other(refusal)) => return Ok((Err(refusal), Vec::new())),
                 }
                 if row.kind != SessionKind::User.as_str() {
-                    return Ok(Err(AuthRefusal::InvalidToken));
+                    return Ok((Err(AuthRefusal::InvalidToken), Vec::new()));
                 }
                 let (token, expires_at) = service.access_token_of(&row.user, &id, SessionKind::User, now);
                 tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
-                Ok(Ok((token, expires_at)))
+                Ok((Ok((token, expires_at)), Vec::new()))
             })
             .map_err(|error| AuthRefusal::Storage(format!("the session cannot be read or written: {error}")))?;
+        auth.after_end(ended);
         let issued = outcome?;
         auth.note_use(sid, now);
         Ok(issued)

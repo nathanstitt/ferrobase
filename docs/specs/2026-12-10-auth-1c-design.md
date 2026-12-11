@@ -277,7 +277,7 @@ Ruling R-a (2026-12-10): "the next version" is the one version that is not relea
 |---|---|---|
 | `invalid_token` | The `hello` token does not parse, has a wrong signature, `aud`, `iss`, `typ` or `kid`, names a user that does not exist, or is an unknown, revoked or expired API token | Close 4002 |
 | `token_expired` | The access token of `hello` is past `exp` | Close 4002 |
-| `session_ended` | The token's session is ended, or is at its absolute limit or its idle limit (section 8, as for refresh; the trim ends the row later). A refused `hello` or `token` frame is not a use of the session | Close 4003 |
+| `session_ended` | The token's session is ended, or is at its absolute limit or its idle limit (section 8). As refresh does, the refusal ends the row with the reason `idle` or `absolute` and the event `session.expired`, so a clock that goes back later does not bring the session back (review 14, item 3). A refused `hello` or `token` frame is not a use of the session | Close 4003 |
 | `user_disabled` | The user is disabled | Close 4003 |
 | `insufficient_scope` | Above | The connection stays open |
 | `not_allowed` | A `token` frame on a connection that cannot get one | The connection stays open |

@@ -3865,13 +3865,16 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
             closed = Some(feed.closed);
         }
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
-        // The send waits while the client does not read; the hub can drop the connection meanwhile.
+        // The send waits while the client does not read; the hub can drop the connection meanwhile. The send goes
+        // first: frames that are ready (the `error` of a refused `token` frame whose end closed this connection) go
+        // out before the close.
         let sent = tokio::select! {
+            biased;
+            sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
             revoke = dropped_by_hub(&mut closed) => {
                 close_dropped(&mut socket, &mut connection, revoke, commit_buffer).await;
                 break;
             }
-            sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
         };
         if !sent {
             break;

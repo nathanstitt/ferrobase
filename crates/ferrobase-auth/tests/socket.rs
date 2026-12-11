@@ -169,6 +169,46 @@ async fn hello_and_token_frame_refuse_a_session_at_its_idle_limit() {
     assert_refused(client, &answer, "session_ended", 4003).await;
 }
 
+/// The `ended_reason` of the session `id`.
+fn ended_reason(auth: &TestAuth, id: &str) -> Option<String> {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT ended_reason FROM _sessions WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("the session")
+}
+
+/// Review 14, item 3: a `hello` or a `token` frame refused at a limit ends the session row as refresh does (the reason
+/// and the event `session.expired`), so a later clock step back does not bring the session back.
+#[tokio::test]
+async fn a_refusal_at_a_limit_ends_the_row() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    // The absolute limit, by a `hello`.
+    let signed = auth.sign_in(&user).await;
+    let now = auth.clock().now_ms();
+    set_session(&auth, &signed.session, "expires_at", now);
+    let (client, answer) = auth.socket(&signed.access_token).await;
+    assert_refused(client, &answer, "session_ended", 4003).await;
+    assert_eq!(ended_reason(&auth, &signed.session).as_deref(), Some("absolute"));
+    auth.clock().set(now - 1000);
+    let (client, answer) = auth.socket(&signed.access_token).await;
+    assert_refused(client, &answer, "session_ended", 4003).await;
+    auth.clock().set(now);
+    // The idle limit, by a `token` frame.
+    let idle = auth.sign_in(&user).await;
+    let (mut client, answer) = auth.socket(&idle.access_token).await;
+    assert_ready(&answer, &user.id);
+    auth.auth().flush_last_used().expect("a flush");
+    let idle_ms = i64::from(auth.auth().settings().session_idle_days) * 24 * 60 * 60 * 1000;
+    set_session(&auth, &idle.session, "last_used_at", now - idle_ms);
+    client.send(json!({"t": "token", "id": "t1"})).await;
+    assert_eq!(client.next().await["code"], "session_ended");
+    assert_eq!(client.close_code().await, Some(4003));
+    assert_eq!(ended_reason(&auth, &idle.session).as_deref(), Some("idle"));
+    let expired: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.expired").collect();
+    assert_eq!(expired.len(), 2, "{expired:?}");
+}
+
 /// Spec 9.3 and 29a: a disable ends the user's sessions. The user is disabled by a system write with no auth function;
 /// the commit reaches auth (plan Task 15, ruling R-c), which ends the session and closes its open socket with 4003. A
 /// new `hello` with the token is then `session_ended`, and closes with 4003.
