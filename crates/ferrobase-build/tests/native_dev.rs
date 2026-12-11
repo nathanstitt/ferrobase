@@ -3,16 +3,62 @@
 #[path = "support/native_app.rs"]
 mod native_app;
 
-use ferrobase_build::{Bytecode, Cancel, DevNative, NativeOptions, NativeTask, Platform, build_native};
-use native_app::{App, options};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
+use ferrobase_build::{
+    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevOutput, NativeOptions, NativeTask, Platform, build_native, head_line,
+};
+use native_app::{App, fixture, options};
+use rquickjs::CatchResultExt;
 
 const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
 
 fn chunk(platform: Platform, task: &NativeTask) -> &str {
+    &output(platform, task).chunk
+}
+
+fn output(platform: Platform, task: &NativeTask) -> &NativeDevOutput {
     match &task.build {
-        Ok(output) => &output.chunk,
+        Ok(output) => output,
         Err(errors) => panic!("{platform}: the task failed: {errors:#?}"),
     }
+}
+
+fn errors(task: &NativeTask) -> &[Diagnostic] {
+    match &task.build {
+        Ok(_) => panic!("the task built; it must fail"),
+        Err(errors) => errors,
+    }
+}
+
+fn change(path: PathBuf, kind: ChangeKind) -> FileChange {
+    FileChange { path, kind }
+}
+
+fn update(path: PathBuf) -> FileChange {
+    change(path, ChangeKind::Update)
+}
+
+async fn start(app: &App) -> (DevNative, NativeTask) {
+    DevNative::start(&app.root, options(Platform::Ios)).await.unwrap()
+}
+
+/// The patch of `client` in `task`.
+fn patch_of<'a>(task: &'a NativeTask, client: &str) -> &'a Patch {
+    task.updates
+        .iter()
+        .find_map(|update| match update {
+            ClientUpdate::Patch { client: c, patch } if c == client => Some(patch),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no patch for {client}: {:#?}", task.updates))
+}
+
+/// The home page of the fixture with the marker `marker` in place of its own.
+fn home_page(app: &App, marker: &str) -> String {
+    app.read("app/index.tsx").replace("MARKER_HOME", marker)
 }
 
 /// Puts a top-level use of each name of `names` into `app/index.tsx`: the dead-code step keeps a value that app code
@@ -91,5 +137,406 @@ async fn the_compiler_cache_of_dev_is_not_the_cache_of_production() {
     let (dev, task) = DevNative::start(&app.root, dev_options()).await.unwrap();
     let second = &task.react_compiler;
     assert_eq!((second.cache_hits, second.cache_misses), (compiled, 0), "the second dev start: {second:?}");
+    dev.close().await.unwrap();
+}
+
+// Task 9: the engine of the product.
+
+#[tokio::test]
+async fn the_bundle_is_lowered_one_time_for_one_build() {
+    let app = App::new();
+    let original = app.read("app/index.tsx");
+    for platform in PLATFORMS {
+        app.write("app/index.tsx", &original);
+        let (dev, task) = DevNative::start(&app.root, options(platform)).await.unwrap();
+        output(platform, &task);
+        assert_eq!(dev.platform(), platform);
+        let (first, second) = tokio::join!(dev.bundle(), dev.bundle());
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(Arc::ptr_eq(&first, &second), "{platform}: two texts for one build");
+        assert_eq!(dev.lowerings(), 1, "{platform}");
+        // The text for Hermes (spec 8), with the notice line first.
+        assert!(first.build_text.starts_with("// Copied from vxrn"), "{platform}: {}", &first.build_text[..80]);
+        assert!(first.build_text.trim_end().ends_with("})();"), "{platform}: no module scope");
+        assert!(first.build_text.contains("MARKER_HOME"), "{platform}");
+        assert!(first.map.is_none(), "{platform}: a map with maps off");
+        let index = app.write("app/index.tsx", home_page(&app, "MARKER_HOME_BUNDLE_2"));
+        output(platform, &dev.change(&[update(index)]).await);
+        let third = dev.bundle().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &third), "{platform}: the text of the earlier build");
+        assert!(third.build_text.contains("MARKER_HOME_BUNDLE_2"), "{platform}");
+        assert_eq!(dev.lowerings(), 2, "{platform}");
+        dev.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_change_with_no_bundle_request_runs_no_lowering() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let original = app.read("app/index.tsx");
+    for n in 0..3 {
+        let index = app.write("app/index.tsx", original.replace("MARKER_HOME", &format!("MARKER_HOME_{n}")));
+        output(Platform::Ios, &dev.change(&[update(index)]).await);
+    }
+    assert_eq!(dev.lowerings(), 0);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_first_build_has_no_bundle() {
+    let app = App::new();
+    let good = app.read("app/index.tsx");
+    let index = app.write("app/index.tsx", "export default function (");
+    let (dev, task) = start(&app).await;
+    errors(&task);
+    match dev.bundle().await {
+        Err(BundleError::NoGoodBuild(errors)) => {
+            assert!(errors.iter().any(|e| e.code == "syntax_error" && e.file.as_deref() == Some("app/index.tsx")), "{errors:#?}");
+        }
+        other => panic!("no good build: {other:?}"),
+    }
+    app.write("app/index.tsx", &good);
+    output(Platform::Ios, &dev.change(&[update(index)]).await);
+    let bundle = dev.bundle().await.unwrap();
+    assert!(bundle.build_text.contains("MARKER_HOME"));
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_later_build_keeps_the_last_good_bundle() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let good = dev.bundle().await.unwrap();
+    let index = app.write("app/index.tsx", "export default function (");
+    errors(&dev.change(&[update(index)]).await);
+    let after = dev.bundle().await.unwrap();
+    assert!(Arc::ptr_eq(&good, &after), "the bundle after a failed build is not the last good one");
+    assert_eq!(dev.lowerings(), 1);
+    dev.close().await.unwrap();
+}
+
+/// As 5d Task 12, on the native engine: a client, a syntax error, then the fix, twice; the fix reaches the client as a
+/// patch (the exception after a failed batch).
+#[tokio::test]
+async fn a_syntax_error_then_its_fix() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let good = home_page(&app, "NATIVE_FIXED");
+    for _ in 0..2 {
+        let index = app.write("app/index.tsx", "export default function (");
+        let task = dev.change(&[update(index.clone())]).await;
+        let [error] = errors(&task) else { panic!("one error: {:#?}", task.build.as_ref().err()) };
+        assert_eq!((error.code.as_str(), error.file.as_deref()), ("syntax_error", Some("app/index.tsx")), "{error:#?}");
+        assert!(error.line.is_some() && error.column.is_some(), "{error:#?}");
+        app.write("app/index.tsx", &good);
+        let task = dev.change(&[update(index)]).await;
+        output(Platform::Ios, &task);
+        let patch = patch_of(&task, "c1");
+        assert!(patch.code.contains("NATIVE_FIXED"), "{}", patch.code);
+        // Lowered: the text for Hermes has no `import.meta` (the engine's patch has `import.meta.hot`).
+        assert!(!patch.code.contains("import.meta"), "the patch is not lowered: {}", patch.code);
+        dev.delivered(&patch.file.clone()).await;
+        assert_eq!(task.page_change, PageChange::Code);
+    }
+    dev.close().await.unwrap();
+}
+
+/// As 5d Task 12: `lib/platform.native.ts` is the module that the home page imports.
+#[tokio::test]
+async fn a_module_deleted_under_an_importer_fails_and_its_restore_builds() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let platform = app.root.join("lib/platform.native.ts");
+    let text = std::fs::read_to_string(&platform).unwrap();
+    std::fs::remove_file(&platform).unwrap();
+    let task = dev.change(&[change(platform.clone(), ChangeKind::Delete)]).await;
+    let found = errors(&task);
+    assert!(found.iter().any(|d| d.code == "unresolved_import" && d.file.as_deref() == Some("app/index.tsx")), "{found:#?}");
+    app.write("lib/platform.native.ts", text.replace("'native'", "'NATIVE_RESTORED'"));
+    let task = dev.change(&[change(platform, ChangeKind::Create)]).await;
+    output(Platform::Ios, &task);
+    assert!(patch_of(&task, "c1").code.contains("NATIVE_RESTORED"), "{:#?}", task.updates);
+    assert_eq!(task.page_change, PageChange::Code);
+    dev.close().await.unwrap();
+}
+
+/// A rename in one batch (an editor's rename or a `git checkout`): a create, a delete, and the importer changed to the
+/// new name. The build after the HMR stage cannot resolve the deleted file; a full build reads the graph again.
+#[tokio::test]
+async fn a_rename_with_its_importer_in_one_batch_patches_the_client() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    let platform = app.root.join("lib/platform.native.ts");
+    let text = std::fs::read_to_string(&platform).unwrap();
+    let other = app.write("lib/other-platform.ts", text.replace("'native'", "'NATIVE_RENAMED'"));
+    std::fs::remove_file(&platform).unwrap();
+    let index = app.write("app/index.tsx", app.read("app/index.tsx").replace("lib/platform'", "lib/other-platform'"));
+    let task = dev.change(&[change(other, ChangeKind::Create), change(platform, ChangeKind::Delete), update(index)]).await;
+    output(Platform::Ios, &task);
+    assert!(patch_of(&task, "c1").code.contains("NATIVE_RENAMED"), "{:#?}", task.updates);
+    assert!(dev.bundle().await.unwrap().build_text.contains("NATIVE_RENAMED"));
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_build_reads_a_new_route() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    app.write(
+        "app/extra.tsx",
+        "import { View } from 'react-native'\n\nexport default function Extra() {\n    return <View nativeID=\"MARKER_EXTRA\" />\n}\n",
+    );
+    let task = dev.full_build().await.unwrap();
+    output(Platform::Ios, &task);
+    assert_eq!(task.updates, vec![ClientUpdate::FullReload { client: "c1".into(), reason: "full build".into() }]);
+    assert_eq!(task.page_change, PageChange::Reload("full build".into()));
+    assert!(dev.bundle().await.unwrap().build_text.contains("MARKER_EXTRA"), "the new route is not in the bundle");
+    dev.close().await.unwrap();
+}
+
+/// Spec 8: no client speaks Metro's protocol, because React Native's `HMRClient` is a stub.
+#[tokio::test]
+async fn the_stub_replaces_the_hmr_client() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = DevNative::start(&app.root, options(platform)).await.unwrap();
+        let chunk = chunk(platform, &task);
+        assert!(chunk.contains("ferrobase-hmr-client-stub"), "{platform}: the stub is not in the chunk");
+        assert!(!chunk.contains("register-entrypoints"), "{platform}: the stock HMR client is in the chunk");
+        assert!(!chunk.contains("Libraries/Utilities/HMRClient.js"), "{platform}: the stock HMR client is in the chunk");
+        dev.close().await.unwrap();
+    }
+}
+
+/// The method names of the object that React Native's `HMRClient.js` exports by default.
+fn stock_hmr_client_methods() -> Vec<String> {
+    use oxc::ast::ast::{ExportDefaultDeclarationKind, Expression, ObjectPropertyKind, Statement};
+    let path = fixture().join("node_modules/react-native/Libraries/Utilities/HMRClient.js");
+    let source = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("React Native has no module at Libraries/Utilities/HMRClient.js: the stub rule of spec 8 must change ({error})")
+    });
+    let plain = ferrobase_build::strip_flow_for_tests("node_modules/react-native/Libraries/Utilities/HMRClient.js", &source).unwrap();
+    let allocator = oxc::allocator::Allocator::default();
+    let parsed = oxc::parser::Parser::new(&allocator, &plain, oxc::span::SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let exported = parsed
+        .program
+        .body
+        .iter()
+        .find_map(|statement| match statement {
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                ExportDefaultDeclarationKind::Identifier(name) => Some(name.name.to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("HMRClient.js has no `export default <name>`");
+    let object = parsed
+        .program
+        .body
+        .iter()
+        .find_map(|statement| {
+            let Statement::VariableDeclaration(declaration) = statement else { return None };
+            declaration.declarations.iter().find_map(|d| match (&d.id, &d.init) {
+                (pattern, Some(Expression::ObjectExpression(object)))
+                    if pattern.get_identifier_name().is_some_and(|n| n == exported.as_str()) =>
+                {
+                    Some(object)
+                }
+                _ => None,
+            })
+        })
+        .expect("the default export of HMRClient.js is no object");
+    object
+        .properties
+        .iter()
+        .filter_map(|property| match property {
+            ObjectPropertyKind::ObjectProperty(property) => property.key.static_name().map(|name| name.display().to_string()),
+            ObjectPropertyKind::SpreadProperty(_) => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_stub_has_each_function_of_the_stock_hmr_client() {
+    let stock = stock_hmr_client_methods();
+    assert!(stock.iter().any(|name| name == "setup"), "{stock:?}");
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    let chunk = chunk(Platform::Ios, &task);
+    // The module of the stub: from its id to the next module of the chunk.
+    let at = chunk.find("ferrobase-hmr-client-stub").expect("the stub");
+    let end = chunk[at..].find("//#region").map_or(chunk.len(), |end| at + end);
+    let stub = &chunk[at..end];
+    for name in &stock {
+        assert!(stub.contains(&format!("{name}()")), "the stub has no {name}: {stub}");
+    }
+    dev.close().await.unwrap();
+}
+
+#[test]
+fn the_head_line_is_one_line_of_valid_javascript() {
+    let line = head_line("s\"x", 3, Platform::Ios, "c", "k");
+    assert!(line.ends_with('\n'), "{line:?}");
+    assert!(!line[..line.len() - 1].contains(['\n', '\r', '\u{2028}', '\u{2029}']), "{line:?}");
+    assert!(line.starts_with("var __FERROBASE_DEV__="), "{line:?}");
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let value: String = context.with(|ctx| {
+        ctx.eval::<(), _>(line.as_str()).catch(&ctx).unwrap();
+        ctx.eval::<String, _>("JSON.stringify(__FERROBASE_DEV__)").catch(&ctx).unwrap()
+    });
+    assert_eq!(value, r#"{"session":"s\"x","build":3,"platform":"ios","client":"c","secret":"k"}"#);
+    // A value with a line separator stays one line.
+    let line = head_line("a\u{2028}b", 1, Platform::Android, "c\nd", "k");
+    assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+    assert!(!line.contains('\u{2028}'), "{line:?}");
+}
+
+/// No client is registered: the task gives no update, and `page_change` is what a client would get, from the observer
+/// client. A native bundle holds every module, so a change of the home page gives `Code`; the same bytes again give
+/// `None`, because the observer's patch was reported as run.
+#[tokio::test]
+async fn with_no_client_the_task_says_what_a_client_would_get() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let second = home_page(&app, "NATIVE_NO_CLIENT_2");
+    let index = app.write("app/index.tsx", home_page(&app, "NATIVE_NO_CLIENT"));
+    let task = dev.change(&[update(index.clone())]).await;
+    output(Platform::Ios, &task);
+    assert_eq!((task.updates.as_slice(), &task.page_change), (&[][..], &PageChange::Code));
+    let task = dev.change(&[update(index)]).await;
+    output(Platform::Ios, &task);
+    assert_eq!((task.updates.as_slice(), &task.page_change), (&[][..], &PageChange::None));
+    // A registered client and a removed one.
+    dev.register_client(ferrobase_build::dev::OBSERVER).await;
+    dev.register_client("c1").await;
+    dev.remove_client("c1").await;
+    dev.remove_client(ferrobase_build::dev::OBSERVER).await;
+    let index = app.write("app/index.tsx", second);
+    let task = dev.change(&[update(index)]).await;
+    assert_eq!((task.updates.as_slice(), &task.page_change), (&[][..], &PageChange::Code), "the observer stays, c1 is gone");
+    dev.close().await.unwrap();
+}
+
+/// The text after `key: "` of the asset registration of `name` in `code`.
+fn registration_field(code: &str, name: &str, key: &str) -> String {
+    let at = code.find(&format!("name: \"{name}\"")).unwrap_or_else(|| panic!("no registration of {name}"));
+    let rest = &code[at..];
+    let start = rest.find(&format!("{key}: \"")).unwrap() + key.len() + 3;
+    rest[start..start + rest[start..].find('"').unwrap()].to_string()
+}
+
+/// The key of `/assets` for the scale 1 of the asset `name`, from its registration: the URL that React Native asks for
+/// is `<httpServerLocation>/<name>.<type>`.
+fn served_key(code: &str, name: &str) -> String {
+    let location = registration_field(code, name, "httpServerLocation");
+    let kind = registration_field(code, name, "type");
+    let dir = location.strip_prefix("/assets").unwrap().trim_start_matches('/');
+    if dir.is_empty() { format!("{name}.{kind}") } else { format!("{dir}/{name}.{kind}") }
+}
+
+#[tokio::test]
+async fn an_asset_of_a_changed_module_is_in_the_output() {
+    let app = App::new();
+    let (dev, task) = start(&app).await;
+    let first = output(Platform::Ios, &task);
+    let logo = served_key(&first.chunk, "logo");
+    assert_eq!(logo, "assets/logo.png");
+    let logo_bytes = std::fs::read(app.root.join("assets/logo.png")).unwrap();
+    assert_eq!(first.assets.get(&logo).map(|bytes| bytes.to_vec()), Some(logo_bytes.clone()), "{:?}", first.assets.keys());
+    for scale in ["assets/pixel.png", "assets/pixel@2x.png", "assets/pixel@3x.png"] {
+        assert!(first.assets.contains_key(scale), "{scale}: {:?}", first.assets.keys());
+    }
+    std::fs::copy(app.root.join("assets/pixel@2x.png"), app.root.join("assets/extra.png")).unwrap();
+    let second = app.read("app/second.tsx");
+    let changed =
+        app.write("app/second.tsx", format!("import extra from '../assets/extra.png'\n{second}\nexport const extraAsset = extra\n"));
+    let task = dev.change(&[update(changed.clone())]).await;
+    let after = output(Platform::Ios, &task);
+    let extra = served_key(&after.chunk, "extra");
+    assert_eq!(after.assets.get(&extra).map(|bytes| bytes.to_vec()), Some(std::fs::read(app.root.join("assets/extra.png")).unwrap()));
+    // The asset of a module that the task did not load again stays.
+    assert_eq!(after.assets.get(&logo).map(|bytes| bytes.to_vec()), Some(logo_bytes));
+    // An asset whose import was removed leaves the output.
+    app.write("app/second.tsx", &second);
+    let task = dev.change(&[update(changed)]).await;
+    assert!(!output(Platform::Ios, &task).assets.contains_key(&extra), "the asset of a removed import stays");
+    dev.close().await.unwrap();
+}
+
+/// The lib modules of the missing-export tests: `lib/y.ts` lacks `nope`; `lib/a.ts` imports it; the home page uses
+/// `lib/a.ts`.
+fn with_a_missing_export(app: &App) {
+    app.write("lib/y.ts", "export const yes = 1\n");
+    app.write("lib/a.ts", "import { nope, yes } from './y'\nexport const a = [nope, yes]\n");
+    app.write("app/index.tsx", format!("import {{ a }} from '../lib/a'\n{}\nexport const used = a\n", app.read("app/index.tsx")));
+}
+
+fn production_options(platform: Platform) -> NativeOptions {
+    NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
+    }
+}
+
+/// Rule D35 of 5d on the native engine: the dev build shims a missing export, and finds its importer, so the error is
+/// the one of `ferrobase build-native`.
+#[tokio::test]
+async fn a_missing_export_of_app_code_is_the_error_of_production() {
+    let app = App::new();
+    with_a_missing_export(&app);
+    let work = tempfile::tempdir().unwrap();
+    let production =
+        build_native(&app.root, &work.path().join("native"), &production_options(Platform::Ios)).await.unwrap_err().diagnostics();
+    assert!(production.iter().any(|d| d.code == "missing_export" && d.file.as_deref() == Some("lib/a.ts")), "{production:#?}");
+    let (dev, task) = start(&app).await;
+    assert_eq!(errors(&task), production.as_slice());
+    dev.close().await.unwrap();
+}
+
+/// A missing export inside a package is a warning, as in production.
+#[tokio::test]
+async fn a_missing_export_of_a_dependency_is_the_warning_of_production() {
+    let app = App::new();
+    let package = app.root.join("node_modules/dep-lacks");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("package.json"), r#"{"name": "dep-lacks", "version": "1.0.0", "main": "index.js"}"#).unwrap();
+    std::fs::write(package.join("index.js"), "import { gone } from './inner.js'\nexport const value = [gone]\n").unwrap();
+    std::fs::write(package.join("inner.js"), "export const other = 1\n").unwrap();
+    app.write("app/index.tsx", format!("import {{ value }} from 'dep-lacks'\n{}\nexport const used = value\n", app.read("app/index.tsx")));
+    let work = tempfile::tempdir().unwrap();
+    let production = build_native(&app.root, &work.path().join("native"), &production_options(Platform::Ios)).await.unwrap();
+    let missing = |warnings: &[Diagnostic]| warnings.iter().filter(|w| w.code == "missing_export").cloned().collect::<Vec<_>>();
+    let expected = missing(&production.warnings);
+    assert_eq!(expected.len(), 1, "{:#?}", production.warnings);
+    let (dev, task) = start(&app).await;
+    output(Platform::Ios, &task);
+    assert_eq!(missing(&task.warnings), expected);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_engine_gives_its_options_and_its_module_files() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    assert_eq!(dev.platform(), Platform::Ios);
+    assert!(!dev.fast_refresh());
+    let files = dev.module_files();
+    assert!(files.contains(&app.root.join("app/index.tsx")), "{files:?}");
+    assert!(files.contains(&app.root.join("lib/platform.native.ts")), "{files:?}");
+    assert!(files.iter().all(|file| file.is_absolute()));
     dev.close().await.unwrap();
 }

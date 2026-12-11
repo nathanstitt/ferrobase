@@ -1,5 +1,5 @@
-//! The virtual modules of the native dev build: the id of the native shell (phase 2, spec 9) and the native preamble
-//! of Fast Refresh (spec 10). The stub of React Native's `HMRClient` and the shell itself come with later tasks.
+//! The virtual modules of the native dev build: the id of the native shell (phase 2, spec 9), the native preamble of
+//! Fast Refresh (spec 10), and the stub of React Native's `HMRClient` (spec 8). The shell itself comes with Task 11.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,25 @@ pub(crate) const SHELL_RESOLVED: &str = "\0virtual:ferrobase-dev-native-shell";
 /// The id of the native preamble and its resolved id.
 pub(crate) const NATIVE_PREAMBLE: &str = "virtual:ferrobase-native-preamble";
 pub(crate) const NATIVE_PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-native-preamble";
+
+/// The resolved id of the stub of React Native's HMR client.
+pub(crate) const HMR_CLIENT_STUB: &str = "\0ferrobase-hmr-client-stub";
+
+/// The end of the path of React Native's HMR client, which speaks Metro's protocol on `/hot`.
+const HMR_CLIENT_FILE: &str = "/react-native/Libraries/Utilities/HMRClient.js";
+
+/// True for a resolved path that is React Native's HMR client (`…/react-native/Libraries/Utilities/HMRClient.js`).
+pub(crate) fn is_hmr_client(resolved: &Path) -> bool {
+    resolved.to_string_lossy().replace('\\', "/").ends_with(HMR_CLIENT_FILE)
+}
+
+/// The text of the stub: a default export with `setup`, `enable`, `disable`, `registerBundle`, `log` and
+/// `unstable_notifyFuseboxConsoleEnabled`, each with an empty body. So no client speaks Metro's protocol (decision
+/// C1); the native shell has its own socket.
+pub(crate) fn hmr_client_stub() -> &'static str {
+    "const HMRClient = {\n    setup() {},\n    enable() {},\n    disable() {},\n    registerBundle() {},\n    log() {},\n    \
+     unstable_notifyFuseboxConsoleEnabled() {},\n};\nexport default HMRClient;\n"
+}
 
 /// The file of React's refresh runtime that `react-refresh/runtime` loads in a development build.
 const REFRESH_RUNTIME_FILE: &str = "react-refresh/cjs/react-refresh-runtime.development.js";
@@ -121,6 +140,27 @@ mod tests {
         assert!(!text.contains("setRefresh"), "{text}");
         assert_eq!(preamble_import(), format!("import \"{NATIVE_PREAMBLE}\";\n"));
         assert_eq!(NATIVE_PREAMBLE_RESOLVED, format!("\0{NATIVE_PREAMBLE}"));
+    }
+
+    #[test]
+    fn only_the_hmr_client_of_react_native_is_stubbed() {
+        assert!(is_hmr_client(Path::new("/a/node_modules/react-native/Libraries/Utilities/HMRClient.js")));
+        assert!(is_hmr_client(Path::new(
+            "/a/node_modules/.pnpm/react-native@0.88.0/node_modules/react-native/Libraries/Utilities/HMRClient.js"
+        )));
+        for other in [
+            "/a/node_modules/react-native/Libraries/Utilities/HMRClientProdShim.js",
+            "/a/node_modules/other/Libraries/Utilities/HMRClient.js",
+            "/a/app/react-native/Libraries/Utilities/HMRClient.ts",
+        ] {
+            assert!(!is_hmr_client(Path::new(other)), "{other}");
+        }
+        assert!(HMR_CLIENT_STUB.starts_with('\0'));
+        let stub = hmr_client_stub();
+        for name in ["setup", "enable", "disable", "registerBundle", "log", "unstable_notifyFuseboxConsoleEnabled"] {
+            assert!(stub.contains(&format!("    {name}() {{}},\n")), "{name}: {stub}");
+        }
+        assert!(stub.contains("export default HMRClient;"), "{stub}");
     }
 
     #[test]

@@ -13,7 +13,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use rolldown::{BundlerConfig, plugin::__inner::Pluginable};
@@ -23,19 +26,22 @@ use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
 use rolldown_utils::indexmap::FxIndexMap;
 
 use super::{
-    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, bundler_options, dev_stubs, entry::entry_module, maps,
-    native_app_name, notice, plugin, swc, worklets_version,
+    Bytecode, Findings, NativeInputs, NativeMode, NativeOptions, Platform, assets::NativeAsset, bundler_options, dev_stubs,
+    entry::entry_module, maps, native_app_name, notice, plugin, swc, worklets_version,
 };
-use crate::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch, dedup, fast_refresh_state, joined, page_change, with_delivery};
+use crate::dev::{
+    ChangeKind, ClientUpdate, EngineGraph, FULL_BUILD, FileChange, Kind, OBSERVER, PageChange, Patch, dedup, exports, fast_refresh_state,
+    joined, page_change, sort_warning, with_delivery,
+};
 use crate::diagnostic::Diagnostic;
-use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines};
+use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines, js_string};
 use crate::error::BuildError;
 use crate::output::{Cancel, ReactCompiler};
 use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
 use crate::routes::{RouteScan, scan_routes_for};
 use crate::uniwind::Uniwind;
-use crate::web::app_name;
+use crate::web::{app_name, is_dependency_missing_export};
 
 /// The stand-in shell of part A (plan, Task 2), after the prelude of a dev bundle. It has each member of the shell
 /// contract of 5d (`tools/dev-client/types.d.ts`), and its `load` fetches a payload and runs it. It reads the client id
@@ -102,8 +108,43 @@ pub struct NativeDevOutput {
     pub chunk: Arc<str>,
     /// The source map of the chunk (stage 3); none in part A.
     pub map: Option<Arc<str>>,
-    /// The bytes of each asset, by the path that `/assets` serves. Part A serves no asset: the map is empty.
+    /// The bytes of each asset file of the build, by its path below `/assets/` (the URL that React Native asks a dev
+    /// server for: `<dir>/<name>@<scale>x.<type>`, as `NativeAsset::served_paths` gives it).
     pub assets: BTreeMap<String, Arc<[u8]>>,
+}
+
+/// The lowered text of one build, as a phone gets it after the head line.
+#[derive(Debug)]
+pub struct NativeDevBundle {
+    /// The text for Hermes ([`lower`]): the notice line, the prelude, then the modules.
+    pub build_text: Arc<str>,
+    /// Its source map, when the engine makes maps (stage 3): the head line and the notice line are its first two lines.
+    pub map: Option<Arc<str>>,
+}
+
+/// Why [`DevNative::bundle`] has no text.
+#[derive(Debug, thiserror::Error)]
+pub enum BundleError {
+    /// No build of this engine was good. The errors of the last task.
+    #[error("the native build failed")]
+    NoGoodBuild(Vec<Diagnostic>),
+    /// The lowering step failed on the chunk of the last good build.
+    #[error(transparent)]
+    Lower(#[from] BuildError),
+}
+
+/// The first line of each bundle answer (spec 8): `var __FERROBASE_DEV__={…};` with the session, the build number, the
+/// platform, the client id and the session secret. Each text value is written as a JSON string with the line separators
+/// escaped, so the line is one line of JavaScript whatever the values hold.
+#[must_use]
+pub fn head_line(session: &str, build: u64, platform: Platform, client: &str, secret: &str) -> String {
+    format!(
+        "var __FERROBASE_DEV__={{\"session\":{},\"build\":{build},\"platform\":{},\"client\":{},\"secret\":{}}};\n",
+        js_string(session),
+        js_string(platform.as_str()),
+        js_string(client),
+        js_string(secret)
+    )
 }
 
 /// What the callbacks of the engine gave during one task.
@@ -130,6 +171,12 @@ struct Core {
     engine: DevEngine,
     app: PathBuf,
     platform: Platform,
+    /// Whether the build prepares React Fast Refresh (the option of the start, when the app has the runtime).
+    fast_refresh: bool,
+    /// The plain entry of `start_plain_for_tests`: its engine has no routes to read again.
+    plain: bool,
+    /// The source of the native entry, shared with the plugin: `full_build` writes it again from the routes.
+    entry: Arc<Mutex<String>>,
     findings: Findings,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
@@ -138,6 +185,30 @@ struct Core {
     turn: tokio::sync::Mutex<()>,
     /// Whether the engine makes source maps (`NativeDevOptions::maps`).
     maps: bool,
+    /// The registered clients, [`OBSERVER`] not among them. A full build reloads each.
+    clients: Mutex<BTreeSet<String>>,
+    /// The importer search of the missing exports, and what it parsed (as in `crate::dev`).
+    exports: Mutex<exports::Cache>,
+    /// The asset files of each asset module that a task loaded, by module id: an incremental build loads only the
+    /// changed modules, so the files of the others are kept here.
+    assets: Mutex<BTreeMap<String, AssetFiles>>,
+    /// The last good build and the errors of the last task.
+    builds: Mutex<Builds>,
+    /// The lowered text of a good build, by its number: one lowering for one build.
+    lowered: tokio::sync::Mutex<Option<(u64, Arc<NativeDevBundle>)>>,
+    /// How many times the lowering step ran for a whole chunk.
+    lowerings: AtomicUsize,
+}
+
+/// The files of one asset module: each path below `/assets/` with its bytes.
+type AssetFiles = Vec<(String, Arc<[u8]>)>;
+
+/// What `bundle` reads: the count of good builds, the output of the last one, and the errors of the last task.
+#[derive(Default)]
+struct Builds {
+    good: u64,
+    last: Option<NativeDevOutput>,
+    errors: Vec<Diagnostic>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -217,9 +288,81 @@ impl DevNative {
         joined(tokio::spawn(async move { core.change(&changes).await })).await
     }
 
-    /// Registers the client `client`: the HMR stage of each later task gives it one update.
+    /// Reads the routes again and builds everything in the same engine. Each registered client gets a reload.
+    ///
+    /// # Errors
+    ///
+    /// A route error of the route scan, and `BuildError::Bundler` when the engine is closed.
+    pub async fn full_build(&self) -> Result<NativeTask, BuildError> {
+        let core = self.core.clone();
+        joined(tokio::spawn(async move { core.full_build().await })).await
+    }
+
+    /// The lowered text of the last good build. The lowering step runs one time for one build: a second call, also one
+    /// that comes while the first runs, gets the same `Arc`. A call that comes while a task runs waits for its end.
+    ///
+    /// # Errors
+    ///
+    /// [`BundleError::NoGoodBuild`] with the errors of the last task when no build of this engine was good, and
+    /// [`BundleError::Lower`] when the lowering step fails.
+    pub async fn bundle(&self) -> Result<Arc<NativeDevBundle>, BundleError> {
+        let core = self.core.clone();
+        joined(tokio::spawn(async move { core.bundle().await })).await
+    }
+
+    /// The platform of the engine.
+    #[must_use]
+    pub fn platform(&self) -> Platform {
+        self.core.platform
+    }
+
+    /// Whether the build prepares React Fast Refresh (the option of the start, when the app has the runtime).
+    #[must_use]
+    pub fn fast_refresh(&self) -> bool {
+        self.core.fast_refresh
+    }
+
+    /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
+    /// query. The session merges the changes of a batch with these (as `DevWeb::module_files`).
+    #[must_use]
+    pub fn module_files(&self) -> BTreeSet<PathBuf> {
+        self.core
+            .engine
+            .get_module_ids()
+            .iter()
+            .map(ToString::to_string)
+            .filter_map(|id| {
+                let file = id.split_once('?').map_or(id.as_str(), |(file, _)| file);
+                Path::new(file).is_absolute().then(|| PathBuf::from(file))
+            })
+            .collect()
+    }
+
+    /// How many times the lowering step ran for a whole chunk (for a test).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn lowerings(&self) -> usize {
+        self.core.lowerings.load(Ordering::SeqCst)
+    }
+
+    /// Registers the client `client`: the HMR stage of each later task gives it one update. [`OBSERVER`] is always
+    /// registered; a call with it does nothing.
     pub async fn register_client(&self, client: &str) {
+        if client == OBSERVER {
+            return;
+        }
         self.core.engine.register_client(client.to_string()).await;
+        lock(&self.core.clients).insert(client.to_string());
+    }
+
+    /// Removes the client `client` (a phone that went; a reload is a new client): it gets no more updates, and the
+    /// engine drops its payloads that wait. [`OBSERVER`] is never removed; a call with it does nothing.
+    pub async fn remove_client(&self, client: &str) {
+        if client == OBSERVER {
+            return;
+        }
+        self.core.engine.remove_client(client).await;
+        lock(&self.core.clients).remove(client);
     }
 
     /// The client reports that the patch `file` ran: its modules are then the client's, and a later patch for the
@@ -263,7 +406,7 @@ impl Core {
         let uniwind = Uniwind::detect(&app)?;
         let runtime = if options.fast_refresh { dev_stubs::native_refresh_runtime(&app)? } else { None };
         let (fast_refresh, unavailable) = fast_refresh_state(options.fast_refresh, runtime.as_deref());
-        let entry_code = match plain {
+        let entry_text = match plain {
             None => entry_module(&scan.routes, fast_refresh),
             // A plain directory has no routes: the entry imports the plain entry by its path, after the preamble.
             Some(entry) => {
@@ -271,6 +414,7 @@ impl Core {
                 format!("{first}import {};\n", serde_json::Value::String(app.join(entry).to_string_lossy().into_owned()))
             }
         };
+        let entry_code = Arc::new(Mutex::new(entry_text));
         let native_options = NativeOptions {
             platform: options.platform,
             minify: false,
@@ -348,15 +492,27 @@ impl Core {
             engine,
             app,
             platform: options.platform,
+            fast_refresh,
+            plain: plain.is_some(),
+            entry: entry_code,
             findings,
             step,
             pending,
             turn: tokio::sync::Mutex::default(),
             maps: options.maps,
+            clients: Mutex::default(),
+            exports: Mutex::default(),
+            assets: Mutex::default(),
+            builds: Mutex::default(),
+            lowered: tokio::sync::Mutex::default(),
+            lowerings: AtomicUsize::new(0),
         };
+        // With no client, a task still says what a client would get (5d spec 10): the engine makes an update only for
+        // a registered client, and this one is no phone.
+        core.engine.register_client(OBSERVER.to_string()).await;
         core.engine.run().await.map_err(BuildError::Bundler)?;
         core.settle().await;
-        let mut task = core.take_task();
+        let mut task = core.take_task().await;
         // The first build: no client holds an earlier output.
         task.page_change = PageChange::None;
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
@@ -379,13 +535,80 @@ impl Core {
             })
             .collect();
         let _turn = self.turn.lock().await;
-        // What a call whose future was dropped left behind belongs to no caller.
-        let _ = self.engine.wait_for_ongoing_bundle().await;
-        self.settle().await;
-        let _ = self.take_task();
+        self.begin().await;
+        let deletes_a_module = changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle().await;
-        self.take_task()
+        if !deletes_a_module {
+            return self.take_task().await;
+        }
+        // As `DevWeb::change` (5d): the build after the HMR stage scans each changed file again as an entry, and a deleted
+        // file cannot be resolved, so its result says nothing about the files (an editor's rename, a `git checkout`). It
+        // is dropped. When the HMR stage failed, its errors are the task's (an importer of the deleted module fails as in
+        // production), and no full build runs. Else the updates are kept, and one full build reads the graph again from
+        // the entry. A closed engine runs nothing; the task then has no output, which is its error.
+        let hmr_failed = {
+            let mut pending = lock(&self.pending);
+            pending.output = None;
+            pending.hmr_error.is_some()
+        };
+        if !hmr_failed && self.engine.trigger_full_build().is_ok() {
+            let _ = self.engine.wait_for_ongoing_bundle().await;
+            self.settle().await;
+        }
+        self.take_task().await
+    }
+
+    /// The start of a turn: what a call whose future was dropped left behind (a running build, its results, the plugin's
+    /// findings) belongs to no caller, and is dropped. Each call runs in a task of its own, so this is a guard.
+    async fn begin(&self) {
+        // A closed engine has nothing running; the call that follows gives the error.
+        let _ = self.engine.wait_for_ongoing_bundle().await;
+        let _ = self.collect();
+        self.settle().await;
+    }
+
+    /// The body of [`DevNative::full_build`].
+    async fn full_build(&self) -> Result<NativeTask, BuildError> {
+        let scan = if self.plain { RouteScan::default() } else { scan_routes_for(&self.app, ClientTarget::Native(self.platform))? };
+        let _turn = self.turn.lock().await;
+        self.begin().await;
+        if !self.plain {
+            *lock(&self.entry) = entry_module(&scan.routes, self.fast_refresh);
+        }
+        self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
+        self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
+        self.settle().await;
+        let mut task = self.take_task().await;
+        task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+        Ok(task)
+    }
+
+    /// The body of [`DevNative::bundle`]: the lowering runs on a blocking thread while `lowered` is held, so a second
+    /// caller waits and then reads the kept text.
+    async fn bundle(&self) -> Result<Arc<NativeDevBundle>, BundleError> {
+        // A task that runs ends first: the bundle is of the last good build at its end (spec 7).
+        let (number, output) = {
+            let _turn = self.turn.lock().await;
+            let builds = lock(&self.builds);
+            match &builds.last {
+                Some(output) => (builds.good, output.clone()),
+                None => return Err(BundleError::NoGoodBuild(builds.errors.clone())),
+            }
+        };
+        let mut kept = self.lowered.lock().await;
+        if let Some((built, bundle)) = kept.as_ref()
+            && *built == number
+        {
+            return Ok(bundle.clone());
+        }
+        let (text, map) = joined(tokio::task::spawn_blocking(move || lower_mapped(&output.chunk, output.map.as_deref()))).await?;
+        self.lowerings.fetch_add(1, Ordering::SeqCst);
+        let bundle = Arc::new(NativeDevBundle { build_text: Arc::from(text), map: map.map(Arc::from) });
+        *kept = Some((number, bundle.clone()));
+        Ok(bundle)
     }
 
     /// The end of each run of the engine: the load mark of each module that the run can have loaded is cleared, when
@@ -406,8 +629,44 @@ impl Core {
         }
     }
 
-    /// What the last task gave: the callbacks' results, the plugin's findings and the React Compiler tally, each taken.
-    fn take_task(&self) -> NativeTask {
+    /// What the last task gave (`collect`), with the observer's update in place of an update in the task, and the
+    /// record of the last good build for `bundle`. The observer's patch is reported as run, so that its record of the
+    /// modules follows the output.
+    ///
+    /// A task that built with no update of the observer ran no HMR stage: it was a full build (`full_build`, the full
+    /// build after a delete, or a change that the engine ran as a full build after a failed one). No client can know what
+    /// changed then, so each registered client with no update gets a reload (as `DevWeb`, 5d review of Task 12).
+    async fn take_task(&self) -> NativeTask {
+        let (mut task, observer) = self.collect();
+        let full_build = observer.is_empty() && task.build.is_ok();
+        if full_build {
+            let clients: Vec<String> =
+                lock(&self.clients).iter().filter(|client| !task.updates.iter().any(|u| u.client() == client.as_str())).cloned().collect();
+            task.updates.extend(clients.into_iter().map(|client| ClientUpdate::FullReload { client, reason: FULL_BUILD.to_string() }));
+        }
+        task.page_change = page_change(observer.iter().chain(&task.updates), full_build);
+        for update in &observer {
+            if let ClientUpdate::Patch { patch, .. } = update {
+                self.engine.notify_payload_delivered(&patch.file).await;
+            }
+        }
+        let mut builds = lock(&self.builds);
+        match &task.build {
+            Ok(output) => {
+                builds.good += 1;
+                builds.last = Some(output.clone());
+                builds.errors.clear();
+            }
+            Err(errors) => builds.errors.clone_from(errors),
+        }
+        drop(builds);
+        task
+    }
+
+    /// What the last task gave: the callbacks' results, the plugin's findings and the React Compiler tally, each taken;
+    /// and the observer's updates, apart (not lowered: no phone runs them). Its `page_change` is `None`; `take_task`
+    /// sets it.
+    fn collect(&self) -> (NativeTask, Vec<ClientUpdate>) {
         let pending = std::mem::take(&mut *lock(&self.pending));
         let app = self.app.as_path();
         let (react_compiler, mut warnings) = match &self.step {
@@ -417,11 +676,13 @@ impl Core {
         let transformed = std::mem::take(&mut *lock(&self.findings.transformed)).into_iter().collect();
         let plugin_error = self.findings.take_error();
         let env_report = std::mem::take(&mut *lock(&self.findings.env_report));
-        // The assets are not served in part A; the list of this task is dropped.
-        let _ = self.findings.take_assets();
         let mut errors: Vec<Diagnostic> = Vec::new();
-        let updates: Vec<ClientUpdate> = pending
-            .updates
+        // The asset modules that the task loaded, with their files; kept from task to task.
+        self.keep_assets(&mut errors);
+        let (observer, clients): (Vec<ClientHmrUpdate>, Vec<ClientHmrUpdate>) =
+            pending.updates.into_iter().partition(|update| update.client_id == OBSERVER);
+        let observer = observer.into_iter().map(observer_update).collect();
+        let updates: Vec<ClientUpdate> = clients
             .into_iter()
             .map(|update| {
                 client_update(update, self.maps).unwrap_or_else(|(client, error)| {
@@ -430,23 +691,16 @@ impl Core {
                 })
             })
             .collect();
-        let page_change = page_change(updates.iter(), false);
         let build = match pending.output {
-            Some(Ok(output)) => {
-                if let Some(error) = plugin_error {
-                    Err(error.diagnostics())
-                } else {
+            Some(Ok(output)) => match plugin_error {
+                Some(error) => Err(error.diagnostics()),
+                None => {
                     if let Some(error) = pending.hmr_error {
                         errors.extend(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)));
                     }
-                    for warning in output.warnings.iter().chain(&pending.asset_warnings) {
-                        match warning.kind().to_string().as_str() {
-                            // A directive has no effect in one chunk.
-                            "MODULE_LEVEL_DIRECTIVE" | "SOURCEMAP_BROKEN" => {}
-                            "UNRESOLVED_IMPORT" => errors.push(Diagnostic::from_rolldown(warning, app)),
-                            _ => warnings.push(Diagnostic::from_rolldown(warning, app)),
-                        }
-                    }
+                    let mut rolldown_warnings = pending.asset_warnings;
+                    rolldown_warnings.extend(output.warnings);
+                    self.judge_warnings(rolldown_warnings, &mut errors, &mut warnings);
                     warnings.extend(env_report.warnings(ClientTarget::Native(self.platform)));
                     let chunks: Vec<_> = output
                         .assets
@@ -462,7 +716,7 @@ impl Core {
                         [chunk] => Ok(NativeDevOutput {
                             chunk: Arc::from(chunk.code.as_str()),
                             map: chunk.map.as_ref().map(|map| Arc::from(map.to_json_string())),
-                            assets: BTreeMap::new(),
+                            assets: self.live_assets(),
                         }),
                         other => Err(BuildError::NativeTransform {
                             step: "dev",
@@ -472,7 +726,7 @@ impl Core {
                         .diagnostics()),
                     }
                 }
-            }
+            },
             Some(Err(error)) => Err(match plugin_error {
                 Some(error) => error.diagnostics(),
                 None => dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()),
@@ -483,12 +737,110 @@ impl Core {
                 (None, None) => vec![Diagnostic::new("dev_engine", "the dev engine ended the task with no output")],
             }),
         };
-        // A patch that did not lower is an error of the task too.
+        // A patch that did not lower, or an asset that could not be read, is an error of the task too.
         let build = match build {
             Ok(_) if !errors.is_empty() => Err(dedup(errors)),
             build => build,
         };
-        NativeTask { build, updates, page_change, warnings, react_compiler, transformed }
+        (NativeTask { build, updates, page_change: PageChange::None, warnings, react_compiler, transformed }, observer)
+    }
+
+    /// The warnings of Rolldown by the rules of `ferrobase build-native`, as `DevWeb` judges them (5d rule D35): the dev
+    /// build shims each missing export, and the importer search (`crate::dev::exports`) finds the importers of each
+    /// shim. A missing export that app code imports is an error, and then the other warnings of the run are not given;
+    /// when only library code has them, they are warnings. A directive and a broken map are dropped; an unresolved
+    /// import is an error.
+    fn judge_warnings(&self, rolldown_warnings: Vec<BuildDiagnostic>, errors: &mut Vec<Diagnostic>, warnings: &mut Vec<Diagnostic>) {
+        let app = self.app.as_path();
+        let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
+            rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
+        let explained = self.explain(&shims);
+        let (missing, undefined): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
+            explained.found.into_iter().partition(|d| d.kind().to_string() == "MISSING_EXPORT");
+        let library_shims: Vec<Diagnostic> = explained
+            .shims
+            .iter()
+            .filter_map(|(exporter, name)| {
+                shims.iter().find(|d| d.exporter().as_ref() == Some(exporter) && d.binding().as_ref() == Some(name))
+            })
+            .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
+            .collect();
+        let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app));
+        if app_fails {
+            errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            errors.extend(explained.unexplained);
+            errors.extend(library_shims);
+            return;
+        }
+        let first_run_failed = !missing.is_empty() || !library_shims.is_empty();
+        warnings.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+        warnings.extend(library_shims);
+        let undefined = if first_run_failed { Vec::new() } else { undefined };
+        for warning in undefined.into_iter().chain(rolldown_warnings) {
+            match sort_warning(&warning, app) {
+                Kind::Dropped => {}
+                Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
+                Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+            }
+        }
+    }
+
+    /// The importers of the missing exports that `shims` (Rolldown's `SHIMMED_EXPORT` warnings) name.
+    fn explain(&self, shims: &[BuildDiagnostic]) -> exports::Explained {
+        let shims: Vec<(String, String)> = shims.iter().filter_map(|shim| shim.exporter().zip(shim.binding())).collect();
+        if shims.is_empty() {
+            return exports::Explained::default();
+        }
+        let graph = EngineGraph { engine: &self.engine, resolved: &self.findings.resolved };
+        exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
+    }
+
+    /// Takes the asset modules that the plugin loaded in this task and keeps the bytes of each of their files, by the
+    /// path below `/assets/`. A file that cannot be read is an error of the task.
+    fn keep_assets(&self, errors: &mut Vec<Diagnostic>) {
+        let loaded: Vec<(String, NativeAsset)> = std::mem::take(&mut *lock(&self.findings.assets));
+        let mut kept = lock(&self.assets);
+        for (module, asset) in loaded {
+            let mut files = Vec::new();
+            for (path, index) in asset.served_paths() {
+                let Some(file) = asset.files.get(index) else { continue };
+                match std::fs::read(file) {
+                    Ok(bytes) => files.push((path, Arc::from(bytes))),
+                    Err(source) => errors.extend(BuildError::Io { action: "read", path: file.clone(), source }.diagnostics()),
+                }
+            }
+            kept.insert(module, files);
+        }
+    }
+
+    /// The asset files of the modules that a module of the graph still imports. The record drops the others: else it
+    /// would keep the files of each asset that a task ever loaded (as the asset sink of `DevWeb`, 5d fact U8).
+    fn live_assets(&self) -> BTreeMap<String, Arc<[u8]>> {
+        let mut kept = lock(&self.assets);
+        kept.retain(|module, _| {
+            self.engine.get_module_info(module).is_some_and(|info| !info.importers.is_empty() || !info.dynamic_importers.is_empty())
+        });
+        kept.values().flatten().cloned().collect()
+    }
+}
+
+/// The update of the observer client: what a client would get. Its patch is not lowered, because no phone runs it.
+fn observer_update(update: ClientHmrUpdate) -> ClientUpdate {
+    let client = update.client_id;
+    match update.update {
+        HmrUpdate::Patch(patch) => ClientUpdate::Patch {
+            client,
+            patch: Patch {
+                file: patch.filename,
+                code: patch.code,
+                map: None,
+                map_file: None,
+                seq: patch.seq,
+                changed_ids: patch.changed_ids,
+            },
+        },
+        HmrUpdate::FullReload { reason } => ClientUpdate::FullReload { client, reason },
+        HmrUpdate::Noop => ClientUpdate::Noop { client },
     }
 }
 

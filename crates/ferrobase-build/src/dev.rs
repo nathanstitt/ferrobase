@@ -40,7 +40,7 @@ use crate::web::{
     self, BuildInputs, Mode, PluginState, Resolutions, RouteState, app_name, is_dependency_missing_export, react_compiler_step,
 };
 
-mod exports;
+pub(crate) mod exports;
 mod html;
 pub(crate) mod preamble;
 mod styles;
@@ -1113,7 +1113,7 @@ impl Core {
 }
 
 /// What the dev build does with a warning of Rolldown.
-enum Kind {
+pub(crate) enum Kind {
     Dropped,
     Error,
     Warning,
@@ -1122,7 +1122,7 @@ enum Kind {
 /// The rules of the production build (`build_web_in_span`): a directive and a broken map are dropped; an unresolved
 /// import is an error; a missing export (found by `exports`) is a warning when its importer is library code and an
 /// error when it is app code.
-fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
+pub(crate) fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
     match warning.kind().to_string().as_str() {
         "MODULE_LEVEL_DIRECTIVE" | "SOURCEMAP_BROKEN" => Kind::Dropped,
         "UNRESOLVED_IMPORT" => Kind::Error,
@@ -1133,9 +1133,9 @@ fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
 }
 
 /// The engine's graph and the plugin's record of the resolutions, for `exports`.
-struct EngineGraph<'a> {
-    engine: &'a DevEngine,
-    resolved: &'a Mutex<Resolutions>,
+pub(crate) struct EngineGraph<'a> {
+    pub(crate) engine: &'a DevEngine,
+    pub(crate) resolved: &'a Mutex<Resolutions>,
 }
 
 impl exports::Graph for EngineGraph<'_> {
@@ -1189,7 +1189,7 @@ impl ClientUpdate {
 }
 
 /// The reason of the reload after a full build.
-const FULL_BUILD: &str = "full build";
+pub(crate) const FULL_BUILD: &str = "full build";
 
 /// The strongest of `updates`: a reload (the reason of the first), then a patch; else a reload "full build" when
 /// `reload_for_full_build`; else nothing.

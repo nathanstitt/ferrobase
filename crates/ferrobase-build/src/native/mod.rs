@@ -60,8 +60,9 @@ pub(crate) mod swc;
 mod worklet_sites;
 
 use crate::dev::preamble::FOOTER;
+use crate::web::Resolutions;
 use assets::{NativeAsset, is_native_asset_extension};
-use dev_stubs::{NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, native_preamble_module};
+use dev_stubs::{HMR_CLIENT_STUB, NATIVE_PREAMBLE, NATIVE_PREAMBLE_RESOLVED, hmr_client_stub, is_hmr_client, native_preamble_module};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 use maps::Stepped;
@@ -214,13 +215,15 @@ struct Findings {
     unresolved: Arc<Mutex<Vec<Diagnostic>>>,
     /// What app code uses of `process.env` and `import.meta.env`.
     env_report: Arc<Mutex<EnvReport>>,
-    /// The assets that the build loaded (`assets::asset_module`).
-    assets: Arc<Mutex<Vec<NativeAsset>>>,
+    /// The assets that the build loaded (`assets::asset_module`), each with the id of its module.
+    assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
     /// The modules for which the `transform` hook ran, relative to the app.
     transformed: Arc<Mutex<BTreeSet<String>>>,
     /// The id of each module that the `load` hook saw. The dev engine clears the load mark of each after a run
     /// (`dev::Core::settle`).
     loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// In dev mode, what each import resolved to: the importer search of a missing export reads it (`dev::exports`).
+    resolved: Arc<Mutex<Resolutions>>,
 }
 
 impl Findings {
@@ -251,7 +254,7 @@ impl Findings {
 
     /// The assets that the run loaded, sorted, each once; the list is taken.
     fn take_assets(&self) -> Vec<NativeAsset> {
-        let mut assets: Vec<NativeAsset> = take(&self.assets);
+        let mut assets: Vec<NativeAsset> = take(&self.assets).into_iter().map(|(_, asset)| asset).collect();
         assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
         assets.dedup();
         assets
@@ -268,12 +271,14 @@ struct NativePlugin {
     transformed: Arc<Mutex<BTreeSet<String>>>,
     /// The modules that the `load` hook saw ([`Findings::loaded`]).
     loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// The assets that the build loaded (`assets::asset_module`).
-    assets: Arc<Mutex<Vec<NativeAsset>>>,
+    /// The assets that the build loaded (`assets::asset_module`), each with the id of its module.
+    assets: Arc<Mutex<Vec<(String, NativeAsset)>>>,
+    /// In dev mode, what each import resolved to ([`Findings::resolved`]).
+    resolved: Arc<Mutex<Resolutions>>,
     /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
     package_roots: BTreeSet<PathBuf>,
-    /// The source of `virtual:one-entry-native`.
-    entry_code: String,
+    /// The source of `virtual:one-entry-native`. A full build of dev mode replaces it (`dev::DevNative::full_build`).
+    entry_code: Arc<Mutex<String>>,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
     tsconfig: Option<Tsconfig>,
     /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
@@ -308,6 +313,18 @@ struct NativePlugin {
 }
 
 impl NativePlugin {
+    /// In dev mode, records that `specifier` of `importer` resolved to the module `id` (as the web plugin does).
+    fn record(&self, importer: &str, specifier: &str, id: &str) {
+        if matches!(self.mode, NativeMode::Dev { .. }) {
+            self.resolved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(importer.to_string())
+                .or_default()
+                .insert(specifier.to_string(), id.to_string());
+        }
+    }
+
     /// Records `error` under `key` and gives the error for the hook to return.
     fn fail(&self, key: String, error: BuildError) -> anyhow::Error {
         let message = error.to_string();
@@ -472,6 +489,7 @@ impl Plugin for NativePlugin {
             Err(error) => match scaled_asset(origin, args.specifier) {
                 Some(found) => {
                     self.check_target(origin, args.specifier, &found)?;
+                    self.record(importer, args.specifier, &found);
                     return Ok(Some(HookResolveIdOutput::from_id(found)));
                 }
                 None => Err(error),
@@ -480,13 +498,20 @@ impl Plugin for NativePlugin {
         };
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            // Spec 8: in dev mode no client speaks Metro's protocol, so React Native's HMR client is a stub.
+            Ok(resolved) if matches!(self.mode, NativeMode::Dev { .. }) && is_hmr_client(Path::new(resolved.id.as_str())) => {
+                self.record(importer, args.specifier, HMR_CLIENT_STUB);
+                Ok(Some(HookResolveIdOutput::from_id(HMR_CLIENT_STUB)))
+            }
             Ok(resolved) => {
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
+                    self.record(importer, args.specifier, &redirected.id);
                     return Ok(Some(redirected));
                 }
+                self.record(importer, args.specifier, resolved.id.as_str());
                 // Rolldown would resolve the request again from the importer, not from the app.
                 Ok(pinned.then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
@@ -520,7 +545,11 @@ impl Plugin for NativePlugin {
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).insert(args.id.to_string());
         if args.id == ENTRY_RESOLVED {
-            return Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }));
+            let code = self.entry_code.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            return Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }));
+        }
+        if args.id == HMR_CLIENT_STUB {
+            return Ok(Some(HookLoadOutput { code: hmr_client_stub().into(), ..Default::default() }));
         }
         if args.id == NATIVE_PREAMBLE_RESOLVED
             && let Some(runtime) = &self.refresh_runtime
@@ -553,7 +582,7 @@ impl Plugin for NativePlugin {
         if is_native_asset_extension(&ext) {
             return match assets::asset_module(&self.app, Path::new(file), self.platform) {
                 Ok((code, asset)) => {
-                    self.assets.lock().unwrap_or_else(PoisonError::into_inner).push(asset);
+                    self.assets.lock().unwrap_or_else(PoisonError::into_inner).push((args.id.to_string(), asset));
                     Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }))
                 }
                 Err(error) => Err(self.fail(display(&self.app, Path::new(file)), error)),
@@ -670,7 +699,8 @@ fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
 struct NativeInputs<'a> {
     app: &'a Path,
     options: &'a NativeOptions,
-    entry_code: &'a str,
+    /// The source of the entry, shared with the plugin: a full build of dev mode replaces it.
+    entry_code: &'a Arc<Mutex<String>>,
     tsconfig: Option<&'a Tsconfig>,
     defines: &'a [(String, String)],
     worklets_version: Option<&'a str>,
@@ -710,8 +740,9 @@ fn plugin(inputs: &NativeInputs<'_>, step: Option<Arc<Step>>, findings: &Finding
         transformed: findings.transformed.clone(),
         loaded: findings.loaded.clone(),
         assets: findings.assets.clone(),
+        resolved: findings.resolved.clone(),
         package_roots: crate::server_bundle::package_roots(app)?,
-        entry_code: inputs.entry_code.to_string(),
+        entry_code: inputs.entry_code.clone(),
         tsconfig: inputs.tsconfig.cloned(),
         errors: findings.errors.clone(),
         refused: findings.refused.clone(),
@@ -1131,7 +1162,7 @@ pub(crate) async fn bundle_native(
     let public = PublicEnv::load(app, &options.env, EnvMode::Production)?;
     let (native_name, name_warning) = native_app_name(app)?;
     let defines = client_defines(target, &native_name, &public, EnvMode::Production);
-    let entry_code = entry_module(&scan.routes, false);
+    let entry_code = Arc::new(Mutex::new(entry_module(&scan.routes, false)));
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
