@@ -172,13 +172,33 @@ describe('a store of an old schema after a backend restart of dev', () => {
         writeFileSync(path, text.replace(from, to))
     }
 
+    /** `ferrobase migrate generate` of the package `notes` of the copy: the file of the schema change. */
+    function generateMigration(name: string): Promise<void> {
+        return new Promise((resolveGenerate, rejectGenerate) => {
+            const child = spawn(binary, ['migrate', 'generate', '--app', server.app, '--package', 'notes', '--name', name], {
+                env: { HOME: process.env.HOME },
+                stdio: ['ignore', 'ignore', 'pipe'],
+            })
+            let log = ''
+            child.stderr?.on('data', (chunk) => {
+                log += String(chunk)
+            })
+            child.once('exit', (code) => (code === 0 ? resolveGenerate() : rejectGenerate(new Error(`migrate generate ended with ${code}:\n${log}`))))
+        })
+    }
+
     /**
      * The app before the change: a connection of alice with the SQLite queue, that got `ready`, then lost its socket
      * (the gate drops it and holds every later frame, and the client's writes wait in the gate): it writes the note
      * `name` into the store. Then the schema changes (`from` → `to`), the backend starts again, and the app closes (its
      * reload). The store has the one entry of the old schema.
      */
-    async function writtenUnderTheOldSchema(name: string, from: string, to: string) {
+    async function writtenUnderTheOldSchema(
+        name: string,
+        from: string,
+        to: string,
+        options: { reachedServer?: boolean; migration?: string } = {}
+    ) {
         const gate = new FrameGate({ holdWrites: true })
         const queue = closing(sqlQueue(nodeSqliteDriver(store)))
         const first = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: queue.storage })
@@ -186,11 +206,29 @@ describe('a store of an old schema after a backend restart of dev', () => {
         const notes = createFerrobaseCollection({ connection: first, package: 'notes', collection: schema.notes })
         await gate.next((frame) => frame.t === 'ready')
         gate.releaseUntil((frame) => frame.t === 'ready')
-        gate.drop()
-        await notes.insert(aliceNote(name)).when('settled')
-        const restarted = server.nextBackend()
+        if (options.reachedServer === true) {
+            // The old server applies the write; its answer and its commit never reach the client: the entry stays in the
+            // store as sent, and the app cannot know that the server has the note.
+            const written = notes.insert(aliceNote(name))
+            await gate.nextSent((frame) => frame.t === 'write')
+            await gate.flushUplink()
+            gate.drop()
+            await written.when('settled')
+        } else {
+            gate.drop()
+            await notes.insert(aliceNote(name)).when('settled')
+        }
+        const changed = server.nextBackend()
         changeSchema(from, to)
-        const backend = await restarted
+        let backend = await changed
+        if (options.migration !== undefined) {
+            // A new field has no migration yet: the backend stays with the old schema (`pending`) until `migrate generate`
+            // writes the file; the file then starts the new backend.
+            expect(backend.state, JSON.stringify(backend)).toBe('pending')
+            const restarted = server.nextBackend()
+            await generateMigration(options.migration)
+            backend = await restarted
+        }
         expect(backend.state, JSON.stringify(backend)).toBe('restarted')
         first.close()
         await queue.closed
@@ -254,6 +292,38 @@ describe('a store of an old schema after a backend restart of dev', () => {
         expect(await second.queue.refused()).toEqual([])
         const ids = await serverNotes()
         expect(ids.filter((id) => id === testId('accepted'))).toHaveLength(1)
+        second.connection.close()
+        await second.closed
+        expect(storedEntries(store)).toBe(0)
+    })
+
+    it('an entry made before a new field is applied one time', async () => {
+        // The schema gains a field with a default, and its migration file: the entry has no value for it.
+        await writtenUnderTheOldSchema('fielded', 'private: bool({ required: true }),', 'private: bool({ required: true }),\n            pinned: bool({ default: false }),', {
+            migration: 'add_pinned',
+        })
+        const second = await reloaded()
+        expect(second.ready.resumed).toBe(false)
+        await second.queue.whenIdle()
+        expect(second.refusals).toEqual([])
+        expect(await second.queue.refused()).toEqual([])
+        expect((await serverNotes()).filter((id) => id === testId('fielded'))).toHaveLength(1)
+        second.connection.close()
+        await second.closed
+        expect(storedEntries(store)).toBe(0)
+    })
+
+    it('an entry that the old server applied before the restart is not applied again', async () => {
+        await writtenUnderTheOldSchema('twice', "eq(user.role, 'admin')", "eq(user.role, 'owner')", { reachedServer: true })
+        // The old server has the note already: it is on the server before the app starts again.
+        expect((await serverNotes()).filter((id) => id === testId('twice'))).toHaveLength(1)
+        const second = await reloaded()
+        expect(second.ready.resumed).toBe(false)
+        await second.queue.whenIdle()
+        // The server knows the write by its key: it answers as it did, and the entry leaves the store with no refusal.
+        expect(second.refusals).toEqual([])
+        expect(await second.queue.refused()).toEqual([])
+        expect((await serverNotes()).filter((id) => id === testId('twice'))).toHaveLength(1)
         second.connection.close()
         await second.closed
         expect(storedEntries(store)).toBe(0)

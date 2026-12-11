@@ -88,25 +88,43 @@ pub fn is_device_id(text: &str) -> bool {
         && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
-/// A bundle id: 1 to 255 characters of `[A-Za-z0-9.-]`, and the first is not `-`.
+/// A bundle id: 1 to 255 characters of `[A-Za-z0-9.-]` in at least two labels, each label with at least one character,
+/// and the first is not `-`. `NSGlobalDomain` has no dot: it is the defaults domain of the whole system, and a bundle
+/// id never is.
 #[must_use]
 pub fn is_bundle_id(text: &str) -> bool {
     (1..=BUNDLE_ID_LIMIT).contains(&text.len())
         && !text.starts_with('-')
         && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        && text.contains('.')
+        && text.split('.').all(|label| !label.is_empty())
 }
 
-/// The devices of `adb devices` output in the state `device`: a line is the serial, a tab and the state.
+/// The lines of `adb devices` output after its header: (serial, state). A line is the serial, a tab and the state.
 #[must_use]
-pub fn parse_adb_devices(stdout: &str) -> Vec<String> {
+pub fn parse_adb_entries(stdout: &str) -> Vec<(String, String)> {
     stdout
         .lines()
         .skip_while(|line| !line.starts_with("List of devices"))
         .skip(1)
         .filter_map(|line| line.split_once('\t'))
-        .filter(|(_, state)| state.trim() == "device")
-        .map(|(serial, _)| serial.to_string())
+        .map(|(serial, state)| (serial.to_string(), state.trim().to_string()))
         .collect()
+}
+
+/// The devices of `adb devices` output in the state `device`.
+#[must_use]
+pub fn parse_adb_devices(stdout: &str) -> Vec<String> {
+    parse_adb_entries(stdout).into_iter().filter(|(_, state)| state == "device").map(|(serial, _)| serial).collect()
+}
+
+/// Why a device in another state than `device` is not set up, or nothing for another state.
+fn unusable_state(state: &str) -> Option<&'static str> {
+    match state {
+        "unauthorized" => Some("unauthorized: accept the prompt on the phone"),
+        "offline" => Some("offline: the device does not answer; connect it again"),
+        _ => None,
+    }
 }
 
 /// The booted simulators of `xcrun simctl list devices booted --json`: (udid, name).
@@ -173,8 +191,23 @@ fn android(args: &DeviceArgs, runner: &dyn Runner) -> Vec<DeviceResult> {
     };
     let port = format!("tcp:{}", args.port);
     let mut results = Vec::new();
-    for serial in parse_adb_devices(&listed.stdout) {
+    for (serial, state) in parse_adb_entries(&listed.stdout) {
         let action = format!("adb reverse {port} {port}");
+        if let Some(reason) = unusable_state(&state) {
+            let shown = printable(&serial);
+            results.push(DeviceResult {
+                platform: "android",
+                name: shown.clone(),
+                id: shown,
+                action,
+                ok: true,
+                message: Some(reason.to_string()),
+            });
+            continue;
+        }
+        if state != "device" {
+            continue;
+        }
         if !is_device_id(&serial) {
             let shown = printable(&serial);
             results.push(DeviceResult {
@@ -205,23 +238,43 @@ fn android(args: &DeviceArgs, runner: &dyn Runner) -> Vec<DeviceResult> {
 }
 
 /// The bundle id: the flag, else the key `ferrobase.iosBundleId` of the `package.json` of the app.
-fn bundle_id(args: &DeviceArgs) -> Result<String, String> {
+fn bundle_id(args: &DeviceArgs) -> Result<String, BundleIdError> {
     if let Some(flag) = &args.ios_bundle_id {
         return Ok(flag.clone());
     }
-    let missing = || "no bundle id: pass --ios-bundle-id or set \"ferrobase.iosBundleId\" in the package.json of --app".to_string();
+    let missing = || {
+        BundleIdError::Missing(
+            "no bundle id: pass --ios-bundle-id or set \"ferrobase.iosBundleId\" in the package.json of --app".to_string(),
+        )
+    };
     let Some(app) = &args.app else { return Err(missing()) };
     let text = std::fs::read_to_string(app.join("package.json")).map_err(|_| missing())?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| missing())?;
     let id = json.pointer("/ferrobase/iosBundleId").and_then(serde_json::Value::as_str).ok_or_else(missing)?;
-    if is_bundle_id(id) { Ok(id.to_string()) } else { Err("the key ferrobase.iosBundleId of package.json is not a bundle id".into()) }
+    if is_bundle_id(id) {
+        Ok(id.to_string())
+    } else {
+        Err(BundleIdError::Invalid("the key ferrobase.iosBundleId of package.json is not a bundle id".into()))
+    }
+}
+
+/// Why there is no bundle id.
+enum BundleIdError {
+    /// The flag and the key are not set.
+    Missing(String),
+    /// The key is set and is not a bundle id.
+    Invalid(String),
 }
 
 /// The booted simulators of iOS: `defaults write RCT_jsLocation` for each one.
 fn ios(args: &DeviceArgs, runner: &dyn Runner) -> Vec<DeviceResult> {
     let bundle = match bundle_id(args) {
         Ok(bundle) => bundle,
-        Err(message) => return vec![note("ios", "defaults write RCT_jsLocation", format!("the simulators are skipped: {message}"))],
+        Err(BundleIdError::Missing(message)) => {
+            return vec![note("ios", "defaults write RCT_jsLocation", format!("the simulators are skipped: {message}"))];
+        }
+        // A key that is set and wrong is a mistake of the user, not a missing setting: the exit code says so.
+        Err(BundleIdError::Invalid(message)) => return vec![failure("ios", "defaults write RCT_jsLocation", message)],
     };
     let listed = match run_checked(runner, "ios", "xcrun", &["simctl", "list", "devices", "booted", "--json"]) {
         Ok(output) => output,
@@ -407,7 +460,8 @@ mod tests {
         let runner = FakeRunner::with(ADB, NO_SIMCTL);
         let results = device(&DeviceArgs { platforms: vec![Platform::Android], ..args() }, &runner).unwrap();
         assert_eq!(runner.calls(), [call(&["adb", "devices"]), call(&["adb", "-s", "emulator-5554", "reverse", "tcp:8081", "tcp:8081"])]);
-        assert_eq!(results.len(), 1);
+        // The devices that are offline and unauthorized are listed too, with a message; they get no `adb reverse`.
+        assert_eq!(results.len(), 3);
         assert_eq!((results[0].platform, results[0].id.as_str(), results[0].ok), ("android", "emulator-5554", true));
     }
 
@@ -439,7 +493,7 @@ mod tests {
     fn the_results_come_in_the_order_android_ios() {
         let runner = FakeRunner::with(ADB, SIMCTL);
         let results = device(&args(), &runner).unwrap();
-        assert_eq!(results.iter().map(|r| r.platform).collect::<Vec<_>>(), ["android", "ios"]);
+        assert_eq!(results.iter().map(|r| r.platform).collect::<Vec<_>>(), ["android", "android", "android", "ios"]);
     }
 
     #[test]
@@ -545,7 +599,41 @@ mod tests {
         assert!(!is_device_id("") && !is_device_id("-s") && !is_device_id("a b") && !is_device_id(&"a".repeat(129)));
         assert!(is_device_id(&"a".repeat(128)));
         assert!(is_bundle_id("org.example.app-1") && !is_bundle_id("a_b") && !is_bundle_id("-x") && !is_bundle_id(""));
-        assert!(is_bundle_id(&"a".repeat(255)) && !is_bundle_id(&"a".repeat(256)));
+        let long = format!("{}.b", "a".repeat(253));
+        assert!(is_bundle_id(&long) && !is_bundle_id(&format!("{long}c")));
+        // `NSGlobalDomain` is the defaults domain of the whole system; a name with no dot, and a name with an empty
+        // label, is no bundle id.
+        for bad in ["NSGlobalDomain", "nodot", "a..b", ".a.b", "a.b.", "..."] {
+            assert!(!is_bundle_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_id_in_package_json_that_is_no_bundle_id_is_a_failure() {
+        for bad in ["NSGlobalDomain", "nodot", "a..b", "a b"] {
+            let runner = FakeRunner::with(NO_ADB, SIMCTL);
+            let app = package_json(&format!(r#"{{"ferrobase":{{"iosBundleId":"{bad}"}}}}"#));
+            let results = device(&only_ios(app.path(), None), &runner).unwrap();
+            assert!(runner.calls().is_empty(), "{bad}: {:?}", runner.calls());
+            assert_eq!(results.len(), 1, "{bad}");
+            assert!(!results[0].ok, "{bad}: {results:?}");
+            assert!(results[0].message.as_deref().is_some_and(|m| m.contains("is not a bundle id")), "{bad}: {results:?}");
+            assert_eq!(exit_code(&results), 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_device_that_is_unauthorized_or_offline_is_listed_with_a_message() {
+        let runner = FakeRunner::with(ADB, NO_SIMCTL);
+        let results = device(&DeviceArgs { platforms: vec![Platform::Android], ..args() }, &runner).unwrap();
+        assert_eq!(results.len(), 3, "{results:?}");
+        let by_id = |id: &str| results.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no result for {id}: {results:?}"));
+        assert_eq!(by_id("ABCDEF").message.as_deref(), Some("unauthorized: accept the prompt on the phone"));
+        assert_eq!(by_id("R58M123").message.as_deref(), Some("offline: the device does not answer; connect it again"));
+        assert!(by_id("emulator-5554").message.is_none());
+        // No `adb reverse` for a device that cannot take it.
+        let calls = runner.calls();
+        assert!(calls.iter().all(|c| !c.contains(&"ABCDEF".to_string()) && !c.contains(&"R58M123".to_string())), "{calls:?}");
     }
 
     #[test]

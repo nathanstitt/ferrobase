@@ -526,7 +526,7 @@ fn parse_bundle_id(text: &str) -> Result<String, String> {
     if ferrobase::dev::device::is_bundle_id(text) {
         Ok(text.to_string())
     } else {
-        Err("a bundle id has 1 to 255 characters of A-Z, a-z, 0-9, . and -, and does not start with -".into())
+        Err("a bundle id has 1 to 255 characters of A-Z, a-z, 0-9, . and -, at least two labels with a dot between them, and does not start with -".into())
     }
 }
 

@@ -638,7 +638,11 @@ fn native_two_times_the_same_platform_is_a_usage_error() {
 fn native_with_an_unknown_platform_is_a_usage_error() {
     let (_dir, app, data) = dev::copy_native_app(&[]);
     let output = finished(native_command(&app, &data, &["--native", "windows"]));
-    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    // The message names the value and the two platforms, so the exit code 2 is not that of another usage error.
+    assert!(stderr.contains("unknown platform \"windows\"") && stderr.contains("ios and android"), "{stderr}");
+    assert!(output.stdout.is_empty(), "a server started: {}", String::from_utf8_lossy(&output.stdout));
 }
 
 #[test]
@@ -666,6 +670,11 @@ fn dev_starts_no_program() {
     let mut server = start_dev_command(command);
     assert_eq!(change_native_home(&mut server, &app, 3), ["android", "ios", "web"]);
     assert!(!mark.exists(), "a program started: {}", std::fs::read_to_string(&mark).unwrap_or_default());
+    // The control: the stand-ins do record a start. `dev device` is the command that starts programs.
+    let mut device = ferrobase(&["dev", "device", "--platform", "android"]);
+    device.env("PATH", &bin);
+    finished(device);
+    assert!(mark.exists(), "the stand-in programs record no start, so the check above proves nothing");
 }
 
 #[test]
@@ -677,6 +686,9 @@ fn a_host_of_the_emulator_passes_only_with_native_android() {
     let (_dir2, app2, data2) = dev::copy_native_app(&[]);
     let ios = start_dev_command(native_command(&app2, &data2, &["--native", "ios"]));
     assert_eq!(raw(ios.port(), &head(ios.port())).0, 403);
+    // The same request with the loopback host passes on the same server, so the 403 is the rule of the host and not
+    // a server that refuses everything.
+    assert_eq!(raw(ios.port(), &format!("GET /status HTTP/1.1\r\nHost: localhost:{}", ios.port())).0, 200);
 }
 
 /// The `PATH` directory with a stand-in `adb` and `xcrun`: each prints a fixed output and records its arguments.
@@ -718,11 +730,13 @@ fn dev_device_with_no_app_and_no_data_is_accepted() {
 #[test]
 fn dev_device_with_a_bad_bundle_id_is_a_usage_error() {
     let (dir, bin) = device_programs();
-    for bad in ["a b", "$(x)", "-x"] {
+    for bad in ["a b", "$(x)", "-x", "NSGlobalDomain", "nodot", "a..b"] {
         let mut command = ferrobase(&["dev", "device", &format!("--ios-bundle-id={bad}")]);
         command.env("PATH", &bin);
         let output = finished(command);
-        assert_eq!(output.status.code(), Some(2), "{bad:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{bad:?}: {stderr}");
+        assert!(stderr.contains("invalid value") && stderr.contains("a bundle id has 1 to 255 characters"), "{bad:?}: {stderr}");
     }
     assert!(!dir.path().join("calls").exists(), "a program started");
 }
