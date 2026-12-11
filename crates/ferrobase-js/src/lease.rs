@@ -320,9 +320,12 @@ pub(crate) fn timeout_reason(of: TimeoutOf) -> &'static str {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let gone = self.shared.queue.give_back(self.slot, self.kind, self.gone);
-        // The drop of a thread that ended joins it; it is not done under the lock of the queue.
-        drop(gone);
+        // The thread of an old slot, or of a slot whose thread ended, leaves the queue here. Its drop joins it: it goes
+        // to a helper thread, as for a place (`Place::drop`), never on the thread that ends the lease (the writer, for a
+        // client batch; review 7 of 3a, item 3).
+        if let Some(thread) = self.shared.queue.give_back(self.slot, self.kind, self.gone) {
+            crate::shared::drop_later(&self.shared, thread);
+        }
         self.shared.release(&self.generation);
     }
 }

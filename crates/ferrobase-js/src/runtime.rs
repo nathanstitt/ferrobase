@@ -180,6 +180,9 @@ pub(crate) struct Control {
     /// the clock past the load limit, as the end of the load is read at its start.
     #[cfg(feature = "test-support")]
     pub(crate) reload_starts: ReloadStarts,
+    /// Gets the name of the thread on which the owner of the thread drops it (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub(crate) drop_witness: Mutex<Option<std::sync::mpsc::Sender<String>>>,
 }
 
 /// The count of the started reloads of a write runtime, and its condition (feature `test-support`).
@@ -242,6 +245,8 @@ impl Control {
             state: Mutex::new(ControlState::default()),
             #[cfg(feature = "test-support")]
             reload_starts: ReloadStarts::default(),
+            #[cfg(feature = "test-support")]
+            drop_witness: Mutex::new(None),
         }
     }
 
@@ -721,6 +726,10 @@ impl RuntimeThread {
 
 impl Drop for RuntimeThread {
     fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(witness) = self.control.drop_witness.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = witness.send(std::thread::current().name().unwrap_or("").to_string());
+        }
         // The flag stops JS that runs now, before the join.
         self.control.stop.store(true, Ordering::SeqCst);
         if let Some(mailbox) = self.mailbox.take() {

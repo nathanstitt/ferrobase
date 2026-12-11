@@ -214,6 +214,32 @@ fn a_hundred_swaps_keep_no_old_slot_and_no_old_generation() {
     assert_eq!(title(&mut pool.lease().unwrap()), text("two"));
 }
 
+/// Review 7 of 3a, item 3: when the lease of an old write runtime ends, its runtime thread is dropped on a helper
+/// thread, as `Place::drop` does: never on the thread that ends the lease (the writer, for a client batch). Red before
+/// the fix: the drop ran on `the-writer`. Mutation: `Lease::drop` drops the thread in place → `the-writer`.
+#[test]
+fn the_runtime_of_an_old_lease_is_dropped_on_a_helper_thread() {
+    let pool = start(ONE, pool_settings(1));
+    let witness = pool.write_drop_witness_for_tests(0);
+    let (go, wait) = channel::<()>();
+    let (held, leased) = channel::<()>();
+    let lease = pool.lease().unwrap();
+    let writer = std::thread::Builder::new()
+        .name("the-writer".to_string())
+        .spawn(move || {
+            held.send(()).unwrap();
+            wait.recv().unwrap();
+            drop(lease);
+        })
+        .unwrap();
+    within_guard(&leased, "the lease on the writer thread");
+    pool.swap(generation(TWO, "b2")).unwrap();
+    go.send(()).unwrap();
+    writer.join().unwrap();
+    assert_eq!(within_guard(&witness, "the drop of the old write runtime"), "ferrobase-js-drop");
+    wait_for(&pool, |counts| counts.old_write == 0);
+}
+
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
     "collections": {

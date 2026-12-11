@@ -834,6 +834,21 @@ impl Pool {
         );
     }
 
+    /// The receiver of the name of the thread on which the runtime thread of the write slot `slot` is dropped.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn write_drop_witness_for_tests(&self, slot: usize) -> std::sync::mpsc::Receiver<String> {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *control.drop_witness.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
     /// Ends the limit of each call whose limit started before now.
     #[cfg(feature = "test-support")]
     pub fn end_limits_for_tests(&self) {
