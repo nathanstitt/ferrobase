@@ -108,7 +108,7 @@ fn key_sources_fail_closed() {
     }
 
     // The file: each refusal names the path, and nothing changes.
-    let cases: [(&str, MakeKeyFile); 4] = [
+    let cases: [(&str, MakeKeyFile); 3] = [
         ("an empty file", |dir| write_key_file(dir, &[], 0o600)),
         ("a file of 31 bytes", |dir| write_key_file(dir, &[9; 31], 0o600)),
         ("a directory", |dir| {
@@ -116,7 +116,6 @@ fn key_sources_fail_closed() {
             std::fs::create_dir(&path).expect("mkdir");
             path
         }),
-        ("a file that cannot be read", |dir| write_key_file(dir, &[9; 32], 0o000)),
     ];
     for (case, make) in cases {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -126,6 +125,20 @@ fn key_sources_fail_closed() {
         assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
         assert_eq!(snapshot(dir.path()), before, "{case}: a file was made or changed");
     }
+    // A file of mode 000. What the load does depends on this process's own access, not on the name of the test user:
+    // a process that can read the file anyway (root) loads the key; any other gets a refusal that names the path.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_key_file(dir.path(), &[9; 32], 0o000);
+    let readable = std::fs::File::open(&path).is_ok();
+    let before = snapshot(dir.path());
+    let loaded = MasterKey::load(dir.path(), &no_env());
+    if readable {
+        assert_eq!(loaded.expect("a process that can read the file loads the key").1, KeySource::File(path.clone()));
+    } else {
+        let error = loaded.expect_err("a key file that this process cannot read was taken");
+        assert_names(&error.message, &path.display().to_string(), &[&BASE64URL_NOPAD.encode(&[9_u8; 32])]);
+    }
+    assert_eq!(snapshot(dir.path()), before, "a file of mode 000: a file was made or changed");
     let dir = tempfile::tempdir().expect("tempdir");
     write_key_file(dir.path(), &[9; 32], 0o600);
     let (_key, source) = MasterKey::load(dir.path(), &no_env()).expect("a right key file");
