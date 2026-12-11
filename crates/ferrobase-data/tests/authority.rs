@@ -378,6 +378,12 @@ const ENTRIES: &[(&str, Bound)] = &[
     // A run again of a job write gets the answer that its key stores: the records as the first run got them (plan 2, 2B).
     ("database::Database::write_job_unless_gone", Bound::Authority),
     (
+        "database::Database::job_answers_hold",
+        Bound::Unruled(
+            "reads `_writes` only (the stored answers of the job keys of one job, for the ids of their records), a table of the server",
+        ),
+    ),
+    (
         "database::Database::stored_job_answer",
         Bound::Unruled(
             "reads `_writes` only (the stored answer of a job key; the authority is part of the key's hash), a table of the server",

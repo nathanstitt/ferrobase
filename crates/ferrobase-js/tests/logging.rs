@@ -232,7 +232,10 @@ jobs.define('fine', () => { log.info('g1', 'job') })
     assert!(matches!(thrown, Err(WriteError::ServerError(_))), "{thrown:?}");
     let looping = server.write_on_thread("g1-loop", vec![insert_note("n3", "loop")]);
     seen(&server.pool, "mark:loop");
-    server.timer.advance(Duration::from_secs(3600));
+    // Past the commit limit of the hook (100 ms) and not past its end plus `THREAD_GRACE` (2 s): a move of one hour
+    // also made the watchdog due, and when it ran first it abandoned the thread ("the runtime thread of the session
+    // ended") before the interrupt ended the call with its time-out.
+    server.timer.advance(Duration::from_millis(200));
     let looped = within_guard(&looping, "the end of the beforeCommit loop");
     assert!(matches!(looped, Err(WriteError::HookTimeout { .. })), "{looped:?}");
     server.write("g1-fill", vec![insert_note("n4", "fill")]).unwrap();

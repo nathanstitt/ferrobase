@@ -108,7 +108,7 @@ hooks.before('notes/notes', 'create', ({ record }) => { count++; throw new Error
     let mut session = lease(&pool);
     for expected in ["plain 1", "plain 2"] {
         match session.call(before_create(note("n", "x")), &mut MemoryTx::default(), far()) {
-            Err(HookError::Failed(message)) => assert!(message.contains(expected), "{message}"),
+            Err(HookError::Threw { message, .. }) => assert!(message.contains(expected), "{message}"),
             other => panic!("expected a failure, got {other:?}"),
         }
     }
