@@ -263,7 +263,7 @@ pub struct Auth {
     /// The statements that wrote `last_used_at` from [`Auth::pending_use`] so far.
     pub(crate) last_used_statements: AtomicU64,
     /// When the keys were last loaded for an unknown `kid` (spec 10).
-    pub(crate) kid_reload: Mutex<Option<i64>>,
+    pub(crate) kid_reload: Mutex<crate::sessions::KidReloads>,
     /// The reports of the timers.
     pub(crate) reports: tokio::sync::broadcast::Sender<TimerReport>,
     /// The timers of [`Auth::open`]; they stop when the service is dropped.
@@ -310,7 +310,7 @@ impl Auth {
             audience,
             pending_use: Mutex::default(),
             last_used_statements: AtomicU64::new(0),
-            kid_reload: Mutex::new(None),
+            kid_reload: Mutex::default(),
             reports: tokio::sync::broadcast::channel(REPORTS).0,
             timers: Mutex::default(),
             data,

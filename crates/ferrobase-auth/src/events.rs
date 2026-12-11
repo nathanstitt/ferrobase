@@ -10,6 +10,7 @@ use crate::{AuthError, AuthResult, service::Actor};
 pub const EVENTS: &[&str] = &[
     "sign_in",
     "sign_in.failed",
+    "sign_in.failed_suppressed",
     "sign_out",
     "sign_out.all",
     "session.reuse",

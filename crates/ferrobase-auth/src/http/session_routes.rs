@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use ferrobase_sync::auth::SessionKind;
 use serde::Deserialize;
 use serde_json::json;
 use zeroize::Zeroizing;
@@ -51,9 +52,19 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/events", get(events))
 }
 
-/// The caller of a bearer route.
-fn caller(state: &HttpState, bearer: &Bearer) -> AuthResult<Caller> {
-    state.auth.bearer(bearer.0.as_ref().map(super::guard::BearerToken::expose))
+/// The caller of the bearer route `route` (its id in [`ROUTES`](super::ROUTES)). An impersonation session may call
+/// only the routes with `impersonation` (R4, R6, R9; review 10, item 6): else `not_allowed`.
+async fn caller(state: &HttpState, bearer: &Bearer, route: &str) -> AuthResult<Caller> {
+    let caller = state.auth.bearer(bearer.0.as_ref().map(super::guard::BearerToken::expose)).await?;
+    if caller.kind == SessionKind::Impersonation && !impersonation_allowed(route) {
+        return Err(AuthError::new("not_allowed", 403, "an impersonation session cannot call this route"));
+    }
+    Ok(caller)
+}
+
+/// True when [`ROUTES`](super::ROUTES) lets an impersonation session call `route`. An unknown id is false.
+fn impersonation_allowed(route: &str) -> bool {
+    super::ROUTES.iter().any(|info| info.id == route && info.impersonation)
 }
 
 /// The request of a route, as the service takes it.
@@ -76,7 +87,7 @@ async fn sign_out_all(
     client: ClientInfo,
     JsonBody(body): JsonBody<SignOutAllBody>,
 ) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R5").await?;
     let api_tokens = body.api_tokens.unwrap_or(false);
     state.auth.blocking(move |auth| auth.sign_out_all(&caller, api_tokens, &request_of(&client))).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -84,7 +95,7 @@ async fn sign_out_all(
 
 /// R6: the own profile.
 async fn me(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R6").await?;
     let view = state.auth.blocking(move |auth| auth.me(&caller)).await?;
     Ok(Json(view).into_response())
 }
@@ -102,7 +113,7 @@ async fn rename(
     client: ClientInfo,
     JsonBody(body): JsonBody<RenameBody>,
 ) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R7").await?;
     let user = state.auth.blocking(move |auth| auth.rename(&caller, &body.name, &request_of(&client))).await?;
     Ok(Json(json!({"user": user})).into_response())
 }
@@ -120,7 +131,7 @@ async fn reauth(
     client: ClientInfo,
     JsonBody(body): JsonBody<ReauthBody>,
 ) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R8").await?;
     let password = Zeroizing::new(body.password);
     limit_text("password", &password, MAX_PASSWORD_BYTES)?;
     let proof = state.auth.reauth_password(&caller, &password, &request_of(&client)).await?;
@@ -129,7 +140,7 @@ async fn reauth(
 
 /// R9: the own live sessions.
 async fn sessions(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R9").await?;
     let sessions = state.auth.blocking(move |auth| auth.sessions_of(&caller)).await?;
     Ok(Json(json!({"sessions": sessions})).into_response())
 }
@@ -141,7 +152,7 @@ async fn end_session(
     bearer: Bearer,
     client: ClientInfo,
 ) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R10").await?;
     state.auth.blocking(move |auth| auth.end_own_session(&caller, &id, &request_of(&client))).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -171,7 +182,7 @@ fn events_query(query: Option<&str>) -> AuthResult<(Option<i64>, u32)> {
 
 /// R11: a page of the own events.
 async fn events(State(state): State<HttpState>, bearer: Bearer, RawQuery(query): RawQuery) -> AuthResult<Response> {
-    let caller = caller(&state, &bearer)?;
+    let caller = caller(&state, &bearer, "R11").await?;
     let (before, limit) = events_query(query.as_deref())?;
     let page = state.auth.blocking(move |auth| auth.own_events(&caller, before, limit)).await?;
     Ok(Json(page).into_response())
@@ -318,7 +329,7 @@ async fn sign_out(
         ended |= state.auth.blocking(move |auth| auth.sign_out_refresh(&token, &request_of(&client))).await?;
     }
     if let Some(bearer) = bearer {
-        match state.auth.bearer(Some(bearer.expose())) {
+        match state.auth.bearer(Some(bearer.expose())).await {
             Ok(caller) => {
                 let client = client.clone();
                 state

@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use ferrobase_data::{CollectionName, Database, Op, Options, PackageName, Row, Schema, UserChange, Value as DataValue, test_id};
+use ferrobase_data::{
+    Clock as _, CollectionName, Database, Op, Options, PackageName, Row, Schema, UserChange, Value as DataValue, test_id,
+};
 use ferrobase_sync::{
     auth::NoSockets,
     limits::{AllowedOrigin, HubConfig},
@@ -342,6 +344,35 @@ impl TestAuth {
         Signed { access_token: text("/accessToken"), refresh_token: text("/refreshToken"), session: text("/session/id"), body }
     }
 
+    /// An impersonation session of `actor` on `target` (spec 21), written straight into `_sessions`, with its access
+    /// token and no refresh token. Task 31 makes the route that starts one.
+    ///
+    /// # Panics
+    ///
+    /// When the session cannot be written.
+    pub async fn impersonation_session(&self, target: &TestUser, actor: &TestUser) -> Signed {
+        let now = self.clock.now_ms();
+        let session = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<16>().expect("random bytes"));
+        let (access_token, expires_at) =
+            self.auth.access_token_of(&target.id, &session, ferrobase_sync::auth::SessionKind::Impersonation, now);
+        let (id, user, by) = (session.clone(), target.id.clone(), actor.id.clone());
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            database.system_write(Vec::new(), move |tx| {
+                tx.execute(
+                    "INSERT INTO _sessions (id, user, kind, actor, method, created_at, last_used_at, proved_at, expires_at, \
+                     user_agent, ip, tokens_until) VALUES (?1, ?2, 'impersonation', ?3, 'impersonation', ?4, ?4, ?4, ?5, '', '', ?5)",
+                    rusqlite::params![id, user, by, now, expires_at],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .expect("the write ends")
+        .expect("the session is written");
+        Signed { access_token, refresh_token: String::new(), session, body: Value::Null }
+    }
+
     /// The stored password text of `user`, if any.
     ///
     /// # Panics
@@ -646,7 +677,7 @@ mod echo {
     /// `POST /api/auth/_test/step`: a `step` route (spec 19.3) for the tests of step-up: `Auth::bearer`, then
     /// `Auth::require_step_up`.
     async fn step(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Json<Value>> {
-        let caller = state.auth.bearer(bearer.0.as_ref().map(crate::http::guard::BearerToken::expose))?;
+        let caller = state.auth.bearer(bearer.0.as_ref().map(crate::http::guard::BearerToken::expose)).await?;
         let session = caller.session.clone();
         state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
         Ok(Json(json!({"session": session})))
@@ -654,7 +685,7 @@ mod echo {
 
     /// `POST /api/auth/_test/whoami`: the caller of the bearer token, as `Auth::bearer` finds it.
     async fn whoami(State(state): State<HttpState>, bearer: Bearer) -> AuthResult<Json<Value>> {
-        let caller = state.auth.bearer(bearer.0.as_ref().map(crate::http::guard::BearerToken::expose))?;
+        let caller = state.auth.bearer(bearer.0.as_ref().map(crate::http::guard::BearerToken::expose)).await?;
         Ok(Json(json!({"user": caller.user.as_str(), "session": caller.session, "kind": caller.kind.as_str()})))
     }
 

@@ -9,6 +9,8 @@ use ferrobase_sync::auth::{AuthRefusal, SessionKind};
 use rusqlite::{OptionalExtension as _, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::PoisonError;
+
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::{
@@ -28,8 +30,13 @@ use crate::{
 /// The prefix of a refresh token (spec 7).
 pub const REFRESH_PREFIX: &str = "fb_rt_";
 
-/// The longest refresh token text that the server reads: the prefix and 43 characters of base64url.
-pub const REFRESH_TOKEN_BYTES: usize = 49;
+/// The longest refresh token text that the server reads: the prefix, the session id (22 characters), the generation
+/// (at most 19 digits), two dots and 43 characters of base64url.
+pub const REFRESH_TOKEN_BYTES: usize = 6 + 22 + 1 + 19 + 1 + 43;
+
+/// The rotations of a session whose refresh token hashes the family keeps (review 10, item 3). A token of an older
+/// generation is still known by the generation in its text, so reuse detection stays exact.
+pub const FAMILY_KEPT: i64 = 50;
 
 /// How a refresh token came to R3. The replay limit of the grace time is per channel (spec 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +58,54 @@ impl Channel {
     }
 }
 
-/// The shortest time between two loads of the keys for a token with an unknown `kid` (spec 10).
+/// The shortest time between two loads of the keys for one unknown `kid` (spec 10).
 const KID_RELOAD_MS: i64 = 10_000;
+
+/// The shortest time between two loads of the keys for any unknown `kid` (review 10, item 8).
+const ANY_KID_RELOAD_MS: i64 = 1_000;
+
+/// The `kid`s whose load time [`KidReloads`] keeps; past it, the oldest entries go.
+const KID_RELOADS_KEPT: usize = 256;
+
+/// When the keys were last loaded for an unknown `kid`: for each `kid`, and for any.
+#[derive(Debug, Default)]
+pub(crate) struct KidReloads {
+    by_kid: std::collections::HashMap<String, i64>,
+    any: Option<i64>,
+}
+
+impl KidReloads {
+    /// True when a load for `kid` at `now` may run; it is then counted. A time in the future (the clock went back)
+    /// starts the wait again.
+    fn admit(&mut self, kid: &str, now: i64) -> bool {
+        let waits = |at: i64, length: i64| now < at.saturating_add(length);
+        if let Some(at) = self.any
+            && waits(at, ANY_KID_RELOAD_MS)
+        {
+            if now < at {
+                self.any = Some(now);
+            }
+            return false;
+        }
+        if let Some(&at) = self.by_kid.get(kid)
+            && waits(at, KID_RELOAD_MS)
+        {
+            if now < at {
+                self.by_kid.insert(kid.to_string(), now);
+            }
+            return false;
+        }
+        if self.by_kid.len() >= KID_RELOADS_KEPT {
+            self.by_kid.retain(|_, at| waits(*at, KID_RELOAD_MS));
+            if self.by_kid.len() >= KID_RELOADS_KEPT {
+                return false;
+            }
+        }
+        self.any = Some(now);
+        self.by_kid.insert(kid.to_string(), now);
+        true
+    }
+}
 
 /// What a first factor or another grant gives to [`Auth::start_session`] (decision P12). Later tasks add the other
 /// grants (a second factor, setup, the CLI, impersonation).
@@ -189,11 +242,25 @@ fn select_live(tx: &Transaction<'_>, which: Which<'_>) -> rusqlite::Result<Vec<(
     tx.prepare(sql)?.query_map(params![value_a, value_b], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
 }
 
-/// The parts of a new refresh token: the text and its hash.
-fn new_refresh() -> AuthResult<(Zeroizing<String>, [u8; 32])> {
-    let token = random::token(REFRESH_PREFIX)?;
+/// The parts of a new refresh token of `session` and its `generation`: the text and its hash. The text is
+/// `fb_rt_<session>.<generation>.<43 random characters>`, so that a token older than the kept rows of the family still
+/// names its session (review 10, item 3).
+fn new_refresh(session: &str, generation: i64) -> AuthResult<(Zeroizing<String>, [u8; 32])> {
+    let token = random::token(&format!("{REFRESH_PREFIX}{session}.{generation}."))?;
     let hash = random::sha256(&token);
     Ok((token, hash))
+}
+
+/// The session and the generation that a refresh token names, when its text has the form of [`new_refresh`].
+fn named_in(token: &str) -> Option<(&str, i64)> {
+    let rest = token.strip_prefix(REFRESH_PREFIX)?;
+    let mut parts = rest.split('.');
+    let (session, generation, secret) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || session.len() != 22 || secret.len() != 43 {
+        return None;
+    }
+    let generation: i64 = generation.parse().ok()?;
+    (generation >= 0).then_some((session, generation))
 }
 
 /// The table of the sessions: the associated data of a sealed grace pair, with the session id.
@@ -290,18 +357,18 @@ impl Auth {
 
     /// The caller of a bearer token: an access token of this server whose session is not in the ended-session set.
     /// No database row is read (spec 9.4), but for one load of the signing keys when the token names a `kid` that the
-    /// server does not hold, at most one time in 10 s (spec 10). The use counts for `last_used_at`, which the timer of
-    /// 5 minutes writes (spec 8, D8).
+    /// server does not hold (spec 10; on a blocking thread). The kind of the caller is the `knd` claim. The use counts
+    /// for `last_used_at`, which the timer of 5 minutes writes (spec 8, D8).
     ///
     /// # Errors
     ///
     /// `invalid_token` with no token or one that does not verify, `token_expired`, `session_ended`.
-    pub fn bearer(&self, token: Option<&str>) -> AuthResult<Caller> {
+    pub async fn bearer(&self, token: Option<&str>) -> AuthResult<Caller> {
         let token = token.ok_or_else(|| AuthError::new("invalid_token", 401, "the route needs Authorization: Bearer <access token>"))?;
         let now = self.timer.now_ms();
         let verify = || verify_access(&self.keys, token, &self.issuer, &self.audience, self.longest_life_s(), now);
         let claims = match verify() {
-            Err(AuthRefusal::InvalidToken) if self.reload_for_kid(token, now) => verify(),
+            Err(AuthRefusal::InvalidToken) if self.reload_for_kid(token, now).await => verify(),
             other => other,
         }
         .map_err(|error| refusal(&error))?;
@@ -309,31 +376,28 @@ impl Auth {
             return Err(refusal(&AuthRefusal::SessionEnded));
         }
         self.note_use(&claims.sid, now);
-        Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind: SessionKind::User })
+        // The kind of a session never changes, so the token carries it and no row is read (spec 7.1, 9.4).
+        let kind = if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+        Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind })
     }
 
-    /// Loads the signing keys again when `token` names a `kid` that this server does not hold, at most one time in
-    /// [`KID_RELOAD_MS`] by the clock. A clock that went back starts the wait again. Returns true when the keys now
-    /// hold the `kid`.
-    fn reload_for_kid(&self, token: &str, now: i64) -> bool {
+    /// Loads the signing keys again, on a blocking thread, when `token` names a `kid` that this server does not hold:
+    /// at most one time in [`KID_RELOAD_MS`] for a `kid`, and at most one time in [`ANY_KID_RELOAD_MS`] in all (review
+    /// 10, item 8), by the clock. A clock that went back starts the waits again. Returns true when the keys now hold
+    /// the `kid`.
+    async fn reload_for_kid(&self, token: &str, now: i64) -> bool {
         let Some(kid) = kid_of(token) else { return false };
-        if self.keys.public_key(&kid).is_some() {
+        if self.keys.public_key(&kid).is_some() || !self.kid_reload.lock().unwrap_or_else(PoisonError::into_inner).admit(&kid, now) {
             return false;
         }
-        {
-            let mut last = self.kid_reload.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(at) = *last
-                && (now < at || now < at.saturating_add(KID_RELOAD_MS))
-            {
-                if now < at {
-                    *last = Some(now);
-                }
-                return false;
-            }
-            *last = Some(now);
-        }
-        match self.keys.reload(&self.db, &self.master) {
-            Ok(()) => self.keys.public_key(&kid).is_some(),
+        let loaded = self
+            .blocking(move |auth| {
+                auth.keys.reload(&auth.db, &auth.master)?;
+                Ok(auth.keys.public_key(&kid).is_some())
+            })
+            .await;
+        match loaded {
+            Ok(found) => found,
             Err(error) => {
                 tracing::warn!(code = error.code, "the signing keys did not load again for an unknown kid");
                 false
@@ -341,8 +405,8 @@ impl Auth {
         }
     }
 
-    /// A signed access token for `user` and `session`, and its expiry in milliseconds.
-    pub(crate) fn access_token(&self, user: &str, session: &str, now: i64) -> (String, i64) {
+    /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds.
+    pub(crate) fn access_token_of(&self, user: &str, session: &str, kind: SessionKind, now: i64) -> (String, i64) {
         let iat = now.div_euclid(1000);
         let exp = iat.saturating_add(i64::from(self.settings.access_token_seconds));
         let claims = AccessClaims {
@@ -350,6 +414,7 @@ impl Auth {
             aud: self.audience.clone(),
             sub: user.to_string(),
             sid: session.to_string(),
+            knd: kind.as_str().to_string(),
             iat,
             exp,
         };
@@ -365,8 +430,8 @@ impl Auth {
     pub(crate) fn start_session(&self, _grant: Grant, new: NewSession<'_>) -> AuthResult<SessionAnswer> {
         let now = self.timer.now_ms();
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
-        let (refresh, hash) = new_refresh()?;
-        let (access_token, expires_at) = self.access_token(new.user.as_str(), &id, now);
+        let (refresh, hash) = new_refresh(&id, 0)?;
+        let (access_token, expires_at) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
         let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
         let source = source_of(new.request);
         let row = (
@@ -436,6 +501,7 @@ impl Auth {
         }
         let auth = self.arc()?;
         let hash = random::sha256(refresh_token);
+        let named = named_in(refresh_token).map(|(session, generation)| (session.to_string(), generation));
         let now = self.timer.now_ms();
         let source = source_of(request);
         let day_ms: i64 = 24 * 60 * 60 * 1000;
@@ -448,11 +514,11 @@ impl Auth {
                 // A grace pair past its time is no longer kept (review 9, item 2).
                 tx.execute("UPDATE _sessions SET grace_pair = NULL WHERE grace_pair IS NOT NULL AND prev_until <= ?1", [now])?;
                 // Each refresh token that a session gave is in its family (review 9, item 1).
-                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64);
+                type Row = (String, String, String, bool, i64, i64, i64, Option<i64>, Option<i64>, bool, bool, Option<Vec<u8>>, i64, i64);
                 let found: Option<Row> = tx
                     .query_row(
                         "SELECT s.id, s.user, s.kind, s.mfa_at IS NOT NULL, s.proved_at, s.last_used_at, s.expires_at, s.ended_at, \
-                         s.prev_until, s.refresh_hash IS ?1, s.prev_hash IS ?1, s.grace_pair, s.grace_replays \
+                         s.prev_until, s.refresh_hash IS ?1, s.prev_hash IS ?1, s.grace_pair, s.grace_replays, s.generation \
                          FROM _refresh_tokens f JOIN _sessions s ON s.id = f.session WHERE f.hash = ?1",
                         [hash.as_slice()],
                         |row| {
@@ -470,11 +536,39 @@ impl Auth {
                                 row.get(10)?,
                                 row.get(11)?,
                                 row.get(12)?,
+                                row.get(13)?,
                             ))
                         },
                     )
                     .optional()?;
-                let Some((
+                let Some(found) = found else {
+                    // A token older than the kept rows of the family still names its session and its generation: its
+                    // use is reuse (review 10, item 3). A token that names no live session, or a generation inside the
+                    // kept rows that matches no row, is unknown, with no other effect.
+                    let Some((session, generation)) = named else { return refused(invalid_refresh()) };
+                    let live: Option<(String, i64)> = tx
+                        .query_row("SELECT user, generation FROM _sessions WHERE id = ?1 AND ended_at IS NULL", [&session], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()?;
+                    let Some((user_id, current)) = live else { return refused(invalid_refresh()) };
+                    if generation > current.saturating_sub(FAMILY_KEPT) {
+                        return refused(invalid_refresh());
+                    }
+                    let ended = auth.ended_in(tx, Which::One(&session), "reuse", now)?;
+                    let fields = EventFields {
+                        at: now,
+                        user: Some(&user_id),
+                        actor: None,
+                        session: Some(&session),
+                        api_token: None,
+                        source: &source,
+                        detail: json!({"session": session}),
+                    };
+                    record_in(tx, "session.reuse", fields)?;
+                    return Ok(Refreshed::Refused { error: invalid_refresh(), ended });
+                };
+                let (
                     id,
                     user_id,
                     kind,
@@ -488,10 +582,8 @@ impl Auth {
                     previous,
                     grace_pair,
                     grace_replays,
-                )) = found
-                else {
-                    return refused(invalid_refresh());
-                };
+                    generation,
+                ) = found;
                 if ended_at.is_some() {
                     return refused(invalid_refresh());
                 }
@@ -514,7 +606,11 @@ impl Auth {
                 let reuse = || end("reuse", Some(("session.reuse", json!({"session": id}))), invalid_refresh());
                 // A token of the family that is not the current one, and not the previous one in its grace time with a
                 // replay left for its channel, is reuse.
-                let in_grace = previous && prev_until.is_some_and(|until| now < until) && grace_replays < channel.grace_replays();
+                // The grace time runs from the rotation to `prev_until`: a clock that went back after the rotation does
+                // not stretch it (review 10, item 4).
+                let in_grace = previous
+                    && prev_until.is_some_and(|until| now < until && now >= until.saturating_sub(grace_ms))
+                    && grace_replays < channel.grace_replays();
                 if !current && !in_grace {
                     return reuse();
                 }
@@ -554,8 +650,9 @@ impl Auth {
                     };
                     return Ok(Refreshed::Live(answer));
                 }
-                let (token, new_hash) = new_refresh().map_err(sealing)?;
-                let (access_token, expires_at) = auth.access_token(&user.id, &id, now);
+                let generation = generation.saturating_add(1);
+                let (token, new_hash) = new_refresh(&id, generation).map_err(sealing)?;
+                let (access_token, expires_at) = auth.access_token_of(&user.id, &id, kind, now);
                 let pair = GracePair { refresh_token: token.to_string(), access_token: access_token.clone(), expires_at };
                 let sealed = if grace_ms > 0 {
                     let text = Zeroizing::new(
@@ -568,10 +665,19 @@ impl Auth {
                 // `last_used_at` and `tokens_until` never go back, also when the clock does.
                 tx.execute(
                     "UPDATE _sessions SET prev_hash = refresh_hash, prev_until = ?1, refresh_hash = ?2, grace_pair = ?3, \
-                     grace_replays = 0, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) WHERE id = ?6",
-                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id],
+                     grace_replays = 0, generation = ?7, last_used_at = max(last_used_at, ?4), tokens_until = max(tokens_until, ?5) \
+                     WHERE id = ?6",
+                    params![now.saturating_add(grace_ms), new_hash.as_slice(), sealed, now, expires_at, id, generation],
                 )?;
-                tx.execute("INSERT INTO _refresh_tokens (hash, session) VALUES (?1, ?2)", params![new_hash.as_slice(), id])?;
+                tx.execute(
+                    "INSERT INTO _refresh_tokens (hash, session, generation) VALUES (?1, ?2, ?3)",
+                    params![new_hash.as_slice(), id, generation],
+                )?;
+                // The family keeps the last rotations only; an older token is known by the generation in its text.
+                tx.execute(
+                    "DELETE FROM _refresh_tokens WHERE session = ?1 AND generation <= ?2",
+                    params![id, generation.saturating_sub(FAMILY_KEPT)],
+                )?;
                 let answer = SessionAnswer { access_token, expires_at, refresh_token: Some(token.to_string()), user, session };
                 Ok(Refreshed::Live(answer))
             })
@@ -726,7 +832,11 @@ impl Auth {
             match user {
                 Some(user) => self.failed_first_factor(&user, "password", json!({}), source_of(request)).await,
                 // Spec 23: an unknown name is a log line only, with the keyed hash of the name.
-                None => tracing::info!(name = %HEXLOWER.encode(&name_hash), "a failed sign-in for an unknown name"),
+                None => {
+                    // Its own label: a log line never holds a key of the throttle maps (review 10, item 8).
+                    let logged = self.master.mac_key(MacLabel::LogName).mac(&[b"name", key_text.as_bytes()]);
+                    tracing::info!(name = %HEXLOWER.encode(&logged), "a failed sign-in for an unknown name");
+                }
             }
             return Err(invalid_credentials());
         };
@@ -768,9 +878,10 @@ impl Auth {
     }
 
     /// The event `sign_in.failed` of a known user (spec 23), at most `auth.throttle.accountFailures` rows in the
-    /// window of class A for the user, so that a flood of wrong passwords cannot keep the writer busy. The bound reads
-    /// the rows, so a restart that clears the throttle does not lift it. A failure to write is a log line: the answer
-    /// does not change.
+    /// window of class A for the user, so that a flood of wrong passwords cannot fill the log. The bound reads the rows,
+    /// so a restart or a success that clears the throttle does not lift it. Past the bound, one row
+    /// `sign_in.failed_suppressed` of the window counts each further failure in its detail (review 10, item 2), so no
+    /// failure goes unrecorded. A failure to write is a log line: the answer does not change.
     pub(crate) async fn failed_first_factor(&self, user: &str, method: &str, mut detail: Value, source: Source) {
         if let Value::Object(map) = &mut detail {
             map.insert("method".into(), Value::from(method));
@@ -789,7 +900,36 @@ impl Auth {
                             |row| row.get(0),
                         )?;
                         if recent >= limit {
-                            return Ok(());
+                            // Past the bound, one row of the window counts each further failure (review 10, item 2).
+                            let counted: Option<i64> = tx
+                                .query_row(
+                                    "SELECT id FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed_suppressed' AND at > ?2 \
+                                     ORDER BY id DESC LIMIT 1",
+                                    params![user, now.saturating_sub(window_ms)],
+                                    |row| row.get(0),
+                                )
+                                .optional()?;
+                            if let Some(id) = counted {
+                                tx.execute(
+                                    "UPDATE _auth_events SET detail = json_set(detail, '$.count', coalesce(detail ->> '$.count', 0) + 1) \
+                                     WHERE id = ?1",
+                                    [id],
+                                )?;
+                                return Ok(());
+                            }
+                            if let Value::Object(map) = &mut detail {
+                                map.insert("count".into(), Value::from(1));
+                            }
+                            let fields = EventFields {
+                                at: now,
+                                user: Some(&user),
+                                actor: None,
+                                session: None,
+                                api_token: None,
+                                source: &source,
+                                detail,
+                            };
+                            return record_in(tx, "sign_in.failed_suppressed", fields);
                         }
                         let fields = EventFields {
                             at: now,

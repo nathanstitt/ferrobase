@@ -279,3 +279,113 @@ async fn step_up_password() {
     let anonymous = auth.http().post("/api/auth/reauth", &json!({"password": user.password})).await;
     assert_eq!((anonymous.status, code(&anonymous).as_str()), (401, "invalid_token"));
 }
+
+/// Review 10, item 5 (probe F5): a proof "in the future" (the clock went back after it) is no proof: its age is never
+/// negative.
+#[tokio::test]
+async fn a_proof_from_the_future_is_no_proof() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let mut signed = auth.sign_in(&user).await;
+    let step = |access: String| {
+        let client = auth.http().with_bearer(&access);
+        async move { client.post("/api/auth/_test/step", &json!({})).await }
+    };
+    assert_eq!(step(signed.access_token.clone()).await.status, 200, "the positive control: the sign-in is a proof");
+    let now = auth.clock().now_ms();
+    auth.clock().set(now - 60 * 60 * 1000);
+    let access = refreshed_access(&auth, &mut signed).await;
+    let refused = step(access).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (403, "reauth_required"), "{refused:?}");
+}
+
+/// Review 10, item 7 and spec 19.1: R5 ends the user's pending steps.
+#[tokio::test]
+async fn sign_out_all_ends_pending_steps() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let other = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let now = auth.clock().now_ms();
+    for (n, who) in [&user.id, &other.id].into_iter().enumerate() {
+        let who = who.clone();
+        auth.database()
+            .system_write(Vec::new(), move |tx| {
+                tx.execute(
+                    "INSERT INTO _pending (hash, user, purpose, method, tries, created_at, expires_at) \
+                     VALUES (?1, ?2, 'mfa_verify', 'password', 0, ?3, ?4)",
+                    rusqlite::params![vec![u8::try_from(n).unwrap_or(0); 32], who, now, now + 600_000],
+                )?;
+                Ok(())
+            })
+            .expect("a pending step");
+    }
+    let pending = |who: &str| -> i64 {
+        let who = who.to_string();
+        auth.database()
+            .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _pending WHERE user = ?1", [who], |r| r.get(0)))
+            .expect("count")
+    };
+    assert_eq!(pending(&user.id), 1);
+    let out = auth.http().with_bearer(&signed.access_token).post("/api/auth/sign-out-all", &json!({})).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_eq!(pending(&user.id), 0, "the user's pending steps end");
+    assert_eq!(pending(&other.id), 1, "another user's step stays");
+}
+
+/// Review 10, item 8: R7 refuses an empty name and a body with a key two times.
+#[tokio::test]
+async fn rename_refuses_an_empty_name_and_duplicate_keys() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let patch = |bytes: &[u8]| {
+        let client = auth.http().with_bearer(&signed.access_token);
+        let bytes = bytes.to_vec();
+        async move { client.send("PATCH", "/api/auth/me", Some("application/json"), bytes).await }
+    };
+    for bad in [&br#"{"name":""}"#[..], br#"{"name":"a","name":"b"}"#, br#"{"name":"a","x":{"k":1,"k":2}}"#] {
+        let reply = patch(bad).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_request"), "{}: {reply:?}", String::from_utf8_lossy(bad));
+    }
+    let ok = patch(br#"{"name":"a"}"#).await;
+    assert_eq!(ok.status, 200, "the positive control: {ok:?}");
+}
+
+/// Review 10, item 6: an impersonation session may call R4, R6 and R9 only (`ROUTES.impersonation`); R9 shows only its
+/// own row. The kind comes from the session, not from a fixed value.
+#[tokio::test]
+async fn impersonation_sessions_call_only_their_routes() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let superuser = auth.make_superuser().await;
+    let target = auth.make_user("member").await;
+    let own = auth.sign_in(&target).await;
+    let acting = auth.impersonation_session(&target, &superuser).await;
+    let whoami = whoami(&auth, &acting.access_token).await;
+    assert_eq!(whoami.json()["kind"], "impersonation", "{whoami:?}");
+    let client = || auth.http().with_bearer(&acting.access_token);
+    let me = client().get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "R6: {me:?}");
+    let list = client().get("/api/auth/sessions").await;
+    assert_eq!(list.status, 200, "R9: {list:?}");
+    let rows = list.json()["sessions"].as_array().expect("sessions").clone();
+    assert_eq!(rows.len(), 1, "only its own row: {rows:?}");
+    assert_eq!(rows[0]["id"], acting.session.as_str());
+    let refused = [
+        ("R5", client().post("/api/auth/sign-out-all", &json!({})).await),
+        ("R7", client().send("PATCH", "/api/auth/me", Some("application/json"), body(&json!({"name": "x"}))).await),
+        ("R8", client().post("/api/auth/reauth", &json!({"password": target.password})).await),
+        ("R10", client().send("DELETE", &format!("/api/auth/sessions/{}", own.session), Some("application/json"), Vec::new()).await),
+        ("R11", client().get("/api/auth/events").await),
+    ];
+    for (route, reply) in &refused {
+        assert_eq!((reply.status, code(reply).as_str()), (403, "not_allowed"), "{route}: {reply:?}");
+    }
+    assert_eq!(super_whoami(&auth, &own.access_token).await, 200, "the target's own session is not touched");
+    let out = client().post("/api/auth/sign-out", &json!({})).await;
+    assert_eq!(out.status, 204, "R4: {out:?}");
+}
+
+async fn super_whoami(auth: &TestAuth, access: &str) -> u16 {
+    whoami(auth, access).await.status
+}

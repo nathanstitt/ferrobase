@@ -124,18 +124,19 @@ fn session_ended() -> AuthError {
     AuthError::new("session_ended", 401, "the session ended")
 }
 
-/// The rule of a shown name (spec 5.1): at most 200 characters, and no control or format character.
+/// The rule of a shown name (spec 5.1): 1 to 200 characters, and no control or format character (an empty name:
+/// review 10, item 8).
 ///
 /// # Errors
 ///
 /// `invalid_request` (400).
 pub fn check_name(name: &str) -> AuthResult<()> {
     let format = |c: char| matches!(u32::from(c), 0x00AD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF);
-    if name.chars().count() > NAME_CHARS || name.chars().any(|c| c.is_control() || format(c)) {
+    if name.is_empty() || name.chars().count() > NAME_CHARS || name.chars().any(|c| c.is_control() || format(c)) {
         return Err(AuthError::new(
             "invalid_request",
             400,
-            format!("a name has at most {NAME_CHARS} characters and no control or format character"),
+            format!("a name has 1 to {NAME_CHARS} characters and no control or format character"),
         ));
     }
     Ok(())
@@ -268,8 +269,11 @@ impl Auth {
                 .collect()
             })
             .map_err(storage)?;
+        // An impersonation session sees only its own row (spec 21; review 10, item 6).
+        let own_only = caller.kind == SessionKind::Impersonation;
         Ok(rows
             .into_iter()
+            .filter(|(item, _)| !own_only || item.current)
             .filter_map(|(mut item, expires_at)| {
                 item.last_used_at = item.last_used_at.max(self.pending_use_of(&item.id).unwrap_or(i64::MIN));
                 (now < expires_at && now.saturating_sub(item.last_used_at) < idle_ms).then_some(item)
@@ -364,6 +368,8 @@ impl Auth {
                 for id in started {
                     ended.extend(auth.ended_in(tx, Which::StartedBy(&id), "sign_out_all", now)?);
                 }
+                // The user's pending steps end too (spec 19.1, 29a; review 10, item 7).
+                tx.execute("DELETE FROM _pending WHERE user = ?1", [user.as_str()])?;
                 let mut revoked = Vec::new();
                 if api_tokens {
                     let tokens: Vec<(String, String, String)> = tx

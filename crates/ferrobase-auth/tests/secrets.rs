@@ -24,7 +24,7 @@ const START: i64 = 1_000_000_000_000;
 const MINUTE: u64 = 60_000;
 
 const WRAP_LABELS: [WrapLabel; 4] = [WrapLabel::SigningKey, WrapLabel::Totp, WrapLabel::Oauth, WrapLabel::RefreshGrace];
-const MAC_LABELS: [MacLabel; 3] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl];
+const MAC_LABELS: [MacLabel; 4] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl, MacLabel::LogName];
 
 fn key_text(byte: u8) -> String {
     BASE64URL_NOPAD.encode(&[byte; 32])

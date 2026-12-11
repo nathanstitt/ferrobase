@@ -126,8 +126,8 @@ impl Auth {
         }
     }
 
-    /// The trim (spec 8): it ends the live sessions past their idle or absolute limit (the event `session.expired`),
-    /// and deletes the sessions 30 days (`auth.sessionKeepDays`) after their end with their refresh token families,
+    /// The trim (spec 8): it ends the live sessions past their idle or absolute limit (the event `session.expired`) and
+    /// the live sessions whose user is gone (the reason `deleted`; review 10, item 1), and deletes the sessions 30 days (`auth.sessionKeepDays`) after their end with their refresh token families,
     /// the expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`, the API tokens 30 days after they
     /// expired or were revoked, the old grace pairs, the retired signing keys, and the events and impersonation marks
     /// older than `auth.eventKeepDays`. Each limit is by the clock now: a clock that went back deletes less, never
@@ -148,6 +148,18 @@ impl Auth {
             .db
             .system_write(Vec::new(), move |tx| {
                 let mut report = TrimReport { at: now, ..TrimReport::default() };
+                let mut ended = Vec::new();
+                // A live session whose user is gone (a delete that no op of auth ended; review 10, item 1).
+                let orphans: Vec<String> = tx
+                    .prepare(
+                        "SELECT s.id FROM _sessions s WHERE s.ended_at IS NULL \
+                         AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user)",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for id in orphans {
+                    ended.extend(auth.ended_in(tx, Which::One(&id), "deleted", now)?);
+                }
                 let at_limit: Vec<AtLimit> = tx
                     .prepare(
                         "SELECT id, user, last_used_at, expires_at, ip, user_agent FROM _sessions \
@@ -157,7 +169,6 @@ impl Auth {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
                     })?
                     .collect::<rusqlite::Result<_>>()?;
-                let mut ended = Vec::new();
                 for (id, user, last_used_at, expires_at, ip, user_agent) in at_limit {
                     let reason = if now >= expires_at {
                         "absolute"

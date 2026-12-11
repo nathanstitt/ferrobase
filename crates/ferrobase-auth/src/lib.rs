@@ -12,6 +12,7 @@ pub mod envfile;
 pub mod error;
 pub mod events;
 pub mod http;
+pub mod json;
 pub mod keys;
 pub mod mail;
 mod mfa;

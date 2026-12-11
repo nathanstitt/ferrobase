@@ -29,6 +29,9 @@ pub struct AccessClaims {
     pub sub: String,
     /// The session id.
     pub sid: String,
+    /// The kind of the session: `user` or `impersonation`. The kind of a session never changes, so the token carries
+    /// it and a route reads no row for it (review 10, item 6).
+    pub knd: String,
     /// When the token was made, in seconds.
     pub iat: i64,
     /// When the token stops working, in seconds. At `exp` it is expired (no leeway).
@@ -57,7 +60,8 @@ pub fn kid_of(token: &str) -> Option<String> {
 }
 
 /// The claims of `token` when it is an access token of this server: the header is the one header text with a `kid`
-/// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, `sub` and `sid` are not empty,
+/// that `keys` holds, the signature verifies, `iss` and `aud` are the given values, `sub` and `sid` are not empty, `knd`
+/// is `user` or `impersonation`,
 /// `exp` is not before `iat` and at most `max_life_s` seconds after it, and `exp` is after `now_ms`.
 ///
 /// # Errors
@@ -91,7 +95,8 @@ pub fn verify_access(
         return Err(AuthRefusal::InvalidToken);
     }
     let claims: AccessClaims = serde_json::from_slice(&BASE64URL_NOPAD.decode(claims.as_bytes()).map_err(invalid)?).map_err(invalid)?;
-    if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() {
+    let known_kind = matches!(claims.knd.as_str(), "user" | "impersonation");
+    if claims.iss != iss || claims.aud != aud || claims.sub.is_empty() || claims.sid.is_empty() || !known_kind {
         return Err(AuthRefusal::InvalidToken);
     }
     // A life longer than the longest that this server gives is not a token of this server (review 9, item 5).

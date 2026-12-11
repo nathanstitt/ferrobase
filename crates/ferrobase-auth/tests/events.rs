@@ -232,3 +232,57 @@ async fn events_have_no_secret() {
     // The marks are found where they belong: the positive control of the search.
     assert!(rows.iter().any(|row| row.contains("Marked Name")));
 }
+
+async fn fail(auth: &TestAuth, wrong: &Value) {
+    assert_eq!(code(&auth.http().post("/api/auth/sign-in", wrong).await), "invalid_credentials");
+}
+
+/// Review 10, item 2 (probe F3): the bound of `sign_in.failed` rows counts in the database from the start of the
+/// window, and neither a success nor a restart clears it. Past the bound, one row `sign_in.failed_suppressed` holds the
+/// count of the failures that got no row of their own, so no failure goes unrecorded.
+#[tokio::test]
+async fn failures_past_the_bound_are_counted() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let wrong = sign_in_body(&user.email, "a wrong password of this user");
+    for _ in 0..9 {
+        fail(&auth, &wrong).await;
+    }
+    // A success clears the throttle of the account, not the bound of the rows.
+    let right = auth.http().post("/api/auth/sign-in", &sign_in_body(&user.email, &user.password)).await;
+    assert_eq!(right.status, 200, "{right:?}");
+    for _ in 0..10 {
+        fail(&auth, &wrong).await;
+    }
+    let auth = auth.restart().await;
+    for _ in 0..10 {
+        fail(&auth, &wrong).await;
+    }
+    let events = auth.events();
+    assert_eq!(named(&events, "sign_in.failed").len(), 10, "the bound");
+    let suppressed = named(&events, "sign_in.failed_suppressed");
+    assert_eq!(suppressed.len(), 1, "one row for the window: {events:?}");
+    assert_eq!(suppressed[0].user.as_deref(), Some(user.id.as_str()));
+    assert_eq!(suppressed[0].detail["count"], 19, "29 failures: 10 rows and 19 counted");
+    // The positive control: a new window writes rows again.
+    auth.clock().advance(Duration::from_secs(15 * 60));
+    fail(&auth, &wrong).await;
+    assert_eq!(named(&auth.events(), "sign_in.failed").len(), 11);
+}
+
+/// Review 10, item 8: the log line of a failed sign-in for an unknown name holds a keyed hash with its own label, not
+/// the hash of the throttle maps.
+#[tokio::test]
+async fn the_unknown_name_log_line_has_its_own_label() {
+    let lines = log_lines();
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let name = "label-check-5e4d@example.test";
+    let reply = auth.http().post("/api/auth/sign-in", &sign_in_body(name, "some password text")).await;
+    assert_eq!(code(&reply), "invalid_credentials");
+    let form = ferrobase_auth::names::email(name).expect("an email");
+    let throttle = auth.auth().master().mac_key(ferrobase_auth::secrets::MacLabel::Throttle).mac(&[b"name", form.as_bytes()]);
+    let throttle = data_encoding::HEXLOWER.encode(&throttle);
+    let logged = String::from_utf8(lines.0.lock().expect("lock").clone()).expect("text");
+    assert!(logged.contains("an unknown name"), "{logged}");
+    assert!(!logged.contains(&throttle), "the log line holds the hash of the throttle maps");
+}

@@ -170,20 +170,24 @@ impl WrapLabel {
 pub enum MacLabel {
     /// The keyed hash of OTP codes.
     Code,
-    /// The keyed hash of names in the throttle maps and in log lines.
+    /// The keyed hash of names in the throttle maps.
     Throttle,
     /// Reserved for part 1e: the signature of file URLs.
     FileUrl,
+    /// The keyed hash of an unknown sign-in name in a log line (review 10, item 8): a log line never holds a value
+    /// that also keys the throttle maps.
+    LogName,
 }
 
 impl MacLabel {
-    const ALL: [MacLabel; 3] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl];
+    const ALL: [MacLabel; 4] = [MacLabel::Code, MacLabel::Throttle, MacLabel::FileUrl, MacLabel::LogName];
 
     fn index(self) -> usize {
         match self {
             MacLabel::Code => 0,
             MacLabel::Throttle => 1,
             MacLabel::FileUrl => 2,
+            MacLabel::LogName => 3,
         }
     }
 
@@ -194,6 +198,7 @@ impl MacLabel {
             MacLabel::Code => "ferrobase/1/mac/code",
             MacLabel::Throttle => "ferrobase/1/mac/throttle",
             MacLabel::FileUrl => "ferrobase/1/sign/file-url",
+            MacLabel::LogName => "ferrobase/1/mac/log-name",
         }
     }
 }
@@ -313,7 +318,7 @@ pub struct MasterKey {
     /// One wrapping key for each wrapping label, at the label's index.
     wraps: [WrapKey; WrapLabel::ALL.len()],
     /// One hash key for each hash label, at the label's index.
-    macs: [MacKey; 3],
+    macs: [MacKey; MacLabel::ALL.len()],
     check: [u8; 32],
 }
 
@@ -452,7 +457,7 @@ impl MasterKey {
         let wraps = WrapLabel::ALL.iter().map(|label| WrapKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
         let macs = MacLabel::ALL.iter().map(|label| MacKey::derive(bytes, *label)).collect::<AuthResult<Vec<_>>>()?;
         let wraps: [WrapKey; WrapLabel::ALL.len()] = wraps.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
-        let macs: [MacKey; 3] = macs.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
+        let macs: [MacKey; MacLabel::ALL.len()] = macs.try_into().map_err(|_| AuthError::storage("the sub-keys cannot be made"))?;
         let check = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(bytes)
             .map_err(|_| AuthError::storage("the master key is not a MAC key"))?
             .chain_update(KEY_CHECK_TEXT)

@@ -162,6 +162,35 @@ async fn trim_ends_sessions_at_the_limits() {
     assert_eq!(expired[0].detail["reason"], "absolute");
 }
 
+/// Review 10, item 1 (probe F1): a user deleted by raw SQL of server code: no refresh token of the user works at once
+/// (the trigger takes the family and the grace pair), and the trim ends each live session whose user is gone, so that
+/// its access tokens are refused through the ended-session set. (Task 15 ends them at the commit.)
+#[tokio::test]
+async fn the_trim_ends_the_sessions_of_a_deleted_user() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let other = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let kept = auth.sign_in(&other).await;
+    let rotated = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(rotated.status, 200, "{rotated:?}");
+    let id = user.id.clone();
+    auth.database()
+        .with_writer(move |conn| conn.execute("DELETE FROM users WHERE id = ?1", [id]))
+        .expect("the writer")
+        .expect("a raw delete");
+    let replay = auth.http().post("/api/auth/refresh", &json!({"refreshToken": signed.refresh_token})).await;
+    assert_eq!(code(&replay), "invalid_refresh", "the grace replay of a deleted user");
+    let current = rotated.json()["refreshToken"].as_str().expect("refreshToken").to_string();
+    assert_eq!(code(&auth.http().post("/api/auth/refresh", &json!({"refreshToken": current})).await), "invalid_refresh");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _refresh_tokens WHERE session = ?1", &signed.session), 0);
+    auth.auth().trim().expect("the trim");
+    let access = rotated.json()["accessToken"].as_str().expect("accessToken").to_string();
+    assert_eq!(code(&whoami(&auth, &access).await), "session_ended");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE ended_reason = ?1", "deleted"), 1);
+    assert_eq!(whoami(&auth, &kept.access_token).await.status, 200, "another user's session stays");
+}
+
 /// Spec 8 (D8): the uses of an access token are kept in memory; 20 requests in one minute write nothing; the timer of
 /// 5 minutes writes them with one statement.
 #[tokio::test]

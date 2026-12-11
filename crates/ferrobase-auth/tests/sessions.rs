@@ -227,6 +227,61 @@ async fn grace_replays_per_channel() {
     assert_eq!(reuses, 2, "one event for each end");
 }
 
+/// A count of a private table: `sql` is a constant of the test with one bound value.
+fn count(auth: &TestAuth, sql: &'static str, value: &str) -> i64 {
+    let value = value.to_string();
+    auth.database().auth_read(move |conn| conn.query_row(sql, [value], |row| row.get(0))).expect("the count")
+}
+
+/// Review 10, item 3 (probe F1): the family keeps the hashes of the last 50 rotations only, and still knows an older
+/// token of the session: its use is reuse, and the session ends.
+#[tokio::test]
+async fn the_family_keeps_50_rotations_and_knows_older_tokens() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let mut tokens = vec![signed.refresh_token.clone()];
+    for _ in 0..60 {
+        let next = refresh_token_of(&refresh(&auth, tokens.last().expect("a token")).await);
+        tokens.push(next);
+    }
+    let family = count(&auth, "SELECT count(*) FROM _refresh_tokens WHERE session = ?1", &signed.session);
+    assert!(family <= 50, "the family has {family} rows");
+    auth.clock().advance(Duration::from_secs(31));
+    // The first token is older than the kept rows.
+    let oldest = refresh(&auth, &tokens[0]).await;
+    assert_eq!((oldest.status, code(&oldest).as_str()), (401, "invalid_refresh"), "{oldest:?}");
+    let newest = refresh(&auth, tokens.last().expect("a token")).await;
+    assert_eq!((newest.status, code(&newest).as_str()), (401, "invalid_refresh"), "the session ended: {newest:?}");
+    let reuses: Vec<_> = auth.events().into_iter().filter(|event| event.event == "session.reuse").collect();
+    assert_eq!(reuses.len(), 1, "{reuses:?}");
+    assert_eq!(reuses[0].session.as_deref(), Some(signed.session.as_str()));
+}
+
+/// Review 10, item 4: a sealed grace pair goes at the end of its grace time (the trim erases it), and a pair is never
+/// used after its grace time, also when the clock went back after the rotation.
+#[tokio::test]
+async fn a_grace_pair_ends_with_its_grace_time() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let pairs = |auth: &TestAuth| count(auth, "SELECT count(*) FROM _sessions WHERE id = ?1 AND grace_pair IS NOT NULL", &signed.session);
+    assert_eq!(pairs(&auth), 1, "the pair of the rotation");
+    auth.clock().advance(Duration::from_secs(31));
+    auth.auth().trim().expect("the trim");
+    assert_eq!(pairs(&auth), 0, "the trim erased the pair");
+    // A clock that goes back after a rotation does not stretch the grace time.
+    let signed = auth.sign_in(&user).await;
+    let b = refresh_token_of(&refresh(&auth, &signed.refresh_token).await);
+    let now = auth.clock().now_ms();
+    auth.clock().set(now - 60 * 60 * 1000);
+    auth.clock().advance(Duration::from_secs(40));
+    let replay = refresh(&auth, &signed.refresh_token).await;
+    assert_eq!((replay.status, code(&replay).as_str()), (401, "invalid_refresh"), "{replay:?}");
+    assert_eq!(code(&refresh(&auth, &b).await), "invalid_refresh", "the late replay is reuse");
+}
+
 /// Review 9, item 6: R4 ends each session whose credential it gets: the bearer's session and the session of a refresh
 /// token in the body; the cookie's session and the body's session.
 #[tokio::test]
@@ -297,6 +352,7 @@ async fn access_token_claims() {
         aud: aud.to_string(),
         sub: user.id.clone(),
         sid: signed.session.clone(),
+        knd: "user".to_string(),
         iat: now,
         exp,
     };
@@ -367,6 +423,12 @@ async fn access_token_claims() {
             sign_access(keys, &AccessClaims { sid: String::new(), ..claims(TEST_PUBLIC_URL, &database_id, now + 600) }),
             "invalid_token",
         ),
+        // Review 10, item 6: the kind of the session is a claim with two values.
+        (
+            "an unknown knd",
+            sign_access(keys, &AccessClaims { knd: "api_token".into(), ..claims(TEST_PUBLIC_URL, &database_id, now + 600) }),
+            "invalid_token",
+        ),
     ];
     // The positive control of the life: exactly 3600 s passes.
     assert_eq!(whoami(&auth, &sign_access(keys, &claims(TEST_PUBLIC_URL, &database_id, now + 3600))).await.status, 200);
@@ -397,6 +459,7 @@ async fn unknown_kid_reloads_keys() {
         aud: database_id,
         sub: user.id.clone(),
         sid: signed.session.clone(),
+        knd: "user".to_string(),
         iat: now,
         exp: now + 600,
     };
@@ -405,14 +468,25 @@ async fn unknown_kid_reloads_keys() {
     let token = sign_access(&other, &claims);
     assert_eq!(whoami(&auth, &token).await.status, 200, "the unknown kid loads the keys");
     assert_eq!(auth.auth().keys().signer_kid(), second);
-    // A third key within 10 s: no second load.
-    auth.clock().advance(Duration::from_secs(9));
-    other.rotate(auth.database(), auth.auth().master()).expect("a key");
-    let third = sign_access(&other, &claims);
-    let refused = whoami(&auth, &third).await;
-    assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_token"), "at most one load in 10 s");
+    // Review 10, item 8: the limit is per kid. A token with a kid that no key has takes its load; 1 s later a new real
+    // key still loads for its own kid.
     auth.clock().advance(Duration::from_secs(1));
-    assert_eq!(whoami(&auth, &third).await.status, 200, "10 s after the first load");
+    let bogus =
+        signed_token(&auth, &json!({"alg": "EdDSA", "typ": "at+jwt", "kid": "BOGUSKID"}), &serde_json::to_value(&claims).expect("json"));
+    assert_eq!(code(&whoami(&auth, &bogus).await), "invalid_token");
+    auth.clock().advance(Duration::from_secs(1));
+    let third_kid = other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    let third = sign_access(&other, &claims);
+    assert_eq!(whoami(&auth, &third).await.status, 200, "another kid loads, also inside the 10 s of the bogus kid");
+    assert!(auth.auth().keys().public_key(&third_kid).is_some());
+    // At most one load in 1 s in all: a fourth key in the same second waits for the next second.
+    let fourth_kid = other.rotate(auth.database(), auth.auth().master()).expect("a key");
+    let fourth = sign_access(&other, &claims);
+    let refused = whoami(&auth, &fourth).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_token"), "at most one load in 1 s");
+    auth.clock().advance(Duration::from_secs(1));
+    assert_eq!(whoami(&auth, &fourth).await.status, 200, "1 s later");
+    assert!(auth.auth().keys().public_key(&fourth_kid).is_some());
 }
 
 /// Spec 7.1 and spec 28: after `ferrobase data new-id` (a new database id) and a restart, an old access token is

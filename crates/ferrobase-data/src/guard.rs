@@ -36,8 +36,8 @@ pub struct AuthGuard {
     /// The private table that the triggers of [`AuthGuard::triggers`] fill, and that the writer empties after each
     /// write path (ruling R-f).
     pub changes_table: &'static str,
-    /// The triggers of the auth crate. A statement of one of them may insert into `changes_table`, and read and delete
-    /// rows of a private table, also outside the scope. No statement outside the scope makes a trigger of this name.
+    /// The triggers of the auth crate. A statement of one of them may insert into `changes_table`, and read, update and
+    /// delete rows of a private table, also outside the scope. No statement outside the scope makes a trigger of this name.
     pub triggers: &'static [&'static str],
 }
 
@@ -166,7 +166,8 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 /// Outside the scope it refuses:
 /// - an `UPDATE` of `users.id` (ids do not change) or of a column of [`AuthGuard::users_columns`];
 /// - a read, insert, update or delete of a private table, but for the statements of the listed triggers (their insert
-///   into the changes table, and their read and delete of private rows when a user goes). The accessor is taken only
+///   into the changes table, and their read, update and delete of private rows when a user goes: the update erases
+///   the refresh secrets of the user's sessions, review of Task 10, item 1). The accessor is taken only
 ///   for a listed name, and no view can have such a name: a view with one is refused here, and `install` refuses a
 ///   database that has one;
 /// - a write of the `AUTOINCREMENT` counters (`sqlite_sequence`): no private table has one, and the counter of an app
@@ -222,7 +223,13 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
                 denied(table_name, None)
             }
         }
-        AuthAction::Update { table_name, column_name } if private(table_name) => denied(table_name, Some(column_name)),
+        AuthAction::Update { table_name, column_name } if private(table_name) => {
+            if listed_trigger {
+                Ok(())
+            } else {
+                denied(table_name, Some(column_name))
+            }
+        }
         AuthAction::CreateTable { table_name }
         | AuthAction::CreateTempTable { table_name }
         | AuthAction::Analyze { table_name }

@@ -98,8 +98,8 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 | Table | Columns | Keys and indexes |
 |---|---|---|
 | `_credentials` | `user` (cascade), `email` (text, null), `username` (text, null), `password` (PHC text, null), `password_at` | PK `user`; unique `email`; unique `username` |
-| `_sessions` | `id` (22 characters: 16 random bytes in base64url), `user` (text, no foreign key), `kind` (`user` or `impersonation`), `actor` (null), `actor_session` (null), `method`, `created_at`, `last_used_at`, `proved_at`, `mfa_at` (null), `refresh_hash` (blob, null), `prev_hash` (blob, null), `prev_until` (null), `expires_at`, `ended_at` (null), `ended_reason` (null), `user_agent` (at most 256 characters), `ip` (cut), `grace_pair` (blob, null: the pair of tokens of the last rotation, encrypted, until `prev_until`; section 8), `tokens_until` (the latest `exp` of an access token of the session, in milliseconds; section 9.4), `grace_replays` (the replays of the previous token in this grace time; 0 at each rotation; section 8) | PK `id`; unique `refresh_hash`; index `prev_hash`; index `(user, ended_at)`; index `ended_at`; index `actor_session`; index `prev_until` where `grace_pair` is not null |
-| `_refresh_tokens` | `hash` (blob: SHA-256 of a refresh token), `session` | PK `hash`; index `session`. The family of a session: each refresh token that the session gave (section 8). The trim deletes the rows with their session |
+| `_sessions` | `id` (22 characters: 16 random bytes in base64url), `user` (text, no foreign key), `kind` (`user` or `impersonation`), `actor` (null), `actor_session` (null), `method`, `created_at`, `last_used_at`, `proved_at`, `mfa_at` (null), `refresh_hash` (blob, null), `prev_hash` (blob, null), `prev_until` (null), `expires_at`, `ended_at` (null), `ended_reason` (null), `user_agent` (at most 256 characters), `ip` (cut), `grace_pair` (blob, null: the pair of tokens of the last rotation, encrypted, until `prev_until`; section 8), `tokens_until` (the latest `exp` of an access token of the session, in milliseconds; section 9.4), `grace_replays` (the replays of the previous token in this grace time; 0 at each rotation; section 8), `generation` (the generation of the current refresh token; section 8) | PK `id`; unique `refresh_hash`; index `prev_hash`; index `(user, ended_at)`; index `ended_at`; index `actor_session`; index `prev_until` where `grace_pair` is not null |
+| `_refresh_tokens` | `hash` (blob: SHA-256 of a refresh token), `session`, `generation` | PK `hash`; index `(session, generation)`. The family of a session: the refresh tokens of its last 50 generations (section 8). The trim deletes the rows with their session; a delete of the user deletes them at once |
 | `_auth_tokens` | `hash` (blob), `kind` (`reset`, `verify`, `email_change`, `invite`), `user` (cascade), `sent_to`, `new_email` (null), `created_by` (null), `created_at`, `expires_at` | PK `hash`; unique `(user, kind)`; index `expires_at` |
 | `_pending` | `hash` (blob), `user` (cascade), `purpose` (`mfa_verify`, `mfa_enrol`), `method`, `tries`, `secret` (blob, null: the TOTP secret of an enrolment that is not complete), `created_at`, `expires_at` | PK `hash`; index `user`; index `expires_at` |
 | `_otp` | `id` (22 characters), `user` (cascade), `code_mac` (blob), `tries`, `expires_at` | PK `id`; unique `user`; index `expires_at` |
@@ -117,7 +117,7 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 
 - **No trigger on a private table.** `install` makes none. At each start it drops each trigger on a private table (a migration can make one before the guard is set), and the log names each (review of Task 8, item 5). Such a trigger would run with the rights of each auth write.
 - **Why no foreign key (ruling after Task 6; the owner can veto).** A foreign key makes SQLite read each child table when it prepares a `DELETE FROM users` (the foreign key check), and a cascade adds a delete of the child table. SQLite gives these reads and deletes to the authorizer with no trigger name. The guard of section 5.5 must refuse each read of a private table outside the auth scope, so with a foreign key a delete of a user by server code would fail, and section 5.5 allows that delete. The statements of a listed trigger pass the guard. The test `the_delete_trigger_covers_each_private_table_with_a_user_column` lists each private table that has a `user` column, and fails when the trigger does not delete its rows and this section does not keep them. A new private table with a `user` column goes into the trigger or into the list below.
-- `_sessions.user`, `_auth_events.user`, `_oauth_flows.user` and `_impersonation_commits.user` are not "cascade". The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4); the events and the impersonation commits stay as history; a provider flow ends at its `expires_at`.
+- `_sessions.user`, `_auth_events.user`, `_oauth_flows.user` and `_impersonation_commits.user` are not "cascade". The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4). The secrets of those sessions go at once (review of Task 10, item 1): the trigger deletes their `_refresh_tokens` rows and sets `refresh_hash`, `prev_hash`, `prev_until` and `grace_pair` to null, so that no token of the user refreshes. Auth then ends the sessions with its clock: the op of the delete in its transaction, Task 15 at the commit of any other path, and the hourly trim for a live session whose user is gone (the reason `deleted`). So each access token of the user is refused through the ended-session set. The events and the impersonation commits stay as history; a provider flow ends at its `expires_at`.
 - Each hash column holds SHA-256 of the full token text. The `code_mac` column of `_otp` holds HMAC-SHA-256 with the code key (section 10).
 
 ### 5.3 Sign-in names
@@ -176,7 +176,7 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 | Token | Form | Life | Stored |
 |---|---|---|---|
 | Access | A JWT | 10 minutes (`auth.accessTokenSeconds`); 60 minutes for impersonation | Not stored |
-| Refresh | `fb_rt_` and 32 random bytes in base64url | Until the session ends | SHA-256, in `_sessions` |
+| Refresh | `fb_rt_<session id>.<generation>.<32 random bytes in base64url>` (review of Task 10, item 3: the session and the rotation are public; the random part is the secret) | Until the session ends | SHA-256, in `_sessions` and `_refresh_tokens` |
 | Pending step | `fb_mfa_` and 32 random bytes | 5 minutes (verify), 15 minutes (enrol) | SHA-256, in `_pending` |
 | Mail token | `fb_reset_`, `fb_verify_`, `fb_email_`, `fb_invite_` and 32 random bytes | Section 15 | SHA-256, in `_auth_tokens` |
 | Setup token | `fb_setup_` and 16 random bytes | Until the first superuser, or the next start | SHA-256, in memory only |
@@ -189,8 +189,8 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 ### 7.1 The access token
 
 - Header: `{"alg": "EdDSA", "typ": "at+jwt", "kid": "<kid>"}`.
-- Claims: `iss` (the public URL), `aud` (the database id, as decimal text), `sub` (the user id), `sid` (the session id), `iat`, `exp`. There is no role and no scope in the token (D6): the server reads the role from the database at `hello`.
-- The server signs with ed25519. The check accepts only `alg` `EdDSA` and `typ` `at+jwt`, a `kid` that it holds, the own `iss` and `aud`, a `sub` and a `sid` that are not empty, an `exp` that is not before `iat` and at most the longest token life after it (the larger of `auth.accessTokenSeconds` and `auth.impersonation.minutes`; review of Task 9, item 5), an `exp` in the future (no leeway), and a `sid` that is not in the ended-session set (section 9.4). The algorithm is not read from the token to select code (RFC 8725).
+- Claims: `iss` (the public URL), `aud` (the database id, as decimal text), `sub` (the user id), `sid` (the session id), `knd` (the kind of the session: `user` or `impersonation`; review of Task 10, item 6), `iat`, `exp`. There is no role and no scope in the token (D6): the server reads the role from the database at `hello`. The kind of a session never changes, so the token carries it, and a route reads no row to know it (section 9.4); a route that `ROUTES` does not open to an impersonation session answers `not_allowed` to one.
+- The server signs with ed25519. The check accepts only `alg` `EdDSA` and `typ` `at+jwt`, a `kid` that it holds, the own `iss` and `aud`, a `sub` and a `sid` that are not empty, a `knd` of `user` or `impersonation`, an `exp` that is not before `iat` and at most the longest token life after it (the larger of `auth.accessTokenSeconds` and `auth.impersonation.minutes`; review of Task 9, item 5), an `exp` in the future (no leeway), and a `sid` that is not in the ended-session set (section 9.4). The algorithm is not read from the token to select code (RFC 8725).
 - A database restore with a new database id (`ferrobase data new-id`) changes `aud`, so each old access token fails. The sessions stay.
 
 ### 7.2 Where a token goes
@@ -219,7 +219,8 @@ ended (the row stays 30 days, then the trim deletes it)
 - **Limits (D7).** The idle limit is 30 days from `last_used_at`. The absolute limit is 180 days from `created_at`. Both are settings. `expires_at` holds the absolute limit.
 - **`last_used_at`** is written at most one time in 5 minutes for a session (D8). A refresh, a `hello`, a `token` frame and an HTTP request with the access token count as use. The writes of many sessions go to the writer in one batch.
 - **Refresh (R3) rotates.** The server makes a new refresh token, stores its hash in `refresh_hash`, moves the old hash to `prev_hash`, and sets `prev_until` to now plus 30 seconds (`auth.refreshGraceSeconds`). The new pair (the refresh token and the access token of the answer) is kept in `grace_pair`, encrypted with the sub-key `ferrobase/1/wrap/refresh-grace`, until `prev_until`. Then it is erased (by the next refresh of any session, and by the trim). With a grace time of 0, no pair is kept.
-- **The token family (review of Task 9, item 1).** The hash of each refresh token that a session gives is a row of `_refresh_tokens`. A refresh finds the session through the family.
+- **The token family (review of Task 9, item 1; bound: review of Task 10, item 3).** The hash of each refresh token that a session gives is a row of `_refresh_tokens`, with its generation (0 at the start, one more at each rotation; `_sessions.generation` holds the current one). A refresh finds the session through the family. The family keeps the rows of the last 50 generations only (`FAMILY_KEPT`), so a session that rotates often does not grow the table. The detection of reuse stays exact: the text of a refresh token names its session and its generation, so a token older than the kept rows is still known. When a presented token matches no row, names a live session, and its generation is at or below the current generation minus 50, it is reuse. A token that names a generation inside the kept rows and matches no row is unknown (`invalid_refresh`, no other effect), because only a holder of a real token can make a hash match. The cost: a person who knows a session id can end that session with a made-up token of an old generation. A session id is in the access tokens of the session, R9 and the events, so this person already holds a token of the user or is a superuser.
+- **The grace time is measured from the rotation (review of Task 10, item 4).** A replay counts only while `prev_until - refreshGraceSeconds <= now < prev_until`: a clock that went back after the rotation does not stretch it. A pair past its grace time is never used; the first refresh of any session after the grace time and the hourly trim erase it.
 - **The grace time: replays for each channel (review of Task 9, item 2; ruling after Task 10).** The previous token before `prev_until` gets back exactly the pair that was made for it, with no event: the refresh token (for a browser, in the cookie again) and the access token of the lost answer. The limit of replays is per channel: a refresh cookie can replay up to 5 times, because browser tabs race on the same cookie; a refresh token in the body replays one time. `grace_replays` counts the replays. Each replay gets the same pair. One more replay than the channel allows is reuse. Example: three tabs that send the old cookie all get the pair of the first and stay signed in. A body token that is replayed two times ends the session. The cost: a thief with the cookie gets 4 more replays inside the grace time, and a thief who has the cookie already holds the session.
 - **Reuse.** A token of the session's family that is not the current token, and is not the previous token in its one replay, ends that session with the reason `reuse`, closes its sockets and writes the event `session.reuse`: an older token, the previous token after `prev_until`, or the previous token after its replay. So a thief who rotates two times with a stolen token cannot keep the session when the owner uses an old token. The answer is `invalid_refresh`. A token that matches no row is `invalid_refresh` with no other effect.
 - A refresh checks the user: a disabled or deleted user gets `user_disabled` or `invalid_refresh`, and the session ends (N12).
@@ -317,12 +318,13 @@ The server sends the `error` frame with the code before the close frame of 4002 
 | `ferrobase/1/wrap/oauth` | Encrypts provider client secrets and the PKCE verifier of a flow |
 | `ferrobase/1/wrap/refresh-grace` | Encrypts the pair of tokens of a session's last rotation for its grace time (section 8). A master key rotation erases these pairs: each lives at most 120 s, and a replay that finds none is reuse |
 | `ferrobase/1/mac/code` | The keyed hash of OTP codes |
-| `ferrobase/1/mac/throttle` | The keyed hash of names in the throttle maps and in log lines |
+| `ferrobase/1/mac/throttle` | The keyed hash of names in the throttle maps |
+| `ferrobase/1/mac/log-name` | The keyed hash of an unknown sign-in name in a log line (review of Task 10, item 8): a log line holds no key of the throttle maps |
 | `ferrobase/1/sign/file-url` | Reserved for part 1e |
 
 Encryption at rest is XChaCha20-Poly1305 with a random nonce of 24 bytes. The table name and the row's key are the associated data, so a value cannot move to another row.
 
-**Signing keys.** A row of `_signing_keys` for each key. The newest row that is not retired signs. The server loads the keys at start, loads them again each 60 s, and loads them again (at most one time in 10 s) when a token names a `kid` that it does not hold.
+**Signing keys.** A row of `_signing_keys` for each key. The newest row that is not retired signs. The server loads the keys at start, loads them again each 60 s, and loads them again when a token names a `kid` that it does not hold: at most one time in 10 s for one `kid`, and at most one time in 1 s in all, on a blocking thread (review of Task 10, item 8). So a made-up `kid` does not block the load of a real new key.
 
 **Rotation.**
 
@@ -682,7 +684,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 ### 19.3 Step-up
 
 - `_sessions.proved_at` is the time of the last full proof. A sign-in sets it. R8 and a `reauth` provider flow set it again.
-- A `step` route requires `now - proved_at <= 10 minutes` (`auth.stepUpMinutes`). Else it answers `reauth_required`, and the app asks the user to prove again.
+- A `step` route requires `0 <= now - proved_at <= 10 minutes` (`auth.stepUpMinutes`). Else it answers `reauth_required`, and the app asks the user to prove again. A proof "in the future" (the clock went back after it) is no proof (review of Task 10, item 5).
 - A proof in R8 is the user's first factor: the password; or, for a user with no password, an OTP code (when OTP is on) or the provider flow. When TOTP is enrolled, R8 also needs a TOTP code or a recovery code. A failure counts in class A.
 - The `step` routes: R12, R17, R25 (with a bearer), R27, R28, R30, R33, R34 (purpose `link`), R38, R43 (the field `superuser`), R44, R45, R46, R50, R52, R53.
 - An API token and an impersonation session have no `proved_at` and never pass.
@@ -794,7 +796,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 
 - Each event is a row of `_auth_events`, written in the same transaction as the change that it records.
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name.
-- A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot make the writer busy.
+- A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot fill the log. The bound counts the rows in the database from the start of the window; a success or a restart does not clear it. Past the bound, one `sign_in.failed_suppressed` row of the window holds the count of the further failures, so no failure goes unrecorded.
 - A user reads the own events (R11). A superuser reads all (R48). The row keeps the cut IP and the user agent.
 - Rows are kept 1 year: 365 days (`auth.eventKeepDays`; the owner's answer).
 - A change through the control socket or by the CLI has the actor `cli`, and its detail holds the uid of the caller.
@@ -803,6 +805,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 |---|---|---|
 | `sign_in` | A session starts | The method, and whether a second factor was used |
 | `sign_in.failed` | A wrong password, OTP or second factor for a known user | The method |
+| `sign_in.failed_suppressed` | A failure of a known user past the bound of `sign_in.failed` rows in the window (review of Task 10, item 2). One row for each user and window; each further failure adds one to its count | The method; `count` |
 | `sign_out` | R4, R10 | |
 | `sign_out.all` | R5, R47 | Whether API tokens were revoked; the actor |
 | `session.reuse` | A refresh token is used again after the grace time | The session |

@@ -146,10 +146,11 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         let bytes = Bytes::from_request(request, state).await.map_err(|_| too_large())?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        // A key given two times in one object is not valid JSON here (review 10, item 8).
+        let value = crate::json::parse_unique(&bytes).map_err(|error| {
             let what = match error.classify() {
                 serde_json::error::Category::Eof => "the body is empty or ends early",
-                _ => "the body is not valid JSON",
+                _ => "the body is not valid JSON, or has a key two times in one object",
             };
             invalid_request(format!("{what} (line {}, column {})", error.line(), error.column()))
         })?;

@@ -155,7 +155,7 @@ fn install_makes_each_table() {
                 (false, "prev_until"),
             ],
         ),
-        ("_refresh_tokens", &[(false, "session")]),
+        ("_refresh_tokens", &[(false, "session,generation")]),
         ("_auth_tokens", &[(true, "user,kind"), (false, "expires_at")]),
         ("_pending", &[(false, "user"), (false, "expires_at")]),
         ("_otp", &[(true, "user"), (false, "expires_at")]),
@@ -488,6 +488,74 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
             assert!(rows("gone") >= 1, "{table}: the rows of the user stay");
         }
     }
+}
+
+/// The private tables that point at a user through a session (a `session` column) and whose rows go with the user's
+/// sessions: the refresh token family (review 10, item 1).
+const SESSION_ROWS_DELETED: &[&str] = &["_refresh_tokens"];
+
+/// The private tables with a `session` column whose rows stay after the user goes: history.
+const SESSION_ROWS_KEPT: &[&str] = &["_auth_events", "_impersonation_commits"];
+
+/// Review 10, item 1: a delete of a user, also by raw SQL, takes the refresh token family of each session of the user
+/// and erases its refresh hashes and its sealed grace pair, so that no token of the user refreshes. The session rows
+/// stay (spec 29a: "the rows stay as ended"); auth ends them with its clock, so that the ended-session set has them.
+#[test]
+fn the_delete_trigger_covers_each_table_that_points_at_a_session() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let with_session: Vec<&'static str> =
+        PRIVATE_TABLES.iter().copied().filter(|table| columns(&db, table).iter().any(|(name, _, _)| name == "session")).collect();
+    assert!(!with_session.is_empty());
+    for table in &with_session {
+        assert!(
+            SESSION_ROWS_DELETED.contains(table) || SESSION_ROWS_KEPT.contains(table),
+            "{table} has a session column: add it to users_auth_change_delete, or to the kept list with the reason"
+        );
+    }
+    for table in SESSION_ROWS_DELETED.iter().chain(SESSION_ROWS_KEPT) {
+        assert!(with_session.contains(table), "{table} is listed but has no session column");
+    }
+    system(&db, vec![user("gone", false, false), user("stays", false, false)]).expect("users");
+    let (gone, stays) = (id("gone"), id("stays"));
+    db.system_write(Vec::new(), move |tx| {
+        for (who, session) in [(&gone, "session-gone"), (&stays, "session-stays")] {
+            tx.execute(
+                "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, refresh_hash, prev_hash, \
+                 prev_until, expires_at, user_agent, ip, grace_pair, tokens_until) \
+                 VALUES (?1, ?2, 'user', 'password', 0, 0, 0, ?3, ?4, 1, 1, '', '', x'01', 0)",
+                rusqlite::params![session, who, format!("{session}-current").into_bytes(), format!("{session}-prev").into_bytes()],
+            )?;
+            for n in 0..3 {
+                tx.execute(
+                    "INSERT INTO _refresh_tokens (hash, session) VALUES (?1, ?2)",
+                    rusqlite::params![format!("{session}-{n}").into_bytes(), session],
+                )?;
+            }
+        }
+        Ok::<(), WriteError>(())
+    })
+    .expect("the sessions");
+    raw_for(&db, "DELETE FROM users WHERE id = ?1", "gone").expect("raw delete");
+    let family = |session: &'static str| -> i64 {
+        db.auth_read(move |conn| conn.query_row("SELECT count(*) FROM _refresh_tokens WHERE session = ?1", [session], |r| r.get(0)))
+            .expect("count")
+    };
+    assert_eq!(family("session-gone"), 0, "the family of a session of the gone user");
+    assert_eq!(family("session-stays"), 3, "the family of another user stays");
+    let secrets = |session: &'static str| -> (bool, i64) {
+        db.auth_read(move |conn| {
+            conn.query_row(
+                "SELECT refresh_hash IS NULL AND prev_hash IS NULL AND prev_until IS NULL AND grace_pair IS NULL, count(*) \
+                 FROM _sessions WHERE id = ?1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .expect("read")
+    };
+    assert_eq!(secrets("session-gone"), (true, 1), "the row stays, with no refresh hash and no grace pair");
+    assert_eq!(secrets("session-stays"), (false, 1), "another user's session is not touched");
 }
 
 #[test]

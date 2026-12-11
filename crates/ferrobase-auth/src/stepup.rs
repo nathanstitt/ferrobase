@@ -131,7 +131,10 @@ impl Auth {
             })
             .map_err(storage)?;
         let proved_at = proved_at.ok_or_else(session_ended)?;
-        if self.timer.now_ms().saturating_sub(proved_at) > self.step_up_ms() {
+        // A proof "in the future" (the clock went back after it) is no proof: its age is never negative (review 10,
+        // item 5).
+        let age = self.timer.now_ms().saturating_sub(proved_at);
+        if !(0..=self.step_up_ms()).contains(&age) {
             return Err(AuthError::new("reauth_required", 403, "the route needs a proof of the last minutes; call /reauth"));
         }
         Ok(())
