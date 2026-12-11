@@ -390,6 +390,35 @@ fn a_source_map_over_the_limit_leaves_the_stacks_unmapped_with_one_warn_event() 
     println!("large map: ok");
 }
 
+/// Review 6 of 3a, item 6: a thrown message with a lone surrogate keeps its text, with U+FFFD in the place of each
+/// lone surrogate; a `FerrobaseError`'s fields too. Before the fix the message read failed and the call gave the name
+/// of the error (`Error`). Mutation: the message is read as a strict UTF-8 text → `Error`.
+#[test]
+fn a_thrown_message_with_a_lone_surrogate_keeps_its_text() {
+    let runtime = tokio_runtime();
+    let pool = pool(
+        "jobs.define('surrogate', () => { throw new Error('t\\uD800x\\uDFFF end') })
+jobs.define('ferrobase', () => { const error = new Error('m\\uD800'); error.name = 'FerrobaseError'; error.code = 'rejected'; error.reason = 'r\\uDC00'; throw error })
+jobs.define('value', () => { throw 'v\\uD800' })
+",
+        shared_settings(1, 2),
+    );
+    match runtime.block_on(pool.run_for_tests("surrogate", "null")) {
+        Err(CallError::Thrown { message, .. }) => assert_eq!(message, "t\u{FFFD}x\u{FFFD} end"),
+        other => panic!("the job gave {other:?}"),
+    }
+    match runtime.block_on(pool.run_for_tests("ferrobase", "null")) {
+        Err(CallError::Thrown { message, code, .. }) => {
+            assert_eq!((message.as_str(), code.as_deref()), ("m\u{FFFD}", Some("rejected")));
+        }
+        other => panic!("the job gave {other:?}"),
+    }
+    match runtime.block_on(pool.run_for_tests("value", "null")) {
+        Err(CallError::Thrown { message, .. }) => assert_eq!(message, "v\u{FFFD}"),
+        other => panic!("the job gave {other:?}"),
+    }
+}
+
 #[test]
 fn run_for_tests_of_an_unknown_job_is_an_error() {
     let runtime = tokio_runtime();

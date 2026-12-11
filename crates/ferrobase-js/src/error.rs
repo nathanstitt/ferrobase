@@ -129,8 +129,8 @@ impl Thrown {
             return Thrown::OutOfMemory;
         }
         if let Some(exception) = thrown.as_exception() {
-            let name: Option<String> = exception.get("name").ok();
-            let message = exception.message();
+            let name = property_text(exception, "name");
+            let message = property_text(exception, "message");
             if name.as_deref() == Some("InternalError") && message.as_deref() == Some("out of memory") {
                 return Thrown::OutOfMemory;
             }
@@ -141,7 +141,7 @@ impl Thrown {
                     (Some(name), None) => name,
                     (None, None) => "the script threw an error with no message".to_string(),
                 };
-                if let Some(frames) = exception.stack().filter(|frames| !frames.is_empty()) {
+                if let Some(frames) = property_text(exception, "stack").filter(|frames| !frames.is_empty()) {
                     text.push('\n');
                     text.push_str(frames.trim_end());
                 }
@@ -193,22 +193,52 @@ fn read_end(thrown: rquickjs::Value<'_>) -> CallEnd {
             stack: String::new(),
         };
     };
-    let name: Option<String> = exception.get("name").ok();
+    let name = property_text(exception, "name");
     let ferrobase = name.as_deref() == Some("FerrobaseError");
     let text = |key: &str| -> Option<String> {
         if !ferrobase {
             return None;
         }
-        exception.get::<_, Option<String>>(key).ok().flatten().map(|text| cut(text, MAX_THROWN_BYTES))
+        property_text(exception, key).map(|text| cut(text, MAX_THROWN_BYTES))
     };
-    let message = exception.message().or(name).unwrap_or_else(|| "the script threw an error with no message".to_string());
+    let message = property_text(exception, "message").or(name).unwrap_or_else(|| "the script threw an error with no message".to_string());
     CallEnd::Thrown {
         code: text("code"),
         reason: text("reason"),
         field: text("field"),
         message: cut(message, MAX_THROWN_BYTES),
-        stack: cut(exception.stack().unwrap_or_default(), MAX_THROWN_BYTES),
+        stack: cut(property_text(exception, "stack").unwrap_or_default(), MAX_THROWN_BYTES),
     }
+}
+
+/// The text of the property `key` of `object` when it is a string, with each lone surrogate as U+FFFD (review 6 of 3a,
+/// item 6); `None` for another value, or when the read throws.
+fn property_text(object: &rquickjs::Object<'_>, key: &str) -> Option<String> {
+    object.get::<_, rquickjs::Value>(key).ok().and_then(|value| value.as_string().and_then(lossy_text))
+}
+
+/// The text of a JS string, with each lone surrogate as one U+FFFD. QuickJS writes a lone surrogate as its three bytes
+/// of WTF-8 (`ED A0..BF ..`), which a strict UTF-8 read refuses. `None` when the engine gives no text.
+pub(crate) fn lossy_text(text: &rquickjs::String<'_>) -> Option<String> {
+    let converted = text.clone().to_cstring().ok()?;
+    Some(wtf8_lossy(converted.as_bytes()))
+}
+
+/// `bytes` of WTF-8 as text: each encoded surrogate becomes one U+FFFD, and each other byte that is not UTF-8 as
+/// `String::from_utf8_lossy` reads it.
+pub(crate) fn wtf8_lossy(bytes: &[u8]) -> String {
+    let mut clean = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == 0xED && bytes.get(at + 1).is_some_and(|next| (0xA0..=0xBF).contains(next)) && bytes.get(at + 2).is_some() {
+            clean.extend_from_slice("\u{FFFD}".as_bytes());
+            at += 3;
+        } else {
+            clean.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&clean).into_owned()
 }
 
 /// The end of a call whose function failed with `error`, read inside the context: the thrown value of an exception.
@@ -223,7 +253,11 @@ fn thrown_text(thrown: rquickjs::Value<'_>) -> String {
     if thrown.is_undefined() {
         return "the script threw undefined".into();
     }
-    thrown.get::<rquickjs::Coerced<String>>().map_or_else(|_| "the script threw a value with no text".into(), |text| text.0)
+    thrown
+        .get::<rquickjs::Coerced<rquickjs::String>>()
+        .ok()
+        .and_then(|text| lossy_text(&text.0))
+        .unwrap_or_else(|| "the script threw a value with no text".into())
 }
 
 /// The message of a thrown JS value, or the Rust-side error text when nothing was thrown.
@@ -232,10 +266,10 @@ pub(crate) fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
         return error.to_string();
     }
     let thrown = ctx.catch();
-    if let Some(message) = thrown.as_exception().and_then(rquickjs::Exception::message) {
+    if let Some(message) = thrown.as_exception().and_then(|exception| property_text(exception, "message")) {
         return message;
     }
-    thrown.into_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "hook threw a non-error value".into())
+    thrown.as_string().and_then(lossy_text).unwrap_or_else(|| "hook threw a non-error value".into())
 }
 
 /// `text` with each control character escaped, so that a text of server code cannot start a new line or send a
@@ -296,5 +330,13 @@ mod tests {
         assert_ne!(escape_control("x\\u{1b}", usize::MAX), escape_control("x\u{1b}", usize::MAX));
         // A cut never ends in a part of the escape of a backslash.
         assert_eq!(escape_cut("ab\\", 3), ("ab".to_string(), true));
+    }
+
+    /// Review 6 of 3a, item 6: each encoded surrogate of WTF-8 is one U+FFFD; other text stays.
+    #[test]
+    fn a_lone_surrogate_is_one_replacement_character() {
+        assert_eq!(wtf8_lossy(b"t\xED\xA0\x80x\xED\xBF\xBF end"), "t\u{FFFD}x\u{FFFD} end");
+        assert_eq!(wtf8_lossy("é😀".as_bytes()), "é😀");
+        assert_eq!(wtf8_lossy(b"a\xED\xA0"), "a\u{FFFD}\u{FFFD}");
     }
 }

@@ -860,7 +860,7 @@ fn bounded(value: &Value<'_>, limit: usize) -> rquickjs::Result<Bounded> {
     if bytes.len() > limit {
         return Ok(Bounded::TooLong);
     }
-    Ok(Bounded::Text(String::from_utf8_lossy(bytes).into_owned()))
+    Ok(Bounded::Text(crate::error::wtf8_lossy(bytes)))
 }
 
 /// The first `limit` bytes of the text `value` at most (a cut character becomes U+FFFD), with no copy of the rest.
@@ -870,7 +870,7 @@ fn cut_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<String>>
     };
     let converted = text.clone().to_cstring()?;
     let bytes = converted.as_bytes();
-    Ok(Some(String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]).into_owned()))
+    Ok(Some(crate::error::wtf8_lossy(&bytes[..bytes.len().min(limit)])))
 }
 
 /// The text `value` cut to at most `limit` bytes at a character border, with no copy of the rest, and true when it was
@@ -886,8 +886,9 @@ fn log_text(value: &Value<'_>, limit: usize) -> rquickjs::Result<Option<(String,
     let text = match std::str::from_utf8(head) {
         Ok(text) => text.to_string(),
         // The limit fell inside a character: the text ends before it.
-        Err(error) if error.error_len().is_none() => String::from_utf8_lossy(&head[..error.valid_up_to()]).into_owned(),
-        Err(_) => String::from_utf8_lossy(head).into_owned(),
+        Err(error) if error.error_len().is_none() => crate::error::wtf8_lossy(&head[..error.valid_up_to()]),
+        // A lone surrogate is one U+FFFD (review 6 of 3a, item 6).
+        Err(_) => crate::error::wtf8_lossy(head),
     };
     Ok(Some((text, cut)))
 }
