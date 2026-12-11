@@ -273,6 +273,9 @@ test('an offline edit of a note that another user deleted leaves the screen and 
     await toggleOf(alice.page, title).click()
     await rowWithTitle(carol.page, title).locator('[data-testid^="note-delete-"]').click()
     await expect(rowWithTitle(carol.page, title)).toHaveCount(0)
+    // Carol's row leaves her screen at once, before her delete is on the wire; her queue is empty only after the server's
+    // answer. Without this wait Alice's edit can reach the server first and apply (seen under load).
+    await expect(carol.page.getByTestId('queue-entries')).toHaveText('0')
     // While Alice is offline her change stays on the screen (fact O15): the row, with her edit.
     await expect(toggleOf(alice.page, title)).toHaveText('Make public')
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('1')
