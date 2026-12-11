@@ -11,8 +11,13 @@ import type { Condition } from './wire.ts'
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
  * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
  * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
+ * Version 6 holds the additions of three parts (no release spoke 6 before them):
+ * - 1d, full-text search (1d spec sections 8 and 13): the `search` of `sub`, the key `_snippets` of a row, the
+ *   `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`;
+ * - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
+ * - 3a, the JS runtime (when it merges): the `field` and `reason` of the error of a failed write, and its codes.
  */
-export const PROTOCOL_VERSION = 5
+export const PROTOCOL_VERSION = 6
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -100,6 +105,26 @@ export type WriteOp =
     | { op: 'update'; collection: string; id: string; set: Row }
     | { op: 'delete'; collection: string; id: string }
 
+/** One snippet of a search: a field of the search index and the most tokens of the snippet (1 to 64). */
+export interface SnippetSpec {
+    field: string
+    tokens: number
+}
+
+/**
+ * The `search` of a `sub` (protocol 6, 1d spec section 8.1). `text`: at most 256 bytes of UTF-8, no NUL, at most
+ * 16 pieces; every such text is valid. `prefix`: the last term is a prefix. `fields`: 1 or more fields of the index,
+ * each one time (leave it out to search every field). `snippets`: at most 2. A row of the answer then has
+ * `_snippets`: for each asked field whose value is not null, a list of strings where the strings at the odd places
+ * are hits.
+ */
+export interface SearchSpec {
+    text: string
+    prefix?: boolean
+    fields?: string[]
+    snippets?: SnippetSpec[]
+}
+
 export type ClientMessage =
     | {
           t: 'hello'
@@ -120,6 +145,8 @@ export type ClientMessage =
      * `expand` (1 to 16 paths) asks for the related rows of each path: the answers carry `expanded`.
      * A sub has exactly one of `where` and `keys`. With `keys` it is a key subscription (2b spec section 9): the
      * rows whose `field` is one of `values`; it has no order and no window.
+     * `search` (protocol 6) is joined to `where` with "and"; a sub with it has `orderBy` and `limit`, no `keys`,
+     * `expand` or `until`, and the server ignores its `since` (the answer is a `snapshot`).
      */
     | {
           t: 'sub'
@@ -132,6 +159,7 @@ export type ClientMessage =
           until?: UntilValue
           since?: number
           expand?: string[]
+          search?: SearchSpec
       }
     /**
      * Changes the set of the key subscription `sub` (2b spec section 9.4). `n` is larger for each `keys` of the
@@ -182,14 +210,26 @@ export interface WireLimits {
 }
 
 export type ServerMessage =
-    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean; limits: WireLimits }
+    | {
+          t: 'ready'
+          protocol: number
+          seq: number
+          schemaVersion: string
+          session: string
+          resumed: boolean
+          /** The server's clock in ms since the Unix epoch, read after `seq`: the queue measures the age of a write key with it. */
+          time: number
+          limits: WireLimits
+      }
     /** The answer to `ping`. */
     | { t: 'pong' }
     /**
      * `until`: the end of the window of an ordered sub, when it has one; absent for an open window and for a sub with no order.
      * `expanded`: only for a sub with `expand`, one entry for each node, in breadth-first order.
+     * `ignored`: only for a sub with `search`, the terms of its text that the analyzer ignores (with `trigram`, a term of
+     * 1 or 2 characters), in the order of the text; absent when there is none.
      */
-    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue; expanded?: ExpandedNode[] }
+    | { t: 'snapshot'; sub: string; rows: Row[]; seq: number; until?: UntilValue; expanded?: ExpandedNode[]; ignored?: string[] }
     /**
      * The answer to a `sub` with `since`: what changed for the subscription after `since`, up to `seq`.
      * The client upserts `rows` and removes each id of `deletes` that the subscription holds (an id that
@@ -246,6 +286,11 @@ export type ServerMessage =
  * `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID,
  * an empty `values` in `sub`, more than 10 000 values or 1 MiB of value text, a field that is not allowed).
  * `forbidden`: the user may not read what a `keys` asks for.
+ * `invalid_search` (protocol 6): the server refuses the `search` of a `sub`: the collection has no search index; the sub
+ * has `keys`, `expand` or `until`, or lacks `orderBy` or `limit`; the text is longer than 256 bytes, has a NUL or more
+ * than 16 pieces; a name of `fields` or `snippets` is not a field of the index or is there two times; `fields` is
+ * empty; more than 2 snippets; `tokens` outside 1 to 64. A search also gets `too_many_rows` with the limit `search`
+ * when it reads too many rows (only another text cures it), and `too_many_subscriptions` past 8 searches on a connection.
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -270,6 +315,7 @@ export type ServerErrorCode =
     | 'invalid_aggregate'
     | 'invalid_expand'
     | 'invalid_keys'
+    | 'invalid_search'
     | 'forbidden'
     | 'rate_limited'
     | 'unsupported_protocol'
@@ -286,12 +332,22 @@ export class FerrobaseError extends Error {
      * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a
      * path that the registered collections cannot follow), `incomplete_connection` (reported once: a wrapper of a
      * connection has no `onReady` or no `onClose`, so the related rows lose retry and recovery).
+     *
+     * The codes of the offline write queue (`connect({ queue })`): `queue_full` (the queue holds `MAX_QUEUE_ENTRIES`
+     * writes or `MAX_QUEUE_BYTES`), `queue_storage` (the storage refused the write, or the open, the load, a removal or
+     * the close failed; also reported one time), `signed_out` (`signOut()` ended the write before the server answered),
+     * `discarded` (the app called `queue.discard`), `closed` (`close()` ended the connection before the server answered;
+     * the write stays in the store; a subscription that waits for its first answer gets it too, and the adapters then
+     * end its load with no rows and no error), `discard_refused` (`queue.discard` of a write that is on the wire), `not_queued`
+     * (`queue.answered` of an object that the queue does not know), and, reported one time through `onProtocolError`:
+     * `queue_unavailable` (no usable storage: the queue runs in `memory` mode), `queue_format` (a store of another
+     * format was deleted) and `queue_purged` (the stores of other users were deleted).
      */
     readonly code: string
     /**
      * The limit that refused the frame, for `too_many_rows` and for an `invalid_keys` that a limit caused (2b spec
-     * section 8): `answer` (fewer values in one frame cure it), `subscription`, `connection` or `set`. Absent
-     * otherwise.
+     * section 8): `answer` (fewer values in one frame cure it), `subscription`, `connection` or `set`; `search` for a search
+     * that reads too many rows (1d spec section 8.7: only another text cures it). Absent otherwise.
      */
     readonly limit?: ErrorLimit
 
@@ -305,10 +361,10 @@ export class FerrobaseError extends Error {
     }
 }
 
-/** The limits that an `error` can name (2b spec section 8). */
-export type ErrorLimit = 'answer' | 'subscription' | 'connection' | 'set'
+/** The limits that an `error` can name (2b spec section 8; `search`: 1d spec section 8.7). */
+export type ErrorLimit = 'answer' | 'subscription' | 'connection' | 'set' | 'search'
 
-const ERROR_LIMITS: ReadonlySet<string> = new Set(['answer', 'subscription', 'connection', 'set'])
+const ERROR_LIMITS: ReadonlySet<string> = new Set(['answer', 'subscription', 'connection', 'set', 'search'])
 
 function isErrorLimit(value: unknown): value is ErrorLimit {
     return typeof value === 'string' && ERROR_LIMITS.has(value)
@@ -468,6 +524,8 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 typeof json.schemaVersion === 'string' &&
                 typeof json.session === 'string' &&
                 typeof json.resumed === 'boolean' &&
+                typeof json.time === 'number' &&
+                Number.isFinite(json.time) &&
                 limits
                 ? {
                       t: 'ready',
@@ -476,6 +534,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       schemaVersion: json.schemaVersion,
                       session: json.session,
                       resumed: json.resumed,
+                      time: json.time,
                       limits,
                   }
                 : null
@@ -560,6 +619,12 @@ function parseSnapshot(json: Obj): ServerMessage | null {
             return null
         }
         snapshot.until = { value: until.value }
+    }
+    if (json.ignored !== undefined) {
+        if (!isStrings(json.ignored)) {
+            return null
+        }
+        snapshot.ignored = json.ignored
     }
     const expanded = parseExpanded(json.expanded)
     return expanded === null ? null : { ...snapshot, ...expanded }

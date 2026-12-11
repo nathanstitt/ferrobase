@@ -41,4 +41,25 @@ describe('the example app settles transactions', () => {
         await secondDone
         expect(shown.at(-1)).toBe('')
     })
+
+    it('counts the transactions that wait for their store step, until each one settles or fails', async () => {
+        let saving = 0
+        const settle = createSettle(
+            () => {},
+            (delta) => {
+                saving += delta
+            }
+        )
+        const first = pending()
+        const second = pending()
+        const firstDone = settle(first.transaction)
+        const secondDone = settle(second.transaction)
+        const during = saving
+        first.resolve()
+        await firstDone
+        const afterOne = saving
+        second.reject(new Error('queue_full'))
+        await secondDone
+        expect([during, afterOne, saving]).toEqual([2, 1, 0])
+    })
 })

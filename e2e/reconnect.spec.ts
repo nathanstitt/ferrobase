@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { type Browser, expect, type Page, test, type WebSocket } from '@playwright/test'
+import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
@@ -48,17 +49,18 @@ interface Opened {
 }
 
 let proxy: Proxy | undefined
-const opened: Opened[] = []
+const contexts = contextList()
 
-test.afterEach(async () => {
+// The pages close before the proxy: a proxy that closes first makes each page behind it connect again to a closed port.
+test.afterEach(async ({}, testInfo) => {
+    await contexts.closeAll(testInfo)
     await proxy?.close()
     proxy = undefined
-    for (const { page } of opened.splice(0)) await page.context().close()
 })
 
 /** Opens a page of the user named `user` (its id is `testId(user)`) at `base` in its own context, and records its errors and its WebSocket frames. */
 async function open(browser: Browser, base: string, user: string): Promise<Opened> {
-    const page = await (await browser.newContext()).newPage()
+    const page = await (await contexts.newContext(browser)).newPage()
     const errors: string[] = []
     const sockets: Socket[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -77,9 +79,7 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
     })
     await page.goto(`${base}/?user=${testId(user)}`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
-    const result = { page, errors, sockets }
-    opened.push(result)
-    return result
+    return { page, errors, sockets }
 }
 
 const direct = `http://127.0.0.1:${port}`
@@ -345,7 +345,7 @@ test.describe('a sync problem after the first load', () => {
             })
         socket.addEventListener('message', (event) => frames.push(JSON.parse(String(event.data))))
         await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }))
-        socket.send(JSON.stringify({ t: 'hello', protocol: 5, userId: testId('bob') }))
+        socket.send(JSON.stringify({ t: 'hello', protocol: 6, userId: testId('bob') }))
         await next((frame) => frame.t === 'ready')
         for (let batch = 0; batch * 1000 < count; batch += 1) {
             const size = Math.min(1000, count - batch * 1000)

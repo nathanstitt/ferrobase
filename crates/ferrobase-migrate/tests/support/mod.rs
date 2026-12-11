@@ -29,7 +29,7 @@ fn id_field() -> Field {
 /// A collection with these fields and the implicit `id`, and no rules.
 pub fn collection(mut fields: BTreeMap<String, Field>, indexes: Vec<Index>) -> Collection {
     fields.insert("id".into(), id_field());
-    Collection { fields, indexes, rules: Rules::default() }
+    Collection { fields, indexes, rules: Rules::default(), search: None }
 }
 
 /// The raw choices for one field; `build_field` turns them into a `Field`.
@@ -175,7 +175,7 @@ pub fn schema() -> impl Strategy<Value = Schema> {
 
 /// A compiled schema with no rules, from the JSON text of its collections.
 pub fn compiled(package: &PackageName, collections: &str) -> Schema {
-    Schema::from_compiled(package, &format!(r#"{{"formatVersion":4,"collections":{{{collections}}}}}"#)).expect("schema")
+    Schema::from_compiled(package, &format!(r#"{{"formatVersion":5,"collections":{{{collections}}}}}"#)).expect("schema")
 }
 
 const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;

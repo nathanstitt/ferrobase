@@ -6,6 +6,8 @@ const port = process.env.FERROBASE_E2E_PORT ?? '4200'
 // One worker: the tests share one server and one database. Each test uses its own note titles.
 export default defineConfig({
     testDir: '.',
+    // The storage tests need no Ferrobase server and run in three browsers: playwright.storage.config.ts.
+    testIgnore: 'storage/**',
     workers: 1,
     fullyParallel: false,
     // The line reporter for the terminal, and every result with its full failure message in a file, so that a run whose

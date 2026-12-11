@@ -12,6 +12,7 @@ import {
     parseServerMessage,
     type Row,
     type Scalar,
+    type SearchSpec,
     type ServerMessage,
     type UntilValue,
     type WriteOp,
@@ -27,6 +28,18 @@ import {
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
+import {
+    answerKind,
+    createQueue,
+    isExpired,
+    type QueueCore,
+    type QueueEntry,
+    RATE_RETRY_MAX_MS,
+    STALLED_AFTER,
+    transientDelay,
+    type WriteQueue,
+} from './queue.ts'
+import type { QueueStorage, StoredMutation } from './queue-storage.ts'
 
 /**
  * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
@@ -34,12 +47,34 @@ import { type Condition, toWire } from './wire.ts'
  * from it at the first snapshot. `expand` (1 to 16 paths) asks for the related rows of each path (2b spec
  * sections 8 and 10): the answers and the changes carry `expanded`. Leave `expand` out for none. A key
  * subscription is not made with this query: see {@link Connection.subscribeKeys}.
+ *
+ * `search` (protocol 6, 1d spec section 8.1) is a full-text search, joined to `where` with "and". A query with it needs
+ * `orderBy` and `limit` and has no `expand` (`subscribe` throws `invalid_search` otherwise). Every `sub` of it, also after
+ * a reconnect, sends the `limit`, never `until` or `since`: the server answers each with a `snapshot` (1d spec 10.3).
  */
 export interface SubscriptionQuery {
     where: Expr | null
     orderBy?: OrderTerm[]
     limit?: number
     expand?: string[]
+    search?: SearchSpec
+}
+
+/**
+ * Why a query with `search` cannot be sent (the message of `invalid_search`, as the server words it), or null. A query
+ * with no search is never refused here.
+ */
+function searchError(query: SubscriptionQuery): string | null {
+    if (query.search === undefined) {
+        return null
+    }
+    if (query.expand !== undefined && query.expand.length > 0) {
+        return 'invalid search: a sub with search has no expand'
+    }
+    if (query.orderBy === undefined || query.limit === undefined) {
+        return 'invalid search: a sub with search needs orderBy and limit'
+    }
+    return null
 }
 
 export { KEY_ADD_CHUNK, MAX_KEY_SET_BYTES, MAX_KEY_VALUES, STORAGE_RETRY_ATTEMPTS } from './key-subscriptions.ts'
@@ -66,9 +101,10 @@ export interface SubscriptionHandlers {
      * The rows of the subscription, in full. `until` is the end of the window of an ordered
      * subscription (spec section 6), when it has one. `expanded` holds the related rows of `rows` for a
      * subscription with `expand`, one entry for each node, in breadth-first order. `seq`: the number that the
-     * related rows include (given with `expanded`).
+     * related rows include (given with `expanded`). `ignored`: for a subscription with `search`, the terms of its text that
+     * the server ignored (1d spec 8.2), given only when the snapshot names some.
      */
-    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[], seq?: number): void
+    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[], seq?: number, ignored?: readonly string[]): void
     /**
      * After a reconnect, what changed since the last sequence number that the subscription applied
      * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
@@ -130,15 +166,72 @@ export type ConnectionStatus = 'connecting' | 'open' | 'closed'
 export interface WriteOptions {
     /** The fields of the written collection that are `json` fields: only they take an array or an object. None when left out. */
     jsonFields?: ReadonlySet<string>
+    /** The mutations of the TanStack DB transaction that made the ops: the queue keeps them to show the change again. Set by the collection adapter. */
+    mutations?: readonly StoredMutation[]
 }
 
 const NO_JSON_FIELDS: ReadonlySet<string> = new Set()
+
+/** A stored write that the connection loaded or adopted and that has no answer yet. `n` is its order number in the store. `settled` is the answer of the server (as `QueuedWrite.answered`). */
+export interface RestoredWrite {
+    key: string
+    n: number
+    mutations: readonly StoredMutation[]
+    createdAt: number
+    settled: Promise<void>
+    /**
+     * An adopted entry that goes out after a live write of this connection: the place of the app's transaction of the
+     * nearest such write, so that its overlay sorts above it, as the server applies them. Null: below every transaction.
+     */
+    after: TransactionPlace | null
+}
+
+/** The place of a transaction of the app among the transactions of its collections (TanStack DB `Transaction.compareTo`). */
+export interface TransactionPlace {
+    createdAt: Date
+    sequenceNumber: number
+}
+
+export interface RestoredWrites {
+    list(): RestoredWrite[]
+    subscribe(listener: (write: RestoredWrite) => void): () => void
+}
+
+/** One write that went to the queue. */
+export interface QueuedWrite {
+    readonly key: string
+    /** Resolves when the entry is on the device. Rejects with `queue_full`, `queue_storage`, `frame_too_large`, or the error of a connection that stopped. */
+    readonly stored: Promise<void>
+    /** The answer of the server, as the promise of `connection.write`: it resolves when the stream reached the commit, and rejects with the code of a refusal, `discarded`, `closed` or `signed_out`. It has a `catch` of its own. */
+    readonly answered: Promise<void>
+}
+
+/** What the collection adapter and the overlay need of a connection with a queue (plan decision 12). Not exported from the package. */
+export interface QueueLink {
+    /**
+     * As `connection.write`, with both promises. `connection.write(ops, options)` of a connection with a queue is
+     * `link.write(ops, options).answered` without the `catch`. `place`: the place of the app's transaction of the write.
+     */
+    write(ops: WriteOp[], options?: WriteOptions, place?: TransactionPlace): QueuedWrite
+    readonly restored: RestoredWrites
+    /** `QueueCore.shown` and `QueueCore.track`. */
+    shown(): () => void
+    track(transaction: object, answered: Promise<void>): void
+}
+
+const queueLinks = new WeakMap<Connection, QueueLink>()
+
+/** The link of a connection that `connect` made with a queue; undefined for any other connection. */
+export function queueLinkOf(connection: Connection): QueueLink | undefined {
+    return queueLinks.get(connection)
+}
 
 export interface Connection {
     /**
      * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
      * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
-     * (`offline` after `close()`), and nothing is sent. The same holds for `aggregate`.
+     * (`offline` after `close()`), and nothing is sent. A subscription that waits for its first answer when the app
+     * calls `close()` or `signOut()` gets `closed`. The same holds for `aggregate` and `subscribeKeys`.
      */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /**
@@ -173,6 +266,14 @@ export interface Connection {
     write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
     close(): void
+    /**
+     * Closes the connection and deletes the stored queue of this user: the entries, the refused writes and the limits.
+     * Each write with no answer rejects with `signed_out`. With no queue it is `close()`. Read `queue.status().entries` first.
+     * A failed delete rejects with `queue_storage` (also reported), and a later call tries it again.
+     */
+    signOut(): Promise<void>
+    /** The offline write queue; absent when `connect` got no `queue`. */
+    readonly queue?: WriteQueue
 }
 
 /**
@@ -232,6 +333,13 @@ export interface ConnectOptions {
      * `ready.limits.keyValues` and `keySetBytes` when the server tells them, else the two constants.
      */
     keyLimits?: { values?: number; bytes?: number }
+    /**
+     * The storage of the offline write queue: `indexedDbQueue()` on web, `sqliteQueue(open)` from
+     * `@ferrobase/client/sqlite-queue` on native, `memoryQueue()` for tests. With it, `connection.queue` is set and the
+     * transaction of a collection write settles when the write is stored (see {@link WriteQueue}). Left out: no queue,
+     * a write waits `MAX_WRITE_WAIT_MS`.
+     */
+    queue?: QueueStorage
 }
 
 interface Subscription {
@@ -280,11 +388,47 @@ interface PendingWrite {
     key: string
     // The place of the write among the app's writes: writes go to the server in this order.
     order: number
-    // The server refused it with `rate_limited`: it waits to be sent again, and the later writes wait behind it.
-    refusedForRate: boolean
-    // Its wait of RATE_RETRY_MS after the refusal has passed: it goes out again as soon as no later write is on the wire.
+    // The server did not run it (`rate_limited`, or a transient code of a queued write): it waits to be sent again, and
+    // the later writes wait behind it.
+    heldBack: boolean
+    // The transient refusals of a queued write (a close keeps the count): the last code and the count.
+    transient: { code: string; attempts: number } | null
+    // The code of the current wait of a held-back write (`rate_limited` or the transient code): an overtaken write ends with it.
+    heldFor: string | null
+    // The `rate_limited` answers in a row to a queued write: its wait doubles with each, and it shows `stalled` from 3.
+    rateAnswers: number
+    // Its wait after the refusal has passed: it goes out again as soon as no later write is on the wire.
     retryDue: boolean
-    ops: WriteOp[]
+    // The overtaken rule (spec section 7, a ruling of the group review of Tasks 11 to 14): the server held this queued
+    // write back while a later write was on the wire with no answer. If that later write is applied, or its outcome is
+    // unknown (the socket closed, the app stopped), this write ends as overtaken. The entry stores the mark
+    // (`markHeld`), so that a restart decides the same.
+    behind: boolean
+    // A stored mark of the write is being cleared: the mark of `behind` (the later write was not applied), or the
+    // `sentUnder` that a step stored for a frame that did not leave (`markLeaving`). The write does not go out before.
+    unmarking: boolean
+    // A `discard` of the write waits for its storage step: the write does not go out (a frame in the send queue is
+    // dropped), and the writes behind it wait.
+    withheld: boolean
+    // This process stored its `sentUnder`, and its socket closed before the frame left (`markLeaving`): the age rule
+    // does not refuse it while the clear of that mark is stored, because its key never reached the server.
+    markedUnsent: boolean
+    // Null for a write with a queue entry: the entry's stored text is the ops of each send.
+    ops: WriteOp[] | null
+    // The place of the app's transaction of a live queued write (its overlay sorts there); null for any other write.
+    place: TransactionPlace | null
+    // The queue entry of the write; null with no queue.
+    entry: QueueEntry | null
+    // True with no queue; with a queue, true after the entry is in the store. Only a stored write is sent.
+    stored: boolean
+    // Settles (never rejects) when the storage step of the write settled: its `stored` promise settles before
+    // `answered` does (see `rejectAfterStored`). Resolved for a write with no queue and for a loaded entry.
+    storing: Promise<void>
+    // True with no queue; with a queue, true after `clearOlder` of the entry resolved (spec decision 33): no older
+    // entry of a living other owner is left, so the write can go out.
+    ordered: boolean
+    // The number of the socket on which the write was last put in the send queue (see `epoch`); 0 for none.
+    sentOn: number
     // When the write was first sent (null while it never was), in ms.
     firstSentAt: number | null
     // The current send is a repeat: an earlier socket carried this write, so its answer can be a stored one.
@@ -448,6 +592,34 @@ export function connect(options: ConnectOptions): Connection {
     // came from a frame of this socket (2b spec section 12).
     let readySeq = 0
     let socketSeq = 0
+    // The server's clock in the `ready` of the current socket (ms): the write queue judges the age of an entry with it.
+    let readyTime = 0
+    // The number of the current socket: 1 for the first. A write with a queue goes out once on each socket (`sentOn`).
+    let epoch = 0
+    // The write key retention of the `ready` of the current socket (s): the age rule of the queue reads it.
+    let readyRetention = 0
+    // The offline write queue (sync 2c), when `options.queue` is given.
+    const core: QueueCore | null =
+        options.queue === undefined
+            ? null
+            : createQueue({ storage: options.queue, scope: { server: options.url, user: options.userId }, owner: newWriteKey(), now, report })
+    // The load of the queue is done: the loaded entries are in `writes`, before every write of the app.
+    let loaded = core === null
+    // The writes that the app made before the load ended, in call order: they run after it.
+    // `run` does the write; `fail` ends it with an error (a close or a sign-out before the load ended).
+    const beforeLoad: { run(): void; fail(error: FerrobaseError): void }[] = []
+    // `signOut` ended the writes and the connection (once).
+    let signedOut = false
+    // The delete of the store by `signOut`: a call while it runs or after it succeeded gets it; after a failure it is null,
+    // so that the next call tries the delete again.
+    let signingOut: Promise<void> | null = null
+    // The socket number of the `markSent` in flight: no write goes out on that socket until it settled.
+    let marking: number | null = null
+    // The writes whose `clearOlder` is in flight: at most one call for each entry.
+    const ordering = new Set<PendingWrite>()
+    // The loaded and adopted writes with no answer yet, by key.
+    const restoredByKey = new Map<string, RestoredWrite>()
+    const restoredListeners = new Set<(write: RestoredWrite) => void>()
 
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
@@ -476,27 +648,52 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // Sends again, in creation order, each refused write whose wait has passed, while no later write is on the
-    // wire (see the write-order invariant). The first refused write that cannot go stops the later ones.
+    // wire (see the write-order invariant). The first refused write that cannot go stops the later ones. Then the queued
+    // writes behind them, which a drain did not take while they waited, go out (`drain`).
     function resendRefusedWrites() {
         for (const [wireId, write] of writes) {
-            if (!write.refusedForRate) {
+            if (!write.heldBack) {
                 continue
             }
-            const laterOnWire = [...unanswered.values()].some((pending) => 'write' in pending && pending.write.order > write.order)
-            if (!write.retryDue || laterOnWire) {
-                return
+            if (!write.retryDue || laterOnWire(write) || write.unmarking || write.withheld) {
+                break
             }
-            write.refusedForRate = false
+            write.heldBack = false
+            write.heldFor = null
             write.retryDue = false
             sendWrite(wireId, write)
         }
+        drain()
+    }
+
+    // The storage steps of the overtaken rule that run now (`orderStep`): write frames wait for them (`flushOutbox`).
+    let orderSteps = 0
+
+    // Counts `step` until it settles; then the write frames that waited go out.
+    function orderStep<T>(step: Promise<T>): Promise<T> {
+        orderSteps += 1
+        const done = () => {
+            orderSteps -= 1
+            if (orderSteps === 0) {
+                flushOutbox()
+                drain()
+            }
+        }
+        step.then(done, done)
+        return step
+    }
+
+    // A later write of the connection is on the current socket with no answer.
+    function laterOnWire(write: PendingWrite): boolean {
+        return [...unanswered.values()].some((pending) => 'write' in pending && pending.write.order > write.order)
     }
 
     // The order of the earliest write that waits to be sent again; the writes after it wait too.
     function firstRefusedWrite(): number {
         let first = Number.POSITIVE_INFINITY
         for (const write of writes.values()) {
-            if (write.refusedForRate) {
+            // A write that a discard withholds holds the later ones too: if the discard fails, it goes out first.
+            if (write.heldBack || write.withheld) {
                 first = Math.min(first, write.order)
             }
         }
@@ -514,7 +711,10 @@ export function connect(options: ConnectOptions): Connection {
         let index = 0
         while (index < outbox.length) {
             const frame = outbox[index] as QueuedFrame
-            if (frame.write !== undefined && frame.write.order > blockedAfter) {
+            // While a storage step of the overtaken rule runs (a mark, the refusal of an overtaken write), no write frame
+            // goes out: a crash must never find a later write on the wire with the earlier one unmarked in the store.
+            // While the marks of a batch are stored, the later write frames wait behind it.
+            if (frame.write !== undefined && (frame.write.order > blockedAfter || orderSteps > 0 || marking === epoch)) {
                 index += 1
                 continue
             }
@@ -526,6 +726,10 @@ export function connect(options: ConnectOptions): Connection {
                     scheduleOutbox(bucket)
                     return
                 }
+            }
+            if (frame.write?.entry?.sentUnder === null) {
+                markLeaving(ws, index)
+                continue
             }
             outbox.splice(index, 1)
             const text = frame.prepare()
@@ -567,26 +771,31 @@ export function connect(options: ConnectOptions): Connection {
     // Runs `then` after RATE_RETRY_MS, unless the socket closes first.
     // `retries`: how many times the frame went again before; each one doubles the wait.
     function afterRateRetry(then: () => void, retries = 0) {
+        afterDelay(then, RATE_RETRY_MS * 2 ** retries)
+    }
+
+    // Runs `then` after `delay` ms, unless the socket closes first.
+    function afterDelay(then: () => void, delay: number) {
         const timer = setTimeout(() => {
             retryTimers.delete(timer)
             then()
-        }, RATE_RETRY_MS * 2 ** retries)
+        }, delay)
         retryTimers.add(timer)
     }
 
     // True when the frame is larger than the server takes. The limit is in bytes of UTF-8, and a UTF-16
     // unit is at most 3 bytes, so only a frame between a third of the limit and the limit is counted.
-    function tooLarge(text: string): boolean {
-        if (text.length > maxFrameBytes) {
+    function tooLarge(text: string, limit = maxFrameBytes): boolean {
+        if (text.length > limit) {
             return true
         }
-        return text.length * 3 > maxFrameBytes && (utf8 ??= new TextEncoder()).encode(text).length > maxFrameBytes
+        return text.length * 3 > limit && (utf8 ??= new TextEncoder()).encode(text).length > limit
     }
 
-    function frameTooLarge(what: string): FerrobaseError {
+    function frameTooLarge(what: string, limit = maxFrameBytes): FerrobaseError {
         return new FerrobaseError(
             'frame_too_large',
-            `The ${what} is larger than the ${maxFrameBytes} bytes that the server takes in one frame; it was not sent. Send less in one call.`
+            `The ${what} is larger than the ${limit} bytes that the server takes in one frame; it was not sent. Send less in one call.`
         )
     }
 
@@ -643,8 +852,13 @@ export function connect(options: ConnectOptions): Connection {
     // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
     // field is left out: the server refuses an explicit null.
     function subMessage(wireId: string, sub: Subscription): ClientMessage {
-        const { orderBy, limit, expand } = sub.query
+        const { orderBy, limit, expand, search } = sub.query
         const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where: sub.where }
+        // A search keeps its `limit` and has no `since`: the server refuses `until` beside it, and answers it with a
+        // snapshot only (1d spec 10.3). `subscribe` made sure that it has `orderBy` and `limit`.
+        if (search !== undefined) {
+            return { ...message, search, orderBy, limit }
+        }
         if (orderBy !== undefined) {
             message.orderBy = orderBy
             if (sub.end === null) {
@@ -668,24 +882,637 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     function sendWrite(wireId: string, write: PendingWrite) {
-        const text = JSON.stringify({ t: 'write', id: wireId, key: write.key, ops: write.ops })
+        const text = write.entry === null ? JSON.stringify({ t: 'write', id: wireId, key: write.key, ops: write.ops }) : writeFrame(wireId, write.key, write.entry.ops)
+        write.sentOn = epoch
         // The server closes the socket at a frame over its limit and would never answer this write: it
         // fails here, and is not sent again. Its `ready` can have a lower limit than an earlier one had.
         if (tooLarge(text)) {
+            const error = frameTooLarge('write')
+            if (write.entry !== null) {
+                refuseQueued(wireId, write, error.code, error.message)
+                return
+            }
             writes.delete(wireId)
-            write.reject(frameTooLarge('write'))
+            write.reject(error)
             return
         }
         const prepare = () => {
             if (writes.get(wireId) !== write || write.seq !== null) {
                 return null
             }
+            if (write.withheld) {
+                // A discard waits for its storage step: no frame now. If the discard fails, the next drain sends it.
+                write.sentOn = 0
+                return null
+            }
             write.resent = write.firstSentAt !== null
             write.firstSentAt ??= now()
+            write.markedUnsent = false
             unanswered.set(wireId, { write })
             return text
         }
         sendPaced({ prepare, write })
+    }
+
+    // Not an error for the app: the server did not run the write. It goes out again with its key, inside its wait limit;
+    // a socket that closes meanwhile sends it after its ready. The later writes wait behind it, so that the server gets
+    // the writes in the order of the app.
+    // A write with no entry waits RATE_RETRY_MS (2a). A queued write counts the `rate_limited` answers in a row: it
+    // waits RATE_RETRY_MS, doubled for each answer, at most RATE_RETRY_MAX_MS, and from STALLED_AFTER in a row the
+    // status says `stalled` (a ruling: a server that never takes the write must not leave the app with no sign). A
+    // transient code of a queued write (the server did not run the batch) counts an attempt and waits
+    // `transientDelay(attempts)`; from STALLED_AFTER attempts the status says `stalled`, so that the app can show "not
+    // saved yet" and offer `discard`. A transient answer starts the count of `rate_limited` answers again (the other answers
+    // end the write).
+    function holdBack(write: PendingWrite, code: string) {
+        write.heldBack = true
+        write.heldFor = code
+        write.retryDue = false
+        if (write.entry !== null && core !== null && laterOnWire(write)) {
+            // The later write can be applied before this one goes out again: the entry keeps the mark for a restart.
+            write.behind = true
+            // A mark that cannot be stored: the write ends as overtaken now (its refusal is a step of the rule too), as a
+            // failed clear does; else a crash would leave it in the store with no mark, and a restart would send it before
+            // the later write (spec correction 28).
+            orderStep(core.markHeld(write.entry, code)).catch(() => {
+                const wireId = [...writes].find(([, each]) => each === write)?.[0]
+                if (wireId !== undefined) {
+                    write.behind = false
+                    refuseQueued(wireId, write, code, OVERTAKEN_UNKNOWN, true)
+                }
+            })
+        }
+        const due = () => {
+            if (write.heldBack) {
+                write.retryDue = true
+                resendRefusedWrites()
+            }
+        }
+        if (write.entry === null) {
+            afterRateRetry(due)
+            return
+        }
+        if (code === 'rate_limited') {
+            write.rateAnswers += 1
+            const answers = write.rateAnswers
+            if (answers >= STALLED_AFTER) {
+                core?.setStalled({ key: write.key, code, attempts: answers })
+            } else if (core?.api.status().stalled?.code === 'rate_limited') {
+                // A new count of `rate_limited` answers: an older `stalled` of that code ends. A `stalled` that transient
+                // attempts set stays: the write still has no answer that it can keep.
+                clearStalled(write)
+            }
+            afterDelay(due, Math.min(RATE_RETRY_MS * 2 ** (answers - 1), RATE_RETRY_MAX_MS))
+            return
+        }
+        write.rateAnswers = 0
+        const attempts = (write.transient?.attempts ?? 0) + 1
+        write.transient = { code, attempts }
+        if (attempts >= STALLED_AFTER) {
+            core?.setStalled({ key: write.key, code, attempts })
+        }
+        afterDelay(due, transientDelay(attempts))
+    }
+
+    // Another answer to a stalled write, or its end: the status no longer says `stalled` for it.
+    function clearStalled(write: PendingWrite) {
+        if (core !== null && core.api.status().stalled?.key === write.key) {
+            core.setStalled(null)
+        }
+    }
+
+    // A write of the queue that the server refused, or that can never go out (its key is past the retention, its frame is
+    // over the limit): the entry leaves the queue with a refused write in the store (`onRefused`), and `answered` rejects.
+    // It is never sent again. The later writes go on.
+    // `answered` rejects after the refusal is in the store (and in `refused()`, with `onRefused`), so that a caller that
+    // reads the refusal finds it stored. The refusal of an overtaken write is a step of the overtaken rule: write frames wait
+    // for it (`orderStep`).
+    function refuseQueued(wireId: string, write: PendingWrite, code: string, message: string, overtaken = false) {
+        writes.delete(wireId)
+        unanswered.delete(wireId)
+        clearStalled(write)
+        const refusal = new FerrobaseError(code, message)
+        if (write.entry !== null && core !== null) {
+            const settling = core.settle(write.entry, { code, message })
+            if (overtaken) orderStep(settling)
+            void settling.then(() => write.reject(refusal))
+        } else {
+            write.reject(refusal)
+        }
+        core?.poke()
+        flushOutbox()
+    }
+
+    const OVERTAKEN_UNKNOWN =
+        'The server did not run this write, and a later write that may be applied was on the wire; sent again, this write could come after it. This write was not stored'
+
+    // A held-back write whose later write turned out not applied (refused, held back too): the mark leaves the store before
+    // the write goes out again. If the mark cannot be cleared, the write ends as overtaken, as a restart would decide.
+    function releaseBehind() {
+        for (const [wireId, write] of writes) {
+            if (!write.behind || laterOnWire(write) || write.entry === null || core === null) {
+                continue
+            }
+            write.behind = false
+            write.unmarking = true
+            core.markHeld(write.entry, null).then(
+                () => {
+                    write.unmarking = false
+                    resendRefusedWrites()
+                },
+                () => {
+                    write.unmarking = false
+                    if (writes.get(wireId) === write) {
+                        refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', OVERTAKEN_UNKNOWN, true)
+                    }
+                }
+            )
+        }
+    }
+
+    // A stored entry with the mark of the overtaken rule, loaded or adopted: the outcome of the later write is not known,
+    // so it ends as overtaken with the code of its wait and is never sent (spec section 7).
+    function refuseMarked(entry: QueueEntry): boolean {
+        if (entry.heldFor === null || core === null) {
+            return false
+        }
+        void orderStep(core.settle(entry, { code: entry.heldFor, message: OVERTAKEN_UNKNOWN }))
+        return true
+    }
+
+    // On a ready socket: an entry that a connection sent before under a `ready` whose key the server no longer keeps
+    // cannot be sent again (the server would run it a second time: spec section 11). It ends as `unknown_outcome`. A
+    // write that this socket carries is not checked: its key is young.
+    function refuseExpired(retentionSeconds: number) {
+        for (const [wireId, write] of [...writes]) {
+            const sentUnder = write.entry?.sentUnder ?? null
+            if (!write.stored || write.seq !== null || write.sentOn === epoch || write.markedUnsent || sentUnder === null || !isExpired(sentUnder, readyTime, retentionSeconds)) {
+                continue
+            }
+            refuseQueued(wireId, write, 'unknown_outcome', 'The server no longer keeps the key of this write; the write was sent before and may or may not be stored')
+        }
+    }
+
+    // The `write` frame of a queue entry, built from the stored text: every send has the same payload, so the server's
+    // payload hash of the key is the same on every send (spec section 7).
+    function writeFrame(wireId: string, key: string, opsText: string): string {
+        return `{"t":"write","id":${JSON.stringify(wireId)},"key":"${key}","ops":${opsText}}`
+    }
+
+    // A pending write. With an entry it has no wait limit: the queue keeps it until the server answers.
+    function pendingWrite(key: string, ops: WriteOp[] | null, entry: QueueEntry | null, resolve: () => void, reject: (error: FerrobaseError) => void): PendingWrite {
+        const leave = () => {
+            endWait(write)
+            if (entry !== null) {
+                restoredByKey.delete(key)
+                core?.poke()
+            }
+        }
+        const write: PendingWrite = {
+            key,
+            order: nextId,
+            heldBack: false,
+            transient: null,
+            heldFor: null,
+            rateAnswers: 0,
+            retryDue: false,
+            behind: false,
+            unmarking: false,
+            withheld: false,
+            markedUnsent: false,
+            ops,
+            place: null,
+            entry,
+            stored: entry === null,
+            storing: Promise.resolve(),
+            ordered: entry === null,
+            sentOn: 0,
+            firstSentAt: null,
+            resent: false,
+            timer: null,
+            seq: null,
+            carried: false,
+            resolve: () => {
+                leave()
+                resolve()
+            },
+            reject: (error) => {
+                leave()
+                reject(error)
+            },
+        }
+        return write
+    }
+
+    // A loaded or adopted entry: stored, not ordered, with its `RestoredWrite`. Its first send here counts as a repeat
+    // when another connection sent it before, so that a stored answer waits for the resumed snapshots.
+    function restoredWrite(entry: QueueEntry): PendingWrite | null {
+        const n = entry.n
+        if (n === null) {
+            return null
+        }
+        let resolve: () => void = () => {}
+        let reject: (error: FerrobaseError) => void = () => {}
+        const settled = new Promise<void>((yes, no) => {
+            resolve = yes
+            reject = no
+        })
+        // A refusal with no listener is not an unhandled rejection.
+        settled.catch(() => {})
+        const write = pendingWrite(entry.key, null, entry, resolve, reject)
+        write.stored = true
+        write.firstSentAt = entry.sentUnder === null ? null : entry.createdAt
+        restoredByKey.set(entry.key, { key: entry.key, n, mutations: entry.mutations, createdAt: entry.createdAt, settled, after: null })
+        return write
+    }
+
+    function announceRestored(keys: readonly string[]) {
+        for (const key of keys) {
+            const restored = restoredByKey.get(key)
+            if (restored === undefined) {
+                continue
+            }
+            for (const listener of [...restoredListeners]) {
+                try {
+                    listener(restored)
+                } catch (cause) {
+                    const detail = cause instanceof Error ? cause.message : String(cause)
+                    report(new FerrobaseError('handler_failed', `A listener of the restored writes threw: ${detail}`))
+                }
+            }
+        }
+    }
+
+    // Entries that `clearOlder` adopted from an owner that died: they join `writes` in `n` order (so before the write
+    // whose call adopted them), and the writes get new `order` values in the new order.
+    function placeAdopted(entries: readonly QueueEntry[]) {
+        // After a close or a sign-out no write of the queue is made: it would never settle (see the load).
+        if (stopped) {
+            return
+        }
+        // The store gives each list of adopted entries in `n` order (contract cases 12 and 21), so `added` is in order.
+        const added: [string, PendingWrite][] = []
+        for (const entry of entries) {
+            const write = refuseMarked(entry) ? null : restoredWrite(entry)
+            if (write !== null) {
+                added.push([newId('w'), write])
+            }
+        }
+        const merged: [string, PendingWrite][] = []
+        for (const pair of writes) {
+            const n = pair[1].entry?.n ?? Number.POSITIVE_INFINITY
+            while (added.length > 0 && (added[0]?.[1].entry?.n ?? 0) < n) {
+                merged.push(added.shift() as [string, PendingWrite])
+            }
+            merged.push(pair)
+        }
+        merged.push(...added)
+        writes.clear()
+        // An adopted write after a live write sorts its overlay above that write (`RestoredWrite.after`): the server
+        // applies it later, so the screen must show it on top.
+        let livePlace: TransactionPlace | null = null
+        for (const [wireId, write] of merged) {
+            write.order = nextId++
+            writes.set(wireId, write)
+            if (write.place !== null) {
+                livePlace = write.place
+                continue
+            }
+            const restored = restoredByKey.get(write.key)
+            if (restored !== undefined && entries.some((entry) => entry.key === write.key)) {
+                restored.after = livePlace
+            }
+        }
+        const keys = entries.map((entry) => entry.key)
+        // The callback runs inside a storage operation (of this store or of another one): no store call and no app code here.
+        queueMicrotask(() => {
+            announceRestored(keys)
+            drain()
+        })
+    }
+
+    // Starts the order check of the write's entry (spec decision 33). At most one call for each entry; calls for
+    // different entries can be in flight together. Each call waits only for smaller numbers, so no cycle of waits.
+    function order(write: PendingWrite) {
+        const entry = write.entry
+        if (core === null || entry === null || ordering.has(write)) {
+            return
+        }
+        ordering.add(write)
+        core.clearOlder(entry, placeAdopted).then(
+            () => {
+                ordering.delete(write)
+                write.ordered = true
+                drain()
+            },
+            () => {
+                // Reported by the core. The write stays and is not sent; the next drain asks again.
+                ordering.delete(write)
+            }
+        )
+    }
+
+    // Stores `sentUnder` for the entries that go out for the first time, in one storage step, before their frames.
+    // `sentUnder` is stored when an entry's frame leaves for the socket, and before it (spec sections 9 and 11; the group
+    // review of Tasks 15 and 16, probe R1). The batch is the write frames at `index` of the send queue, in a row, that can
+    // leave now: as many as the bucket has tokens for. Their tokens are taken now, the marks of the unmarked ones are
+    // stored in ONE step, and then the frames go, in the tick of the end of that step. A frame that waits for a token or
+    // for an order step is not marked. If the socket closes during the step, the frames did not leave: each write keeps
+    // `markedUnsent`, and the age rule of this process does not refuse it.
+    function markLeaving(ws: WebSocket, index: number) {
+        if (core === null) {
+            return
+        }
+        let room = bucket === null ? Number.POSITIVE_INFINITY : Math.floor(bucket.tokens)
+        let end = index
+        while (end < outbox.length && room > 0 && outbox[end]?.write !== undefined) {
+            end += 1
+            room -= 1
+        }
+        const batch = outbox.splice(index, end - index)
+        if (bucket !== null) {
+            bucket.tokens -= batch.length
+        }
+        const entries = batch.flatMap((frame) => (frame.write?.entry?.sentUnder === null ? [frame.write.entry] : []))
+        const at = epoch
+        marking = at
+        // The frames that can leave now go; the others are given back (the final review of 2c, F1 to F3). The server can
+        // hold back an earlier write while the marks are stored, and a step of the overtaken rule can start: then the
+        // checks of `flushOutbox` apply. The batch is in order, so the frames from the first one that cannot leave stay.
+        // A write of the batch is not on the wire before its frame leaves, so the overtaken rule does not count it.
+        const leave = (): QueuedFrame[] => {
+            const blockedAfter = firstRefusedWrite()
+            for (const [index, frame] of batch.entries()) {
+                if (orderSteps > 0 || (frame.write?.order ?? 0) > blockedAfter) {
+                    return batch.slice(index)
+                }
+                const text = frame.prepare()
+                if (text !== null) {
+                    ws.send(text)
+                }
+            }
+            return []
+        }
+        const stay = (frames: QueuedFrame[]): PendingWrite[] => {
+            // The frames did not leave: a later drain puts them in the send queue again. A write that the batch of a later
+            // socket already holds (its `sentOn` is that socket's) keeps its place there: else that socket sent it twice.
+            const stayed: PendingWrite[] = []
+            for (const frame of frames) {
+                if (frame.write !== undefined && frame.write.sentOn === at) {
+                    frame.write.sentOn = 0
+                    stayed.push(frame.write)
+                }
+            }
+            return stayed
+        }
+        core.markSent(entries, readyTime).then(
+            () => {
+                if (marking === at) {
+                    marking = null
+                }
+                const left = epoch === at && socket === ws && isReady ? leave() : batch
+                if (left.length > 0 && epoch === at && bucket !== null) {
+                    // The tokens of the frames that did not leave go back to the bucket of this socket.
+                    bucket.tokens = Math.min(bucket.capacity, bucket.tokens + left.length)
+                }
+                clearMarks(stay(left).filter((write) => write.entry !== null && entries.includes(write.entry)))
+                flushOutbox()
+                drain()
+            },
+            () => {
+                // Reported by the core. The writes keep a null `sentUnder`: the next drain sends and marks them again.
+                if (marking === at) {
+                    marking = null
+                }
+                stay(batch)
+            }
+        )
+    }
+
+    // The writes whose `sentUnder` a step stored and whose frames did not leave (the socket closed during the step): the
+    // mark leaves the store before a write goes out again, so that a crash does not leave a never-sent write that a
+    // restart would refuse for its age (the re-review of the Group 4 fixes, N3). Until then the age rule of this process
+    // does not refuse it (`markedUnsent`). A failed clear is reported by the core; this process still knows that the write
+    // never left, so `markedUnsent` stays and its age rule does not refuse it (the review of Tasks 17 and 18, P2). A
+    // restart decides from the store, where the mark stays.
+    function clearMarks(stayed: PendingWrite[]) {
+        const entries = stayed.flatMap((write) => (write.entry === null ? [] : [write.entry]))
+        if (core === null || entries.length === 0) {
+            return
+        }
+        for (const write of stayed) {
+            write.markedUnsent = true
+            write.unmarking = true
+        }
+        const done = (cleared: boolean) => {
+            for (const write of stayed) {
+                if (cleared) {
+                    write.markedUnsent = false
+                }
+                write.unmarking = false
+            }
+            drain()
+        }
+        core.clearSent(entries).then(
+            () => done(true),
+            () => done(false)
+        )
+    }
+
+    // A write of the queue that this socket has not carried and that has no answer.
+    function unsent(write: PendingWrite): write is PendingWrite & { entry: QueueEntry } {
+        return write.entry !== null && write.seq === null && write.sentOn !== epoch
+    }
+
+    // Sends the writes of the queue that can go, in order (spec sections 7 and 9). It runs at `ready`, after each
+    // `store`, after each `clearOlder` and after each `markSent`, and does nothing with no ready socket, before the load,
+    // or while a `markSent` of this socket is in flight. The pass takes the writes in order up to the first one that
+    // cannot go: not stored, withheld by a discard, behind a held-back write, or not ordered (it starts the `clearOlder`
+    // of each write that is not ordered up to that point, as calls for different entries can be in flight together).
+    // `sentUnder` is stored when an entry goes on the wire for the first time (spec section 11): the writes of this pass
+    // that have none get it in ONE storage step before their frames (spec section 9, step 4), and the pass sends them
+    // after it. An entry that waits behind a held-back write is not marked.
+    function drain() {
+        if (core === null || !loaded || !isReady || marking === epoch) {
+            return
+        }
+        // Each pass checks the age, so that an entry that comes after the `ready` (loaded, adopted) is checked too.
+        refuseExpired(readyRetention)
+        const blockedAfter = firstRefusedWrite()
+        const going: [string, PendingWrite][] = []
+        let ordered = true
+        for (const [wireId, write] of writes) {
+            if (!unsent(write)) {
+                continue
+            }
+            if (!write.stored || write.withheld || write.unmarking || write.order > blockedAfter) {
+                break
+            }
+            if (!write.ordered) {
+                order(write)
+                ordered = false
+            }
+            if (ordered) {
+                going.push([wireId, write])
+            }
+        }
+        // The send queue marks each entry when its frame leaves (`markLeaving`).
+        for (const [wireId, write] of going) {
+            sendWrite(wireId, write)
+        }
+    }
+
+    // The subscriptions, key subscriptions and aggregates of a ready socket go out. With a queue, only after the load of
+    // the store: the restored overlays must be on the screen before a snapshot can show a row (no flash of the server's
+    // value; the group review of Tasks 15 and 16, probe R6). `ready` calls it when the load ended, else the load does.
+    function sendSubscriptions() {
+        // A subscription with `expand` goes first (2b spec section 12): the related rows of its answer
+        // come before the key subscriptions of the same rows ask for them.
+        for (const expanding of [true, false]) {
+            for (const sub of [...subs.values()]) {
+                if ((sub.query.expand !== undefined && sub.query.expand.length > 0) !== expanding) {
+                    continue
+                }
+                // Another session (database, schema, user or role): the old numbers mean nothing
+                // here, also on a later socket that resumes this new session.
+                if (!resumed) {
+                    sub.appliedSeq = null
+                }
+                sendSub(sub)
+            }
+            keys.ready(expanding)
+        }
+        // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
+        // answer replaces its groups.
+        for (const agg of aggs.values()) {
+            sendAgg(agg)
+        }
+    }
+
+    // The body of `write` with a queue: the checks, the entry, and the storage step (plan decision 13).
+    function queued(ops: WriteOp[], writeOptions?: WriteOptions, place?: TransactionPlace): QueuedWrite {
+        const key = newWriteKey()
+        let storedYes: () => void = () => {}
+        let storedNo: (error: FerrobaseError) => void = () => {}
+        const stored = new Promise<void>((yes, no) => {
+            storedYes = yes
+            storedNo = no
+        })
+        // `connection.write` gives only `answered`; a rejected `stored` that nobody reads is not an unhandled rejection.
+        stored.catch(() => {})
+        let answeredYes: () => void = () => {}
+        let answeredNo: (error: FerrobaseError) => void = () => {}
+        const answered = new Promise<void>((yes, no) => {
+            answeredYes = yes
+            answeredNo = no
+        })
+        const fail = (error: FerrobaseError) => {
+            storedNo(error)
+            answeredNo(error)
+        }
+        const run = () => {
+            if (core === null) {
+                return
+            }
+            if (ops.length === 0) {
+                storedYes()
+                answeredYes()
+                return
+            }
+            const invalid = checkWriteOps(ops, writeOptions?.jsonFields ?? NO_JSON_FIELDS)
+            if (invalid) {
+                fail(invalid)
+                return
+            }
+            if (permanentFailure) {
+                fail(permanentFailure)
+                return
+            }
+            if (stopped) {
+                fail(new FerrobaseError('offline', 'The connection is closed'))
+                return
+            }
+            const opsText = JSON.stringify(ops)
+            const wireId = newId('w')
+            const limit = core.maxFrameBytes()
+            if (tooLarge(writeFrame(wireId, key, opsText), limit)) {
+                fail(frameTooLarge('write', limit))
+                return
+            }
+            const mutations = writeOptions?.mutations ?? []
+            const refusal = core.refusalOf(opsText.length + JSON.stringify(mutations).length)
+            if (refusal !== null) {
+                fail(refusal)
+                return
+            }
+            const entry = core.create(key, opsText, mutations)
+            const write = pendingWrite(key, null, entry, answeredYes, answeredNo)
+            write.place = place ?? null
+            writes.set(wireId, write)
+            // No `sentUnder` at the add: an entry is marked only when its frame goes out (a drain marks it before the
+            // frame), so an entry that waits (behind a held-back write, for the order check of a living owner) is never
+            // taken for one that was sent.
+            const storing = core.store(entry, null)
+            storing.then(
+                () => {
+                    write.stored = true
+                    storedYes()
+                    drain()
+                },
+                (cause: unknown) => {
+                    const error = cause instanceof FerrobaseError ? cause : new FerrobaseError('queue_storage', String(cause))
+                    storedNo(error)
+                    if (writes.get(wireId) === write) {
+                        writes.delete(wireId)
+                        write.reject(error)
+                    }
+                    drain()
+                }
+            )
+            // Registered after the handlers above, so a reaction on `write.storing` runs after `stored` settled.
+            write.storing = storing.then(
+                () => undefined,
+                () => undefined
+            )
+        }
+        if (loaded) {
+            run()
+        } else {
+            beforeLoad.push({ run, fail })
+        }
+        return { key, stored, answered }
+    }
+
+    // Ends a queued write that has no answer with `error` (a close, a sign-out, a discard): `answered` rejects after
+    // `stored` settled, so a caller never sees the answer of a write before it knows whether it was stored.
+    function rejectAfterStored(write: PendingWrite, error: FerrobaseError) {
+        if (write.stored) {
+            write.reject(error)
+            return
+        }
+        void write.storing.then(() => write.reject(error))
+    }
+
+    // `close()` or `signOut()` with a queue: each queued write that the server answered `ok` resolves (its row is
+    // stored); each one with no answer rejects with `error`, and so does each write that waits for the load. The
+    // entries stay in the store (a sign-out deletes the store after this).
+    function endQueuedWrites(error: FerrobaseError) {
+        for (const pending of beforeLoad.splice(0)) {
+            pending.fail(error)
+        }
+        for (const [wireId, write] of [...writes]) {
+            if (write.entry === null) {
+                continue
+            }
+            writes.delete(wireId)
+            unanswered.delete(wireId)
+            if (write.seq !== null) {
+                write.resolve()
+            } else {
+                rejectAfterStored(write, error)
+            }
+        }
+        core?.setStalled(null)
     }
 
     function endWait(write: PendingWrite) {
@@ -700,7 +1527,7 @@ export function connect(options: ConnectOptions): Connection {
         writes.delete(wireId)
         if (write.seq !== null) {
             write.resolve()
-        } else if (write.refusedForRate || (write.firstSentAt === null && isReady)) {
+        } else if (write.heldBack || (write.firstSentAt === null && isReady)) {
             // The socket was open: the write waited for the server's message rate, and it is not stored.
             write.reject(new FerrobaseError('rate_limited', `The server's message rate was exceeded for ${maxWriteWaitMs / 1000} s; the write was not stored`))
             flushOutbox()
@@ -720,9 +1547,21 @@ export function connect(options: ConnectOptions): Connection {
     // for the reconnect, up to the limit of its own timer. A write that the server answered with `ok`
     // waits for the stream.
     function holdWritesOnClose() {
+        // No write waits for a transient retry now: the next `ready` sends them all.
+        core?.setStalled(null)
+        // The overtaken rule (a ruling of the group review of Tasks 11 to 14): a held-back write whose later write was on
+        // the wire with no answer cannot go out again, because that later write may be applied.
+        for (const [wireId, write] of [...writes]) {
+            if (write.behind && write.entry !== null) {
+                write.behind = false
+                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', OVERTAKEN_UNKNOWN, true)
+            }
+        }
         for (const write of writes.values()) {
-            // The next `ready` sends every unanswered write again, in order.
-            write.refusedForRate = false
+            // The next `ready` sends every unanswered write again, in order. A queued write keeps its count of
+            // transient refusals (`transient`).
+            write.heldBack = false
+            write.heldFor = null
             write.retryDue = false
             if (write.seq !== null) {
                 write.carried = true
@@ -784,8 +1623,9 @@ export function connect(options: ConnectOptions): Connection {
         newId,
         afterRateRetry,
         socket: {
+            // With a queue, the key subscriptions also wait for the load of the store (`sendSubscriptions`).
             get isReady() {
-                return isReady
+                return isReady && loaded
             },
             get resumed() {
                 return resumed
@@ -814,19 +1654,24 @@ export function connect(options: ConnectOptions): Connection {
         settleCarriedWrites()
     }
 
-    // A write that the server applied after an earlier write that it refused with `rate_limited` (the two
-    // were on the way together): sending the earlier one again would apply it after the later one, so it
-    // rejects with `rate_limited` and is not stored.
+    // A write that the server applied after an earlier write that it did not run (the two were on the way
+    // together): sending the earlier one again would apply it after the later one, so it rejects with the code of its
+    // wait and is not stored. A queued write leaves the queue as a refusal, so the next start does not send it either.
     function rejectOvertakenWrites(applied: PendingWrite) {
         let rejected = false
         for (const [wireId, write] of writes) {
-            if (write.refusedForRate && write.order < applied.order) {
-                writes.delete(wireId)
-                rejected = true
-                write.reject(
-                    new FerrobaseError('rate_limited', 'The server refused this write for its message rate, and a later write was applied first; this write was not stored')
-                )
+            if (!write.heldBack || write.order >= applied.order) {
+                continue
             }
+            rejected = true
+            if (write.entry !== null) {
+                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', 'The server did not run this write, and a later write was applied first; this write was not stored', true)
+                continue
+            }
+            writes.delete(wireId)
+            write.reject(
+                new FerrobaseError('rate_limited', 'The server refused this write for its message rate, and a later write was applied first; this write was not stored')
+            )
         }
         // The writes that waited behind it can go now.
         if (rejected) {
@@ -951,10 +1796,13 @@ export function connect(options: ConnectOptions): Connection {
                 if (writes.get(wireId) !== pending.write) {
                     continue
                 }
+                const message = 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored'
+                if (pending.write.entry !== null) {
+                    refuseQueued(wireId, pending.write, 'frame_too_large', message)
+                    return
+                }
                 writes.delete(wireId)
-                pending.write.reject(
-                    new FerrobaseError('frame_too_large', 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored')
-                )
+                pending.write.reject(new FerrobaseError('frame_too_large', message))
             } else if ('sub' in pending) {
                 if (subByWireId.get(wireId) !== pending.sub) {
                     continue
@@ -1061,6 +1909,7 @@ export function connect(options: ConnectOptions): Connection {
     function open() {
         state = 'connecting'
         isReady = false
+        epoch += 1
         refusal = null
         const ws = (options.webSocketFactory ?? ((url) => new WebSocket(url)))(options.url)
         socket = ws
@@ -1219,42 +2068,33 @@ export function connect(options: ConnectOptions): Connection {
                 lastSession = message.session
                 resumed = message.resumed
                 readySeq = message.seq
+                readyTime = message.time
                 socketSeq = message.seq
                 reportRefusal()
                 isReady = true
                 state = 'open'
                 attempt = 0
                 reportedTooManyConnections = false
-                // A subscription with `expand` goes first (2b spec section 12): the related rows of its answer
-                // come before the key subscriptions of the same rows ask for them.
-                for (const expanding of [true, false]) {
-                    for (const sub of [...subs.values()]) {
-                        if ((sub.query.expand !== undefined && sub.query.expand.length > 0) !== expanding) {
-                            continue
-                        }
-                        // Another session (database, schema, user or role): the old numbers mean nothing
-                        // here, also on a later socket that resumes this new session.
-                        if (!resumed) {
-                            sub.appliedSeq = null
-                        }
-                        sendSub(sub)
-                    }
-                    keys.ready(expanding)
+                if (loaded) {
+                    sendSubscriptions()
                 }
                 for (const listener of [...readyListeners]) {
                     callHandler(() => listener(resumed))
                 }
-                // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
-                // answer replaces its groups.
-                for (const agg of aggs.values()) {
-                    sendAgg(agg)
-                }
                 // Every write without an answer goes out again, with its key, in the order that the
                 // caller made them: a repeat before a write that was made while the socket was down.
-                for (const [wireId, write] of writes) {
-                    if (write.seq === null) {
-                        sendWrite(wireId, write)
+                // With a queue, `drain` sends them: only stored entries, after their order check.
+                if (core === null) {
+                    for (const [wireId, write] of writes) {
+                        if (write.seq === null) {
+                            sendWrite(wireId, write)
+                        }
                     }
+                } else {
+                    const { maxFrameBytes: frameLimit, writeKeyRetentionSeconds } = message.limits
+                    readyRetention = writeKeyRetentionSeconds
+                    core.limitsFromReady({ maxFrameBytes: frameLimit, writeKeyRetentionSeconds })
+                    drain()
                 }
                 settleCarriedWrites()
                 break
@@ -1271,10 +2111,16 @@ export function connect(options: ConnectOptions): Connection {
                     sub.answered = true
                     unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
-                    const expanded = message.expanded
-                    sub.appliedSeq = callHandler(() =>
-                        expanded === undefined ? sub.handlers.onSnapshot(message.rows, message.until) : sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq)
-                    )
+                    const { expanded, ignored } = message
+                    sub.appliedSeq = callHandler(() => {
+                        if (ignored !== undefined) {
+                            sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq, ignored)
+                        } else if (expanded === undefined) {
+                            sub.handlers.onSnapshot(message.rows, message.until)
+                        } else {
+                            sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq)
+                        }
+                    })
                         ? message.seq
                         : null
                     snapshotNoLongerAwaited(message.sub)
@@ -1367,7 +2213,15 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 if (message.ok) {
                     write.seq = message.seq
+                    // First the earlier writes that this one overtook: their refusals go to the store before this entry
+                    // leaves it, so that a crash between the two steps never leaves an overtaken entry to be sent again.
                     rejectOvertakenWrites(write)
+                    if (write.entry !== null) {
+                        // The server has the write: the entry leaves the store at once; the promise waits for the stream.
+                        restoredByKey.delete(write.key)
+                        clearStalled(write)
+                        void core?.settle(write.entry, null)
+                    }
                     if (write.resent && message.seq <= settledSeq) {
                         // A stored answer has the original number, which the new `ready` already covers: wait
                         // for the snapshots or deltas of the resumed subscriptions, as a carried write does.
@@ -1377,23 +2231,16 @@ export function connect(options: ConnectOptions): Connection {
                     } else {
                         settleWrites()
                     }
-                } else if (message.error.code === 'rate_limited') {
-                    // Not an error for the app: the server did not run the write. It goes out again with its
-                    // key, inside its wait limit; a socket that closes meanwhile sends it after its ready.
-                    // The later writes wait behind it, so that the server gets the writes in the order of the app.
-                    write.refusedForRate = true
-                    write.retryDue = false
-                    afterRateRetry(() => {
-                        if (write.refusedForRate) {
-                            write.retryDue = true
-                            resendRefusedWrites()
-                        }
-                    })
+                } else if (write.entry !== null && answerKind(message.error.code) === 'refusal') {
+                    refuseQueued(message.id, write, message.error.code, message.error.message)
+                } else if (message.error.code === 'rate_limited' || write.entry !== null) {
+                    holdBack(write, message.error.code)
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
                 }
                 // An answer can free a refused earlier write to go out again (no later write on the wire).
+                releaseBehind()
                 resendRefusedWrites()
                 break
             }
@@ -1427,9 +2274,13 @@ export function connect(options: ConnectOptions): Connection {
         socket = null
         subByWireId.clear()
         awaitedSnapshots.clear()
-        const pending = [...writes.values()]
-        writes.clear()
-        for (const write of pending) {
+        for (const [wireId, write] of [...writes]) {
+            // A queued write with no answer stays, with its promise pending: its entry stays in the store for a new app
+            // version, and `signOut` decides (spec section 9).
+            if (write.entry !== null && write.seq === null) {
+                continue
+            }
+            writes.delete(wireId)
             if (write.carried || write.seq !== null) {
                 write.resolve()
             } else if (write.firstSentAt !== null) {
@@ -1516,6 +2367,18 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const write = message.id === undefined ? undefined : writes.get(message.id)
+        if (write && message.id !== undefined && write.entry !== null) {
+            // An error frame of a queued write is decided by the rule of a failed `writeResult`.
+            if (answerKind(message.code) === 'refusal') {
+                refuseQueued(message.id, write, message.code, message.message)
+            } else {
+                unanswered.delete(message.id)
+                holdBack(write, message.code)
+            }
+            releaseBehind()
+            resendRefusedWrites()
+            return
+        }
         if (write && message.id !== undefined) {
             writes.delete(message.id)
             unanswered.delete(message.id)
@@ -1543,9 +2406,78 @@ export function connect(options: ConnectOptions): Connection {
         report(error)
     }
 
+    // The queue: bound to the writes of this connection, and loaded before any write of the app goes in.
+    if (core !== null) {
+        core.bind({
+            onWire: (key) => [...unanswered.values()].some((pending) => 'write' in pending && pending.write.key === key),
+            withhold: (key) => {
+                const write = [...writes.values()].find((each) => each.key === key)
+                if (write === undefined) {
+                    return () => undefined
+                }
+                write.withheld = true
+                return () => {
+                    write.withheld = false
+                    resendRefusedWrites()
+                    flushOutbox()
+                    drain()
+                }
+            },
+            drop: (key, error) => {
+                for (const [wireId, write] of writes) {
+                    if (write.key === key) {
+                        // A discarded write (held back, or waiting for the socket): the writes behind it go now.
+                        writes.delete(wireId)
+                        clearStalled(write)
+                        rejectAfterStored(write, error)
+                        resendRefusedWrites()
+                        flushOutbox()
+                        drain()
+                        return
+                    }
+                }
+            },
+            settled: () => beforeLoad.length === 0 && ![...writes.values()].some((write) => write.entry !== null),
+        })
+        // The entries of an owner that died, given to this connection: they join `writes` by `n` (spec decision 33;
+        // also the adopted entries at or above the number of a `clearOlder`, spec correction 22).
+        core.onAdopted(placeAdopted)
+        core.start().then((entries) => {
+            // A close or a sign-out during the load ended the writes already (`endQueuedWrites`): a restored write made now
+            // would never settle, and its overlay would stay on the screen (after a sign-out, the rows of the user who left).
+            // A write that the app made after the stop fails now with `offline`.
+            if (stopped) {
+                loaded = true
+                for (const pending of beforeLoad.splice(0)) {
+                    pending.run()
+                }
+                return
+            }
+            const keys: string[] = []
+            for (const entry of entries ?? []) {
+                const write = refuseMarked(entry) ? null : restoredWrite(entry)
+                if (write !== null) {
+                    writes.set(newId('w'), write)
+                    keys.push(entry.key)
+                }
+            }
+            loaded = true
+            announceRestored(keys)
+            for (const pending of beforeLoad.splice(0)) {
+                pending.run()
+            }
+            // A `ready` that came during the load sent no subscription: they go now, before the writes.
+            if (isReady) {
+                sendSubscriptions()
+            }
+            drain()
+        })
+    }
+
     open()
 
     const made: Connection = {
+        ...(core === null ? {} : { queue: core.api }),
         reportError(error) {
             report(error)
         },
@@ -1562,6 +2494,10 @@ export function connect(options: ConnectOptions): Connection {
             }
         },
         subscribe: entered((collection, query, handlers) => {
+            const searchShape = searchError(query)
+            if (searchShape !== null) {
+                throw new FerrobaseError('invalid_search', searchShape)
+            }
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
@@ -1572,7 +2508,8 @@ export function connect(options: ConnectOptions): Connection {
             const key = nextId++
             const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
             subs.set(key, sub)
-            if (isReady) {
+            // With a queue, a `sub` waits for the load of the store (`sendSubscriptions`).
+            if (isReady && loaded) {
                 sendSub(sub)
             }
             return entered(() => {
@@ -1616,7 +2553,7 @@ export function connect(options: ConnectOptions): Connection {
             const key = nextId++
             const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }
             aggs.set(key, agg)
-            if (isReady) {
+            if (isReady && loaded) {
                 sendAgg(agg)
             }
             return entered(() => {
@@ -1638,6 +2575,9 @@ export function connect(options: ConnectOptions): Connection {
         }),
 
         write: entered((ops, options) => {
+            if (core !== null) {
+                return queued(ops, options).answered
+            }
             if (ops.length === 0) {
                 return Promise.resolve()
             }
@@ -1655,26 +2595,7 @@ export function connect(options: ConnectOptions): Connection {
             }
             return new Promise<void>((resolve, reject) => {
                 const wireId = newId('w')
-                const write: PendingWrite = {
-                    key: newWriteKey(),
-                    order: nextId,
-                    refusedForRate: false,
-                    retryDue: false,
-                    ops,
-                    firstSentAt: null,
-                    resent: false,
-                    timer: null,
-                    seq: null,
-                    carried: false,
-                    resolve: () => {
-                        endWait(write)
-                        resolve()
-                    },
-                    reject: (error) => {
-                        endWait(write)
-                        reject(error)
-                    },
-                }
+                const write = pendingWrite(newWriteKey(), ops, null, resolve, reject)
                 // A write that is too large for the server fails at once: it would close the socket.
                 if (tooLarge(JSON.stringify({ t: 'write', id: wireId, key: write.key, ops }))) {
                     write.reject(frameTooLarge('write'))
@@ -1694,59 +2615,124 @@ export function connect(options: ConnectOptions): Connection {
 
         // The app can call close() inside a callback of TanStack DB (a store commit): every handler that it calls runs
         // in a later microtask (the rule of `entered`), so that no handler writes to a store inside that write.
+        // With a queue, each queued write with no answer rejects with `closed` and stays in the store for the next
+        // connection (plan decision 3).
         close: entered(() => {
-            stopped = true
-            stopKeepalive()
-            // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
-            // now: they end with `offline`, so that their loads do not wait for ever. A subscription or an aggregate
-            // that has its snapshot keeps its rows and gets no error.
-            const offline = new FerrobaseError('offline', 'The connection is closed')
-            for (const [id, sub] of [...subs]) {
-                if (sub.established) {
-                    continue
-                }
-                subs.delete(id)
-                if (sub.wireId !== null) {
-                    subByWireId.delete(sub.wireId)
-                    sub.wireId = null
-                }
-                const onError = sub.handlers.onError
-                if (onError) {
-                    callHandler(() => onError(offline))
-                }
-            }
-            for (const [id, agg] of [...aggs]) {
-                if (agg.established) {
-                    continue
-                }
-                aggs.delete(id)
-                if (agg.wireId !== null) {
-                    aggByWireId.delete(agg.wireId)
-                    agg.wireId = null
-                }
-                const onError = agg.handlers.onError
-                if (onError) {
-                    callHandler(() => onError(offline))
-                }
-            }
-            keys.fail(offline)
-            for (const listener of [...closeListeners]) {
-                callHandler(listener)
-            }
-            closeListeners.clear()
-            state = 'closed'
-            if (reconnectTimer !== null) {
-                clearTimeout(reconnectTimer)
-                reconnectTimer = null
-            }
-            const ws = socket
-            if (ws) {
-                // handleClose runs on the close event and rejects the writes.
-                ws.close()
-            } else {
-                resolveWritesOnClose()
-            }
+            endQueuedWrites(new FerrobaseError('closed', 'The connection was closed; the write stays in the queue for the next connection'))
+            shutDown()
+            // After the store closed, the storage object lets go what it keeps open with no store (the SQL adapter: the
+            // index file and its claim of the directory). A failure of either is reported as `queue_storage`, as the
+            // other failures of the storage are; the close of the connection goes on.
+            void core
+                ?.close()
+                .then(() => options.queue?.close?.())
+                .catch((error: unknown) => report(new FerrobaseError('queue_storage', `The offline queue could not close its storage: ${error instanceof Error ? error.message : String(error)}`)))
         }),
+
+        signOut() {
+            if (signingOut !== null) {
+                return signingOut
+            }
+            const queue = core
+            if (queue === null) {
+                made.close()
+                signingOut = Promise.resolve()
+                return signingOut
+            }
+            if (!signedOut) {
+                signedOut = true
+                entered(() => {
+                    endQueuedWrites(new FerrobaseError('signed_out', 'The user signed out before the server answered; the write was deleted'))
+                    shutDown()
+                })()
+            }
+            // The store goes (the entries, the refused writes, the limits); then the storage object lets go what it
+            // keeps open with no store. A failure lets the next call try the delete again.
+            const deleting = queue.signOut().then(() => options.queue?.close?.())
+            signingOut = deleting
+            deleting.catch(() => {
+                if (signingOut === deleting) {
+                    signingOut = null
+                }
+            })
+            return deleting
+        },
+    }
+
+    // The end of the connection by the app (`close`, `signOut`).
+    function shutDown() {
+        stopped = true
+        stopKeepalive()
+        // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
+        // now: they end with `closed` (the app ended them; `offline` is for a call after the close), so that their
+        // loads do not wait for ever. The adapters end such a load with no rows and no error. A subscription or an
+        // aggregate that has its snapshot keeps its rows and gets no error.
+        const ended = new FerrobaseError('closed', 'The connection was closed before the server answered')
+        for (const [id, sub] of [...subs]) {
+            if (sub.established) {
+                continue
+            }
+            subs.delete(id)
+            if (sub.wireId !== null) {
+                subByWireId.delete(sub.wireId)
+                sub.wireId = null
+            }
+            const onError = sub.handlers.onError
+            if (onError) {
+                callHandler(() => onError(ended))
+            }
+        }
+        for (const [id, agg] of [...aggs]) {
+            if (agg.established) {
+                continue
+            }
+            aggs.delete(id)
+            if (agg.wireId !== null) {
+                aggByWireId.delete(agg.wireId)
+                agg.wireId = null
+            }
+            const onError = agg.handlers.onError
+            if (onError) {
+                callHandler(() => onError(ended))
+            }
+        }
+        keys.fail(ended)
+        for (const listener of [...closeListeners]) {
+            callHandler(listener)
+        }
+        closeListeners.clear()
+        state = 'closed'
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        const ws = socket
+        if (ws) {
+            // handleClose runs on the close event and rejects the writes.
+            ws.close()
+        } else {
+            resolveWritesOnClose()
+        }
+    }
+    if (core !== null) {
+        queueLinks.set(made, {
+            write: entered((ops: WriteOp[], writeOptions?: WriteOptions, place?: TransactionPlace) => {
+                const write = queued(ops, writeOptions, place)
+                write.answered.catch(() => {})
+                return write
+            }),
+            restored: {
+                list: () => [...restoredByKey.values()].sort((a, b) => a.n - b.n),
+                subscribe(listener) {
+                    restoredListeners.add(listener)
+                    return () => {
+                        restoredListeners.delete(listener)
+                    }
+                },
+            },
+            shown: () => core.shown(),
+            track: (transaction, answered) => core.track(transaction, answered),
+        })
     }
     sendStates.set(made, () => ({
         queued: outbox.length,

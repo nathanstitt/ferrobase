@@ -77,7 +77,7 @@ fn real_literal(real: f64) -> Result<String, LiteralError> {
 /// The bits of the real that the bundled SQLite reads from `text`, or `None` when it cannot.
 fn sqlite_reads(text: &str) -> Option<u64> {
     thread_local! {
-        static CONN: Option<rusqlite::Connection> = rusqlite::Connection::open_in_memory().ok();
+        static CONN: Option<rusqlite::Connection> = ferrobase_data::connection::open_in_memory().ok();
     }
     CONN.with(|conn| conn.as_ref()?.query_row(&format!("SELECT {text}"), [], |r| r.get::<_, f64>(0)).ok().map(f64::to_bits))
 }

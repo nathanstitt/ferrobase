@@ -21,7 +21,9 @@ export class Gate {
     delivered: string[] = []
     /** The frames that reached the client, in order, parsed. */
     frames: Record<string, unknown>[] = []
-    // The waits of `untilDelivered`: each runs after every frame that reached the client.
+    /** The frame types that came and were dropped (`dropped`), in order. */
+    droppedTypes: string[] = []
+    // The waits of `untilDelivered`: each runs after every frame that reached the client or was dropped.
     private waiters: (() => void)[] = []
 
     factory = (url: string): WebSocket => {
@@ -31,7 +33,8 @@ export class Gate {
     }
 
     /**
-     * Resolves when `check` is true: at once, or after the client handled a frame after which it is true. It waits on
+     * Resolves when `check` is true: at once, or after the client handled (or the gate dropped) a frame after which it
+     * is true. It waits on
      * the frames and not on a time; the test timeout of vitest is its only limit.
      */
     untilDelivered(check: () => boolean): Promise<void> {
@@ -53,6 +56,16 @@ export class Gate {
     handled(type: string, data: unknown) {
         this.delivered.push(type)
         this.frames.push(typeof data === 'string' ? (JSON.parse(data) as Record<string, unknown>) : {})
+        this.wake()
+    }
+
+    /** Records a frame that came and was dropped, and runs the waits: a test can wait until the answer that it drops came. */
+    droppedFrame(type: string) {
+        this.droppedTypes.push(type)
+        this.wake()
+    }
+
+    private wake() {
         for (const waiter of [...this.waiters]) {
             waiter()
         }
@@ -90,6 +103,7 @@ class GatedSocket extends WebSocket {
                 const data = event instanceof MessageEvent ? event.data : undefined
                 const frame = this.gate.frameType(data)
                 if (this.gate.dropped.has(frame)) {
+                    this.gate.droppedFrame(frame)
                     return
                 }
                 callListener(listener, event)

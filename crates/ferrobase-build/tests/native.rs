@@ -413,6 +413,25 @@ async fn web_only_condition_is_not_used() {
     assert!(!code.contains("MARKER_COND_WEB"));
 }
 
+/// The example's offline queue is on SQLite on native (`sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on
+/// op-sqlite): IndexedDB, the queue of the web build, is not there, and the queue would run in memory mode
+/// (`queue_unavailable`). `resolve.rs` checks that the web build has none of it.
+#[tokio::test]
+async fn the_example_queue_is_on_sqlite_on_native() {
+    let app = repo_root().join("example");
+    assert!(
+        app.join("node_modules/@op-engineering/op-sqlite/package.json").is_file(),
+        "the example has no op-sqlite in node_modules; run `pnpm install --frozen-lockfile` in example/"
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        let name = platform.as_str();
+        // A message of client/src/sqlite-queue.ts, and one of op-sqlite's own JavaScript (src/functions.ts).
+        assert!(code.contains("op-sqlite gave a value of type"), "{name}: the bundle has no sqliteQueue");
+        assert!(code.contains("Base module not found"), "{name}: the bundle has no op-sqlite");
+    }
+}
+
 /// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install.
 fn fixture() -> PathBuf {
     let app = repo_root().join("e2e-native/fixture");

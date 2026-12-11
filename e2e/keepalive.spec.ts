@@ -4,20 +4,35 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { expect, test, type WebSocket } from '@playwright/test'
+import { contextList } from './contexts'
+import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
 // The keepalive of the sync socket (design 2a, section 10). A server with a short idle time and a short
 // ping interval, set by the test settings `--idle-timeout-ms` and `--ping-interval-ms`: a connection
 // that sends no frame for one second is closed with 4000. A page that sits idle for three times that
 // time must stay connected, because the browser answers each WebSocket ping of the server by itself.
+// The page loads through the TCP proxy (e2e/proxy.ts), which counts the pongs of the browser: the wait
+// is for a count of pongs that spans more than three idle times, not for a time.
 
 const root = join(import.meta.dirname, '..')
 const port = Number(process.env.FERROBASE_E2E_PORT ?? '4200') + 6
 const base = `http://127.0.0.1:${port}`
 const IDLE_MS = 1000
 const PING_MS = 250
+/** The pings of the server, one each PING_MS, that span more than three idle times. */
+const PINGS = (3 * IDLE_MS) / PING_MS + 1
 
 let server: ChildProcess
+let proxy: Proxy | undefined
+const contexts = contextList()
+
+// The pages close before the proxy: a proxy that closes first makes each page behind it connect again to a closed port.
+test.afterEach(async ({}, testInfo) => {
+    await contexts.closeAll(testInfo)
+    await proxy?.close()
+    proxy = undefined
+})
 let work: string
 
 test.beforeAll(async () => {
@@ -63,26 +78,30 @@ test.afterAll(async () => {
 })
 
 test('a page that sits idle for three idle times stays on its socket and still gets live changes', async ({ browser }) => {
+    const through = await startProxy(port)
+    proxy = through
     const errors: string[] = []
     const sockets: WebSocket[] = []
-    const alice = await (await browser.newContext()).newPage()
+    const alice = await (await contexts.newContext(browser)).newPage()
     alice.on('pageerror', (error) => errors.push(error.message))
     alice.on('console', (message) => {
         if (message.type() === 'error') errors.push(message.text())
     })
     alice.on('websocket', (socket) => sockets.push(socket))
-    await alice.goto(`${base}/?user=${testId('alice')}`)
+    const first = alice.waitForEvent('websocket')
+    await alice.goto(`http://127.0.0.1:${through.port}/?user=${testId('alice')}`)
     await expect(alice.getByTestId('notes-count')).toBeVisible()
-    await expect.poll(() => sockets.length).toBe(1)
+    const socket = await first
+    const sent: string[] = []
+    socket.on('framesent', ({ payload }) => sent.push(String(payload)))
 
     // Idle: the page sends nothing (its own ping comes after 25 s). The server pings every 250 ms, the
     // browser answers, and each answer is a frame. Without it the server would close the socket at 1 s.
-    await alice.waitForTimeout(3 * IDLE_MS)
-    expect(sockets).toHaveLength(1)
-    expect(sockets[0]?.isClosed()).toBe(false)
+    await through.untilPongs(through.pongs() + PINGS)
+    expect({ sockets: sockets.length, closed: socket.isClosed(), sent }).toEqual({ sockets: 1, closed: false, sent: [] })
 
     // The socket is alive: a note that another user writes reaches the idle page.
-    const bob = await (await browser.newContext()).newPage()
+    const bob = await (await contexts.newContext(browser)).newPage()
     bob.on('pageerror', (error) => errors.push(error.message))
     await bob.goto(`${base}/?user=${testId('bob')}`)
     await expect(bob.getByTestId('notes-count')).toBeVisible()

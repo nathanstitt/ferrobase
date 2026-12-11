@@ -2,7 +2,8 @@
 //! generator's canonical DDL. Lower-case keywords, unquoted identifiers, another column order
 //! (`_seq` and `_version` first, the fields in reverse order, `id` last), unnamed `CHECK`s (on the column for
 //! every second field, as a table constraint for the others; `+` before the upper bound of an int), a column-level `UNIQUE` in place of a
-//! unique index of one field, and other index names.
+//! unique index of one field, and other index names. A collection with search gets `_doc integer primary key` and the
+//! table constraint `unique (id)`, and the objects of its search index on one line each, with lower-case keywords.
 use ferrobase_data::{FieldType, MAX_DATE, MAX_INT, OnDelete, Schema, Value};
 use ferrobase_migrate::sql::literal;
 use rusqlite::Connection;
@@ -60,7 +61,14 @@ pub fn statements(schema: &Schema) -> Vec<String> {
             }
             lines.push(line);
         }
-        lines.push("id text not null primary key".into());
+        if collection.search.is_some() {
+            // The layout with the document key: `id` is unique by a table constraint.
+            lines.push("id text not null".into());
+            lines.push("_doc integer primary key".into());
+            table_checks.push("unique (id)".into());
+        } else {
+            lines.push("id text not null primary key".into());
+        }
         lines.extend(table_checks);
         out.push(format!("create table {table} (\n  {}\n) strict", lines.join(",\n  ")));
         for (number, index) in collection.indexes.iter().enumerate() {
@@ -71,13 +79,39 @@ pub fn statements(schema: &Schema) -> Vec<String> {
             out.push(format!("create {unique}index {table}_by_{number} on {table} ({})", index.fields.join(",")));
         }
         out.push(format!("create index {table}_by_seq on {table} (_seq)"));
+        out.extend(ferrobase_migrate::search_statements(schema, &table).expect("search statements").iter().map(|s| by_hand(s)));
     }
     out
 }
 
+/// A canonical search statement as a developer might write it: on one line, with lower-case keywords. The
+/// stored SQL differs from the canonical text, and its normal form is the same.
+fn by_hand(statement: &str) -> String {
+    let words = [
+        ("CREATE VIRTUAL TABLE ", "create virtual table "),
+        (" USING ", " using "),
+        ("CREATE TRIGGER ", "create trigger "),
+        (" AFTER INSERT ON ", " after insert on "),
+        (" AFTER DELETE ON ", " after delete on "),
+        (" AFTER UPDATE OF ", " after update of "),
+        ("WHEN ", "when "),
+        (" IS NOT ", " is not "),
+        (" OR ", " or "),
+        (" BEGIN", " begin"),
+        ("INSERT INTO ", "insert into "),
+        (" VALUES ", " values "),
+        ("END;", "end;"),
+    ];
+    let mut text = statement.replace("\n    ", " ").replace('\n', " ");
+    for (upper, lower) in words {
+        text = text.replace(upper, lower);
+    }
+    text
+}
+
 /// A database made by the hand-written DDL of `schema`, with foreign keys on.
 pub fn database(schema: &Schema) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
     for statement in statements(schema) {
         conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
