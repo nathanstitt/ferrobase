@@ -298,8 +298,19 @@ pub fn page_errors(app: &Path, errors: &[Diagnostic]) -> Vec<PageError> {
     errors
         .iter()
         .take(MAX_ERRORS)
-        .map(|diagnostic| PageError { diagnostic: diagnostic.clone(), source: source_lines(app, diagnostic), frame: None })
+        .map(|diagnostic| {
+            let source = source_lines(app, diagnostic);
+            let frame = frame_of(&source, diagnostic);
+            PageError { diagnostic: diagnostic.clone(), source, frame }
+        })
         .collect()
+}
+
+/// The code frame of `diagnostic` from its source lines (spec 16 of 5e); `None` with no lines.
+fn frame_of(source: &[SourceLine], diagnostic: &Diagnostic) -> Option<String> {
+    let line = u32::try_from(diagnostic.line?).ok()?;
+    let column = diagnostic.column.and_then(|column| u32::try_from(column).ok());
+    Some(super::native_sockets::code_frame(source, line, column)).filter(|frame| !frame.is_empty())
 }
 
 /// The two lines before the diagnostic's line, its line and the two lines after it, of a file of the app that is not
@@ -467,6 +478,9 @@ mod tests {
         let expected = |range: std::ops::RangeInclusive<usize>| range.map(|n| (n, format!("line {n}"))).collect::<Vec<_>>();
         assert_eq!(lines(&got), [expected(3..=7), expected(1..=3), expected(8..=10)]);
         assert_eq!(got[0].diagnostic, at("lib/a.ts", 5));
+        // Spec 16 of 5e: the code frame of the lines, for LogBox.
+        assert_eq!(got[0].frame.as_deref(), Some("  3 | line 3\n  4 | line 4\n> 5 | line 5\n    | ^\n  6 | line 6\n  7 | line 7"));
+        assert_eq!(got[1].frame.as_deref(), Some("> 1 | line 1\n    | ^\n  2 | line 2\n  3 | line 3"));
 
         let outside = [
             at("../secret.txt", 1),
@@ -480,7 +494,7 @@ mod tests {
         ];
         let got = page_errors(&app, &outside);
         assert_eq!(got.len(), outside.len());
-        assert!(got.iter().all(|error| error.source.is_empty()), "{got:#?}");
+        assert!(got.iter().all(|error| error.source.is_empty() && error.frame.is_none()), "{got:#?}");
         let text = serde_json::to_string(&got).unwrap();
         assert!(!text.contains("secret 1") && !text.contains("TOKEN") && !text.contains("root:"), "{text}");
 

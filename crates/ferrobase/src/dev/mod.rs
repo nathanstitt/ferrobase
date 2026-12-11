@@ -11,6 +11,7 @@ pub mod guard;
 pub mod multipart;
 pub mod native;
 pub mod native_log;
+pub mod native_sockets;
 pub mod rules;
 pub mod secret;
 pub mod session;

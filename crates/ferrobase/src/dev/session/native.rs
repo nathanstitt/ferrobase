@@ -38,6 +38,7 @@ use crate::dev::events::{BuildState, CompilerCounts, Event, NativeReady, NativeS
 use crate::dev::frames::{ClientPlatform, ErrorBody, ErrorKind, ServerFrame, page_errors};
 use crate::dev::multipart::{PROGRESS_INTERVAL, boundary, multipart};
 use crate::dev::native::{BundleAnswer, BundleErrorBody, STATUS_BODY, is_bundle_path, is_refused_path, plain, query_platform};
+use crate::dev::native_sockets::StockSockets;
 use crate::dev::rules::{Action, Decision, Facts, PageUpdate, decide};
 use crate::dev::secret::SessionSecret;
 use crate::static_files::{content_type, lookup_key};
@@ -50,8 +51,8 @@ pub(crate) type NativeGates = Arc<BTreeMap<ClientPlatform, Arc<NativeGate>>>;
 /// The order of the native tasks of one batch (spec 6 of 5e: `android`, then `ios`).
 const ORDER: [ClientPlatform; 2] = [ClientPlatform::Android, ClientPlatform::Ios];
 
-/// The paths of the stock binary that later tasks answer (Tasks 16 and 27); until then 404.
-const LATER: [&str; 3] = ["/message", "/hot", "/symbolicate"];
+/// The paths of the stock binary that a later task answers (Task 27); until then 404.
+const LATER: [&str; 1] = ["/symbolicate"];
 
 /// The query values of a production bundle that the dev server does not follow (spec 7), each with one warning for
 /// each platform.
@@ -98,6 +99,11 @@ pub(super) struct NativeEngine {
     errors: Option<Vec<Diagnostic>>,
     /// The clients of the platform got an `error` frame that no `clear` removed yet.
     error_shown: bool,
+    /// A build of the platform was good (in this engine or one before it): a phone can have a bundle.
+    ever_good: bool,
+    /// The last task gave the first good build of the platform: each phone shows the red screen of the JSON error, so
+    /// it reloads (spec 16).
+    first_good: bool,
     /// The module files of the engine after its last task (the merge of a batch reads them).
     modules: BTreeSet<PathBuf>,
 }
@@ -170,6 +176,8 @@ pub(super) struct NativeRoutes {
     pub(super) events: broadcast::Sender<Event>,
     /// The platforms and the production values that got their warning (spec 7: one for each).
     pub(super) warned: Arc<Mutex<BTreeSet<(ClientPlatform, &'static str)>>>,
+    /// The `/message` and `/hot` sockets of the binaries (spec 16).
+    pub(super) stock: Arc<StockSockets>,
     #[cfg(feature = "test-support")]
     pub(super) hooks: NativeHooks,
 }
@@ -267,6 +275,12 @@ impl NativeRoutes {
             return plain(BundleAnswer::Error { status: StatusCode::NOT_FOUND, body: BundleErrorBody::no_engine(platform) });
         };
         self.warn_production_values(client, query);
+        // The app's native id (spec 16): a reload by `/message` goes to the sockets of the apps that asked.
+        for pair in query.unwrap_or_default().split('&') {
+            if let Some(app) = pair.strip_prefix("app=") {
+                self.stock.bundle_asked(platform, app);
+            }
+        }
         let started = Instant::now();
         let sent: Sent = Arc::default();
         let is_multipart =
@@ -441,6 +455,8 @@ impl DevSession {
                 first: BuildState::Ok,
                 errors: None,
                 error_shown: false,
+                ever_good: false,
+                first_good: false,
                 modules: BTreeSet::new(),
             };
             log_warnings(&task.warnings);
@@ -482,9 +498,14 @@ impl DevSession {
     /// against. So a bundle request after the lock has the build of this task, and its `hello` gets `ready`.
     fn after_native_task(&mut self, platform: ClientPlatform, state: &mut GateState, task: Option<&NativeTask>) {
         let Some(engine) = self.natives.get_mut(&platform) else { return };
+        engine.first_good = false;
         match task.map(|task| &task.build) {
             Some(Ok(output)) => {
-                engine.good += 1;
+                // The engine's own number: a task that changes nothing that a phone runs keeps it (ruling 2 of Task 16).
+                let good = state.engine.as_ref().map_or(engine.good + 1, DevNative::build);
+                engine.first_good = !engine.ever_good;
+                engine.ever_good = true;
+                engine.good = good;
                 engine.errors = None;
                 state.assets.clone_from(&output.assets);
             }
@@ -631,8 +652,21 @@ impl DevSession {
         self.after_native_task_offset(platform, &mut state);
         drop(state);
         let build = self.natives.get(&platform).map_or(0, NativeEngine::build);
-        for client in self.shared.clients.ids_of(platform) {
-            self.shared.clients.send(&client, ServerFrame::Reload { build, reason: "schema version".to_string() });
+        let open = self.shared.clients.ids_of(platform);
+        for client in &open {
+            self.shared.clients.send(client, ServerFrame::Reload { build, reason: "schema version".to_string() });
+        }
+        if open.is_empty() {
+            self.reload_by_message(platform);
+        }
+    }
+
+    /// The reload of `platform` when it has no dev socket (spec 16, ruling R13): the JavaScript of its bundle did not
+    /// start (a red screen) or its socket is lost, so React Native's `/message` socket gets the reload frame.
+    fn reload_by_message(&self, platform: ClientPlatform) {
+        if let Some(native) = platform.native() {
+            let sockets = self.shared.native.stock.reload(native);
+            tracing::debug!(sockets, "the {native} reload went by /message");
         }
     }
 
@@ -663,7 +697,7 @@ impl DevSession {
         let was_error = std::mem::take(&mut engine.error_shown);
         let facts = Facts {
             failed: false,
-            reload_class: classes.config || classes.routes,
+            reload_class: classes.config || classes.routes || engine.first_good,
             schema_changed,
             fast_refresh: false,
             css_changed: false,
@@ -699,6 +733,9 @@ impl DevSession {
             if let Decision::Reload(reason) = decision {
                 self.shared.clients.send(client, ServerFrame::Reload { build, reason: (*reason).to_string() });
             }
+        }
+        if open.is_empty() && action == Action::Reload {
+            self.reload_by_message(platform);
         }
         // A client of the engine whose socket is not open (a phone that went, or one that loaded a bundle and did not
         // connect) leaves the engine: its next `hello` has an older build and gets `reload`.

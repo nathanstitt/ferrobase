@@ -6,10 +6,11 @@
 mod dev;
 
 use axum::http::StatusCode;
-use dev::{DevSocket, Harness};
+use dev::{DevSocket, Harness, shared_ios};
 use ferrobase::dev::clients::CLOSE_SECRET;
 use ferrobase::dev::events::{Event, NativeState};
 use ferrobase::dev::frames::{ClientPlatform, LogLevel, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE};
+use ferrobase::dev::native_sockets::RELOAD_FRAME;
 use ferrobase::dev::rules::Action;
 use ferrobase_build::Platform;
 use serde_json::{Value, json};
@@ -62,11 +63,10 @@ async fn hello_with_secret(h: &Harness, head: &Value, secret: Option<&str>) -> D
 /// S5.
 #[tokio::test]
 async fn a_native_hello_with_a_wrong_secret_is_closed() {
-    let mut h = ios().await;
-    let other = Harness::start_native(&[Platform::Ios], &[], |_| {}).await;
-    let (other_head, _) = other.bundle("ios").await;
+    // Another session: the shared session of this test binary (ruling 1 of Task 16: one first build less).
+    let (other_head, _) = shared_ios().bundle("ios").await;
     let other_secret = other_head["secret"].as_str().unwrap().to_string();
-    other.stop().await;
+    let mut h = ios().await;
     let (head, _) = h.bundle("ios").await;
     let secret = head["secret"].as_str().unwrap().to_string();
     let mut wrong = secret.clone().into_bytes();
@@ -172,7 +172,7 @@ async fn two_clients_of_one_platform_have_their_own_ids_and_seq() {
 /// engine 2).
 #[tokio::test]
 async fn a_native_payload_needs_the_secret() {
-    let h = ios().await;
+    let h = shared_ios();
     let (head, _) = h.bundle("ios").await;
     let secret = head["secret"].as_str().unwrap();
     let path = "/__ferrobase/dev/payload/2/hmr_patch_1.js";
@@ -180,6 +180,69 @@ async fn a_native_payload_needs_the_secret() {
     let request = axum::http::Request::get(path).header("x-ferrobase-dev-secret", secret).body(axum::body::Body::empty()).unwrap();
     assert_eq!(h.request(request).await.status(), StatusCode::NOT_FOUND, "with the secret");
     assert_eq!(h.get_with("/__ferrobase/dev/payload/1/hmr_patch_1.js", None).await.status(), StatusCode::NOT_FOUND);
+}
+
+/// Review Focus 3: a phone whose bundle is of an earlier start of the dev server (another secret) is closed with
+/// 4003 and gets no frame; the shell then reloads one time (Task 11, `a_close_with_4003_reloads_one_time`). Its
+/// `/message` socket gets nothing: the close is the only signal.
+#[tokio::test]
+async fn a_native_hello_with_the_secret_of_an_earlier_session_is_closed_with_4003() {
+    // The earlier session: the shared session of this test binary, which started before this one.
+    let (earlier, _) = shared_ios().bundle("ios").await;
+    let mut h = ios().await;
+    assert_ne!(h.bundle("ios").await.0["session"], earlier["session"]);
+    let message = h.stock_socket("/message?role=ios").await;
+    h.stock.until_message_sockets(1).await;
+    let mut socket = hello_with_secret(&h, &earlier, earlier["secret"].as_str()).await;
+    let (code, before) = socket.close_code().await;
+    assert_eq!(code, Some(CLOSE_SECRET));
+    assert!(before.is_empty(), "a frame before the close: {before:?}");
+    assert!(h.clients.ids().is_empty(), "the client is registered: {:?}", h.clients.ids());
+    // A change after the refused phone: the platform has no dev socket, so its reload goes by `/message`; the frame is
+    // the first and only one on the socket, so no frame came for the refused `hello`.
+    h.send_one(change_home(&h, "MARKER_EARLIER"));
+    let built = next_event(&mut h, |event| match event {
+        Event::Built { platform: ClientPlatform::Ios, action, .. } => Some(action),
+        _ => None,
+    })
+    .await;
+    assert_eq!(built, Action::Reload);
+    assert_eq!(message.close_and_read().await, [RELOAD_FRAME]);
+    h.stop().await;
+}
+
+/// Ruling 2 of Task 16: a task of the engine that changes nothing that a phone runs does not raise the build number
+/// that a phone is compared with, so a phone that connects again after it gets `ready`, not a needless reload.
+#[tokio::test]
+async fn a_no_op_change_does_not_raise_the_build_of_a_phone() {
+    let mut h = ios().await;
+    let (phone, head, ready) = h.phone("ios").await;
+    assert_eq!(ready, json!({"t": "ready", "build": 1}));
+    // A file of the app that no module imports: the engine runs a task, and no client gets an update.
+    h.send_one(h.write("lib/not-imported.ts", "export const unused = 'MARKER_UNUSED'\n"));
+    let (build, action) = next_event(&mut h, |event| match event {
+        Event::Built { platform: ClientPlatform::Ios, build, action, .. } => Some((build, action)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((build, action), (1, Action::None), "the no-op task raised the build or reloaded");
+    phone.close().await;
+    let (_again, first) = h.phone_hello(&head, 1).await;
+    assert_eq!(first, json!({"t": "ready", "build": 1}), "a phone that connects again after a no-op task reloads");
+    let (head, text) = h.bundle("ios").await;
+    assert_eq!(head["build"], 1);
+    assert!(!text.contains("MARKER_UNUSED"));
+    // A real change after it still raises the build by one.
+    h.send_one(change_home(&h, "MARKER_AFTER_NO_OP"));
+    let build = next_event(&mut h, |event| match event {
+        Event::Built { platform: ClientPlatform::Ios, build, .. } => Some(build),
+        _ => None,
+    })
+    .await;
+    assert_eq!(build, 2);
+    let (head, text) = h.bundle("ios").await;
+    assert_eq!(head["build"], 2);
+    assert!(text.contains("MARKER_AFTER_NO_OP"));
     h.stop().await;
 }
 

@@ -31,6 +31,7 @@ globalThis.fetch = function (url, init) {
 globalThis.reloads = [];
 globalThis.exceptions = [];
 globalThis.cleared = 0;
+globalThis.selected = [];
 // LogBox's entries (`LogBoxData`): a set of logs and its observers. With `deferAdd`, an exception becomes an entry only
 // when the test runs `pendingAdds` (React Native adds it in `setImmediate`).
 globalThis.logs = new Set();
@@ -67,7 +68,38 @@ export const LogBox = {
 const LOGBOX_DATA: &str = r"
 export function observe(observer) { observers.push(observer); observer({ logs }); return { unsubscribe() {} }; }
 export function dismiss(log) { if (logs.has(log)) { logs.delete(log); notify(); } }
+export function setSelectedLog(index) { selected.push(index); }
 ";
+
+/// React Native's `LogBox` in dev over the real `LogBoxData` (`LogBox.addException` and `clearAllLogs` call it), and an
+/// observer that keeps the last state in `box`.
+const REACT_NATIVE_REAL_LOGBOX: &str = r"
+import * as LogBoxData from 'react-native/Libraries/LogBox/Data/LogBoxData';
+export const DevSettings = { reload(reason) { reloads.push(reason === undefined ? null : reason); } };
+export const LogBox = {
+    addException(error) { exceptions.push(error); LogBoxData.addException(error); },
+    clearAllLogs() { cleared += 1; LogBoxData.clear(); },
+};
+globalThis.box = { logs: [], selectedLogIndex: -1 };
+LogBoxData.observe((state) => { globalThis.box = { logs: Array.from(state.logs), selectedLogIndex: state.selectedLogIndex }; });
+globalThis.LogBoxDataModule = LogBoxData;
+";
+
+/// The stand-ins of the imports of React Native's `parseLogBoxLog` (the module itself is React Native's own text).
+const PARSE_LOGBOX_LOG_IMPORTS: &[(&str, &str)] = &[
+    ("react-native/Libraries/UTFSequence", "export default { BOM: '\\ufeff', BULLET: '\\u2022', NBSP: '\\u00a0' };"),
+    ("react-native/Libraries/Utilities/stringifySafe", "export default (value) => String(value);"),
+    ("ansi-regex", "export default () => /\\u001b\\[[0-9;]*m/g;"),
+];
+
+/// The text of React Native's module `specifier` (in the example's `node_modules`), with no Flow and no JSX.
+fn react_native_module(specifier: &str) -> String {
+    let react_native = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example/node_modules/react-native");
+    let file = react_native.join(format!("{}.js", specifier.strip_prefix("react-native/").unwrap()));
+    let source = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| panic!("{}: {e}: run `pnpm install --frozen-lockfile` in example/", file.display()));
+    jsx_to_script(&ferrobase_build::strip_flow_for_tests(specifier, &source).unwrap())
+}
 const GET_DEV_SERVER: &str =
     "export default function getDevServer() { return { url: 'http://127.0.0.1:8081/', bundleLoadedFromServer: true }; }\n";
 const ONE: &str = "export const createApp = () => {};\n";
@@ -98,15 +130,48 @@ impl Phone {
         phone
     }
 
+    /// Phase 1, then phase 2 with React Native's real `LogBoxData` and `parseLogBoxLog` (stand-ins for their own
+    /// imports). `flush()` runs what LogBox put in `setImmediate`; `box` is the last state of LogBox.
+    fn with_logbox() -> Self {
+        let phone = Self::head();
+        phone.context.with(|ctx| {
+            ctx.eval::<(), _>(
+                "globalThis.global = globalThis; globalThis.immediates = []; globalThis.setImmediate = (run) => { immediates.push(run); return immediates.length; }; globalThis.clearTimeout = () => {};
+                 globalThis.flush = () => { while (immediates.length > 0) { for (const run of immediates.splice(0)) { run(); } } };",
+            )
+            .catch(&ctx)
+            .unwrap();
+            for (name, text) in LOGBOX_DATA_IMPORTS.iter().filter(|(name, _)| !name.ends_with("parseLogBoxLog")).chain(PARSE_LOGBOX_LOG_IMPORTS) {
+                Module::evaluate(ctx.clone(), *name, *text).catch(&ctx).unwrap().finish::<()>().catch(&ctx).unwrap();
+            }
+        });
+        phone.connect_with(true);
+        phone
+    }
+
     /// Runs phase 2: the module `dev_shell.js`, which starts the shell at its top level.
     fn connect(&self) {
+        self.connect_with(false);
+    }
+
+    /// Runs phase 2, with React Native's real `LogBoxData` when `real_logbox`.
+    fn connect_with(&self, real_logbox: bool) {
+        const DATA: &str = "react-native/Libraries/LogBox/Data/LogBoxData";
+        const PARSE: &str = "react-native/Libraries/LogBox/Data/parseLogBoxLog";
         self.context.with(|ctx| {
-            let declared = [
-                Module::declare(ctx.clone(), "react-native", REACT_NATIVE).catch(&ctx).unwrap(),
+            let mut declared = Vec::new();
+            if real_logbox {
+                declared.push(Module::declare(ctx.clone(), PARSE, react_native_module(PARSE)).catch(&ctx).unwrap());
+                declared.push(Module::declare(ctx.clone(), DATA, react_native_module(DATA)).catch(&ctx).unwrap());
+                declared.push(Module::declare(ctx.clone(), "react-native", REACT_NATIVE_REAL_LOGBOX).catch(&ctx).unwrap());
+            } else {
+                declared.push(Module::declare(ctx.clone(), DATA, LOGBOX_DATA).catch(&ctx).unwrap());
+                declared.push(Module::declare(ctx.clone(), "react-native", REACT_NATIVE).catch(&ctx).unwrap());
+            }
+            declared.extend([
                 Module::declare(ctx.clone(), "react-native/Libraries/Core/Devtools/getDevServer", GET_DEV_SERVER).catch(&ctx).unwrap(),
-                Module::declare(ctx.clone(), "react-native/Libraries/LogBox/Data/LogBoxData", LOGBOX_DATA).catch(&ctx).unwrap(),
                 Module::declare(ctx.clone(), "one", ONE).catch(&ctx).unwrap(),
-            ];
+            ]);
             let promise = Module::evaluate(ctx.clone(), "virtual:ferrobase-dev-native-shell", SHELL).catch(&ctx).unwrap();
             promise.finish::<()>().catch(&ctx).unwrap();
             drop(declared);
@@ -439,7 +504,11 @@ fn clear_removes_only_the_entries_of_the_shell_of_that_kind() {
     assert_eq!(phone.json("cleared"), 0, "the shell cleared each entry of LogBox");
     // A later entry of the kind stays until the next clear.
     phone.frame(0, &error("build", "build two"));
-    assert_eq!(phone.json("Array.from(logs).map((log) => log.message)"), serde_json::json!(["of the app", "update one", "build two"]));
+    // A build error with no file has the form of a transform error (Task 16).
+    assert_eq!(
+        phone.json("Array.from(logs).map((log) => log.message)"),
+        serde_json::json!(["of the app", "update one", "TransformError build two"])
+    );
 }
 
 /// Review 11, item 7: a frame that is not JSON is logged and dropped; the socket goes on.
@@ -521,7 +590,7 @@ fn the_logbox_data_module_of_the_pinned_react_native_has_what_the_shell_calls() 
         .collect();
     called.sort_unstable();
     called.dedup();
-    assert_eq!(called, ["dismiss", "observe"], "the shell calls other functions of LogBoxData: extend this test");
+    assert_eq!(called, ["dismiss", "observe", "setSelectedLog"], "the shell calls other functions of LogBoxData: extend this test");
 
     let runtime = Runtime::new().unwrap();
     let context = Context::full(&runtime).unwrap();
@@ -562,9 +631,110 @@ globalThis.result = JSON.stringify({{ kinds, seen }});
         ctx.eval::<String, _>("result").catch(&ctx).unwrap()
     });
     let result: serde_json::Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(result["kinds"], serde_json::json!({ "dismiss": "function", "observe": "function" }), "React Native {version}");
+    assert_eq!(
+        result["kinds"],
+        serde_json::json!({ "dismiss": "function", "observe": "function", "setSelectedLog": "function" }),
+        "React Native {version}"
+    );
     // The call at `observe`, the call after the entry came, and the call after `dismiss`: the entry is in
     // `state.logs` with its `extraData`, and `dismiss` removes it.
     let entry = serde_json::json!({ "kind": "build", "clears": 0 });
     assert_eq!(result["seen"], serde_json::json!([[], [entry], []]), "React Native {version}");
+}
+
+/// A build error of two files, as the server sends it: the first has a code frame. Its message has `: `, which
+/// LogBox's pattern of a syntax error would take as the end of the file name.
+fn build_error() -> serde_json::Value {
+    serde_json::json!({ "t": "error", "kind": "build", "errors": [
+        { "code": "syntax_error", "message": "Unexpected token: expected '>'", "file": "app/index.tsx", "line": 3, "column": 5,
+          "frame": "  2 | export default function Home() {\n> 3 |     return <View\n    |     ^\n  4 | }" },
+        { "code": "syntax_error", "message": "second", "file": "app/b.tsx", "line": 1, "column": 1 },
+    ] })
+}
+
+/// The kept test of spec 16 (the form of the run: the real `LogBoxData` and `parseLogBoxLog` of the pinned React
+/// Native, Flow stripped, in QuickJS): the shell's form of a build error is a syntax entry of LogBox, which LogBox shows
+/// as a screen that the developer cannot close, with the file and the place of the error.
+#[test]
+fn a_build_error_is_a_syntax_entry_of_logbox() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    phone.frame(0, &build_error());
+    phone.run("flush()");
+    assert_eq!(phone.json("box.logs.length"), 1, "{}", phone.json("box"));
+    let log = phone.json("box.logs[0]");
+    assert_eq!(log["level"], "syntax", "{log}");
+    assert_eq!(log["codeFrame"]["fileName"], "app/index.tsx", "{log}");
+    assert_eq!(log["codeFrame"]["location"], serde_json::json!({ "row": 3, "column": 5 }), "{log}");
+    assert!(log["message"]["content"].as_str().unwrap().starts_with("Unexpected token"), "{log}");
+    let content = log["codeFrame"]["content"].as_str().unwrap();
+    assert!(content.contains("> 3 |     return <View") && content.ends_with("and 1 more error"), "{content}");
+    assert_eq!(phone.json("box.selectedLogIndex"), 0, "the syntax entry is not the one that shows");
+    assert_eq!(phone.json("exceptions[0].isFatal"), true);
+    assert_eq!(phone.json("reloads.length"), 0);
+}
+
+#[test]
+fn clear_removes_the_entry() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    phone.run(
+        "LogBoxDataModule.addException({ message: 'of the app', originalMessage: 'of the app', name: 'Error', componentStack: null, stack: [], id: 1, isFatal: false, isComponentError: false }); flush();",
+    );
+    phone.frame(0, &build_error());
+    phone.run("flush()");
+    assert_eq!(phone.json("box.logs.map((log) => log.level)"), serde_json::json!(["error", "syntax"]));
+    assert_eq!(phone.json("box.selectedLogIndex"), 1);
+    phone.frame(0, &serde_json::json!({ "t": "clear", "kind": "build" }));
+    phone.run("flush()");
+    // The app's own entry stays, and the syntax screen closes.
+    assert_eq!(phone.json("box.logs.map((log) => log.message.content)"), serde_json::json!(["of the app"]));
+    assert_eq!(phone.json("box.selectedLogIndex"), -1, "the syntax screen still shows");
+    assert_eq!(phone.json("cleared"), 0, "the shell cleared each entry of LogBox");
+}
+
+#[test]
+fn a_schema_error_is_a_warning() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    let message = "the schemas have a change with no migration file: posts.title. Run `ferrobase migrate new`";
+    phone.frame(0, &serde_json::json!({ "t": "error", "kind": "schema", "errors": [{ "code": "schema_pending", "message": message }] }));
+    phone.run("flush()");
+    assert_eq!(phone.json("box.logs.length"), 0, "a schema error is an entry of LogBox");
+    assert_eq!(phone.json("exceptions.length"), 0);
+    let printed = phone.json("printed");
+    let warns: Vec<&serde_json::Value> = printed.as_array().unwrap().iter().filter(|line| line[0] == "warn").collect();
+    assert_eq!(warns.len(), 1, "{printed}");
+    assert!(warns[0].to_string().contains("ferrobase migrate new"), "{printed}");
+    // The warning is the shell's own line: no `log` frame sends the server its own text back.
+    assert!(phone.sent(0).iter().all(|frame| frame["t"] != "log"), "{:?}", phone.sent(0));
+}
+
+#[test]
+fn an_update_after_an_error_clears_it() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    phone.frame(0, &build_error());
+    phone.run("flush()");
+    assert_eq!(phone.json("box.logs.length"), 1);
+    phone.frame(0, &serde_json::json!({ "t": "update", "build": 5, "js": { "url": "/p.js", "seq": 1, "changedIds": ["a"] } }));
+    phone.run("flush()");
+    assert_eq!(phone.json("box.logs.length"), 0, "the build error stays after a good update");
+    assert_eq!(phone.json("box.selectedLogIndex"), -1);
+    assert_eq!(phone.json("reloads.length"), 1);
+}
+
+/// An error with no file and no line (a backend that did not start) is still a syntax entry, with the message only.
+#[test]
+fn a_backend_error_with_no_file_is_a_syntax_entry() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    phone.frame(
+        0,
+        &serde_json::json!({ "t": "error", "kind": "backend", "errors": [{ "code": "backend_failed", "message": "the port is taken:\n8090" }] }),
+    );
+    phone.run("flush()");
+    let log = phone.json("box.logs[0]");
+    assert_eq!(log["level"], "syntax", "{log}");
+    assert!(log["message"]["content"].as_str().unwrap().contains("the port is taken"), "{log}");
 }

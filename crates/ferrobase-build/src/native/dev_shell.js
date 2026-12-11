@@ -80,6 +80,42 @@ function cut(message) {
 }
 
 /**
+ * `text` on one line, with no `: `. LogBox's pattern of a syntax error (`parseLogBoxException`) reads
+ * `SyntaxError: <file>: <message> (<line>:<column>)` from the first line, and the file is all up to the last `: `: so the
+ * message keeps a no-break space after each colon, which looks the same.
+ * @param {string} text
+ * @returns {string}
+ */
+function oneLine(text) {
+    return text.replace(/\s*\r?\n\s*/g, ' ').replace(/: /g, ': ');
+}
+
+/**
+ * The text of a build or backend error for LogBox (spec 16): the form of a Metro syntax error with the server's code
+ * frame, `SyntaxError: <file>: <message> (<line>:<column>)`, then a blank line, then the frame; one more line when there
+ * are more errors. An error with no file or no line has the form of a transform error, which LogBox also shows as a
+ * syntax screen, with the message only.
+ * @param {FerrobaseDevError[]} errors
+ * @returns {string}
+ */
+function syntaxText(errors) {
+    const first = errors[0];
+    const more = errors.length - 1;
+    const after = more > 0 ? '\nand ' + more + (more === 1 ? ' more error' : ' more errors') : '';
+    if (!first) {
+        return 'TransformError the build failed';
+    }
+    if (first.file === undefined || first.line === undefined) {
+        return 'TransformError ' + first.message + after;
+    }
+    const message = oneLine(first.message);
+    const frame = first.frame && first.frame.length > 0 ? first.frame : message;
+    return (
+        'SyntaxError: ' + oneLine(first.file) + ': ' + message + ' (' + first.line + ':' + (first.column ?? 1) + ')\n\n' + frame + after
+    );
+}
+
+/**
  * The origin of the URL `url`, or `null` when it does not parse.
  * @param {FerrobaseNativeParts} parts
  * @param {string} url
@@ -167,21 +203,32 @@ function start(parts) {
     const clears = new Map();
     /** @type {Iterable<FerrobaseLogBoxEntry>} The entries of LogBox now. */
     let entries = [];
+    /** The index of the entry that LogBox shows, or -1. */
+    let selected = -1;
 
     /**
-     * Dismisses each entry of the shell whose kind was cleared after it was added. The app's own entries stay.
+     * Dismisses each entry of the shell whose kind was cleared after it was added. The app's own entries stay. When the
+     * entry that shows goes, LogBox closes it, as its own dismiss button does (a syntax entry has no such button).
      */
     function dismissCleared() {
-        for (const entry of Array.from(entries)) {
+        const all = Array.from(entries);
+        let shown = false;
+        for (const [index, entry] of all.entries()) {
             const tag = shellTag(entry);
             if (tag && tag.clears < (clears.get(tag.kind) ?? 0)) {
                 parts.LogBoxData.dismiss(entry);
+                shown = shown || index === selected;
             }
+        }
+        if (shown) {
+            selected = -1;
+            parts.LogBoxData.setSelectedLog(-1);
         }
     }
 
     parts.LogBoxData.observe((state) => {
         entries = state.logs;
+        selected = typeof state.selectedLogIndex === 'number' ? state.selectedLogIndex : -1;
         dismissCleared();
     });
 
@@ -218,6 +265,31 @@ function start(parts) {
      */
     function showError(kind, errors) {
         const first = errors[0];
+        const tag = { ferrobaseDev: { kind, clears: clears.get(kind) ?? 0 } };
+        if (kind === 'schema') {
+            // Spec 16: a pending schema is one warning with the differences and the command, not a LogBox screen. The
+            // console's own `warn`: the server has the text already, so no `log` frame.
+            for (const error of errors) {
+                warn.call(parts.console, '[ferrobase dev] ' + error.message);
+            }
+            return;
+        }
+        if (kind === 'build' || kind === 'backend') {
+            // Spec 16: the form of a Metro syntax error, which LogBox shows as a screen that cannot be closed.
+            const text = syntaxText(errors);
+            parts.LogBox.addException({
+                message: text,
+                originalMessage: text,
+                name: 'SyntaxError',
+                componentStack: null,
+                stack: [],
+                id: -1,
+                isFatal: true,
+                isComponentError: false,
+                extraData: tag,
+            });
+            return;
+        }
         const message = first ? first.message : kind + ' error';
         parts.LogBox.addException({
             message,
@@ -228,7 +300,7 @@ function start(parts) {
             id: 0,
             isFatal: false,
             isComponentError: false,
-            extraData: { ferrobaseDev: { kind, clears: clears.get(kind) ?? 0 } },
+            extraData: tag,
         });
     }
 
@@ -276,12 +348,16 @@ function start(parts) {
                 }
                 return;
             case 'reload':
+                clear('build');
+                clear('backend');
                 send({ t: 'applied', build: frame.build, result: 'reload' });
                 shell.build = frame.build;
                 reloadFor(frame.build, frame.reason);
                 return;
             case 'update':
-                // Stage 1: each update is a reload.
+                // A good build: its errors are gone. Stage 1: each update is a reload.
+                clear('build');
+                clear('backend');
                 send({ t: 'applied', build: frame.build, result: 'reload' });
                 shell.build = frame.build;
                 reloadFor(frame.build, 'update');

@@ -13,9 +13,10 @@ use axum::{
     http::{Request, StatusCode},
     response::Response,
 };
-use dev::{Harness, body, head_of};
+use dev::{Harness, body, head_of, repo, shared_ios};
 use ferrobase::dev::events::{BuildState, Event};
 use ferrobase::dev::frames::ClientPlatform;
+use ferrobase::dev::native_sockets::RELOAD_FRAME;
 use ferrobase::dev::rules::Action;
 use ferrobase::test_hooks::file_reads;
 use ferrobase_build::Platform;
@@ -112,13 +113,12 @@ fn progress(boundary: &str) -> String {
 
 #[tokio::test]
 async fn status_answers_the_packager_text() {
-    let h = ios().await;
+    let h = shared_ios();
     let response = h.get_with("/status", None).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert!(header(&response, "content-type").starts_with("text/plain"), "{}", header(&response, "content-type"));
     assert_eq!(header(&response, "cache-control"), "no-store");
     assert_eq!(body(response).await, "packager-status:running");
-    h.stop().await;
 }
 
 #[tokio::test]
@@ -279,14 +279,13 @@ async fn a_failed_first_build_answers_the_json_error_with_500() {
 
 #[tokio::test]
 async fn a_bad_platform_is_400() {
-    let h = ios().await;
+    let h = shared_ios();
     for query in ["platform=web", "dev=true", "platform=../ios", "platform=ios&platform=android"] {
         let response = h.get_with(&format!("/index.bundle?{query}"), None).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
         let error: Value = serde_json::from_str(&body(response).await).unwrap();
         assert_eq!(error["type"], "bad_platform", "{query}");
     }
-    h.stop().await;
 }
 
 #[tokio::test]
@@ -390,7 +389,7 @@ async fn an_asset_is_served_by_its_path_with_a_platform_query() {
 /// S13.
 #[tokio::test]
 async fn a_bundle_or_asset_request_cannot_read_a_file() {
-    let h = ios().await;
+    let h = shared_ios();
     let reads = file_reads(&h.app);
     for (path, status) in [
         ("/assets/../package.json?platform=ios", StatusCode::NOT_FOUND),
@@ -404,24 +403,22 @@ async fn a_bundle_or_asset_request_cannot_read_a_file() {
         assert_eq!(h.request(request).await.status(), status, "{path}");
     }
     assert_eq!(file_reads(&h.app), reads, "a request read a file");
-    h.stop().await;
 }
 
 /// S21.
 #[tokio::test]
 async fn no_ota_path_is_served() {
-    let h = ios().await;
+    let h = shared_ios();
     for path in ["/ota/v1", "/ota/v1/manifest", "/ota/v1/assets/x"] {
         for accept in [None, Some("text/html")] {
             assert_eq!(h.get_with(path, accept).await.status(), StatusCode::NOT_FOUND, "{path} {accept:?}");
         }
     }
-    h.stop().await;
 }
 
 #[tokio::test]
 async fn the_refused_paths_are_404_not_the_page() {
-    let h = ios().await;
+    let h = shared_ios();
     for path in [
         "/open-stack-frame",
         "/open-url",
@@ -429,15 +426,18 @@ async fn the_refused_paths_are_404_not_the_page() {
         "/inspector/device?name=x&app=y&device=z&profiling=false",
         "/json/list",
         "/debugger-frontend/index.html",
-        "/message",
-        "/hot",
         "/symbolicate",
     ] {
         let response = h.get_with(path, Some("text/html")).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         assert!(!body(response).await.contains("<html"), "{path} is the page");
     }
-    h.stop().await;
+    // `/message` and `/hot` are sockets (Task 16): a request that is no upgrade is refused, and is not the page.
+    for path in ["/message?role=ios", "/hot"] {
+        let response = h.get_with(path, Some("text/html")).await;
+        assert!(response.status().is_client_error(), "{path}: {}", response.status());
+        assert!(!body(response).await.contains("<html"), "{path} is the page");
+    }
 }
 
 /// A tracing subscriber that writes into memory, for the warnings of the session.
@@ -625,7 +625,7 @@ async fn a_production_form_query_gives_one_warning_for_each_platform_and_value()
 /// Spec 7: `/assets` with no `platform` is the web site's.
 #[tokio::test]
 async fn an_asset_request_with_no_platform_goes_to_the_web_site() {
-    let h = ios().await;
+    let h = shared_ios();
     let page = body(h.get_with("/", Some("text/html")).await).await;
     let at = page.find("src=\"/assets/").unwrap_or_else(|| panic!("{page:.1000}")) + "src=\"".len();
     let path = &page[at..at + page[at..].find('"').unwrap()];
@@ -634,7 +634,6 @@ async fn an_asset_request_with_no_platform_goes_to_the_web_site() {
     assert!(body(response).await.len() > 100);
     let response = h.get_with(&format!("{path}?platform=ios"), None).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} of the iOS engine");
-    h.stop().await;
 }
 
 /// Carried item 3 of Task 14: a router that is served with no peer address refuses each request with 500.
@@ -645,5 +644,121 @@ async fn a_request_with_no_peer_is_refused_with_500() {
     let response = tokio::time::timeout(HANG_GUARD, h.router.clone().oneshot(request)).await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(header(&response, "x-content-type-options"), "nosniff");
+    h.stop().await;
+}
+
+/// The home page of the fixture with a syntax error at line 2, column 47 (the `<View` that has no `>`).
+const BROKEN_HOME: &str = "export default function Home() {\n    return <View nativeID=\"MARKER_BROKEN\"\n}\n";
+
+/// The query of the `/message` socket of the stock Android binary (fact N1), of the app `app`.
+fn android_message(app: &str) -> String {
+    format!("/message?device=sdk_gphone16k_arm64%20-%2017%20-%20API%2037&app={app}&clientid=BridgelessDevSupportManager")
+}
+
+/// The native id of the fixture app (its `bundleId` and `applicationId`).
+const APP_ID: &str = "org.ferrobase.e2e.fixture";
+
+/// A session whose first iOS build failed; the bundle request of the phone got the JSON error, and its red screen opened
+/// `/message` (fact N1). Then the fix: the iOS `/message` socket gets the reload frame, and the next bundle request is
+/// 200 (Review Focus 2, spec 16).
+async fn failed_then_fixed() -> (Harness, dev::StockSocket) {
+    let mut h = Harness::start_native(&[Platform::Ios], &[("app/index.tsx", BROKEN_HOME)], |_| {}).await;
+    h.web_only = true;
+    // The `failed` event of the first iOS build, after `ready`.
+    let first = h.engine_events(1).await;
+    assert!(matches!(first[..], [Event::Failed { platform: ClientPlatform::Ios, .. }]), "{first:?}");
+    let response = h.get_with(&format!("/index.bundle?platform=ios&app={APP_ID}"), Some("multipart/mixed")).await;
+    let text = body(response).await;
+    assert!(text.contains("X-Http-Status: 500"), "{text:.500}");
+    let message = h.stock_socket("/message?role=ios").await;
+    h.stock.until_message_sockets(1).await;
+    let fixed = std::fs::read_to_string(repo().join("e2e-native/fixture/app/index.tsx")).unwrap();
+    h.send_one(h.write("app/index.tsx", &fixed));
+    let events = h.engine_events(2).await;
+    assert_eq!(
+        events.iter().map(engine_of).collect::<Vec<_>>(),
+        [(ClientPlatform::Web, Some(1)), (ClientPlatform::Ios, Some(1))],
+        "{events:?}"
+    );
+    match &events[1] {
+        Event::Built { action, .. } => assert_eq!(*action, Action::Reload, "the first good build is no reload"),
+        other => panic!("{other:?}"),
+    }
+    (h, message)
+}
+
+#[tokio::test]
+async fn a_failed_first_build_then_the_fix_reloads_by_message() {
+    let (h, message) = failed_then_fixed().await;
+    assert_eq!(message.close_and_read().await, [RELOAD_FRAME], "the red screen got no reload");
+    let (head, text) = h.bundle("ios").await;
+    assert_eq!(head["build"], 1);
+    assert!(text.contains(MARKER), "the bundle after the fix is not the fixed home page");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_second_failure_after_the_fix_shows_in_logbox() {
+    let (mut h, first) = failed_then_fixed().await;
+    assert_eq!(first.close_and_read().await, [RELOAD_FRAME]);
+    // The app loaded: its JavaScript opened the dev socket, and the binary opened `/message` again.
+    let (mut phone, _, ready) = h.phone("ios").await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let message = h.stock_socket("/message?role=ios").await;
+    h.stock.until_message_sockets(1).await;
+    h.send_one(h.write("app/index.tsx", BROKEN_HOME));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:?}");
+    let (error, _) = phone.next_of("error").await;
+    assert_eq!(error["kind"], "build", "{error}");
+    let first = &error["errors"][0];
+    assert_eq!(first["file"], "app/index.tsx", "{error}");
+    let frame = first["frame"].as_str().unwrap_or_else(|| panic!("the error has no code frame: {error}"));
+    let line = first["line"].as_u64().unwrap();
+    assert!(frame.lines().any(|text| text.starts_with(&format!("> {line} | "))), "the frame does not mark line {line}:\n{frame}");
+    assert!(frame.lines().any(|text| text.trim_start().starts_with("| ") && text.ends_with('^')), "no caret line:\n{frame}");
+    assert!(frame.contains("MARKER_BROKEN"), "the frame is not of the source:\n{frame}");
+    assert_eq!(message.close_and_read().await, Vec::<String>::new(), "a phone with a dev socket got a reload by /message");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn reload_goes_to_message_only_when_the_platform_has_no_dev_socket() {
+    let mut h = native().await;
+    // iOS runs its JavaScript: a dev socket, and its `/message`. Android shows a red screen: `/message` only.
+    let (mut phone, _, _) = h.phone("ios").await;
+    let ios_message = h.stock_socket("/message?role=ios").await;
+    assert_eq!(h.get_with(&format!("/index.bundle?platform=android&app={APP_ID}"), None).await.status(), StatusCode::OK);
+    let android = h.stock_socket(&android_message(APP_ID)).await;
+    // Another app on the same emulator (fact N1) and a socket whose query names no platform.
+    let other_app = h.stock_socket(&android_message("org.other.app")).await;
+    let no_platform = h.stock_socket("/message").await;
+    h.stock.until_message_sockets(4).await;
+    h.send_one(h.write("app/fresh.tsx", "export default function Fresh() {\n    return 'MARKER_FRESH'\n}\n"));
+    let events = h.engine_events(3).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Built { action: Action::Reload, .. })), "{events:?}");
+    let (reload, _) = phone.next_of("reload").await;
+    assert_eq!(reload["build"], 2);
+    assert_eq!(ios_message.close_and_read().await, Vec::<String>::new(), "iOS has a dev socket, and got a reload by /message");
+    assert_eq!(android.close_and_read().await, [RELOAD_FRAME], "Android has no dev socket, and got no reload");
+    assert_eq!(other_app.close_and_read().await, Vec::<String>::new(), "another app got the reload");
+    // N1 found the platform in each stock query, so a socket with none is no binary of the facts; it gets each reload.
+    assert_eq!(no_platform.close_and_read().await, [RELOAD_FRAME]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_hot_socket_gets_no_frame() {
+    let mut h = ios().await;
+    let mut hot = h.stock_socket("/hot").await;
+    // The two frames of the stock HMR client (fact N1) are read and dropped.
+    hot.send(r#"{"type":"log-opt-in"}"#).await;
+    hot.send(r#"{"type":"register-entrypoints","entryPoints":["http://localhost:8081/index.bundle?platform=ios"]}"#).await;
+    h.stock.until_hot_sockets(1).await;
+    h.send_one(change_home(&h, "MARKER_HOT_ONE"));
+    h.engine_events(2).await;
+    h.send_one(h.write("app/fresh.tsx", "export default function Fresh() {\n    return 'MARKER_FRESH'\n}\n"));
+    h.engine_events(2).await;
+    assert_eq!(hot.close_and_read().await, Vec::<String>::new());
     h.stop().await;
 }

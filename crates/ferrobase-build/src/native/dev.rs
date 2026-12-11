@@ -331,6 +331,13 @@ impl DevNative {
         (reached_rx, release)
     }
 
+    /// The build number of the last good build: the count of the good builds that changed what a client runs
+    /// ([`NativeDevBundle::build`] of the text that [`Self::bundle`] gives). 0 before the first good build.
+    #[must_use]
+    pub fn build(&self) -> u64 {
+        lock(&self.core.builds).good
+    }
+
     /// The platform of the engine.
     #[must_use]
     pub fn platform(&self) -> Platform {
@@ -759,6 +766,9 @@ impl Core {
         }
         let mut builds = lock(&self.builds);
         match &task.build {
+            // Ruling 2 of Task 16: a task that changes nothing that a client runs (no update, no full build) keeps the
+            // build number and the text of the last good build, so a phone that connects again gets no needless reload.
+            Ok(_) if task.page_change == PageChange::None && builds.last.is_some() => builds.errors.clear(),
             Ok(output) => {
                 builds.good += 1;
                 builds.last = Some(output.clone());

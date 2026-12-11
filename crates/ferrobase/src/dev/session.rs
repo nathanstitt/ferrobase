@@ -22,7 +22,7 @@ use std::{
 use anyhow::Context;
 use axum::{
     Router,
-    extract::{ConnectInfo, Query, Request, WebSocketUpgrade},
+    extract::{ConnectInfo, Query, RawQuery, Request, WebSocketUpgrade},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -46,6 +46,7 @@ use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
 use super::events::{BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
+use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
 use super::site::DevSite;
@@ -955,6 +956,7 @@ impl DevSession {
             app: Arc::new(app.clone()),
             events: events.clone(),
             warned: Arc::default(),
+            stock: StockSockets::new(),
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };
@@ -1044,6 +1046,12 @@ impl DevSession {
         self.shared.clients.clone()
     }
 
+    /// The `/message` and `/hot` sockets of the stock binaries (their test hooks).
+    #[must_use]
+    pub fn stock_sockets(&self) -> Arc<StockSockets> {
+        self.shared.native.stock.clone()
+    }
+
     /// The turns of the loop, in order. A test hook.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -1128,6 +1136,28 @@ impl DevSession {
                     move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                         let clients = clients.clone();
                         async move { clients.upgrade(headers, peer.ip(), upgrade).await }
+                    }
+                }),
+            )
+            // The sockets of the stock binary (spec 7 and 16 of 5e). They pass the guard as each path does; they cannot
+            // carry the secret.
+            .route(
+                "/message",
+                get({
+                    let stock = shared.native.stock.clone();
+                    move |RawQuery(query): RawQuery, upgrade: WebSocketUpgrade| {
+                        let stock = stock.clone();
+                        async move { stock.message(MessageQuery::parse(query.as_deref()), upgrade).await }
+                    }
+                }),
+            )
+            .route(
+                "/hot",
+                get({
+                    let stock = shared.native.stock.clone();
+                    move |upgrade: WebSocketUpgrade| {
+                        let stock = stock.clone();
+                        async move { stock.hot(upgrade).await }
                     }
                 }),
             )
@@ -1264,6 +1294,7 @@ impl DevSession {
         }
         close_listener.await;
         self.shared.clients.close_all();
+        self.shared.native.stock.close_all();
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {

@@ -11,6 +11,7 @@ use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
+use ferrobase::dev::native_sockets::StockSockets;
 use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, KeptCounts, SessionOptions, TurnRecord};
 use ferrobase::test_hooks::NativeHooks;
 use ferrobase_build::Platform;
@@ -50,6 +51,8 @@ pub struct Harness {
     pub router: axum::Router,
     /// The test hooks of the native engines (5e).
     pub native_hooks: NativeHooks,
+    /// The `/message` and `/hot` sockets of the session (5e).
+    pub stock: Arc<StockSockets>,
     dirs: Vec<tempfile::TempDir>,
     sender: Option<UnboundedSender<Waiting>>,
     events: broadcast::Receiver<Event>,
@@ -112,9 +115,13 @@ pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, P
 /// `uniwind/uniwind.css`, and the read rule grants only a file inside the app): the directory, the app and the path of
 /// a data directory (not made).
 pub fn copy_native_app(added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    copy_native_app_into(tempfile::tempdir().unwrap(), added)
+}
+
+/// As [`copy_native_app`], into the empty directory `dir`.
+fn copy_native_app_into(dir: tempfile::TempDir, added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
     let fixture = repo().join("e2e-native/fixture");
     assert!(fixture.join("node_modules").is_dir(), "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in it");
-    let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("app");
     for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_entry(|entry| {
         let relative = entry.path().strip_prefix(&fixture).unwrap();
@@ -175,6 +182,126 @@ pub fn head_of(text: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
 
+/// The answer of `router` (on the port `port`) to `request`, with no listener: the request gets the loopback peer and,
+/// when it has none, the `Host` of the listener.
+async fn route(router: &axum::Router, port: u16, mut request: Request<Body>) -> Response {
+    request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50_000))));
+    if !request.headers().contains_key("host") {
+        request.headers_mut().insert("host", format!("localhost:{port}").parse().unwrap());
+    }
+    tokio::time::timeout(HANG_GUARD, router.clone().oneshot(request)).await.expect("no answer within the hang guard").unwrap()
+}
+
+/// A GET of `path` with the header `accept` when given.
+fn get_request(path: &str, accept: Option<&str>) -> Request<Body> {
+    let mut request = Request::get(path);
+    if let Some(accept) = accept {
+        request = request.header("accept", accept);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+/// The head line of a plain bundle answer of `platform` (as JSON) and the whole body.
+async fn plain_bundle(router: &axum::Router, port: u16, platform: &str) -> (Value, String) {
+    let response = route(router, port, get_request(&format!("/index.bundle?platform={platform}&dev=true&minify=false"), None)).await;
+    let status = response.status().as_u16();
+    let text = body(response).await;
+    assert_eq!(status, 200, "{text}");
+    (head_of(&text), text)
+}
+
+/// A session with the iOS engine on a copy of the native fixture, shared by the tests of one test binary that read it
+/// and change nothing: no file, no event stream, no hook and no socket of it (ruling 1 of Task 16: each native first
+/// build of the debug test binary costs about 7 s of one core). The session runs on a runtime of its own thread, for
+/// the whole process; each test sends its requests to the router from its own runtime.
+pub struct SharedNative {
+    /// The router of the session.
+    pub router: axum::Router,
+    /// The port of its listener.
+    pub port: u16,
+    /// The app directory, canonical.
+    pub app: PathBuf,
+}
+
+impl SharedNative {
+    /// The answer of the router to `request` (as [`Harness::request`]).
+    pub async fn request(&self, request: Request<Body>) -> Response {
+        route(&self.router, self.port, request).await
+    }
+
+    /// A GET of `path` with the header `accept` when given (as [`Harness::get_with`]).
+    pub async fn get_with(&self, path: &str, accept: Option<&str>) -> Response {
+        route(&self.router, self.port, get_request(path, accept)).await
+    }
+
+    /// The head line of a plain bundle answer of `platform` and the whole body (as [`Harness::bundle`]).
+    pub async fn bundle(&self, platform: &str) -> (Value, String) {
+        plain_bundle(&self.router, self.port, platform).await
+    }
+}
+
+/// The shared iOS session of this test binary ([`SharedNative`]), started by the first test that asks for it. Its copy
+/// of the fixture is in `<temp>/ferrobase-shared-native/<process id>`; a directory there of a process that ended is
+/// removed at the start.
+pub fn shared_ios() -> &'static SharedNative {
+    static SHARED: std::sync::OnceLock<SharedNative> = std::sync::OnceLock::new();
+    SHARED.get_or_init(|| {
+        // Not below the repository: the Tailwind scan of the app walks up to the root of its git work tree.
+        let parent = std::env::temp_dir().join("ferrobase-shared-native");
+        std::fs::create_dir_all(&parent).unwrap();
+        for entry in std::fs::read_dir(&parent).unwrap().filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let alive = std::process::Command::new("kill").args(["-0", &name]).stderr(std::process::Stdio::null()).status();
+            if name.parse::<u32>().is_ok() && alive.is_ok_and(|status| !status.success()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let own = parent.join(std::process::id().to_string());
+        let _ = std::fs::remove_dir_all(&own);
+        std::fs::create_dir(&own).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let dir = tempfile::Builder::new().prefix("app").tempdir_in(&own).unwrap();
+                let (dir, app, data) = copy_native_app_into(dir, &[]);
+                let h = Harness::start_on(&app, &data, vec![dir], |options| options.native = vec![Platform::Ios]).await;
+                assert!(matches!(&h.ready, Event::Ready { native, .. } if native.len() == 1), "{:?}", h.ready);
+                sender.send(SharedNative { router: h.router.clone(), port: h.port, app: h.app.clone() }).unwrap();
+                // The session lives as long as the process.
+                std::future::pending::<()>().await;
+                drop(h);
+            });
+        });
+        receiver.recv().expect("the shared native session did not start")
+    })
+}
+
+/// A `/message` or `/hot` socket of a stock binary.
+pub struct StockSocket(WebSocketStream<MaybeTlsStream<TcpStream>>);
+
+impl StockSocket {
+    /// Sends the text `text`, as the stock HMR client sends its frames on `/hot`.
+    pub async fn send(&mut self, text: &str) {
+        self.0.send(Message::text(text)).await.unwrap();
+    }
+
+    /// Closes the socket from the binary's side and reads to its end: the text frames that the server sent before the
+    /// close. The server sends a frame that waits before it reads the close, so a frame of a step before this call is in
+    /// the list.
+    pub async fn close_and_read(mut self) -> Vec<String> {
+        self.0.close(None).await.unwrap();
+        let mut texts = Vec::new();
+        loop {
+            match tokio::time::timeout(HANG_GUARD, self.0.next()).await.expect("the socket did not end within the hang guard") {
+                Some(Ok(Message::Text(text))) => texts.push(text.to_string()),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return texts,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+}
+
 /// Percent-encodes `text` for a query value.
 pub fn encode(text: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte);
@@ -217,21 +344,20 @@ impl Harness {
 
     /// The answer of the router to `request`, with no listener: the request gets the loopback peer and, when it has
     /// none, the `Host` of the listener.
-    pub async fn request(&self, mut request: Request<Body>) -> Response {
-        request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50_000))));
-        if !request.headers().contains_key("host") {
-            request.headers_mut().insert("host", format!("localhost:{}", self.port).parse().unwrap());
-        }
-        tokio::time::timeout(HANG_GUARD, self.router.clone().oneshot(request)).await.expect("no answer within the hang guard").unwrap()
+    pub async fn request(&self, request: Request<Body>) -> Response {
+        route(&self.router, self.port, request).await
     }
 
     /// The head line of a plain bundle answer of `platform` (as JSON) and the whole body.
     pub async fn bundle(&self, platform: &str) -> (Value, String) {
-        let response = self.get_with(&format!("/index.bundle?platform={platform}&dev=true&minify=false"), None).await;
-        let status = response.status().as_u16();
-        let text = body(response).await;
-        assert_eq!(status, 200, "{text}");
-        (head_of(&text), text)
+        plain_bundle(&self.router, self.port, platform).await
+    }
+
+    /// A socket of a stock binary to `path` (`/message?…` or `/hot`), with no `Origin`, as the Android binary opens it.
+    pub async fn stock_socket(&self, path: &str) -> StockSocket {
+        let url = format!("ws://127.0.0.1:{}{path}", self.port);
+        let (stream, _) = tokio::time::timeout(HANG_GUARD, connect_async(url)).await.expect("no upgrade within the hang guard").unwrap();
+        StockSocket(stream)
     }
 
     /// A phone of `platform`: a bundle request, then a dev socket that says `hello` with the values of the head line.
@@ -272,11 +398,7 @@ impl Harness {
 
     /// A GET of `path` with the header `accept` when given, through [`Harness::request`].
     pub async fn get_with(&self, path: &str, accept: Option<&str>) -> Response {
-        let mut request = Request::get(path);
-        if let Some(accept) = accept {
-            request = request.header("accept", accept);
-        }
-        self.request(request.body(Body::empty()).unwrap()).await
+        route(&self.router, self.port, get_request(path, accept)).await
     }
 
     /// A session on the app `app` (made already) and the data directory `data`.
@@ -293,6 +415,7 @@ impl Harness {
         let turns = session.turns();
         let hooks = session.backend_hooks();
         let native_hooks = session.native_hooks();
+        let stock = session.stock_sockets();
         let kept = session.kept();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
@@ -323,6 +446,7 @@ impl Harness {
             web_only: false,
             router,
             native_hooks,
+            stock,
             dirs,
             sender: Some(sender),
             events,

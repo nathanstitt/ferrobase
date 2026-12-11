@@ -10,6 +10,8 @@ interface FerrobaseDevError {
     file?: string
     line?: number
     column?: number
+    /** The code frame that the server made (5e, spec 16): at most five lines, `> ` before the line of the error. */
+    frame?: string
 }
 
 /** The contract between the shell and the runtime. */
@@ -149,8 +151,10 @@ interface FerrobaseNativeParts {
     LogBox: { addException(error: FerrobaseLogBoxException): void; clearAllLogs(): void }
     /** LogBox's entries (`LogBoxData`): the shell dismisses only its own. */
     LogBoxData: {
-        observe(observer: (state: { logs: Iterable<FerrobaseLogBoxEntry> }) => void): { unsubscribe(): void }
+        observe(observer: (state: { logs: Iterable<FerrobaseLogBoxEntry>; selectedLogIndex?: number }) => void): { unsubscribe(): void }
         dismiss(entry: FerrobaseLogBoxEntry): void
+        /** Shows the entry at `index`; -1 closes the screen. */
+        setSelectedLog(index: number): void
     }
     /** React Native's `URL`, for the origin of a payload URL. */
     URL: new (url: string) => { origin: string }
@@ -197,6 +201,7 @@ declare module 'react-native' {
 declare module 'react-native/Libraries/LogBox/Data/LogBoxData' {
     export const observe: FerrobaseNativeParts['LogBoxData']['observe']
     export const dismiss: FerrobaseNativeParts['LogBoxData']['dismiss']
+    export const setSelectedLog: FerrobaseNativeParts['LogBoxData']['setSelectedLog']
 }
 
 declare module 'react-native/Libraries/Core/Devtools/getDevServer' {
