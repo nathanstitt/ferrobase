@@ -1394,19 +1394,13 @@
     "e2e-native/fixture/lib/ota-test-hooks.ts": [],
     "e2e-native/fixture/lib/ota.ts": [
         {
-            "kind": "error",
+            "kind": "compiled",
             "function": [
-                43,
+                49,
                 8
             ],
-            "category": "Todo",
-            "reason": "(BuildHIR::lowerExpression) Handle ??= operators in AssignmentExpression",
-            "places": [
-                [
-                    48,
-                    9
-                ]
-            ]
+            "name": "useUpdateGate",
+            "memoSlots": 2
         }
     ],
     "e2e-native/fixture/lib/platform.native.ts": [],

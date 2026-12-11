@@ -39,14 +39,20 @@ async function firstGate(): Promise<UpdateState> {
     return startGate()
 }
 
+/** The gate of this JS context, started at the first call. */
+function theGate(): Promise<UpdateState> {
+    if (!gate) gate = firstGate()
+    return gate
+}
+
 /** The state of the updates module for the shell: undefined until the gate ends, then each change of the state. */
 export function useUpdateGate(): UpdateState | undefined {
     const [state, setState] = useState<UpdateState | undefined>(undefined)
     useEffect(() => {
         const stop = subscribe(setState)
+        // The gate first: a foreground event at start then finds its check in flight.
+        theGate().then(setState, (error: unknown) => otaLog(`gate error ${errorText(error)}`))
         const stopWatch = watchForeground()
-        gate ??= firstGate()
-        gate.then(setState, (error: unknown) => otaLog(`gate error ${errorText(error)}`))
         return () => {
             stop()
             stopWatch()
