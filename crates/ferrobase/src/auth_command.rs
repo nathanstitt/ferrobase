@@ -85,7 +85,7 @@ pub enum AuthCommand {
         /// Read an Argon2id PHC text from stdin.
         #[arg(long)]
         password_hash_stdin: bool,
-        /// Make an invite in place of a password (a later version).
+        /// Make an invite in place of a password: print an invite token (and its link).
         #[arg(long)]
         invite: bool,
     },
@@ -531,6 +531,15 @@ fn outcome(command: &AuthCommand, answer: &Value, json: bool) -> Outcome {
             path.display(),
             ferrobase_auth::secrets::SECRET_KEY_ENV
         ),
+        AuthCommand::CreateUser { invite: true, .. } if result["invite"].is_object() => {
+            let mut text = format!("{}\ninvite token: {}\n", result["user"], result["invite"]["token"].as_str().unwrap_or_default());
+            if let Some(link) = result["invite"]["link"].as_str() {
+                text.push_str("invite link: ");
+                text.push_str(link);
+                text.push('\n');
+            }
+            text
+        }
         AuthCommand::Token { .. } => {
             let mut text = format!("{}\n", result["accessToken"].as_str().unwrap_or_default());
             if let Some(refresh) = result["refreshToken"].as_str() {

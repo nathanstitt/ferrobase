@@ -35,11 +35,14 @@ pub enum Act<'a> {
     ResetPassword,
     /// Removes the second factor (R46).
     ResetMfa,
-    /// Invites a new user with this role (R40, R41).
+    /// Invites a new user with this role (R40, `user.create` with `invite`).
     Invite {
         /// The role of the new user.
         role: &'a str,
     },
+    /// Makes a new invite token of an invited user, or ends it (R41, R42): the rule of an invite with the target's own
+    /// role.
+    Reinvite,
 }
 
 /// The target of an act: the fields of `users` that [`allow`] reads.
@@ -53,9 +56,10 @@ pub struct UserRow {
     pub superuser: bool,
 }
 
-/// The act of each admin route with a target, by its id in [`ROUTES`](crate::http::ROUTES). Tasks 21, 22 and 26 add
-/// R40 to R42, R45 and R46.
-pub const ACTS_BY_ROUTE: &[(&str, &str)] = &[("R43", "Change"), ("R44", "Delete"), ("R47", "EndSessions")];
+/// The act of each admin route that names a role or a target, by its id in [`ROUTES`](crate::http::ROUTES). Tasks 22
+/// and 26 add R45 and R46.
+pub const ACTS_BY_ROUTE: &[(&str, &str)] =
+    &[("R40", "Invite"), ("R41", "Reinvite"), ("R42", "Reinvite"), ("R43", "Change"), ("R44", "Delete"), ("R47", "EndSessions")];
 
 fn forbidden() -> AuthError {
     AuthError::new("forbidden", 403, "the caller cannot do this to this user")
@@ -86,7 +90,7 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
         Act::Read => manager,
         Act::SetSuperuser => false,
         Act::GiveRole(given) | Act::Invite { role: given } => manager && target_below && below(given),
-        Act::Change | Act::Delete | Act::EndSessions | Act::ResetPassword | Act::ResetMfa => manager && target_below,
+        Act::Change | Act::Delete | Act::EndSessions | Act::ResetPassword | Act::ResetMfa | Act::Reinvite => manager && target_below,
     };
     if passes { Ok(()) } else { Err(forbidden()) }
 }

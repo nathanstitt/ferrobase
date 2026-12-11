@@ -273,6 +273,8 @@ pub struct Auth {
     pub(crate) reports: tokio::sync::broadcast::Sender<TimerReport>,
     /// The timers of [`Auth::open`]; they stop when the service is dropped.
     pub(crate) timers: Mutex<Vec<Every>>,
+    /// The setup token of this start (spec 16.2).
+    pub(crate) setup: crate::setup::SetupSlot,
     data: PathBuf,
     /// The gate of the tests inside `control::dispatch`.
     #[cfg(feature = "test-support")]
@@ -330,6 +332,11 @@ impl Auth {
         let audience =
             db.database_id().map_err(|error| AuthError::storage(format!("the database id cannot be read: {error}")))?.to_string();
         let issuer = settings.public_origin();
+        // A new setup token at each start while no superuser exists (spec 16.2).
+        let required = db
+            .auth_read(|conn| conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users WHERE superuser = 1)", [], |row| row.get(0)))
+            .map_err(|error| AuthError::storage(format!("the users cannot be read: {error}")))?;
+        let setup = crate::setup::SetupSlot::new(required, &settings)?;
         let auth = Arc::new_cyclic(|this| Auth {
             this: this.clone(),
             db,
@@ -350,6 +357,7 @@ impl Auth {
             kid_reload: Mutex::default(),
             reports: tokio::sync::broadcast::channel(REPORTS).0,
             timers: Mutex::default(),
+            setup,
             data,
             #[cfg(feature = "test-support")]
             control_gate: Mutex::default(),

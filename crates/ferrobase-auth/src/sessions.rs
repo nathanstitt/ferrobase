@@ -114,13 +114,15 @@ pub(crate) enum Grant {
     FirstFactorDone,
     /// `ferrobase auth token` (spec 26.3): the CLI, whose authority is the data directory. Only `ops.rs` builds it.
     Cli,
+    /// R21 made the first superuser with the setup token (spec 16.2). Only `setup.rs` builds it.
+    Setup,
 }
 
 impl Grant {
     /// The event that a session of this grant writes at its start (spec 23).
     fn event(self) -> &'static str {
         match self {
-            Grant::FirstFactorDone => "sign_in",
+            Grant::FirstFactorDone | Grant::Setup => "sign_in",
             Grant::Cli => "token.cli",
         }
     }
@@ -509,7 +511,7 @@ impl Auth {
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
         let (event, actor) = (grant.event(), new.actor.cloned());
         let detail = match grant {
-            Grant::FirstFactorDone => json!({"method": new.method, "mfa": new.mfa}),
+            Grant::FirstFactorDone | Grant::Setup => json!({"method": new.method, "mfa": new.mfa}),
             Grant::Cli => json!({"session": id}),
         };
         let service = self.arc()?;

@@ -46,9 +46,16 @@ async fn sign_out(auth: &TestAuth, token: &str, id: &str) -> Reply {
     auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/sign-out"), &json!({})).await
 }
 
-/// The request of the route `route` of [`ACTS_BY_ROUTE`] on `id`.
-async fn call(auth: &TestAuth, token: &str, route: &str, id: &str) -> Reply {
+/// The request of the route `route` of [`ACTS_BY_ROUTE`] on `id`; R40 invites a new user `id` with the role `role`.
+async fn call(auth: &TestAuth, token: &str, route: &str, id: &str, role: &str) -> Reply {
+    let invite = format!("/api/auth/admin/users/{id}/invite");
     match route {
+        "R40" => {
+            let value = json!({"id": id, "email": format!("{}@example.test", id.to_lowercase()), "role": role});
+            auth.http().with_bearer(token).post("/api/auth/admin/users", &value).await
+        }
+        "R41" => auth.http().with_bearer(token).post(&invite, &json!({})).await,
+        "R42" => auth.http().with_bearer(token).send("DELETE", &invite, Some("application/json"), Vec::new()).await,
         "R43" => patch(auth, token, id, &json!({"name": "A new name"})).await,
         "R44" => delete(auth, token, id).await,
         "R47" => sign_out(auth, token, id).await,
@@ -58,7 +65,7 @@ async fn call(auth: &TestAuth, token: &str, route: &str, id: &str) -> Reply {
 
 /// The status of a route that passes.
 fn passed(route: &str) -> u16 {
-    if route == "R43" { 200 } else { 204 }
+    if ["R40", "R41", "R43"].contains(&route) { 200 } else { 204 }
 }
 
 /// The rule of spec 6, written again here: a manager role acts on a role strictly below its own.
@@ -83,7 +90,7 @@ fn role_of(auth: &TestAuth, id: &str) -> String {
 #[tokio::test]
 async fn manager_strictly_below() {
     let routes: Vec<&str> = ACTS_BY_ROUTE.iter().map(|(route, _)| *route).collect();
-    for route in ["R43", "R44", "R47"] {
+    for route in ["R40", "R41", "R42", "R43", "R44", "R47"] {
         assert!(routes.contains(&route), "{route} in {routes:?}");
     }
     let auth = TestAuth::start(tinycld()).await;
@@ -94,25 +101,35 @@ async fn manager_strictly_below() {
         actors.push((role, user, signed));
     }
     let mut rows = 0;
-    for (actor_role, _, signed) in &actors {
+    for (actor_role, user, _) in &actors {
+        // Class M counts each R40 and R41 by the client address (30 in 15 minutes): each actor starts a new window, and
+        // signs in again, as the access tokens end in 10 minutes.
+        auth.clock().advance(std::time::Duration::from_secs(15 * 60));
+        let signed = auth.sign_in(user).await;
         for target_role in ROLES {
             for route in &routes {
                 rows += 1;
-                let user = target(&auth, target_role).await;
-                let reply = call(&auth, &signed.access_token, route, &user.id).await;
+                // R40 invites a new user of the target role; each other route acts on an invited user of that role.
+                let subject =
+                    if *route == "R40" { ferrobase_data::test_id(&format!("invited{rows}")) } else { target(&auth, target_role).await.id };
+                let reply = call(&auth, &signed.access_token, route, &subject, target_role).await;
                 let what = format!("{actor_role} {route} on {target_role}");
                 if expected(actor_role, target_role) {
                     assert_eq!(reply.status, passed(route), "{what}: {reply:?}");
-                    assert_eq!(exists(&auth, &user.id), **route != *"R44", "{what}: the row");
+                    assert_eq!(exists(&auth, &subject), **route != *"R44", "{what}: the row");
                 } else {
                     assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{what}: {reply:?}");
-                    assert!(exists(&auth, &user.id), "{what}: the row stays");
+                    assert_eq!(exists(&auth, &subject), **route != *"R40", "{what}: no change of the rows");
                 }
             }
         }
     }
     assert_eq!(rows, ROLES.len() * ROLES.len() * ACTS_BY_ROUTE.len());
     assert_eq!(rows, 4 * 4 * routes.len());
+    auth.clock().advance(std::time::Duration::from_secs(15 * 60));
+    for (_, user, signed) in &mut actors {
+        *signed = auth.sign_in(user).await;
+    }
     let token =
         |role: &str| actors.iter().find(|(each, _, _)| *each == role).map(|(_, _, signed)| signed.access_token.clone()).expect("an actor");
     let (owner, admin) = (token("owner"), token("admin"));
@@ -132,11 +149,12 @@ async fn manager_strictly_below() {
         let reply = patch(&auth, actor, &user.id, &json!({"superuser": true})).await;
         assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
     }
-    // A manager on a superuser target, whose role is the lowest, is `forbidden` on each route.
-    for route in &routes {
+    // A manager on a superuser target, whose role is the lowest, is `forbidden` on each route with a target (R40 has
+    // none).
+    for route in routes.iter().filter(|route| **route != "R40") {
         let superuser =
             auth.make_user_with(NewTestUser { role: "guest".into(), superuser: true, password: None, ..NewTestUser::default() }).await;
-        let reply = call(&auth, &owner, route, &superuser.id).await;
+        let reply = call(&auth, &owner, route, &superuser.id, "guest").await;
         assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{route} on a superuser: {reply:?}");
         assert!(exists(&auth, &superuser.id));
     }
@@ -156,7 +174,7 @@ async fn manager_strictly_below() {
     let boss_signed = auth.sign_in(&boss).await;
     for target_role in ROLES.into_iter().chain(["boss", "intern"]) {
         let user = target(&auth, target_role).await;
-        let reply = call(&auth, &boss_signed.access_token, "R43", &user.id).await;
+        let reply = call(&auth, &boss_signed.access_token, "R43", &user.id, target_role).await;
         assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "boss on {target_role}: {reply:?}");
     }
     // The same in `allow`, with `boss` as a manager role that is not in `auth.roles` (the settings load refuses such a

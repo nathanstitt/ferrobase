@@ -570,6 +570,33 @@ async fn control_another_uid_gets_forbidden_and_not_a_reset() {
     assert_eq!(control_at(&path, b"{\"v\":1,\"op\":\"ping\"}\n").await["ok"], true, "the own uid is served");
 }
 
+/// Spec 26.2 (plan Task 21): `user.create` with `invite: true` makes a user with no password and answers the invite
+/// token; exactly one of `password`, `passwordHash` and `invite` is given, and a superuser gets no invite.
+#[tokio::test]
+async fn control_user_create_invite() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let create = |args: Value| json!({"v": 1, "op": "user.create", "args": args});
+    let answer = auth.control(&create(json!({"email": "inv@example.test", "role": "member", "invite": true}))).await;
+    let created = result(&answer);
+    assert_eq!(created["created"], true);
+    assert!(created["invite"]["token"].as_str().is_some_and(|token| token.starts_with("fb_invite_")), "{answer}");
+    let id = created["user"]["id"].as_str().expect("an id").to_string();
+    let event = auth.events().into_iter().rev().find(|event| event.event == "invite.created").expect("invite.created");
+    assert_eq!((event.user.as_deref(), event.actor.as_deref()), (Some(id.as_str()), Some("cli")));
+    let has_password: bool = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT password IS NOT NULL FROM _credentials WHERE user = ?1", [id], |row| row.get(0)))
+        .expect("a row");
+    assert!(!has_password);
+    for (what, args) in [
+        ("a password and an invite", json!({"email": "x@example.test", "role": "member", "invite": true, "password": "a long password 1"})),
+        ("no secret", json!({"email": "x@example.test", "role": "member"})),
+        ("a superuser invite", json!({"email": "x@example.test", "role": "member", "invite": true, "superuser": true})),
+    ] {
+        assert_eq!(error_code(&auth.control(&create(args)).await), "invalid_request", "{what}");
+    }
+}
+
 /// Plan Task 11: `OPS` is the list of this task, and each name gets an answer that is not `unknown_op`.
 #[tokio::test]
 async fn control_ops_list() {

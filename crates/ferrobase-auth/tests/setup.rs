@@ -1,0 +1,170 @@
+//! First-run setup (spec 16.2; spec 28 `setup_once`; plan Task 21): the setup token of each start, R21 that makes the
+//! one first superuser, the lock of class S, and no token in the log output. No test waits on real time: the server's
+//! clock is a `TestClock`.
+use std::{
+    io::Write,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use ferrobase_auth::test_support::{Reply, SettingsPatch, TestAuth};
+use ferrobase_data::test_id;
+use serde_json::{Value, json};
+
+fn tinycld() -> SettingsPatch {
+    SettingsPatch::default()
+        .set("auth.roles", "owner,admin,member,guest")
+        .set("auth.managerRoles", "owner,admin")
+        .set("auth.firstRole", "owner")
+}
+
+fn code(reply: &Reply) -> String {
+    reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
+}
+
+/// The log output of this test process: a `tracing` subscriber that keeps each line, set once for the process.
+fn log() -> Arc<Mutex<Vec<u8>>> {
+    static LOG: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let kept: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let writer = kept.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || Kept(writer.clone()))
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one subscriber for the process");
+        kept
+    })
+    .clone()
+}
+
+/// A writer into the kept log.
+struct Kept(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The body of R21 for the user `name`.
+fn body(token: &str, name: &str) -> Value {
+    json!({
+        "token": token,
+        "id": test_id(name),
+        "email": format!("{name}@example.test"),
+        "name": name,
+        "password": "a long password of the first owner",
+    })
+}
+
+async fn setup(auth: &TestAuth, body: &Value) -> Reply {
+    auth.http().post("/api/auth/setup", body).await
+}
+
+async fn setup_required(auth: &TestAuth) -> Value {
+    let reply = auth.http().get("/api/auth/config").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    reply.json()["setupRequired"].clone()
+}
+
+fn superusers(auth: &TestAuth) -> Vec<(String, String)> {
+    auth.database()
+        .auth_read(|conn| {
+            conn.prepare("SELECT id, role FROM users WHERE superuser = 1 ORDER BY id")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("a read")
+}
+
+/// Spec 28 `setup_once`: 5 wrong tokens lock R21 for 10 minutes of the clock (event `setup.locked`); two requests at
+/// once make one superuser with the role `auth.firstRole`, signed in; then R21 is `not_found` and R1 has
+/// `setupRequired: false`; the captured `tracing` output holds no token.
+#[tokio::test]
+async fn setup_once() {
+    let log = log();
+    let auth = TestAuth::start(tinycld()).await;
+    let token = auth.setup_token().expect("a setup token while no superuser exists");
+    assert!(token.starts_with("fb_setup_") && token.len() > 20, "{token}");
+    assert_eq!(setup_required(&auth).await, true);
+    // 5 wrong tokens: each is `invalid_token`; the 5th starts the lock.
+    for wrong in 0..5 {
+        let reply = setup(&auth, &body(&format!("fb_setup_wrong{wrong}"), "mallory")).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "wrong token {wrong}: {reply:?}");
+    }
+    let locked = setup(&auth, &body(&token, "owner")).await;
+    assert_eq!((locked.status, code(&locked).as_str()), (429, "rate_limited"), "the right token while locked: {locked:?}");
+    assert_eq!(auth.events().iter().filter(|event| event.event == "setup.locked").count(), 1);
+    assert!(superusers(&auth).is_empty());
+    auth.clock().advance(Duration::from_secs(9 * 60));
+    let still = setup(&auth, &body(&token, "owner")).await;
+    assert_eq!(still.status, 429, "the lock holds for 10 minutes: {still:?}");
+    auth.clock().advance(Duration::from_secs(61));
+    // Two requests at once with the right token: one superuser.
+    let (owner, rival) = (body(&token, "owner"), body(&token, "rival"));
+    let (first, second) = tokio::join!(setup(&auth, &owner), setup(&auth, &rival));
+    let mut statuses = [first.status, second.status];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 404], "{first:?} {second:?}");
+    let winner = if first.status == 200 { &first } else { &second };
+    let answer = winner.json();
+    assert_eq!(answer["user"]["superuser"], true, "{answer}");
+    assert_eq!(answer["user"]["role"], "owner");
+    assert_eq!(answer["session"]["kind"], "user");
+    let me = auth.http().with_bearer(answer["accessToken"].as_str().expect("a token")).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "the first superuser is signed in: {me:?}");
+    let all = superusers(&auth);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].1, "owner");
+    let completed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "setup.completed").collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].detail["path"], "route");
+    // After the first superuser.
+    let after = setup(&auth, &body(&token, "late")).await;
+    assert_eq!((after.status, code(&after).as_str()), (404, "not_found"), "{after:?}");
+    assert_eq!(setup_required(&auth).await, false);
+    let output = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+    assert!(!output.is_empty(), "the log output was captured");
+    assert!(!output.contains(&token), "the log output holds the setup token");
+    let secret = &token["fb_setup_".len()..];
+    assert!(!output.contains(secret), "the log output holds the secret part of the setup token");
+}
+
+/// Spec 28 `setup_token_changes_at_restart`: each start makes a new token; the token of the start before is
+/// `invalid_token`, the new one passes.
+#[tokio::test]
+async fn setup_token_changes_at_restart() {
+    let auth = TestAuth::start(tinycld()).await;
+    let before = auth.setup_token().expect("a token");
+    let auth = auth.restart().await;
+    let after = auth.setup_token().expect("a token after the restart");
+    assert_ne!(before, after);
+    let old = setup(&auth, &body(&before, "owner")).await;
+    assert_eq!((old.status, code(&old).as_str()), (400, "invalid_token"), "{old:?}");
+    let new = setup(&auth, &body(&after, "owner")).await;
+    assert_eq!(new.status, 200, "{new:?}");
+}
+
+/// Spec 28 `no_setup_with_a_superuser`: a start with a superuser makes no setup token, and R21 is `not_found`; a
+/// superuser made while the server runs (the CLI path, spec 16.3) also ends the route. The positive control is the first
+/// start, with no superuser.
+#[tokio::test]
+async fn no_setup_with_a_superuser() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = auth.setup_token().expect("a token with no superuser");
+    auth.make_superuser().await;
+    let reply = setup(&auth, &body(&token, "owner")).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (404, "not_found"), "{reply:?}");
+    assert_eq!(setup_required(&auth).await, false);
+    let auth = auth.restart().await;
+    assert!(auth.setup_token().is_none(), "no setup token at a start with a superuser");
+    let reply = setup(&auth, &body(&token, "owner")).await;
+    assert_eq!((reply.status, code(&reply).as_str()), (404, "not_found"), "{reply:?}");
+}

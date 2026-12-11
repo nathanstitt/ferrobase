@@ -4,6 +4,7 @@ pub mod address;
 pub mod admin_routes;
 pub mod error;
 pub mod guard;
+pub mod invite_routes;
 pub mod session_routes;
 
 use std::sync::Arc;
@@ -178,6 +179,60 @@ pub static ROUTES: &[RouteInfo] = &[
         impersonation: false,
         api_token: ApiTokenUse::Admin,
     },
+    RouteInfo {
+        id: "R19",
+        method: Method::POST,
+        path: "/invite/inspect",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R20",
+        method: Method::POST,
+        path: "/invite/accept",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R21",
+        method: Method::POST,
+        path: "/setup",
+        auth: RouteAuth::None,
+        limit: LimitClass::S,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R40",
+        method: Method::POST,
+        path: "/admin/users",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
+    RouteInfo {
+        id: "R41",
+        method: Method::POST,
+        path: "/admin/users/{id}/invite",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
+    RouteInfo {
+        id: "R42",
+        method: Method::DELETE,
+        path: "/admin/users/{id}/invite",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::Admin,
+    },
     // R43 with `superuser` also needs a superuser and step-up: the route checks it.
     RouteInfo {
         id: "R43",
@@ -252,6 +307,7 @@ pub fn router(state: HttpState) -> Router {
 pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router {
     session_routes::routes()
         .merge(admin_routes::routes())
+        .merge(invite_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

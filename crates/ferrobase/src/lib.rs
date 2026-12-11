@@ -734,6 +734,11 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
         sockets: hub.sockets(),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    // While no superuser exists: the setup token of this start (spec 16.2), on stderr directly and never through the
+    // logger, so it is not in Sentry or in the log database.
+    if let Some(line) = auth.setup_token_line().map_err(|error| anyhow::anyhow!(error.message))? {
+        eprintln!("{line}");
+    }
     // Before the listener opens: the changes that a stop left end their sessions, so the ended-session set has them.
     user_changes.attach(&auth).map_err(|error| anyhow::anyhow!(error.message))?;
     // Before the listener opens: a `hello` token is checked by the auth service (1c spec section 9).

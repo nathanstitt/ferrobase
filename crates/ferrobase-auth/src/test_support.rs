@@ -483,6 +483,19 @@ impl TestAuth {
         self.mailer.last()
     }
 
+    /// The setup token of this start (spec 16.2), from the line that the binary writes to stderr: once; `None` when a
+    /// superuser exists or the line was taken.
+    ///
+    /// # Panics
+    ///
+    /// When the database cannot be read.
+    #[must_use]
+    pub fn setup_token(&self) -> Option<String> {
+        let line = self.auth.setup_token_line().expect("the setup line")?;
+        let shown = line.strip_prefix(crate::setup::SETUP_LINE_PREFIX).expect("the prefix of the setup line");
+        Some(shown.rsplit("token=").next().unwrap_or(shown).to_string())
+    }
+
     /// A user with the role `role` and a password.
     ///
     /// # Panics
@@ -508,7 +521,8 @@ impl TestAuth {
     /// As [`TestAuth::make_user`].
     pub async fn make_user_with(&self, new: NewTestUser) -> TestUser {
         let n = self.users_made.fetch_add(1, Ordering::SeqCst);
-        let id = test_id(&format!("test user {n}"));
+        // A test id name has at most 12 bytes: past 99 users the name is shorter (the ids still sort by `n`).
+        let id = if n < 100 { test_id(&format!("test user {n}")) } else { test_id(&format!("test usr{n}")) };
         let email = names::email(&new.email.clone().unwrap_or_else(|| format!("user{n}@example.test"))).expect("a valid email");
         let username = new.username.as_deref().map(|name| names::username(name).expect("a valid username"));
         let phc = match (&new.phc, &new.password) {

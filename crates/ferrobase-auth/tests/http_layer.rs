@@ -462,7 +462,13 @@ async fn odd_inputs_get_a_code() {
         ("R9", "GET".to_string(), "/sessions", RouteAuth::Bearer, LimitClass::G),
         ("R10", "DELETE".to_string(), "/sessions/{id}", RouteAuth::Bearer, LimitClass::G),
         ("R11", "GET".to_string(), "/events", RouteAuth::Bearer, LimitClass::G),
+        ("R19", "POST".to_string(), "/invite/inspect", RouteAuth::None, LimitClass::T),
+        ("R20", "POST".to_string(), "/invite/accept", RouteAuth::None, LimitClass::T),
+        ("R21", "POST".to_string(), "/setup", RouteAuth::None, LimitClass::S),
         ("R39", "GET".to_string(), "/admin/users", RouteAuth::Manager, LimitClass::G),
+        ("R40", "POST".to_string(), "/admin/users", RouteAuth::Manager, LimitClass::M),
+        ("R41", "POST".to_string(), "/admin/users/{id}/invite", RouteAuth::Manager, LimitClass::M),
+        ("R42", "DELETE".to_string(), "/admin/users/{id}/invite", RouteAuth::Manager, LimitClass::G),
         ("R43", "PATCH".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
         ("R44", "DELETE".to_string(), "/admin/users/{id}", RouteAuth::Manager, LimitClass::G),
         ("R47", "POST".to_string(), "/admin/users/{id}/sign-out", RouteAuth::Manager, LimitClass::G),
@@ -783,6 +789,7 @@ async fn odd_inputs_get_a_code() {
     let path = format!("/api/auth/sessions/{}", signed.session);
     assert_eq!(bearer.send("DELETE", &path, Some("application/json"), Vec::new()).await.status, 204);
     admin_odd_inputs(&auth, &bad_bearer).await;
+    invite_odd_inputs(&auth).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -791,6 +798,177 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 21 (R19 to R21, R40 to R42), with a superuser's token
+/// for R40 to R42, and the positive controls. A superuser exists already, so R21 is `not_found` after its body parses.
+async fn invite_odd_inputs(auth: &TestAuth) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let invited = ferrobase_data::test_id("invited");
+    let nobody = ferrobase_data::test_id("nobody");
+    let long = "t".repeat(10_000);
+    /// What, the method, the path, the body, with the token, the status and the code.
+    type InviteRow = (&'static str, &'static str, String, Vec<u8>, bool, (u16, &'static str));
+    let post = |what, path: &str, value: Value, status, code| -> InviteRow {
+        (what, "POST", path.to_string(), json_body(value), true, (status, code))
+    };
+    let rows: Vec<InviteRow> = vec![
+        post("R19: a JSON array", "/api/auth/invite/inspect", json!(["a"]), 400, "invalid_request"),
+        post("R19: a token that is a number", "/api/auth/invite/inspect", json!({"token": 5}), 400, "invalid_request"),
+        post("R19: a token of 10 000 characters", "/api/auth/invite/inspect", json!({"token": long}), 400, "invalid_request"),
+        post("R19: an unknown field", "/api/auth/invite/inspect", json!({"token": "x", "hunter2": 1}), 400, "invalid_request"),
+        post("R19: a wrong token", "/api/auth/invite/inspect", json!({"token": "fb_invite_hunter2"}), 400, "invalid_token"),
+        post(
+            "R20: a password of 257 bytes",
+            "/api/auth/invite/accept",
+            json!({"token": "fb_invite_x", "name": "N", "password": "p".repeat(257)}),
+            400,
+            "invalid_request",
+        ),
+        post(
+            "R20: a name of 10 000 characters",
+            "/api/auth/invite/accept",
+            json!({"token": "fb_invite_x", "name": long, "password": "hunter2-secret"}),
+            400,
+            "invalid_request",
+        ),
+        post("R20: no password", "/api/auth/invite/accept", json!({"token": "fb_invite_x", "name": "N"}), 400, "invalid_request"),
+        post(
+            "R20: a wrong token",
+            "/api/auth/invite/accept",
+            json!({"token": "fb_invite_hunter2", "name": "N", "password": "a long password of a user"}),
+            400,
+            "invalid_token",
+        ),
+        post(
+            "R21: no id",
+            "/api/auth/setup",
+            json!({"token": "x", "email": "a@b.c", "name": "N", "password": "p"}),
+            400,
+            "invalid_request",
+        ),
+        post(
+            "R21: a token of 10 000 characters",
+            "/api/auth/setup",
+            json!({"token": long, "id": nobody, "email": "a@b.c", "name": "N", "password": "hunter2-secret"}),
+            400,
+            "invalid_request",
+        ),
+        post(
+            "R21: after the first superuser",
+            "/api/auth/setup",
+            json!({"token": "fb_setup_hunter2", "id": nobody, "email": "a@b.c", "name": "N", "password": "hunter2-secret"}),
+            404,
+            "not_found",
+        ),
+        post(
+            "R40: an id that is no ULID",
+            "/api/auth/admin/users",
+            json!({"id": "x", "email": "a@b.c", "role": "member"}),
+            400,
+            "invalid_request",
+        ),
+        post(
+            "R40: an email that breaks its rule",
+            "/api/auth/admin/users",
+            json!({"id": nobody, "email": "hunter2", "role": "member"}),
+            422,
+            "invalid_email",
+        ),
+        post(
+            "R40: a username that breaks its rule",
+            "/api/auth/admin/users",
+            json!({"id": nobody, "email": "a@b.c", "username": "Hunter2 Secret!", "role": "member"}),
+            422,
+            "invalid_username",
+        ),
+        post(
+            "R40: a role that breaks its rule",
+            "/api/auth/admin/users",
+            json!({"id": nobody, "email": "a@b.c", "role": "Hunter2"}),
+            422,
+            "invalid_role",
+        ),
+        post(
+            "R40: an unknown field",
+            "/api/auth/admin/users",
+            json!({"id": nobody, "email": "a@b.c", "role": "member", "superuser": true}),
+            400,
+            "invalid_request",
+        ),
+        post("R40: a JSON array", "/api/auth/admin/users", json!([1]), 400, "invalid_request"),
+        (
+            "R40: no bearer",
+            "POST",
+            "/api/auth/admin/users".into(),
+            json_body(json!({"id": nobody, "email": "a@b.c", "role": "member"})),
+            false,
+            (401, "invalid_token"),
+        ),
+        post("R41: an id that is no ULID", "/api/auth/admin/users/x/invite", json!({}), 400, "invalid_request"),
+        post("R41: an unknown user", &format!("/api/auth/admin/users/{nobody}/invite"), json!({}), 404, "not_found"),
+        post(
+            "R41: a sendTo that breaks its rule",
+            &format!("/api/auth/admin/users/{nobody}/invite"),
+            json!({"sendTo": "hunter2"}),
+            422,
+            "invalid_email",
+        ),
+        post(
+            "R41: sendMail that is text",
+            &format!("/api/auth/admin/users/{nobody}/invite"),
+            json!({"sendMail": "yes"}),
+            400,
+            "invalid_request",
+        ),
+        ("R42: an unknown user", "DELETE", format!("/api/auth/admin/users/{nobody}/invite"), Vec::new(), true, (404, "not_found")),
+        (
+            "R42: an id that is not UTF-8",
+            "DELETE",
+            "/api/auth/admin/users/%ff%fe/invite".into(),
+            Vec::new(),
+            true,
+            (400, "invalid_request"),
+        ),
+        ("R42: no bearer", "DELETE", format!("/api/auth/admin/users/{invited}/invite"), Vec::new(), false, (401, "invalid_token")),
+    ];
+    assert!(rows.len() >= 6);
+    for (what, method, path, body, with_token, (status, expected)) in rows {
+        let mut client = auth.http();
+        if with_token {
+            client = client.with_bearer(&token);
+        }
+        let reply = client.send(method, &path, Some("application/json"), body).await;
+        assert!(reply.status < 500, "{what}: {reply:?}");
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.to_lowercase().contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // The positive controls: each route with right input.
+    let admin = auth.http().with_bearer(&token);
+    let created = admin.post("/api/auth/admin/users", &json!({"id": invited, "email": "invited@example.test", "role": "member"})).await;
+    assert_eq!(created.status, 200, "R40: {created:?}");
+    let again = admin.post(&format!("/api/auth/admin/users/{invited}/invite"), &json!({"sendMail": false})).await;
+    assert_eq!(again.status, 200, "R41: {again:?}");
+    let invite_token = again.json()["invite"]["token"].as_str().expect("a token").to_string();
+    let seen = auth.http().post("/api/auth/invite/inspect", &json!({"token": invite_token})).await;
+    assert_eq!(seen.status, 200, "R19: {seen:?}");
+    let accepted = auth
+        .http()
+        .post("/api/auth/invite/accept", &json!({"token": invite_token, "name": "N", "password": "a long password of a user"}))
+        .await;
+    assert_eq!(accepted.status, 200, "R20: {accepted:?}");
+    let other = ferrobase_data::test_id("other");
+    assert_eq!(
+        admin.post("/api/auth/admin/users", &json!({"id": other, "email": "other@example.test", "role": "member"})).await.status,
+        200
+    );
+    let revoked = admin.send("DELETE", &format!("/api/auth/admin/users/{other}/invite"), Some("application/json"), Vec::new()).await;
+    assert_eq!(revoked.status, 204, "R42: {revoked:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the admin routes of Task 20 (R39, R43, R44, R47, R48), with a superuser's

@@ -20,6 +20,7 @@ use crate::{
     AuthError, AuthResult,
     account::{EventView, check_name},
     events::{EventFields, Source, record_in},
+    invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, Refusal, allow, check_in},
     names,
     password::UserNames,
@@ -37,7 +38,7 @@ pub const EVENTS_LIMIT: u32 = 1000;
 /// written (review 13, item 3): the data needs the new key, which the caller holds.
 pub const KEY_MARKER_FAILED: &str = "key_marker_failed";
 
-/// The fields of `user.create` (spec 26.2). Exactly one of `password` and `passwordHash`; `invite` comes in Task 21.
+/// The fields of `user.create` (spec 26.2). Exactly one of `password`, `passwordHash` and `invite: true`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserCreate {
@@ -63,7 +64,7 @@ pub struct UserCreate {
     /// An Argon2id PHC text, stored as it is after its check.
     #[serde(default)]
     pub password_hash: Option<String>,
-    /// An invite in place of a password (Task 21).
+    /// An invite in place of a password: the user gets an invite token and no password (spec 16.1).
     #[serde(default)]
     pub invite: Option<bool>,
 }
@@ -89,6 +90,9 @@ pub struct UserCreated {
     pub user: UserView,
     /// False when a user with this email and the same values existed already (N7).
     pub created: bool,
+    /// The invite token of `invite: true` (spec 26.2): a new user's, or a new one of a user who has not accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invite: Option<InviteAnswer>,
 }
 
 /// The filter of `events.list`.
@@ -165,7 +169,7 @@ fn patch_acts(change: bool, role: Option<&str>, superuser: bool) -> Vec<Act<'_>>
 }
 
 /// The rule of a role (spec 5.1): `[a-z][a-z0-9_]*`, at most 32 characters.
-fn check_role(role: &str) -> AuthResult<()> {
+pub(crate) fn check_role(role: &str) -> AuthResult<()> {
     let mut chars = role.chars();
     let first = chars.next().is_some_and(|c| c.is_ascii_lowercase());
     if !first || role.len() > 32 || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
@@ -174,7 +178,7 @@ fn check_role(role: &str) -> AuthResult<()> {
     Ok(())
 }
 
-fn users() -> AuthResult<CollectionName> {
+pub(crate) fn users() -> AuthResult<CollectionName> {
     CollectionName::parse("users").map_err(|error| AuthError::storage(error.to_string()))
 }
 
@@ -194,7 +198,7 @@ fn note(tx: &Transaction<'_>, event: &str, user: Option<&str>, actor: &Actor, no
 }
 
 /// [`note`] with the source of a request. A user actor's event also names the actor's session.
-fn note_from(
+pub(crate) fn note_from(
     tx: &Transaction<'_>,
     event: &str,
     user: Option<&str>,
@@ -234,7 +238,7 @@ impl Auth {
     }
 
     /// The view of the user `id`.
-    fn user_view(&self, id: &str) -> AuthResult<UserView> {
+    pub(crate) fn user_view(&self, id: &str) -> AuthResult<UserView> {
         let id = id.to_string();
         let found = self.db.auth_read(move |conn| user_row(conn, &id)).map_err(storage)?;
         found.map(|(view, _)| view).ok_or_else(not_found)
@@ -410,8 +414,13 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
     if args.superuser {
         allow(&auth.settings, actor, None, Act::SetSuperuser)?;
     }
-    if args.invite.is_some() {
-        return Err(invalid_request("an invite comes with a later version: give password or passwordHash"));
+    let invite = args.invite == Some(true);
+    let secrets = usize::from(args.password.is_some()) + usize::from(args.password_hash.is_some()) + usize::from(invite);
+    if secrets != 1 {
+        return Err(invalid_request("give exactly one of password, passwordHash and invite: true"));
+    }
+    if invite && args.superuser {
+        return Err(invalid_request("a superuser gets a password: give password or passwordHash, not invite"));
     }
     if let Some(id) = &args.id
         && !ferrobase_data::is_ulid(id)
@@ -440,10 +449,35 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
             && username == found_username
             && args.role == role
             && args.superuser == superuser;
-        if same {
-            return Ok(UserCreated { user: view, created: false });
+        if !same {
+            return Err(conflict("a user with this email or id has other values"));
         }
-        return Err(conflict("a user with this email or id has other values"));
+        // An invite again of a user who has not accepted: a new token, and the older one ends (as R41).
+        let invite = if invite && !auth.is_active(&id)? {
+            let (actor, again) = (actor.clone(), id.clone());
+            Some(auth.blocking(move |auth| auth.invite_again(&actor, &again, SendMail::default())).await?.into())
+        } else {
+            None
+        };
+        return Ok(UserCreated { user: view, created: false, invite });
+    }
+    if invite {
+        let now = auth.timer.now_ms();
+        let id = match &args.id {
+            Some(id) => id.clone(),
+            None => random::ulid(now)?,
+        };
+        let new = InviteArgs {
+            id,
+            email: args.email.clone(),
+            name: args.name.clone(),
+            username: args.username.clone(),
+            role: args.role.clone(),
+            send_mail: false,
+        };
+        let actor = actor.clone();
+        let invited = auth.blocking(move |auth| auth.invite(&actor, new)).await?;
+        return Ok(UserCreated { user: invited.user, created: true, invite: Some(invited.invite) });
     }
     let phc = match (args.password.as_deref(), args.password_hash.as_deref()) {
         (Some(password), None) => {
@@ -497,7 +531,7 @@ pub async fn user_create(auth: &Auth, actor: &Actor, args: UserCreate) -> AuthRe
         Ok(())
     })
     .await?;
-    Ok(UserCreated { user: auth.user_view(&id)?, created: true })
+    Ok(UserCreated { user: auth.user_view(&id)?, created: true, invite: None })
 }
 
 /// `user.set_password`: the password rules, a new hash, and the end of each session and pending step of the user, with

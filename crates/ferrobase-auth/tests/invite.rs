@@ -1,0 +1,378 @@
+//! Invites (spec 16.1, 15.3; plan Task 21): R40 makes the user at once, R41 makes a new token, R42 ends it, R19 reads it
+//! and R20 accepts it; the mail tokens of the kind `invite` are used once, end at their expiry and are replaced. The tests
+//! use TinyCld's settings. No test waits on real time: the server's clock is a `TestClock`.
+use std::time::Duration;
+
+use ferrobase_auth::test_support::{Reply, SettingsPatch, TestAuth};
+use ferrobase_data::{Clock as _, test_id};
+use serde_json::{Value, json};
+
+fn tinycld() -> SettingsPatch {
+    SettingsPatch::default()
+        .set("auth.roles", "owner,admin,member,guest")
+        .set("auth.managerRoles", "owner,admin")
+        .set("auth.firstRole", "owner")
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn code(reply: &Reply) -> String {
+    reply.json()["error"]["code"].as_str().unwrap_or_else(|| panic!("no error code: {reply:?}")).to_string()
+}
+
+fn body(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("json")
+}
+
+/// R40 by the bearer `token`.
+async fn invite(auth: &TestAuth, token: &str, value: &Value) -> Reply {
+    auth.http().with_bearer(token).post("/api/auth/admin/users", value).await
+}
+
+/// R40 of a new member `name` (no mail); returns the invite token.
+async fn invited(auth: &TestAuth, token: &str, name: &str, role: &str) -> String {
+    let reply = invite(auth, token, &json!({"id": test_id(name), "email": format!("{name}@example.test"), "role": role})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    reply.json()["invite"]["token"].as_str().expect("a token").to_string()
+}
+
+async fn again(auth: &TestAuth, token: &str, id: &str, value: &Value) -> Reply {
+    auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/invite"), value).await
+}
+
+async fn revoke(auth: &TestAuth, token: &str, id: &str) -> Reply {
+    auth.http().with_bearer(token).send("DELETE", &format!("/api/auth/admin/users/{id}/invite"), Some("application/json"), Vec::new()).await
+}
+
+async fn inspect(auth: &TestAuth, token: &str) -> Reply {
+    auth.http().post("/api/auth/invite/inspect", &json!({"token": token})).await
+}
+
+const PASSWORD: &str = "a long password of the invited user";
+
+async fn accept(auth: &TestAuth, token: &str) -> Reply {
+    auth.http().post("/api/auth/invite/accept", &json!({"token": token, "name": "New Name", "password": PASSWORD})).await
+}
+
+async fn sign_in(auth: &TestAuth, name: &str) -> Reply {
+    auth.http().post("/api/auth/sign-in", &json!({"name": format!("{name}@example.test"), "password": PASSWORD})).await
+}
+
+fn exists(auth: &TestAuth, id: &str) -> bool {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)", [id], |row| row.get(0)))
+        .expect("a read")
+}
+
+fn version(auth: &TestAuth, id: &str) -> i64 {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT _version FROM users WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("a row")
+}
+
+/// An owner who signed in, and the access token.
+async fn owner(auth: &TestAuth) -> String {
+    let owner = auth.make_user("owner").await;
+    auth.sign_in(&owner).await.access_token
+}
+
+/// Spec 16.1: R40 makes the `users` row at once (a subscriber of `users` gets it in a commit), with the role; the
+/// user cannot sign in before the accept (`invalid_credentials`). The answer has the token, `link: null` and the
+/// expiry of 7 days.
+#[tokio::test]
+async fn invite_makes_the_row_at_once() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let member = auth.make_user("member").await;
+    let (mut client, ready) = auth.socket(&auth.sign_in(&member).await.access_token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
+    assert_eq!(client.next().await["t"], "snapshot");
+    let now = auth.clock().now_ms();
+    let reply = invite(&auth, &token, &json!({"id": test_id("new"), "email": "new@example.test", "name": "New", "role": "member"})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let answer = reply.json();
+    assert_eq!(answer["user"]["id"], test_id("new").as_str());
+    assert_eq!(answer["user"]["role"], "member");
+    assert!(answer["invite"]["token"].as_str().is_some_and(|token| token.starts_with("fb_invite_")), "{answer}");
+    assert_eq!(answer["invite"]["link"], Value::Null);
+    assert_eq!(answer["invite"]["expiresAt"], now + 7 * 24 * 60 * 60 * 1000);
+    let id = test_id("new");
+    loop {
+        let frame = client.next().await;
+        if frame.to_string().contains(id.as_str()) {
+            assert_eq!(frame["t"], "change", "{frame}");
+            break;
+        }
+    }
+    let refused = sign_in(&auth, "new").await;
+    assert_eq!((refused.status, code(&refused).as_str()), (401, "invalid_credentials"), "{refused:?}");
+    let event = auth.events().into_iter().rev().find(|event| event.event == "invite.created").expect("invite.created");
+    assert_eq!(event.detail["role"], "member");
+    assert!(!event.detail.to_string().contains("fb_invite_"), "no token in the event");
+}
+
+/// The R40, R41 and R42 rows of `manager_strictly_below` (spec 6): an admin cannot invite an admin or an owner, and an
+/// owner cannot invite an owner; each passes on a lower role. R41 and R42 on an invited user of a role that is not below
+/// are `forbidden` too.
+#[tokio::test]
+async fn invite_role_rule() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner_token = owner(&auth).await;
+    let admin = auth.make_user("admin").await;
+    let admin_token = auth.sign_in(&admin).await.access_token;
+    for (who, token, role, status) in [
+        ("admin", &admin_token, "owner", 403),
+        ("admin", &admin_token, "admin", 403),
+        ("admin", &admin_token, "member", 200),
+        ("admin", &admin_token, "guest", 200),
+        ("owner", &owner_token, "owner", 403),
+        ("owner", &owner_token, "admin", 200),
+    ] {
+        let name = format!("{who}-{role}");
+        let reply = invite(&auth, token, &json!({"id": test_id(&name), "email": format!("{name}@example.test"), "role": role})).await;
+        assert_eq!(reply.status, status, "{who} invites {role}: {reply:?}");
+        assert_eq!(exists(&auth, &test_id(&name)), status == 200, "{who} invites {role}");
+        if status == 403 {
+            assert_eq!(code(&reply), "forbidden");
+        }
+    }
+    // An invited admin: the admin cannot touch its invite; the owner can.
+    let id = test_id("owner-admin");
+    for (token, status) in [(&admin_token, 403), (&owner_token, 200)] {
+        assert_eq!(again(&auth, token, &id, &json!({})).await.status, status);
+    }
+    for (token, status) in [(&admin_token, 403), (&owner_token, 204)] {
+        assert_eq!(revoke(&auth, token, &id).await.status, status);
+    }
+}
+
+/// Spec 16.1 R20: the name, the password and a session; the token is gone; `email_verified` stays false when no mail
+/// went, and becomes true when the invite was mailed to the user's own address.
+#[tokio::test]
+async fn invite_accept() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let invite_token = invited(&auth, &token, "nomail", "member").await;
+    let reply = accept(&auth, &invite_token).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let answer = reply.json();
+    assert_eq!(answer["user"]["name"], "New Name");
+    assert_eq!(answer["user"]["emailVerified"], false);
+    assert!(answer["refreshToken"].is_string() && answer["accessToken"].is_string(), "{answer}");
+    let me = auth.http().with_bearer(answer["accessToken"].as_str().expect("a token")).get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "{me:?}");
+    let used = accept(&auth, &invite_token).await;
+    assert_eq!((used.status, code(&used).as_str()), (400, "invalid_token"), "the token is gone: {used:?}");
+    assert_eq!(sign_in(&auth, "nomail").await.status, 200, "the password signs in");
+    let accepted = auth.events().into_iter().rev().find(|event| event.event == "invite.accepted").expect("invite.accepted");
+    assert_eq!(accepted.user.as_deref(), Some(test_id("nomail").as_str()));
+    // The mailed invite: the mail has the token, and the accept verifies the address.
+    let reply =
+        invite(&auth, &token, &json!({"id": test_id("mailed"), "email": "mailed@example.test", "role": "member", "sendMail": true})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let mailed_token = reply.json()["invite"]["token"].as_str().expect("a token").to_string();
+    let mail = auth.mails().into_iter().rev().find(|mail| mail.to == "mailed@example.test").expect("the invite mail");
+    assert!(mail.text.contains(&mailed_token), "the mail holds the token");
+    let reply = accept(&auth, &mailed_token).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.json()["user"]["emailVerified"], true);
+    // A weak password is refused, and the token stays.
+    let weak_token = invited(&auth, &token, "weak", "member").await;
+    let weak = auth.http().post("/api/auth/invite/accept", &json!({"token": weak_token, "name": "W", "password": "short"})).await;
+    assert_eq!((weak.status, code(&weak).as_str()), (422, "weak_password"), "{weak:?}");
+    assert_eq!(inspect(&auth, &weak_token).await.status, 200, "the token stays after a refusal");
+}
+
+/// Spec 16.1 R41: a new token ends the older one (one live invite token); R41 on an active user is `conflict`; `sendTo`
+/// sends the mail to another address and does not change the user's address.
+#[tokio::test]
+async fn invite_one_live_token() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let first = invited(&auth, &token, "twice", "member").await;
+    let id = test_id("twice");
+    let reply = again(&auth, &token, &id, &json!({"sendMail": true, "sendTo": "other@example.test"})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let second = reply.json()["invite"]["token"].as_str().expect("a token").to_string();
+    assert_ne!(first, second);
+    let old = inspect(&auth, &first).await;
+    assert_eq!((old.status, code(&old).as_str()), (400, "invalid_token"), "{old:?}");
+    let new = inspect(&auth, &second).await;
+    assert_eq!(new.status, 200, "{new:?}");
+    assert_eq!(new.json()["email"], "twice@example.test", "sendTo does not change the address");
+    assert!(auth.mails().iter().any(|mail| mail.to == "other@example.test" && mail.text.contains(&second)));
+    assert_eq!(accept(&auth, &second).await.status, 200);
+    let active = again(&auth, &token, &id, &json!({})).await;
+    assert_eq!((active.status, code(&active).as_str()), (409, "conflict"), "{active:?}");
+}
+
+/// Spec 14.2 class M for R40 and R41: each request counts by the target address (3 in an hour) and by the client
+/// address (30 in 15 minutes); past a limit, 429. The positive controls: another address passes, and the windows end
+/// on the clock.
+#[tokio::test]
+async fn invite_mail_limits() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    invited(&auth, &token, "limited", "member").await;
+    let id = test_id("limited");
+    for _ in 0..2 {
+        assert_eq!(again(&auth, &token, &id, &json!({})).await.status, 200);
+    }
+    let limited = again(&auth, &token, &id, &json!({})).await;
+    assert_eq!((limited.status, code(&limited).as_str()), (429, "rate_limited"), "the 4th request to one address: {limited:?}");
+    invited(&auth, &token, "other", "member").await;
+    // The client address: 5 requests so far; 25 more pass, the next is refused.
+    for n in 0..25 {
+        let name = format!("many{n}");
+        let reply = invite(&auth, &token, &json!({"id": test_id(&name), "email": format!("{name}@example.test"), "role": "member"})).await;
+        assert_eq!(reply.status, 200, "{name}: {reply:?}");
+    }
+    let refused = invite(&auth, &token, &json!({"id": test_id("one more"), "email": "one.more@example.test", "role": "member"})).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (429, "rate_limited"), "{refused:?}");
+    auth.clock().advance(Duration::from_secs(60 * 60));
+    let token = owner(&auth).await;
+    assert_eq!(again(&auth, &token, &id, &json!({})).await.status, 200, "both windows ended");
+}
+
+/// Spec 16.1 R42: the token ends and the user row stays; an unknown user is `not_found`.
+#[tokio::test]
+async fn invite_revoke() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let invite_token = invited(&auth, &token, "revoked", "member").await;
+    let id = test_id("revoked");
+    let reply = revoke(&auth, &token, &id).await;
+    assert_eq!(reply.status, 204, "{reply:?}");
+    let refused = inspect(&auth, &invite_token).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_token"), "{refused:?}");
+    assert!(exists(&auth, &id), "the user row stays");
+    assert!(auth.events().iter().any(|event| event.event == "invite.revoked" && event.user.as_deref() == Some(id.as_str())));
+    let unknown = revoke(&auth, &token, &test_id("nobody")).await;
+    assert_eq!((unknown.status, code(&unknown).as_str()), (404, "not_found"), "{unknown:?}");
+}
+
+/// Spec 12.3 R19: the email, the name, `signInWith`, the username and the providers; a bad token is `invalid_token`.
+#[tokio::test]
+async fn invite_inspect() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let reply = invite(
+        &auth,
+        &token,
+        &json!({"id": test_id("seen"), "email": "seen@example.test", "name": "Seen", "username": "seen_user", "role": "guest"}),
+    )
+    .await;
+    let invite_token = reply.json()["invite"]["token"].as_str().expect("a token").to_string();
+    let view = inspect(&auth, &invite_token).await;
+    assert_eq!(view.status, 200, "{view:?}");
+    assert_eq!(
+        view.json(),
+        json!({"email": "seen@example.test", "name": "Seen", "signInWith": "email", "username": "seen_user", "providers": []})
+    );
+    for bad in ["fb_invite_wrong", "", "fb_reset_x", &format!("{invite_token}x")] {
+        let reply = inspect(&auth, bad).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{bad:?}: {reply:?}");
+    }
+}
+
+/// Spec 16.1 and Review Focus 2: an email in another spelling of the same normal form, a username or an id that is in
+/// use is `conflict`, and nothing changes. The positive control: new values pass.
+#[tokio::test]
+async fn invite_conflicts() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let first = json!({"id": test_id("alice"), "email": "alice@example.com", "username": "alice", "role": "member"});
+    assert_eq!(invite(&auth, &token, &first).await.status, 200);
+    for (what, value) in [
+        ("the same email in another spelling", json!({"id": test_id("a2"), "email": " Ａlice@Example.COM ", "role": "member"})),
+        ("the same username", json!({"id": test_id("a3"), "email": "a3@example.com", "username": "ALICE", "role": "member"})),
+        ("the same id", json!({"id": test_id("alice"), "email": "a4@example.com", "role": "member"})),
+    ] {
+        let reply = invite(&auth, &token, &value).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (409, "conflict"), "{what}: {reply:?}");
+    }
+    for name in ["a2", "a3"] {
+        assert!(!exists(&auth, &test_id(name)), "{name}: no row");
+    }
+    let fresh = json!({"id": test_id("a5"), "email": "a5@example.com", "username": "a5", "role": "member"});
+    assert_eq!(invite(&auth, &token, &fresh).await.status, 200);
+}
+
+/// Spec 15.3 for the kind `invite`: a token is used once.
+#[tokio::test]
+async fn mail_token_one_use() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let invite_token = invited(&auth, &token, "once", "member").await;
+    assert_eq!(accept(&auth, &invite_token).await.status, 200);
+    for reply in [accept(&auth, &invite_token).await, inspect(&auth, &invite_token).await] {
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
+    }
+}
+
+/// Spec 15.3 for the kind `invite`: a token lives 7 days of the clock; one millisecond before the end it works.
+#[tokio::test]
+async fn mail_token_expiry() {
+    let auth = TestAuth::start(tinycld()).await;
+    let token = owner(&auth).await;
+    let invite_token = invited(&auth, &token, "late", "member").await;
+    auth.clock().advance(7 * DAY - Duration::from_millis(1));
+    assert_eq!(inspect(&auth, &invite_token).await.status, 200, "one millisecond before the end");
+    auth.clock().advance(Duration::from_millis(1));
+    for reply in [inspect(&auth, &invite_token).await, accept(&auth, &invite_token).await] {
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
+    }
+}
+
+/// Spec 15.3 for the kind `invite`: a new token of the user replaces the older one, also through the CLI path
+/// (`user.create` with `invite: true` again for a user who has not accepted).
+#[tokio::test]
+async fn mail_token_replaced() {
+    let auth = TestAuth::start(tinycld()).await;
+    let create = json!({"v": 1, "op": "user.create", "args": {"email": "cli@example.test", "role": "member", "invite": true}});
+    let first = auth.control(&create).await;
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["result"]["created"], true);
+    let old = first["result"]["invite"]["token"].as_str().expect("a token").to_string();
+    let second = auth.control(&create).await;
+    assert_eq!(second["result"]["created"], false, "{second}");
+    let new = second["result"]["invite"]["token"].as_str().expect("a new token").to_string();
+    assert_ne!(old, new);
+    let refused = inspect(&auth, &old).await;
+    assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_token"), "{refused:?}");
+    assert_eq!(inspect(&auth, &new).await.status, 200);
+}
+
+/// Review Focus 5, the invite parts: after R44, the invite token is refused with the normal code; R40 with the same
+/// email and a new id makes a new user; R40 with the same id makes a new user whose `_version` is above the old one.
+#[tokio::test]
+async fn deleted_user_leftovers() {
+    let auth = TestAuth::start(tinycld()).await;
+    let root = auth.make_superuser().await;
+    let token = auth.sign_in(&root).await.access_token;
+    let invite_token = invited(&auth, &token, "gone", "member").await;
+    let id = test_id("gone");
+    // Two changes, so the version is above 1 before the delete.
+    let renamed = auth
+        .http()
+        .with_bearer(&token)
+        .send("PATCH", &format!("/api/auth/admin/users/{id}"), Some("application/json"), body(&json!({"name": "G"})))
+        .await;
+    assert_eq!(renamed.status, 200, "{renamed:?}");
+    let before = version(&auth, &id);
+    assert!(before >= 2, "{before}");
+    let deleted =
+        auth.http().with_bearer(&token).send("DELETE", &format!("/api/auth/admin/users/{id}"), Some("application/json"), Vec::new()).await;
+    assert_eq!(deleted.status, 204, "{deleted:?}");
+    for reply in [inspect(&auth, &invite_token).await, accept(&auth, &invite_token).await] {
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
+    }
+    let same_email = invite(&auth, &token, &json!({"id": test_id("gone2"), "email": "gone@example.test", "role": "member"})).await;
+    assert_eq!(same_email.status, 200, "{same_email:?}");
+    let same_id = invite(&auth, &token, &json!({"id": id, "email": "gone3@example.test", "role": "member"})).await;
+    assert_eq!(same_id.status, 200, "{same_id:?}");
+    assert!(version(&auth, &id) > before, "the version of the id goes up: {} after {before}", version(&auth, &id));
+}

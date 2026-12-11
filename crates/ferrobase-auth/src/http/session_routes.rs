@@ -211,7 +211,7 @@ fn clear_cookie() -> HeaderValue {
 }
 
 /// The answer of a session: the refresh token in the cookie for a browser, in the body for another client.
-fn session_response(mut answer: SessionAnswer, browser: bool, idle_days: u32) -> Response {
+pub(super) fn session_response(mut answer: SessionAnswer, browser: bool, idle_days: u32) -> Response {
     if !browser {
         return Json(answer).into_response();
     }

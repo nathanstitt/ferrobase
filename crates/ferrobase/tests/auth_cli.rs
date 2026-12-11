@@ -183,6 +183,110 @@ fn cli_create_user_is_idempotent() {
     assert_eq!(role, "member", "no change");
 }
 
+/// Spec 26.3 and plan Task 21 `cli_create_user_invite`: `create-user --invite` makes a user with no password and prints
+/// an invite token, on both paths. With no server the command works directly; beside a server it goes through the
+/// socket, and the token works on R19 and R20 of that server. Again for a user who has not accepted: a new token.
+#[test]
+fn cli_create_user_invite() {
+    let data = tempfile::tempdir().expect("data");
+    let invite = |email: &str, json: bool| {
+        let mut args = vec!["create-user", "--email", email, "--role", "member", "--invite"];
+        if json {
+            args.push("--json");
+        }
+        auth(data.path(), &args, "")
+    };
+    // No server: the direct path.
+    let direct = ok(&invite("direct@example.test", true));
+    assert_eq!(direct["created"], true);
+    let first = direct["invite"]["token"].as_str().expect("a token").to_string();
+    assert!(first.starts_with("fb_invite_"), "{direct}");
+    let password: Option<String> =
+        read_db(data.path()).query_row("SELECT password FROM _credentials", [], |row| row.get(0)).expect("the credentials");
+    assert_eq!(password, None, "an invited user has no password");
+    // Without --json the command prints the token on its own line.
+    let plain = invite("direct@example.test", false);
+    assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stderr));
+    let text = String::from_utf8(plain.stdout).expect("text");
+    let second = text.lines().find_map(|line| line.strip_prefix("invite token: ")).expect("the token line").to_string();
+    assert_ne!(first, second, "a new token for a user who has not accepted");
+    // Beside a server: through the socket.
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let beside = ok(&invite("beside@example.test", true));
+    let token = beside["invite"]["token"].as_str().expect("a token").to_string();
+    let (status, view) = post(&format!("{}/api/auth/invite/inspect", server.url), &json!({"token": token}));
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["email"], "beside@example.test");
+    let (status, old) = post(&format!("{}/api/auth/invite/inspect", server.url), &json!({"token": first}));
+    assert_eq!((status, old["error"]["code"].clone()), (400, json!("invalid_token")), "the replaced token: {old}");
+    let accept = json!({"token": second, "name": "Direct", "password": PASSWORD});
+    let (status, session) = post(&format!("{}/api/auth/invite/accept", server.url), &accept);
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["user"]["email"], "direct@example.test");
+}
+
+/// Spec 16.2 and plan Task 21 `setup_token_on_stderr`: while no superuser exists, `serve` writes the setup token to
+/// stderr on its own line, and on no line of the log output, also with the most verbose log filter. The token makes the
+/// first superuser through R21.
+#[test]
+fn setup_token_on_stderr() {
+    let data = tempfile::tempdir().expect("data");
+    let mut child = common::serve_command(Path::new(EXAMPLE), data.path())
+        .env("RUST_LOG", "trace")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let stderr = child.stderr.take().expect("stderr");
+    let lines =
+        std::thread::spawn(move || std::io::BufRead::lines(std::io::BufReader::new(stderr)).map_while(Result::ok).collect::<Vec<_>>());
+    let mut ready = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().expect("stdout")), &mut ready).expect("a line");
+    assert!(ready.contains("\"ready\""), "{ready}");
+    // The line is written before the ready line: it is in the pipe now. The server stops, and stderr ends.
+    let stopped = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
+    assert!(stopped.success());
+    assert!(child.wait().expect("the exit").success());
+    let lines = lines.join().expect("the stderr lines");
+    assert!(!lines.is_empty());
+    let prefix = ferrobase_auth::setup::SETUP_LINE_PREFIX;
+    let setup: Vec<&String> = lines.iter().filter(|line| line.starts_with(prefix)).collect();
+    assert_eq!(setup.len(), 1, "one setup line: {lines:?}");
+    let token = setup[0].strip_prefix(prefix).expect("the prefix").to_string();
+    assert!(token.starts_with("fb_setup_"), "{token}");
+    let with_token = lines.iter().filter(|line| line.contains(&token["fb_setup_".len()..])).count();
+    assert_eq!(with_token, 1, "the token is on the setup line only, never in the log output");
+    assert!(lines.iter().any(|line| line.contains("TRACE") || line.contains("DEBUG")), "the log output was verbose");
+    // The token is the server's: a new start of the same data makes the first superuser with a new token, and the old
+    // one is refused there.
+    let mut again =
+        common::serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("serve");
+    let stderr = again.stderr.take().expect("stderr");
+    let mut stderr = std::io::BufReader::new(stderr);
+    let mut line = String::new();
+    let new = loop {
+        line.clear();
+        assert!(std::io::BufRead::read_line(&mut stderr, &mut line).expect("a line") > 0, "no setup line");
+        if let Some(rest) = line.trim_end().strip_prefix(prefix) {
+            break rest.to_string();
+        }
+    };
+    assert_ne!(new, token, "a new token at each start");
+    // The rest of stderr is read on its own thread, so that the server never waits for a full pipe.
+    std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+    let mut ready = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(again.stdout.take().expect("stdout")), &mut ready).expect("a line");
+    let url = serde_json::from_str::<Value>(&ready).expect("the ready line")["url"].as_str().expect("url").to_string();
+    let body = |token: &str| json!({"token": token, "id": ferrobase_sync::test_support::test_id("owner"), "email": "owner@example.test", "name": "Owner", "password": PASSWORD});
+    let (status, old) = post(&format!("{url}/api/auth/setup"), &body(&token));
+    assert_eq!((status, old["error"]["code"].clone()), (400, json!("invalid_token")), "{old}");
+    let (status, session) = post(&format!("{url}/api/auth/setup"), &body(&new));
+    assert_eq!(status, 200, "{session}");
+    assert_eq!(session["user"]["superuser"], true);
+    let _ = again.kill();
+    let _ = again.wait();
+}
+
 /// Spec 26.3: a secret comes from stdin, never from an argument: `--password x` is a usage error.
 #[test]
 fn cli_password_from_stdin_only() {

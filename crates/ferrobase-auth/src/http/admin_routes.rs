@@ -1,4 +1,5 @@
-//! The admin routes of spec 12.7 that manage users: R39 (`GET /admin/users`), R43 (`PATCH /admin/users/{id}`), R44
+//! The admin routes of spec 12.7 that manage users: R39 (`GET /admin/users`), R40 (`POST /admin/users`), R41 and R42
+//! (`POST` and `DELETE /admin/users/{id}/invite`), R43 (`PATCH /admin/users/{id}`), R44
 //! (`DELETE /admin/users/{id}`), R47 (`POST /admin/users/{id}/sign-out`) and R48 (`GET /admin/events`). Each route
 //! first requires a manager or a superuser (spec 6); the op then checks the actor on the target
 //! ([`allow`](crate::manage::allow)).
@@ -22,6 +23,7 @@ use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
     events::EVENTS,
+    invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
     ops::{UserPatch, user_delete_from, user_end_sessions_from},
     service::{Actor, Caller},
@@ -31,11 +33,12 @@ use crate::{
 /// The most bytes of the user id of the filter of R48.
 const USER_BYTES: usize = 64;
 
-/// The routes R39, R43, R44, R47 and R48.
+/// The routes R39 to R44, R47 and R48.
 pub(crate) fn routes() -> Router<HttpState> {
     Router::new()
-        .route("/admin/users", get(list_users))
+        .route("/admin/users", get(list_users).post(create_user))
         .route("/admin/users/{id}", patch(change_user).delete(delete_user))
+        .route("/admin/users/{id}/invite", post(invite_again).delete(revoke_invite))
         .route("/admin/users/{id}/sign-out", post(sign_out_user))
         .route("/admin/events", get(events))
 }
@@ -123,6 +126,52 @@ async fn change_user(
     let source = source_of(&request_of(&client));
     let (user, _) = state.auth.blocking(move |auth| auth.update_user(&actor, &id, &patch, &source)).await?;
     Ok(Json(json!({"user": user})).into_response())
+}
+
+/// R40: a new user with an invite (spec 16.1). Class M counts each request, by the client address and the email.
+async fn create_user(
+    State(state): State<HttpState>,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(args): JsonBody<InviteArgs>,
+) -> AuthResult<Response> {
+    let (_, actor) = admin(&state, &bearer, "R40", false).await?;
+    state.auth.mail_limit(client.ip, Some(&args.email))?;
+    let source = source_of(&request_of(&client));
+    let invited = state.auth.blocking(move |auth| auth.invite_from(&actor, args, &source)).await?;
+    Ok(Json(invited).into_response())
+}
+
+/// R41: a new invite token of an invited user; the older one ends. Class M counts each request, by the client address
+/// and the target address (`sendTo`, else the user's email).
+async fn invite_again(
+    State(state): State<HttpState>,
+    UlidId(id): UlidId,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(send): JsonBody<SendMail>,
+) -> AuthResult<Response> {
+    let (_, actor) = admin(&state, &bearer, "R41", false).await?;
+    let to = match send.send_to.clone() {
+        Some(to) => Some(to),
+        None => {
+            let user = id.clone();
+            // An unknown user counts by the client address only; the op then answers `not_found`.
+            state.auth.blocking(move |auth| Ok(auth.user_view(&user).ok().and_then(|view| view.email))).await?
+        }
+    };
+    state.auth.mail_limit(client.ip, to.as_deref())?;
+    let source = source_of(&request_of(&client));
+    let issued = state.auth.blocking(move |auth| auth.invite_again_from(&actor, &id, send, &source)).await?;
+    Ok(Json(json!({"invite": InviteAnswer::from(issued)})).into_response())
+}
+
+/// R42: the end of the invite token of a user; the user row stays.
+async fn revoke_invite(State(state): State<HttpState>, UlidId(id): UlidId, bearer: Bearer, client: ClientInfo) -> AuthResult<Response> {
+    let (_, actor) = admin(&state, &bearer, "R42", false).await?;
+    let source = source_of(&request_of(&client));
+    state.auth.blocking(move |auth| auth.invite_revoke_from(&actor, &id, &source)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// R44: the delete of a user, with step-up.
