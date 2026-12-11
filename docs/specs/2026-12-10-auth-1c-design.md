@@ -939,7 +939,7 @@ const connection = connect({ url, auth })                              // `userI
   - `auth.onSignOut(listener)` registers a function that `signOut()` and `signOutAll()` call before they drop the tokens. Part 2c registers its queue's `signOut()` there, which drops the queued writes of the user. A sign-out also clears `lastUserId`.
   - A close 4003, and an `invalid_refresh`, set `signedOut` but do not call the listeners and do not clear `lastUserId`: the queue stays (spec 2c). A sign-in of another user changes `lastUserId`; 2c decides what its queue does then.
 - **Refresh.**
-  - At start, `auth` calls R3 one time (web: the cookie; native: the stored token). `invalid_refresh` is `signedOut`.
+  - At start, `auth` calls R3 one time (web: the cookie; native: the stored token). `invalid_refresh` is `signedOut`. With no stored token and no `lastUserId` (a first visit), it calls nothing and the state is `signedOut` (plan Task 18: a browser reports the 401 answer of R3 as a console error).
   - `auth.accessToken()` gives a token that is valid for at least 60 s more. While the socket is open, it gets a new one with the `token` frame, which does not rotate. With no socket it calls R3.
   - One refresh runs at a time in a process. On web, the refresh runs under `navigator.locks` (`ferrobase-refresh`) where the browser has it, so two tabs do not rotate at the same time; the grace time covers a browser with no locks.
   - `auth.fetch(input, init)` adds the bearer header and, on `token_expired`, gets a new token and tries one time more. A package's HTTP calls use it.

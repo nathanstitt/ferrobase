@@ -405,6 +405,13 @@ export function createAuth(options: CreateAuthOptions): Auth {
         start() {
             starting ??= (async () => {
                 await lastUserRead
+                // Nothing to refresh with: no stored token (native, a script), and no user of an earlier session in this
+                // store (web: no cookie of ours is likely). R3 would answer `invalid_refresh` (a 401, which a browser
+                // reports as a console error), so the state is `signedOut` with no request.
+                if (store.fields.lastUserId === null && (await storage.get(keys.refresh)) === null) {
+                    if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
+                    return
+                }
                 try {
                     await refresh()
                 } catch (error) {

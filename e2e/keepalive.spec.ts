@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 import { expect, test, type WebSocket } from '@playwright/test'
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
-import { testId } from './test-id'
+import { createUsers, signIn } from './sign-in'
 
 // The keepalive of the sync socket (design 2a, section 10). A server with a short idle time and a short
 // ping interval, set by the test settings `--idle-timeout-ms` and `--ping-interval-ms`: a connection
@@ -39,6 +39,10 @@ test.beforeAll(async () => {
     test.setTimeout(300_000)
     work = mkdtempSync(join(tmpdir(), 'ferrobase-keepalive-'))
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
+    const env = { HOME: process.env.HOME, PATH: emptyPath }
+    const binary = join(root, 'target/release/ferrobase')
+    createUsers(binary, join(work, 'data'), env, ['alice', 'bob'])
+    // `serve` needs the dev flag until plan Task 19; the pages sign in.
     const args = [
         'serve',
         '--app',
@@ -50,16 +54,12 @@ test.beforeAll(async () => {
         '--public-url',
         `http://localhost:${port}`,
         '--insecure-dev-auth',
-        '--dev-user',
-        testId('alice'),
-        '--dev-user',
-        testId('bob'),
         '--idle-timeout-ms',
         String(IDLE_MS),
         '--ping-interval-ms',
         String(PING_MS),
     ]
-    server = spawn(join(root, 'target/release/ferrobase'), args, { env: { HOME: process.env.HOME, PATH: emptyPath }, stdio: ['ignore', 'pipe', 'pipe'] })
+    server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     let log = ''
     server.stderr!.on('data', (chunk) => (log += chunk))
     await new Promise<void>((resolve, reject) => {
@@ -91,7 +91,7 @@ test('a page that sits idle for three idle times stays on its socket and still g
     })
     alice.on('websocket', (socket) => sockets.push(socket))
     const first = alice.waitForEvent('websocket')
-    await alice.goto(`http://127.0.0.1:${through.port}/?user=${testId('alice')}`)
+    await signIn(alice, 'alice', `http://127.0.0.1:${through.port}`)
     await expect(alice.getByTestId('notes-count')).toBeVisible()
     const socket = await first
     const sent: string[] = []
@@ -105,7 +105,7 @@ test('a page that sits idle for three idle times stays on its socket and still g
     // The socket is alive: a note that another user writes reaches the idle page.
     const bob = await (await contexts.newContext(browser)).newPage()
     bob.on('pageerror', (error) => errors.push(error.message))
-    await bob.goto(`${base}/?user=${testId('bob')}`)
+    await signIn(bob, 'bob', base)
     await expect(bob.getByTestId('notes-count')).toBeVisible()
     await bob.getByTestId('note-title-input').fill('written while alice was idle')
     await bob.getByTestId('note-add').click()

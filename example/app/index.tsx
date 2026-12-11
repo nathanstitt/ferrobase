@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { latestOnly } from '../lib/latest-load'
 import { createSettle, type Settleable } from '../lib/settle'
-import { authorsCollection, connection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db'
+import { auth } from '../lib/auth'
+import { type Note, useDb } from '../lib/db'
 
 /** The message of a failure, for the page. */
 function messageOf(cause: unknown): string {
@@ -15,10 +16,10 @@ function messageOf(cause: unknown): string {
 // which stay in the list until the user dismisses each one. With the queue, a refusal of the server never comes through
 // the transaction of a write (it settles when the write is stored): it comes through `onRefused` and `refused()`.
 function useQueue() {
+    const { writeQueue } = useDb()
     const status = useSyncExternalStore(writeQueue.subscribe, writeQueue.status)
     const [refused, setRefused] = useState<RefusedWrite[]>([])
     const [problem, setProblem] = useState('')
-    const [signedOut, setSignedOut] = useState(false)
 
     // Loads of the list can end out of order (after a refusal and after a dismiss): only the newest one shows, else a
     // dismissed row could come back for a moment. A load that succeeds ends the problem of an earlier one.
@@ -31,28 +32,22 @@ function useQueue() {
             (cause) => setProblem(messageOf(cause))
         )
         return () => run(() => writeQueue.refused())
-    }, [])
+    }, [writeQueue])
     useEffect(() => {
         void loadRefused()
         return writeQueue.onRefused(() => void loadRefused())
-    }, [loadRefused])
+    }, [writeQueue, loadRefused])
 
     const dismiss = (key: string) =>
         writeQueue.dismiss(key).then(
             () => loadRefused(),
             (cause: unknown) => setProblem(messageOf(cause))
         )
-    // Signing out deletes the stored queue of the user (the unsent writes too) and closes the connection; on a failure, again.
-    const signOut = () =>
-        connection.signOut().then(
-            () => {
-                setSignedOut(true)
-                setProblem('')
-            },
-            (cause: unknown) => setProblem(messageOf(cause))
-        )
+    // Signing out deletes the stored queue of the user (the unsent writes too; the connection does it through
+    // `auth.onSignOut`), ends the session on the server, and closes the connection. The layout then shows the sign-in page.
+    const signOut = () => void auth.signOut()
 
-    return { status, refused, problem, signedOut, dismiss, signOut }
+    return { status, refused, problem, dismiss, signOut }
 }
 
 interface RefusedRowProps {
@@ -77,17 +72,9 @@ function RefusedRow({ write, onDismiss }: RefusedRowProps) {
     )
 }
 
-interface SignedOutProps {
-    isVisible: boolean
-}
-
-function SignedOut({ isVisible }: SignedOutProps) {
-    if (!isVisible) return null
-    return <Text testID="signed-out">signed out</Text>
-}
-
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
+    const { usersCollection, userId } = useDb()
     const { data: users } = useLiveQuery((query) => query.from({ user: usersCollection }).where(({ user }) => eq(user.id, userId)))
     const isAdmin = users[0]?.role === 'admin'
     return { isAdmin }
@@ -99,6 +86,7 @@ type ListedNote = Note & { authorName: string | undefined }
 // The user's own author row (its id is the user id). The name form shows only after this query has loaded, so that a
 // save never inserts a second row for a user who has one.
 function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
+    const { authorsCollection, userId } = useDb()
     const { data: authors, isReady } = useLiveQuery((query) => query.from({ author: authorsCollection }).where(({ author }) => eq(author.id, userId)))
     const hasAuthor = authors.length > 0
     const [name, setName] = useState('')
@@ -120,6 +108,7 @@ function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
 }
 
 function useNotes() {
+    const { notesCollection, authorsCollection, userId } = useDb()
     const { isAdmin } = useCurrentUser()
     const [error, setError] = useState('')
     const hasError = error !== ''
@@ -202,6 +191,7 @@ function useNotes() {
 // than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
 // text. Only the answer of the newest text sets the line, so the next good text clears it.
 function useSearch() {
+    const { notesSearchCollection } = useDb()
     const [text, setText] = useState('')
     const [refusal, setRefusal] = useState('')
     const newest = useRef(0)
@@ -255,6 +245,7 @@ function SearchResults({ hits }: SearchResultsProps) {
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
 function useFirstFive() {
+    const { notesCollection } = useDb()
     const { data } = useLiveQuery((query) =>
         query
             .from({ note: notesCollection })
@@ -294,6 +285,7 @@ interface NoteRowProps {
 
 // The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
 function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggleSigned, onRename }: NoteRowProps) {
+    const { userId } = useDb()
     const isMine = note.owner === userId
     const canDelete = isMine || isAdmin
     const toggleLabel = note.private ? 'Make public' : 'Make private'
@@ -427,6 +419,7 @@ function ErrorLine({ isVisible, message }: ErrorLineProps) {
 // rows stay and the collection's status stays `ready`; the problem is in `health.failureReason`, and it
 // clears when the problem ends.
 function useSyncProblem(): string {
+    const { notesCollection } = useDb()
     return useSyncExternalStore(
         (changed) => notesCollection.on('health:change', changed),
         () => {
@@ -440,6 +433,7 @@ function useSyncProblem(): string {
 // The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
 // its rows stay, and the line clears when the rows of another text come (or the box is empty).
 function useSearchProblem(): string {
+    const { notesSearchCollection } = useDb()
     return useSyncExternalStore(
         (changed) => notesSearchCollection.on('health:change', changed),
         () => {
@@ -477,6 +471,7 @@ function NotesCount({ isVisible, count }: NotesCountProps) {
 // The first row of the aggregate is the only one: the aggregate has no group field. It stays hidden until the first
 // answer of the server, so a test that waits for the text never reads a count that is not the server's.
 function usePublicCount() {
+    const { publicCountCollection } = useDb()
     const { data, isReady } = useLiveQuery((query) => query.from({ count: publicCountCollection }))
     return { isReady, total: data[0]?.total ?? 0 }
 }
@@ -485,6 +480,7 @@ function usePublicCount() {
 // ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
 // show nothing for ever.
 function useCountProblem(): string {
+    const { publicCountCollection } = useDb()
     return useSyncExternalStore(
         (changed) => {
             const offStatus = publicCountCollection.on('status:change', changed)
@@ -589,7 +585,6 @@ export default function NotesScreen() {
                 <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">
                     <Text>Sign out</Text>
                 </Pressable>
-                <SignedOut isVisible={queue.signedOut} />
             </View>
             {refusedRows}
             <FirstFive notes={firstFive} />

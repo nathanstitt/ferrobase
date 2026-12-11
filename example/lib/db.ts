@@ -1,9 +1,10 @@
 import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
+import { createContext, useContext } from 'react'
 import schema from '../packages/notes/schema'
+import { auth } from './auth'
 import { queueStorage } from './queue-storage'
-import { USERS, userIdOf } from './users'
 
 /** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
 export type Note = FerrobaseRow<typeof schema.notes>
@@ -12,53 +13,82 @@ export type Note = FerrobaseRow<typeof schema.notes>
 export type Author = FerrobaseRow<typeof schema.authors>
 
 const location = globalThis.location
-const params = new URLSearchParams(location?.search ?? '')
-
-// The slice has no authentication: the user comes from the URL, as a user id or the name of a user of `./users`. With no
-// `user` in the URL, the page is the first fixed user's: the server takes only a ULID as a user id.
-const user = params.get('user')
-export const userId = user === null ? USERS[0].id : userIdOf(user)
-
 const scheme = location?.protocol === 'https:' ? 'wss' : 'ws'
 const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
-// The offline write queue: each write is stored on the device before it is sent (IndexedDB on the web, SQLite on
-// native: `./queue-storage`), stays on the screen until the server answers, and survives a reload and a restart. With
-// the queue, a write's transaction settles when the write is stored; a refusal of the server comes through
-// `connection.queue.onRefused` and `refused()` (the page shows them).
-export const connection = connect({ url: wsUrl, userId, queue: queueStorage })
+/** The connection and the collections of one signed-in user. */
+export type Db = ReturnType<typeof openDb>
 
-// `connection.queue` is set: `connect` got a `queue`.
-const madeQueue = connection.queue
-if (madeQueue === undefined) throw new Error('connect made no offline queue')
-export const writeQueue = madeQueue
+function openDb(userId: string) {
+    // The token of each `hello` comes from `auth`. The offline write queue: each write is stored on the device before it
+    // is sent (IndexedDB on the web, SQLite on native: `./queue-storage`), stays on the screen until the server answers,
+    // and survives a reload and a restart. The queue is the user's own: `auth.signOut()` deletes it. With the queue, a
+    // write's transaction settles when the write is stored; a refusal of the server comes through
+    // `connection.queue.onRefused` and `refused()` (the page shows them).
+    const connection = connect({ url: wsUrl, auth, queue: queueStorage })
 
-// Each collection is registered with the connection, so that the client can put related rows into it and keep them
-// live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row of
-// each note with the notes (a prefetch), and the client keeps the author rows live through one key subscription of
-// `notes/authors` (the ids that the notes point to). The join on `authorsCollection` reads the rows from the store.
-export const notesCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
-export const authorsCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
+    // `connection.queue` is set: `connect` got a `queue`.
+    const writeQueue = connection.queue
+    if (writeQueue === undefined) throw new Error('connect made no offline queue')
 
-// The core `users` collection: a user reads the own row whole (it holds the user's role), and only the id and name
-// of the other rows.
-export const usersCollection = createFerrobaseCollection({ connection, collection: coreSchema.users })
+    // Each collection is registered with the connection, so that the client can put related rows into it and keep them
+    // live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row
+    // of each note with the notes (a prefetch), and the client keeps the author rows live through one key subscription of
+    // `notes/authors` (the ids that the notes point to). The join on `authorsCollection` reads the rows from the store.
+    const notesCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
+    const authorsCollection = createFerrobaseCollection({ connection, package: 'notes', collection: schema.authors })
 
-// The live search of the search box: the notes whose title holds every term of the text, newest first. The last term is
-// also a prefix, so the list follows the user's typing. The empty first text sends nothing: the list starts empty. The
-// server sends only the notes that the user may read, and keeps the list live as titles change.
-export const notesSearchCollection = createCollection(
-    ferrobaseSearch({ connection, package: 'notes', collection: schema.notes, text: '', prefix: true, limit: 20 })
-)
+    // The core `users` collection: a user reads the own row whole (it holds the user's role), and only the id and name
+    // of the other rows.
+    const usersCollection = createFerrobaseCollection({ connection, collection: coreSchema.users })
 
-// A live count of the public notes: one row, because there is no `groupBy`. The server counts the notes that the user may
-// read, so a private note of another user never counts. The count can lag the list by up to the server's interval.
-export const publicCountCollection = createCollection(
-    ferrobaseAggregate({
-        connection,
-        package: 'notes',
-        collection: schema.notes,
-        where: (note) => eq(note.private, false),
-        measures: [{ fn: 'count', as: 'total' }],
-    })
-)
+    // The live search of the search box: the notes whose title holds every term of the text, newest first. The last term
+    // is also a prefix, so the list follows the user's typing. The empty first text sends nothing: the list starts empty.
+    // The server sends only the notes that the user may read, and keeps the list live as titles change.
+    const notesSearchCollection = createCollection(
+        ferrobaseSearch({ connection, package: 'notes', collection: schema.notes, text: '', prefix: true, limit: 20 })
+    )
+
+    // A live count of the public notes: one row, because there is no `groupBy`. The server counts the notes that the user
+    // may read, so a private note of another user never counts. The count can lag the list by up to the server's interval.
+    const publicCountCollection = createCollection(
+        ferrobaseAggregate({
+            connection,
+            package: 'notes',
+            collection: schema.notes,
+            where: (note) => eq(note.private, false),
+            measures: [{ fn: 'count', as: 'total' }],
+        })
+    )
+
+    return { userId, connection, writeQueue, notesCollection, authorsCollection, usersCollection, notesSearchCollection, publicCountCollection }
+}
+
+let current: Db | null = null
+
+/**
+ * The connection and the collections of `userId`: the same object while the user stays, a new one for another user.
+ * A sign-out (or a session that the server ended, close 4003) closes the connection; the next sign-in opens a new one.
+ */
+export function dbFor(userId: string): Db {
+    if (current?.userId === userId) return current
+    current?.connection.close()
+    current = openDb(userId)
+    return current
+}
+
+auth.subscribe(() => {
+    if (auth.state !== 'signedOut' || current === null) return
+    current.connection.close()
+    current = null
+})
+
+/** The {@link Db} of the signed-in user, which the layout gives to each page that needs one. */
+export const DbContext = createContext<Db | null>(null)
+
+/** The {@link Db} of the signed-in user. Only a page inside the layout's signed-in part calls it. */
+export function useDb(): Db {
+    const db = useContext(DbContext)
+    if (db === null) throw new Error('useDb needs a signed-in user: the layout gives the Db only then')
+    return db
+}

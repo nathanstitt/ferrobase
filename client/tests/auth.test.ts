@@ -4,13 +4,46 @@
 
 import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
+import { secureStorage } from '../src/auth/native.ts'
 import { keysOf, sha256Hex } from '../src/auth/storage.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
 import { FakeSocket } from './fake-socket.ts'
 import { untilEvent } from './helpers.ts'
+
+// A fake `react-native-keychain`: one item for each service, and a list of the calls. The real module needs the native
+// side of an app.
+const keychain = vi.hoisted(() => ({
+    items: new Map<string, string>(),
+    calls: [] as [string, string][],
+    refuseNextSet: false,
+}))
+
+vi.mock('react-native-keychain', () => ({
+    async getGenericPassword(options?: { service?: string }) {
+        const service = options?.service ?? ''
+        keychain.calls.push(['get', service])
+        const password = keychain.items.get(service)
+        return password === undefined ? false : { username: service, password, service, storage: 'fake' }
+    },
+    async setGenericPassword(username: string, password: string, options?: { service?: string }) {
+        const service = options?.service ?? ''
+        keychain.calls.push(['set', service])
+        if (keychain.refuseNextSet) {
+            keychain.refuseNextSet = false
+            return false
+        }
+        keychain.items.set(service, password)
+        return { service, storage: 'fake', username }
+    },
+    async resetGenericPassword(options?: { service?: string }) {
+        const service = options?.service ?? ''
+        keychain.calls.push(['reset', service])
+        return keychain.items.delete(service)
+    },
+}))
 
 let server: AuthServer
 let alice: string
@@ -233,6 +266,51 @@ describe('the keys of the stores', () => {
             user: `ferrobase.user.${sha256Hex('https://app.example.com').slice(0, 16)}`,
             refresh: `ferrobase.refresh.${sha256Hex('https://app.example.com').slice(0, 16)}`,
         })
+    })
+})
+
+describe('secureStorage (native)', () => {
+    it('keeps each value in the key store under its own service, and a false answer of getGenericPassword is null', async () => {
+        keychain.items.clear()
+        keychain.calls.length = 0
+        const storage = secureStorage()
+        const [one, two] = [keysOf('https://one.example.com').refresh, keysOf('https://two.example.com').refresh]
+        expect(await storage.get(one)).toBeNull()
+        await storage.set(one, 'token one')
+        await storage.set(two, 'token two')
+        expect(await storage.get(one)).toBe('token one')
+        expect(await storage.get(two)).toBe('token two')
+        await storage.set(one, null)
+        expect(await storage.get(one)).toBeNull()
+        expect(await storage.get(two)).toBe('token two')
+        expect(keychain.calls).toEqual([
+            ['get', one],
+            ['set', one],
+            ['set', two],
+            ['get', one],
+            ['get', two],
+            ['reset', one],
+            ['get', one],
+            ['get', two],
+        ])
+    })
+
+    it('a refused write of the key store throws: the token is not silently lost', async () => {
+        keychain.items.clear()
+        keychain.refuseNextSet = true
+        await expect(secureStorage().set('ferrobase.refresh.x', 'token')).rejects.toThrow(FerrobaseError)
+    })
+
+    it('a native sign-in keeps the refresh token in the key store, under the key of the server URL', async () => {
+        keychain.items.clear()
+        const auth = createAuth({ url: server.url, storage: secureStorage(), plainStorage: memoryStorage() })
+        await auth.signIn('alice@example.test', PASSWORD)
+        expect(keychain.items.get(keysOf(server.url).refresh)).toMatch(/^fb_rt_/)
+        // A new process with the same key store starts signed in.
+        const again = createAuth({ url: server.url, storage: secureStorage(), plainStorage: memoryStorage() })
+        await again.start()
+        expect(again.state).toBe('signedIn')
+        expect(again.user?.id).toBe(alice)
     })
 })
 

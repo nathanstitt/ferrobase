@@ -26,13 +26,17 @@ Run these commands in the root of the repository.
 
 `serve` needs the public URL: the origin that users type, with no path (`--public-url`, or the variable `FERROBASE_HTTP_PUBLIC_URL`). A start without it stops. A browser or a React Native app at that origin may open a socket. Other start-time settings come from a flag (`--set <key>=<value>`), the process environment, the file `<data>/.env` (or `--env-file <path>`; mode 0600 or 0400, owned by the user of the server, one name only, outside the app directory), and the key `"ferrobase"` of the app's `package.json`, in that order. A secret that a container platform mounts as a file (a Kubernetes or Docker secret, a systemd credential) goes in through an environment variable, not through `.env`: such a mount is often a link or has another owner or mode.
 
-The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
+The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`.
 
-Open three browser windows:
+The example page signs in with an email and a password (`example/app/sign-in.tsx`, through `@ferrobase/client/auth`). Before the first `serve`, while no server runs, make the three users with their passwords of `example/lib/users.ts` (`e2e/start-server.sh` does the same):
 
-- http://127.0.0.1:4200/?user=alice
-- http://127.0.0.1:4200/?user=bob
-- http://127.0.0.1:4200/?user=carol
+```bash
+printf '%s\n' 'alice example password 1' | cargo run --release -p ferrobase -- auth create-user --data /tmp/ferrobase-data --app example --public-url http://localhost:4200 --id 0616C696365000000000000000 --email alice@example.test --role member --name Alice --password-stdin
+printf '%s\n' 'bob example password 22' | cargo run --release -p ferrobase -- auth create-user --data /tmp/ferrobase-data --app example --public-url http://localhost:4200 --id 0626F620000000000000000000 --email bob@example.test --role member --name Bob --password-stdin
+printf '%s\n' 'carol example password 333' | cargo run --release -p ferrobase -- auth create-user --data /tmp/ferrobase-data --app example --public-url http://localhost:4200 --id 06361726F6C000000000000000 --email carol@example.test --role admin --name Carol --password-stdin
+```
+
+Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser keeps one session), and sign in as `alice@example.test`, `bob@example.test` and `carol@example.test`. The page keeps the session over a reload; "Sign out" ends it in each tab of that browser. The browser keeps the refresh token in an HttpOnly cookie that Chromium and Firefox accept on `http://localhost` and `http://127.0.0.1`; Safari needs TLS for it.
 
 A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/packages/notes/server.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 

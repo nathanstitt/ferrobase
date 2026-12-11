@@ -1,7 +1,7 @@
 import { type Browser, type BrowserContext, type BrowserServer, expect, type Page, test, type WebSocket } from '@playwright/test'
 import { contextList, watchStack } from './contexts'
 import { type Proxy, startProxy } from './proxy'
-import { testId } from './test-id'
+import { signIn, type UserName } from './sign-in'
 
 // The offline write queue in the browser (sync 2c spec, section 14, "Browser"). Alice's pages load through a TCP proxy
 // (e2e/proxy.ts): "offline" holds her new WebSocket connections and cuts the open ones, and the page itself still loads.
@@ -73,16 +73,27 @@ function watch(page: Page): Opened {
     return result
 }
 
+// The user that each context signed in as. A later page of the context opens signed in: the browser has the refresh
+// cookie, and `localStorage` the id of the last user (an offline page opens that user's queue).
+const signedIn = new WeakMap<BrowserContext, UserName>()
+
 /**
- * Opens a page of the user named `user` (its id is `testId(user)`) at `base` in `context`. `wait: 'count'` waits for
- * the first load of the list (`notes-count`); a page that starts offline never shows it, so it takes `wait: 'none'`
- * (the `load` event of the document).
+ * Opens a page of the user named `user` at `base` in `context`: the first page of a context signs in. `wait: 'count'`
+ * waits for the first load of the list (`notes-count`); a page that starts offline never shows it, so it takes
+ * `wait: 'none'` (the `load` event of the document).
  */
-async function open(context: BrowserContext, base: string, user: string, options: { wait: 'count' | 'none' } = { wait: 'count' }): Promise<Opened> {
+async function open(context: BrowserContext, base: string, user: UserName, options: { wait: 'count' | 'none' } = { wait: 'count' }): Promise<Opened> {
     const page = await context.newPage()
     await watchStack(page)
     const result = watch(page)
-    await result.page.goto(`${base}/?user=${testId(user)}`)
+    const before = signedIn.get(context)
+    if (before === undefined) {
+        await signIn(result.page, user, base)
+        signedIn.set(context, user)
+    } else {
+        if (before !== user) throw new Error(`the context is signed in as ${before}, not ${user}`)
+        await result.page.goto(`${base}/`)
+    }
     if (options.wait === 'count') await expect(result.page.getByTestId('notes-count')).toBeVisible()
     return result
 }
@@ -370,8 +381,8 @@ test.describe('with the back/forward cache of Chromium on', () => {
         await tabA.page.getByTestId('author-name').fill(older)
         await tabA.page.getByTestId('author-save').click()
         await expect(tabA.page.getByTestId('queue-entries')).toHaveText('1')
-        // Tab A goes to another page: into the cache.
-        await tabA.page.goto(`${direct}/?user=${testId('bob')}`)
+        // Tab A goes to another page (the lab page of another origin, which opens no connection): into the cache.
+        await tabA.page.goto(`${direct}/memo`)
         await tabB.page.getByTestId('author-name').fill(newer)
         await tabB.page.getByTestId('author-save').click()
         proxy?.release()
@@ -399,13 +410,16 @@ test('sign-out deletes the queue of the origin', async ({ browser }) => {
     await add(alice.page, gone)
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('1')
     await alice.page.getByTestId('sign-out').click()
-    await expect(alice.page.getByTestId('signed-out')).toBeVisible()
+    // `auth.signOut()` deleted the queue (the connection's `onSignOut`), and the page shows the sign-in form.
+    await expect(alice.page.getByTestId('sign-in')).toBeVisible()
     const names = await alice.page.evaluate(async () => (await indexedDB.databases()).map((each) => each.name ?? ''))
     expect(names.filter((name) => name.startsWith('ferrobase-queue-'))).toEqual([])
 
     // A new page of Alice in the same origin would load and send a queue that the sign-out left, in order: its `gone`
     // before the marker that it writes. So when Bob has the marker, he would have `gone` too.
     proxy?.release()
+    // The session ended: the new page signs in again.
+    signedIn.delete(aliceContext)
     const again = await open(aliceContext, proxied(), 'alice')
     await add(again.page, marker)
     await expect(rowWithTitle(bob.page, marker)).toBeVisible()

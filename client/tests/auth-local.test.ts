@@ -4,6 +4,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
+import { keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
 import { FerrobaseError, memoryQueue } from '../src/index.ts'
 import { memoryStorage } from './auth-server.ts'
@@ -255,6 +256,31 @@ describe('a sign-out and the connections', () => {
         expect(queued.connection.status()).toBe('closed')
         // The queue signed out too (ruling R-d): its write with no answer was deleted.
         await expect(write).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out')
+    })
+})
+
+describe('the start with nothing to refresh', () => {
+    it('makes no request when there is no stored token and no last user: the state is signedOut', async () => {
+        // A first visit of a browser: R3 would answer 401, which the browser reports as a console error.
+        const fake = fakeFetch({
+            '/api/auth/refresh': () => json({ ...answer('A', 's1'), refreshToken: undefined }),
+        })
+        const auth = createAuth({ url: URL, storage: memoryStorage(), plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.start()
+        expect(auth.state).toBe('signedOut')
+        expect(fake.count('/api/auth/refresh')).toBe(0)
+        // Positive controls: a stored refresh token (native), or the id of a last user (web, the cookie), refreshes.
+        const storage = memoryStorage()
+        await storage.set(keysOf(URL).refresh, 'fb_rt_x.1.y')
+        const native = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await native.start()
+        expect(native.state).toBe('signedIn')
+        const plainStorage = memoryStorage()
+        await plainStorage.set(keysOf(URL).user, 'A')
+        const web = createAuth({ url: URL, storage: memoryStorage(), plainStorage, fetch: fake.fetcher })
+        await web.start()
+        expect(web.state).toBe('signedIn')
+        expect(fake.count('/api/auth/refresh')).toBe(2)
     })
 })
 

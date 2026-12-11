@@ -12,9 +12,17 @@ if [ -n "$(ls -A "$EMPTY")" ]; then
     exit 1
 fi
 DATA="$(mktemp -d)"
-# The users alice, bob and carol (an admin). A user id is a ULID: each is the test id of the name (`testId` in
-# test-id.ts), the same ids as example/lib/users.ts.
-USERS="--dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin"
+# Makes one user with `ferrobase auth create-user` while no server runs (the direct path): the id, the email, the role,
+# the name, and the password (on stdin).
+make_user() {
+    printf '%s\n' "$5" | env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" auth create-user --data "$DATA" \
+        --app "$ROOT/example" --public-url "http://127.0.0.1:$PORT" --id "$1" --email "$2" --role "$3" --name "$4" --password-stdin >/dev/null
+}
+# The users alice, bob and carol (an admin) of example/lib/users.ts, with the same ids, emails, roles, names and
+# passwords. A user id is a ULID: each is the test id of the name (`testId` in test-id.ts).
+make_user 0616C696365000000000000000 alice@example.test member Alice 'alice example password 1'
+make_user 0626F620000000000000000000 bob@example.test member Bob 'bob example password 22'
+make_user 06361726F6C000000000000000 carol@example.test admin Carol 'carol example password 333'
 # FERROBASE_E2E_PREBUILT=1: build into a directory first and serve it with --prebuilt (playwright.prebuilt.config.ts).
 if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
     WEB="$(mktemp -d)/web"
@@ -24,6 +32,6 @@ fi
 # Not `exec`: when the server stops, its exit status goes to stderr, which Playwright prints. A server that the kernel
 # kills at its start (a damaged binary) writes nothing itself, and "exited early" alone does not tell why.
 status=0
-env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" --insecure-dev-auth $USERS "$@" || status=$?
+env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" --insecure-dev-auth "$@" || status=$?
 echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
 exit "$status"
