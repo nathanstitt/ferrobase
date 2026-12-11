@@ -33,7 +33,7 @@ use crate::react_compiler::{
     Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
 };
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
-use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
+use crate::routes::{RouteKind, RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::tailwind::{self, TAILWIND_VERSION, check_version};
 use crate::uniwind::Uniwind;
@@ -200,6 +200,11 @@ impl OneEntryPlugin {
     /// in the refresh script of the dev page, not in the build).
     fn fast_refresh(&self) -> bool {
         self.refresh_runtime.is_some()
+    }
+
+    /// Whether `id` is a file of the root layout (see [`RouteState::root_layouts`]).
+    fn is_root_layout(&self, id: &str) -> bool {
+        self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).root_layouts.contains(id)
     }
 }
 
@@ -614,7 +619,7 @@ impl Plugin for OneEntryPlugin {
         // The dev footer goes last: after the compiler step, so the compiler's cache key does not change, and after
         // uniwind's suffix and each other edit, so that it is the last statement before the registrations of the
         // refresh transform (fact F3). It follows the last line, so no position moves (spec 9).
-        if !(self.fast_refresh() && is_source(&self.app, &self.sources, args.id)) {
+        if !(self.fast_refresh() && is_source(&self.app, &self.sources, args.id)) || self.is_root_layout(args.id) {
             return Ok(output);
         }
         Ok(Some(match output {
@@ -946,12 +951,23 @@ pub(crate) struct RouteState {
     pub(crate) roots: Vec<String>,
     /// The files of the route table, relative to the app, sorted: the lazy routes of dev mode.
     pub(crate) files: Vec<String>,
+    /// The ids of the root layout (its file and the file without a platform suffix): no dev footer. One calls the root
+    /// layout as a function and keeps its first module, so a hot update cannot reach it; with no footer it is no
+    /// component module, and its change reloads the page (spec 11, the table).
+    pub(crate) root_layouts: BTreeSet<String>,
 }
 
 impl RouteState {
     /// The route table of the routes of `scan`, in the app `app`.
     pub(crate) fn of(app: &Path, scan: &RouteScan) -> Self {
         Self {
+            root_layouts: scan
+                .routes
+                .iter()
+                .filter(|r| r.kind == RouteKind::Layout && r.pattern == "/")
+                .flat_map(|r| std::iter::once(&r.file).chain(&r.fallback))
+                .map(|f| app.join(f).display().to_string())
+                .collect(),
             files: route_table_files(&scan.routes),
             entry_code: route_table_module(&scan.routes),
             roots: std::iter::once(ENTRY_RESOLVED.to_string())

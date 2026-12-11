@@ -1619,6 +1619,21 @@ async fn the_footer_is_only_in_app_and_package_source() {
     dev.close().await.unwrap();
 }
 
+/// The root layout has no footer (Task 31): One calls it as a function and keeps its first module, so a hot update
+/// cannot reach it. With no footer it is no component module, so no boundary, and its change reloads the page (spec 11,
+/// the table). Its registrations stay (they do nothing with no current module); a route beside it has the footer.
+#[tokio::test]
+async fn the_root_layout_has_no_footer() {
+    let (_dir, _root, dev, _) = fixture_dev(true, &[]).await;
+    let layout = visit_as_c1(&dev, "app/_layout.tsx").await;
+    let text = module_text(&layout.code, "app/_layout.tsx");
+    assert!(!text.contains(FOOTER_CALL), "the root layout has the footer:\n{text}");
+    assert!(text.contains("$RefreshReg$("), "the root layout has no registration:\n{text}");
+    let index = visit_as_c1(&dev, "app/index.tsx").await;
+    assert!(module_text(&index.code, "app/index.tsx").contains(FOOTER_CALL), "a route has no footer");
+    dev.close().await.unwrap();
+}
+
 /// With Fast Refresh off, the output has no refresh code: no registration, no footer, no preamble, no refresh script.
 #[tokio::test]
 async fn with_fast_refresh_off_the_output_has_no_refresh_code() {
