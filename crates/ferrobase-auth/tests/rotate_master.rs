@@ -235,6 +235,27 @@ async fn rotate_master_key_to_env() {
     assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
 }
 
+/// Review 13, item 3: when a rotation with `toEnv` commits and only the marker cannot be written, the answer has its
+/// own code (`key_marker_failed`), so the CLI keeps the `--key-out` file: the data needs the new key. Here the data
+/// directory is made read-only after the start (the database is in `db/`, which stays writable). The positive control:
+/// the same rotation in a writable directory is `ok`.
+#[tokio::test]
+async fn rotate_master_key_to_env_marker_failure_has_its_code() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let data = auth.data_dir().to_path_buf();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).expect("a read-only directory");
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(7)}})).await;
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).expect("a writable directory");
+    assert_eq!(rotated["error"]["code"], ops::KEY_MARKER_FAILED, "{rotated}");
+    assert!(rotated["error"]["message"].as_str().is_some_and(|text| text.contains("committed")), "{rotated}");
+    let stopped = auth.stop().await;
+    let auth = stopped.with_env_key(&env_key(7)).start().await.expect("a start with the key of the committed rotation");
+    assert_eq!(whoami(&auth, &auth.sign_in(&user).await.access_token).await.status, 200);
+    let rotated = auth.control(&json!({"v": 1, "op": "key.rotate_master", "args": {"toEnv": true, "key": env_key(8)}})).await;
+    assert_eq!(rotated["ok"], true, "{rotated}");
+}
+
 /// Review 13, item 2 (probe R6): after a rotation with `toEnv`, `secret.key` holds the marker and the key is in
 /// `FERROBASE_SECRET_KEY`: the key is not lost, so `reset-secrets` refuses, names the variable, and changes nothing.
 /// The positive control: a file with a key that does not fit is a lost key, and the reset runs.

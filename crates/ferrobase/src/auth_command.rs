@@ -376,16 +376,26 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         return Ok(outcome(&command, &answer, common.json));
     }
     let (op, mut args) = request(&command)?;
+    // The --key-out file that holds the key of this rotation, once it is written.
+    let mut key_out_written = None;
     if let AuthCommand::RotateMasterKey { to_env, key_out, .. } = &command {
         match new_env_key(*to_env, key_out.as_deref()) {
-            Ok(Some(key)) => args["key"] = Value::from(key.as_str()),
+            Ok(Some(key)) => {
+                args["key"] = Value::from(key.as_str());
+                key_out_written = key_out.as_deref();
+            }
             Ok(None) => {}
             Err(answer) => return Ok(outcome(&command, &answer, common.json)),
         }
     }
     let line = json!({"v": control::VERSION, "op": op, "args": args});
-    let answer = match control::reach(&common.data) {
-        Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| failure(error.code, &error.message)),
+    // True when the op may have run with no answer back: the socket failed after the request could be sent.
+    let mut answer_lost = false;
+    let mut answer = match control::reach(&common.data) {
+        Ok(Reach::Socket(stream)) => control::call(stream, &line).await.unwrap_or_else(|error| {
+            answer_lost = true;
+            failure(error.code, &error.message)
+        }),
         Ok(Reach::Direct(lock)) => match direct(&common, &line, lock).await {
             Ok(answer) => answer,
             Err(error) => failure("storage", &format!("{error:#}")),
@@ -395,7 +405,31 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
         }
         Err(error) => failure(error.code, &error.message),
     };
+    if let Some(path) = key_out_written {
+        tell_key_out_fate(&mut answer, path, answer_lost);
+    }
     Ok(outcome(&command, &answer, common.json))
+}
+
+/// Adds to a failed answer of `rotate-master-key --to-env` what the `--key-out` file is now (review 13, item 3). The
+/// file is never deleted by the command. A failure before the commit did not use the key: the file may be deleted. A
+/// lost answer, or a commit whose marker failed, may have used it or did: the file must be kept.
+fn tell_key_out_fate(answer: &mut Value, path: &Path, answer_lost: bool) {
+    if answer["ok"] == true {
+        return;
+    }
+    let used = answer_lost || answer["error"]["code"] == ferrobase_auth::ops::KEY_MARKER_FAILED;
+    let note = if used {
+        format!(
+            " The key in {} may be the master key of the data now: keep that file, and start the server with {} set to it",
+            path.display(),
+            ferrobase_auth::secrets::SECRET_KEY_ENV
+        )
+    } else {
+        format!(" The rotation did not commit: the key in {} was not used, and you may delete that file", path.display())
+    };
+    let message = format!("{}{note}", answer["error"]["message"].as_str().unwrap_or_default());
+    answer["error"]["message"] = Value::from(message);
 }
 
 /// The new key of `rotate-master-key --to-env` (review 12, item 1): the command makes it and writes it to `--key-out`

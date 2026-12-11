@@ -32,6 +32,10 @@ use crate::{
 /// The most events of one answer of `events.list`, and the count when the request names none.
 pub const EVENTS_LIMIT: u32 = 1000;
 
+/// The error code of a rotation with `--to-env` that committed, and whose marker in place of `secret.key` cannot be
+/// written (review 13, item 3): the data needs the new key, which the caller holds.
+pub const KEY_MARKER_FAILED: &str = "key_marker_failed";
+
 /// The fields of `user.create` (spec 26.2). Exactly one of `password` and `passwordHash`; `invite` comes in Task 21.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -530,7 +534,8 @@ pub struct MasterRotated {
 /// # Errors
 ///
 /// `invalid_request` when the key file does not hold the key of the server and `env_key` is `None`; `storage` when a
-/// value does not open or a file cannot be written.
+/// value does not open or a file cannot be written; [`KEY_MARKER_FAILED`] when the rotation with `env_key` committed and
+/// only the marker cannot be written (the only failure after the commit: the data needs the new key now).
 pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[u8; 32]>>) -> AuthResult<MasterRotated> {
     let _one = auth.key_ops.lock().unwrap_or_else(PoisonError::into_inner);
     let to_env = env_key.is_some();
@@ -578,7 +583,8 @@ pub fn key_rotate_master(auth: &Auth, actor: &Actor, env_key: Option<Zeroizing<[
         }
     };
     if to_env {
-        crate::secrets::write_env_marker(&data)?;
+        // Its own code, so the CLI does not say that the --key-out file was not used (review 13, item 3).
+        crate::secrets::write_env_marker(&data).map_err(|error| AuthError::new(KEY_MARKER_FAILED, 500, error.message))?;
     } else {
         crate::secrets::install_new_key_file(&data)?;
     }

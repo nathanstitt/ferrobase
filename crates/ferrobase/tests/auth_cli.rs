@@ -532,6 +532,25 @@ fn cli_rotate_master_key() {
         auth(data.path(), &["rotate-master-key", "--to-env", "--key-out", &path_of(&again), "--env-file", &path_of(&out), "--json"], "");
     assert!(ok(&rotated)["rewrapped"].as_u64().is_some_and(|count| count >= 1));
     ok(&auth(data.path(), &["settings", "get", "--json", "--env-file", &path_of(&again)], ""));
+    // Review 13, item 3 (probe D5): a rotation that fails before its commit (here: no variable for the marker) leaves
+    // its --key-out file, and the CLI says that the file was not used and may be deleted, in both output forms.
+    for json in [true, false] {
+        let unused = keys.path().join(format!("unused-{json}.env"));
+        let unused_text = path_of(&unused);
+        let mut args = vec!["rotate-master-key", "--to-env", "--key-out", unused_text.as_str()];
+        if json {
+            args.push("--json");
+        }
+        let refused = auth(data.path(), &args, "");
+        assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+        let message = if json {
+            json_of(&refused)["error"]["message"].as_str().unwrap_or_default().to_string()
+        } else {
+            String::from_utf8_lossy(&refused.stderr).into_owned()
+        };
+        assert!(message.contains(&unused_text) && message.contains("was not used") && message.contains("may delete"), "{message}");
+        assert!(unused.exists(), "the file is left: the CLI does not delete a key file");
+    }
 }
 
 /// Plan Task 12 `cli_reset_secrets_needs_a_stopped_server`: beside a server, `reset-secrets --yes` exits 1 with a
