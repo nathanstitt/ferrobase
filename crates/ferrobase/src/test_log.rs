@@ -13,13 +13,28 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
-use tracing_subscriber::fmt::MakeWriter;
+use tracing::{Level, Metadata, subscriber::Interest};
+use tracing_subscriber::{Layer, filter::DynFilterFn, fmt::MakeWriter, layer::SubscriberExt};
 
 type Buffer = Arc<Mutex<Vec<u8>>>;
 
+/// A capture that is live on a thread: its buffer, and the most verbose level that it takes.
+#[derive(Clone)]
+struct Live {
+    buffer: Buffer,
+    level: Level,
+}
+
 thread_local! {
-    /// The buffer of the capture that is live on this thread, if any.
-    static CURRENT: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+    /// The capture that is live on this thread, if any.
+    static CURRENT: RefCell<Option<Live>> = const { RefCell::new(None) };
+}
+
+/// Whether the capture of this thread takes an event or a span of `meta`. A span of `INFO` and up is always kept, so the
+/// context of a line is the same for each capture.
+fn wanted(meta: &Metadata<'_>) -> bool {
+    let live = CURRENT.with(|current| current.borrow().as_ref().is_some_and(|live| *meta.level() <= live.level));
+    live || (meta.is_span() && *meta.level() <= Level::INFO)
 }
 
 /// The capture of the lines that this thread logs while it is live; dropping it stops the capture (an outer capture of
@@ -31,19 +46,33 @@ thread_local! {
 /// thread panics.
 pub struct Capture {
     buffer: Buffer,
-    outer: Option<Buffer>,
+    outer: Option<Live>,
     thread: std::thread::ThreadId,
 }
 
 impl Capture {
-    /// Starts a capture on this thread. The first capture of the process installs the global subscriber (`INFO` and
-    /// up, no colours); it panics when another global subscriber is installed.
+    /// Starts a capture of `INFO` and up on this thread. The first capture of the process installs the global
+    /// subscriber (no colours; each line is checked against the capture of its thread when it is logged); it panics
+    /// when another global subscriber is installed.
     #[must_use]
     pub fn start() -> Self {
+        Self::start_at(Level::INFO)
+    }
+
+    /// Starts a capture of every level on this thread, `TRACE` included (a check that a text is in no line at all).
+    #[must_use]
+    pub fn start_all() -> Self {
+        Self::start_at(Level::TRACE)
+    }
+
+    fn start_at(level: Level) -> Self {
         static INSTALLED: OnceLock<()> = OnceLock::new();
         INSTALLED.get_or_init(|| {
-            let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(ThreadWriter).finish();
-            if tracing::subscriber::set_global_default(subscriber).is_err() {
+            // `sometimes` for each callsite: the filter asks the capture of the logging thread at each event, so no
+            // thread caches an answer that another thread's capture does not want.
+            let filter = DynFilterFn::new(|meta: &Metadata<'_>, _| wanted(meta)).with_callsite_filter(|_| Interest::sometimes());
+            let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(ThreadWriter).with_filter(filter);
+            if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer)).is_err() {
                 panic!("the test log capture needs the global tracing subscriber, and another one is installed");
             }
         });
@@ -51,7 +80,7 @@ impl Capture {
         // "never" for it; a rebuild asks this thread's default, which is the global subscriber now.
         tracing::callsite::rebuild_interest_cache();
         let buffer = Buffer::default();
-        let outer = CURRENT.with(|current| current.replace(Some(Arc::clone(&buffer))));
+        let outer = CURRENT.with(|current| current.replace(Some(Live { buffer: Arc::clone(&buffer), level })));
         Self { buffer, outer, thread: std::thread::current().id() }
     }
 
@@ -88,7 +117,7 @@ impl<'a> MakeWriter<'a> for ThreadWriter {
     type Writer = ThreadLines;
 
     fn make_writer(&'a self) -> Self::Writer {
-        ThreadLines(CURRENT.with(|current| current.borrow().clone()))
+        ThreadLines(CURRENT.with(|current| current.borrow().as_ref().map(|live| Arc::clone(&live.buffer))))
     }
 }
 
@@ -120,6 +149,23 @@ mod tests {
         let text = capture.text();
         assert!(text.contains("the test thread"), "{text}");
         assert!(!text.contains("another thread"), "{text}");
+    }
+
+    /// Review 16 of 5e, item 6: a capture of every level has the `TRACE` and `DEBUG` lines of its thread; a plain capture
+    /// has `INFO` and up only.
+    #[test]
+    fn a_capture_of_every_level_has_the_trace_lines() {
+        let all = Capture::start_all();
+        tracing::trace!("a trace line");
+        tracing::debug!("a debug line");
+        let text = all.text();
+        assert!(text.contains("a trace line") && text.contains("a debug line"), "{text}");
+        drop(all);
+        let plain = Capture::start();
+        tracing::debug!("a second debug line");
+        tracing::info!("an info line");
+        let text = plain.text();
+        assert!(!text.contains("a second debug line") && text.contains("an info line"), "{text}");
     }
 
     /// Review 17, item 8: a capture that is dropped on another thread would put that thread's capture back, and leave
