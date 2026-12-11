@@ -646,12 +646,11 @@ impl Hub {
         self.slots.users().get(user).copied().unwrap_or(0)
     }
 
-    /// Takes every free permit of the queries of `sub` and holds them until the guard is dropped. A test
-    /// hook, to make the `sub` frames wait deterministically.
+    /// Takes every permit of the queries of `sub` and holds them until the guard is dropped: it waits for the
+    /// queries that run now to give theirs back. A test hook, to make the `sub` frames wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.sub_permits.available_permits()).expect("the permit count fits u32");
-        self.sub_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.sub_permits, self.limits.sub_queries).await
     }
 
     /// The sockets that the server is closing now: each sends its close frame or drains a frame over the
@@ -723,20 +722,20 @@ impl Hub {
         }
     }
 
-    /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
-    /// no feed query runs, no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
+    /// Takes every permit of the change-feed queries and holds them until the guard is dropped: it waits for
+    /// the feed queries that run now (of a connection that was just cut, for example) to give theirs back, and
+    /// no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
-        self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.feed_permits, self.limits.feed_queries).await
     }
 
-    /// Takes every free permit of the re-runs of live aggregates and holds them until the guard is dropped: no
-    /// re-run starts its query meanwhile. A test hook, to make the re-runs wait deterministically.
+    /// Takes every permit of the re-runs of live aggregates and holds them until the guard is dropped: it waits
+    /// for the re-runs that run now, and no re-run starts its query meanwhile. A test hook, to make the re-runs
+    /// wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_aggregate_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.aggregate_permits.available_permits()).expect("the permit count fits u32");
-        self.aggregate_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+        hold_every_permit(&self.aggregate_permits, self.limits.aggregate_queries).await
     }
 
     /// For `ferrobase_data::Options`. It runs on the writer thread and never waits: a connection
@@ -1431,6 +1430,14 @@ pub(crate) struct PendingAgg {
 pub(crate) type QueryOutcome<T> = Option<Result<T, tokio::task::JoinError>>;
 
 /// What the query of a `sub` gives.
+/// Takes all `total` permits of `permits` (the size that the hub gave it), waiting for those that a query
+/// holds now. Taking only the free ones would leave free the permits that a running query gives back later.
+#[cfg(feature = "test-support")]
+async fn hold_every_permit(permits: &Arc<Semaphore>, total: usize) -> OwnedSemaphorePermit {
+    let all = u32::try_from(total).expect("the permit count fits u32");
+    permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+}
+
 type SubResult = QueryOutcome<Result<Answer, QueryError>>;
 
 /// What the query of an `agg` gives.
