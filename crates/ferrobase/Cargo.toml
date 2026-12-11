@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 # Test hooks of the binary, which the tests of the binary turn on by environment variables (`test_hooks`).
-test-support = []
+test-support = ["ferrobase-build/test-support"]
 
 [dependencies]
 tracing.workspace = true

@@ -903,3 +903,87 @@ async fn a_dynamic_import_inside_a_linked_package_loads_by_its_token() {
     assert!(!chunk.code.contains(&outside_root), "the chunk holds the package's path:\n{}", chunk.code);
     dev.close().await.unwrap();
 }
+
+/// Final review, item 1: a reload is a new page, and the page before it is gone. 200 loads of the home page with no
+/// edit, each page removed before the next one comes, give one chunk name and one compile, and the engine keeps one
+/// chunk.
+#[tokio::test]
+async fn two_hundred_loads_of_a_route_with_no_edit_compile_it_once() {
+    let app = App::new();
+    let dev = start(&app).await;
+    let mut names = std::collections::BTreeSet::new();
+    for load in 0..200 {
+        let client = format!("load-{load}");
+        dev.register_client(&client).await;
+        let chunk = dev.lazy(&app.id_of("app/index.tsx"), &client).await.unwrap();
+        dev.delivered_by(&client, &chunk.file).await;
+        assert_eq!(dev.remove_client(&client).await, vec![chunk.file.clone()], "load {load}");
+        names.insert(chunk.file);
+    }
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(dev.lazy_compiles(), 1);
+    assert_eq!(dev.kept().lazy_chunks, 1);
+    dev.close().await.unwrap();
+}
+
+/// The patch of `task` for the client `client`.
+fn patch_for<'a>(task: &'a Task, client: &str) -> &'a Patch {
+    task.updates
+        .iter()
+        .find_map(|update| match update {
+            ClientUpdate::Patch { client: to, patch } if to == client => Some(patch),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no patch for {client}: {:#?}", task.updates))
+}
+
+/// Final review, item 1: a lazy chunk is shared by route and content. A second page whose record is that of the first
+/// page at its compile gets the first page's chunk, with its name, and no compile runs. When the second page runs it,
+/// the engine records the chunk's modules for that page, so an edit of the route is a patch with the route for it. A
+/// page after the edit gets a chunk of its own. The chunk is released when no page holds it.
+#[tokio::test]
+async fn a_second_page_of_a_route_gets_the_same_chunk_with_no_compile() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    let first = visit(&dev, &app, "app/index.tsx", "c1").await;
+    let compiles = dev.lazy_compiles();
+    dev.register_client("c2").await;
+    let second = dev.lazy(&app.id_of("app/index.tsx"), "c2").await.unwrap();
+    assert_eq!((second.file.as_str(), second.code.as_str()), (first.file.as_str(), first.code.as_str()));
+    assert_eq!(dev.lazy_compiles(), compiles, "the second page's chunk was compiled again");
+    dev.delivered_by("c2", &second.file).await;
+    assert_eq!(dev.kept().lazy_chunks, 1);
+    // The engine recorded the chunk's modules for c2 as for c1: the next route of c1 is the next route of c2 too.
+    let notes = visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let compiles = dev.lazy_compiles();
+    let notes_of_c2 = dev.lazy(&app.id_of("app/notes/index.tsx"), "c2").await.unwrap();
+    assert_eq!(notes_of_c2.file, notes.file, "the record of c2 is not the record of c1");
+    assert_eq!(dev.lazy_compiles(), compiles);
+    dev.delivered_by("c2", &notes.file).await;
+    assert_eq!(dev.kept().lazy_chunks, 2);
+
+    let index = app.write("app/index.tsx", home_page(&app, "ENGINE_SHARED_EDIT"));
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    for client in ["c1", "c2"] {
+        let patch = patch_for(&task, client);
+        assert!(patch.code.contains("ENGINE_SHARED_EDIT"), "the patch of {client}: {}", patch.code);
+    }
+    // The engine records what c2 ran: its patch carries no module of the chunk again, as the patch of c1.
+    let factories = |client: &str| patch_for(&task, client).code.matches("registerFactory(").count();
+    assert_eq!(factories("c2"), factories("c1"), "the patch of c2 carries modules that it ran with the shared chunk");
+    dev.register_client("c3").await;
+    let third = dev.lazy(&app.id_of("app/index.tsx"), "c3").await.unwrap();
+    assert_ne!(third.file, first.file, "a page after an edit got the chunk of the old source");
+    assert!(third.code.contains("ENGINE_SHARED_EDIT"), "{}", third.code);
+    assert_eq!(dev.kept().lazy_chunks, 3);
+
+    assert!(dev.remove_client("c1").await.is_empty(), "c2 still holds the first chunks");
+    let mut released = vec![first.file.clone(), notes.file.clone()];
+    released.sort();
+    assert_eq!(dev.remove_client("c2").await, released);
+    assert_eq!(dev.remove_client("c3").await, vec![third.file.clone()]);
+    assert_eq!(dev.kept().lazy_chunks, 0);
+    dev.close().await.unwrap();
+}

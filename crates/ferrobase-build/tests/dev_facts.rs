@@ -1422,14 +1422,26 @@ async fn u3_a_route_whose_rebuild_fails_blocks_no_other_route_and_opens_after_it
 const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Fix round 3, item 3: a `lazy` call whose future is dropped while its compile runs (a page that went away) does not
-/// cancel the compile half way: the next change and the next visits build. The 1 ms time-out only drops the future.
+/// cancel the compile half way: the next change and the next visits build. The test holds the call's task after its
+/// compile (`hold_lazy_ends`), drops the future when the compile ended (an event: the task of the call runs), and then
+/// lets the task go on (final review, item 3: no time-out drops it).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn u3_a_lazy_call_dropped_while_its_compile_runs_leaves_a_working_engine() {
     let app = App::new();
     let (dev, _) = start(&app).await;
     let note = id_of(&app, "app/notes/[id].tsx");
-    let dropped = tokio::time::timeout(std::time::Duration::from_millis(1), dev.lazy(&note, "c1")).await.is_err();
-    assert!(dropped, "the call ended before it was dropped: the test did not drop a running compile");
+    let gate = dev.hold_lazy_ends().await;
+    {
+        let call = dev.lazy(&note, "c1");
+        tokio::pin!(call);
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("the call ended while its end was held: {result:?}"),
+            () = dev.lazy_compile_ended() => {}
+        }
+        // The future of the call is dropped here, while its task waits at the gate.
+    }
+    drop(gate);
     let after = tokio::time::timeout(HANG_GUARD, async {
         let index = app.write("app/index.tsx", home_page(&app, "U3_AFTER_CANCEL"));
         let task = dev.change(&[update(index)]).await;

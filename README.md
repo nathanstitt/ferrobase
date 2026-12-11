@@ -69,7 +69,7 @@ Stdout has one JSON line for each event; the log goes to stderr. A test or a too
 | Event | Fields | When |
 |---|---|---|
 | `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once. |
-| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` (the counts of the build; a build of the stylesheet only has the `state` and zero counts) | A change gave a good build. |
+| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` (the counts of the build; a build of the stylesheet only has the `state` and zero counts) | A change gave a good build. Also a first visit of a route that adds CSS: `changed` is empty, `action` is `css` (each open page gets the new stylesheet), and the counts are zero. |
 | `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
 | `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
 | `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
@@ -108,7 +108,7 @@ What you see:
 | The module that opens the sync connection (it calls `connect`) | Reload: a second run would open a second connection. A component change keeps the one sync socket and each live query |
 | A module that throws while it runs again | The bar `update_threw`; the page stays as it is, and the next update runs the module again |
 
-When a reload comes while the page shows a build error, the page waits for the next message. With `--no-fast-refresh`, each JavaScript change reloads the page. Fast Refresh needs the app's `react-refresh` package (`react-native` brings it) with its development build; else the first build gives the warning `fast_refresh_unavailable` and each JavaScript change reloads the page. React Compiler stays on with Fast Refresh: React clears the memo cache of a component that changed, and the compiled component is memoized again after the update.
+When a reload comes while a build or backend error covers the page, the page does not reload: it waits for the next message. A next error keeps it waiting; any other message (the update or the reload of the fix) reloads the page in its place. With `--no-fast-refresh`, each JavaScript change reloads the page. Fast Refresh needs the app's `react-refresh` package (`react-native` brings it) with its development build; else the first build gives the warning `fast_refresh_unavailable` and each JavaScript change reloads the page. React Compiler stays on with Fast Refresh: React clears the memo cache of a component that changed, and the compiled component is memoized again after the update.
 
 The page runs `/__ferrobase/dev/refresh.js` before the entry: it puts React's refresh runtime into React's global hook before any chunk starts React DOM. Source maps are always on: the place of an error in new code is the line of the source file.
 

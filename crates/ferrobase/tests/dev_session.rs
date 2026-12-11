@@ -345,8 +345,10 @@ async fn a_built_event_with_no_task_has_the_state_of_the_compiler() {
     let (mut socket, _) = h.socket().await;
     let (_, events) = h.visit(&mut socket, "app/_layout.tsx").await;
     let [event] = events.as_slice() else { panic!("one event for the first stylesheet: {events:#?}") };
-    let (_, changed, _, compiler) = built(event.clone());
+    let (_, changed, first_action, compiler) = built(event.clone());
     assert_eq!(changed, Vec::<String>::new());
+    // Final review, item 5 (README, the `built` row): the first visit that adds CSS is `css` for the pages.
+    assert_eq!(first_action, Action::Css);
     assert_eq!(compiler["state"], "on", "{compiler}");
     assert_eq!(compiler["compiledFiles"], 0, "{compiler}");
     h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "8px")));
@@ -594,6 +596,67 @@ async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404
     assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
 }
 
+/// The name of the lazy chunk `code`: the file that its delivery statement names.
+fn chunk_name(code: &str) -> String {
+    let at = code.rfind("payloadDelivered(\"").expect("the chunk reports its delivery") + "payloadDelivered(\"".len();
+    code[at..at + code[at..].find('"').unwrap()].to_string()
+}
+
+/// A page on the home page (it ran the route's chunk); the name of the chunk goes into `names`.
+async fn page_on_home_with_name(h: &mut dev::Harness, names: &mut std::collections::BTreeSet<String>) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let (code, _) = h.visit(&mut socket, "app/index.tsx").await;
+    names.insert(chunk_name(&code));
+    socket
+}
+
+/// Final review, item 1: 200 loads of `/` with no edit, each page unloaded (its socket closes with 1001) before the next
+/// loads, give one chunk name; the engine drops each page that left, and the site serves one chunk at most.
+#[tokio::test]
+async fn two_hundred_loads_with_no_edit_share_one_chunk_and_the_site_stays_bounded() {
+    let mut h = start().await;
+    let mut names = std::collections::BTreeSet::new();
+    let mut most = (0, 0);
+    for _ in 0..200 {
+        let socket = page_on_home_with_name(&mut h, &mut names).await;
+        most = (most.0.max(h.kept.lazy_chunks()), most.1.max(h.kept.pages()));
+        socket.leave().await;
+        // The `Gone` of the page is in the queue of the loop before its socket ends.
+        h.clients.until_sockets(0).await;
+    }
+    // One more page: its `applied` comes after each `Gone` in the queue of the loop.
+    page_on_home_with_name(&mut h, &mut names).await;
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(most, (1, 1), "the most chunks of the site and pages of the engine during the loads");
+    assert_eq!((h.kept.lazy_chunks(), h.kept.pages()), (1, 1));
+}
+
+/// Re-review item 3: a page that left (1001) is no page that is away. When its id connects again, after a build, the
+/// engine registers it with an empty record (it opens its route again), and it gets no reload.
+#[tokio::test]
+async fn a_page_that_left_and_connects_again_after_a_build_gets_no_reload() {
+    let mut h = start().await;
+    let left = page_on_home(&mut h).await;
+    let client = left.client.clone();
+    left.leave().await;
+    h.clients.until_sockets(0).await;
+    // Another page: its `applied` comes after the `Gone` of the page that left in the queue of the loop.
+    let mut other = page_on_home(&mut h).await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_LEFT:")));
+    built(h.event().await);
+    other.next_of("update").await;
+    let (mut again, ready) = h.socket_as(&client).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    // The `Joined` of the page goes before its lazy request in the loop: a page that must reload gets no chunk.
+    h.visit(&mut again, "app/index.tsx").await;
+    h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_BACK:")));
+    built(h.event().await);
+    let (frame, before) = again.next_of("update").await;
+    assert!(before.iter().all(|frame| frame["t"] != "reload"), "{before:?}");
+    assert!(frame["js"].is_object(), "{frame}");
+}
+
 /// The answer of the lazy path for a route that did not compile (Task 26): 200 with a module that waits for ever and
 /// registers nothing. A failed status, or a module that throws, is a console error of the page (the browser's failed
 /// load and the router's "Error loading route"), and a build error is not a console error; the `error` frame gives the
@@ -740,8 +803,8 @@ async fn built_for(h: &mut Harness, changed: &[&str]) -> (u64, Action) {
 }
 
 /// Item 1: lazy requests do not hold off the batches. Eight threads ask for a lazy route with no pause. A batch that
-/// waits runs at the latest in the turn after the turn that runs when it comes (the turn log of the loop, a test
-/// hook; no time).
+/// waits runs at the latest in the turn after the turn that runs when it comes. The loop's turn log (a test hook; no
+/// time) says when it came: each record says whether a batch waited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     let mut h = start().await;
@@ -768,7 +831,12 @@ async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     for _ in 0..16 {
         answers.recv().await.unwrap();
     }
-    let before = h.turns.lock().unwrap().len();
+    // A held step: more lazy turns end before the batch comes. A turn that ended before the drain can still give one
+    // message after it (one for each worker), so 16 messages are at least 8 turns that end after the drain.
+    while answers.try_recv().is_ok() {}
+    for _ in 0..16 {
+        answers.recv().await.unwrap();
+    }
     h.send_one(h.write("app/Counter.tsx", &counter(&h, "SESSION_FLOOD:")));
     built_for(&mut h, &["app/Counter.tsx"]).await;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -776,8 +844,11 @@ async fn a_batch_that_waits_goes_next_while_lazy_requests_come() {
     for worker in workers {
         worker.join().unwrap();
     }
-    let at = turns[before..].iter().position(|turn| *turn == Turn::Batch).expect("the batch is in the turn log");
-    assert!(at <= 1, "the batch ran {at} turns after it came: {:?}", &turns[before..before + at + 1]);
+    // The batch came in the first turn whose record saw it wait (or between two turns: then it is the next turn).
+    let batch = turns.iter().position(|record| record.turn == Turn::Batch).expect("the batch is in the turn log");
+    let came = turns[..batch].iter().position(|record| record.batch_waits).unwrap_or(batch);
+    let at = batch - came;
+    assert!(at <= 1, "the batch ran {at} turns after it came: {:?}", &turns[came..=batch]);
 }
 
 /// Item 3 (probe p2): a new engine that does not start keeps the pages that are connected. Such a page whose socket
@@ -961,4 +1032,32 @@ async fn a_new_engine_forgets_the_pages_that_were_stale() {
     let (mut again, ready) = h.socket_hello(&client, &session, build).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     h.visit(&mut again, "app/index.tsx").await;
+}
+
+/// Re-review item 2 (counters, no RSS): a page that stays open through edits holds one chunk of an older source. The
+/// engine and the site keep that one chunk, and no more after more edits; a reload replaces it with one chunk of the
+/// current source.
+#[tokio::test]
+async fn edits_and_reloads_keep_one_chunk_in_the_engine_and_in_the_site() {
+    let mut h = start().await;
+    let mut page = page_on_home(&mut h).await;
+    let mut bytes = std::collections::BTreeSet::new();
+    for round in 0..3 {
+        for edit in 0..5 {
+            h.send_one(h.write("app/Counter.tsx", &counter(&h, &format!("SESSION_KEPT_{round}_{edit}:"))));
+            built(h.event().await);
+            page.next_of("update").await;
+            let engine = h.kept.engine().expect("an engine runs");
+            assert_eq!((engine.lazy_chunks, engine.old_lazy_chunks, h.kept.lazy_chunks()), (1, 1, 1), "round {round}, edit {edit}");
+            assert_eq!(engine.lazy_chunk_bytes, h.kept.lazy_chunk_bytes());
+            bytes.insert(engine.lazy_chunk_bytes);
+        }
+        page.leave().await;
+        h.clients.until_sockets(0).await;
+        page = page_on_home(&mut h).await;
+        let engine = h.kept.engine().expect("an engine runs");
+        assert_eq!((engine.lazy_chunks, engine.old_lazy_chunks, h.kept.lazy_chunks()), (1, 0, 1), "reload {round}");
+    }
+    // The edits change one line of a module of the chunk: the chunk keeps its size within a few bytes.
+    assert!(bytes.last().unwrap() - bytes.first().unwrap() < 100, "{bytes:?}");
 }

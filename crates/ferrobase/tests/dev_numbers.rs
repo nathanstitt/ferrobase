@@ -99,8 +99,9 @@ async fn session(label: &str, new_image: bool, reports: &[usize]) {
     let (dev, first) = DevWeb::start(&app, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
     assert!(first.build.is_ok(), "{:#?}", first.build.err());
     dev.register_client("c1").await;
-    let home_id = format!("{}{}", index.display(), "?rolldown-lazy=1");
-    let lazy = dev.lazy(&home_id, "c1").await.unwrap_or_else(|error| panic!("{error:#?}"));
+    // The id as a page sees it (D31): relative to the app. An absolute id is `LazyError::Unknown`.
+    let home_id = "app/index.tsx?rolldown-lazy=1";
+    let lazy = dev.lazy(home_id, "c1").await.unwrap_or_else(|error| panic!("{error:#?}"));
     dev.delivered(&lazy.file).await;
     let started = std::time::Instant::now();
     for n in 1..=reports.last().copied().unwrap_or_default() {

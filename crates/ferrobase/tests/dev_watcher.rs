@@ -132,10 +132,12 @@ async fn a_file_in_a_new_directory_names_the_file() {
     assert!(has(&changes, &x, ChangeKind::Create), "{changes:#?}");
 }
 
-/// A burst of new directories and files, which two defects of the libraries lost (the patches in `third-party/`):
+/// A burst of new directories and files, which defects of the libraries lost (the patches in `third-party/`):
 /// - Linux: the race of `rolldown-notify` 11.0.1: the inotify thread gives the event of a new directory to the handler
 ///   and adds the watch of the directory only after it read every event that waits. The handler walks the new
 ///   directory when it maps the event; a file written after that walk and before the watch gave no event at all.
+/// - Linux, a slow machine (CI): the inotify queue overflows in the burst. The rescan of the overflow has no path, and
+///   `rolldown_fs_watcher` dropped it; a new directory whose event was lost got no watch.
 /// - macOS: FSEvents drops events in such a burst and says so with one "rescan" event, which `rolldown_fs_watcher`
 ///   1.3.2 dropped. The rescan comes some 200 to 500 ms after the burst, later than the events of files written after
 ///   the burst, so the test waits for each file, not for a last file.

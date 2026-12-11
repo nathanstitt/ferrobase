@@ -325,13 +325,23 @@ mod data {
             }
 
             // remove disappeared paths
+            let mut untracked = false;
             for path in disappeared_paths {
                 let old_path_data = self.all_path_data.remove(&path);
+                // ferrobase patch (a removed path of no track): a watched path of `NoTrack` that went is watched no
+                // more, as the inotify watch of a removed file goes with it: a path made again there gives no event.
+                if self.watches.get(&path).is_some_and(|mode| mode.target_mode == crate::TargetMode::NoTrack) {
+                    self.watches.remove(&path);
+                    untracked = true;
+                }
 
                 if let Some(event_kind) = PathData::compare_to_kind(old_path_data.as_ref(), None) {
                     let event = Event::new(event_kind).add_path(path);
                     data_builder.emitter.emit_ok(event);
                 }
+            }
+            if untracked {
+                self.watch_handlers.recalculate(&self.watches);
             }
         }
 
@@ -1281,6 +1291,35 @@ mod tests {
         std::fs::write(&path, "").expect("write");
 
         rx.ensure_empty_with_wait();
+    }
+
+    /// ferrobase patch (a removed path of no track): as `delete_self_file_no_track`, with a scan after the write in
+    /// place of a short wait. A poll that waited in the queue of the loop ran such a scan in that test under load, and
+    /// gave a `Create` of the path. The second `wait_next_scan` returns after a scan that began after the write.
+    #[test]
+    fn a_removed_path_of_no_track_gives_no_event_at_a_later_scan() {
+        let tmpdir = testdir();
+        let (mut watcher, rx) = watcher();
+        let path = tmpdir.path().join("entry");
+        std::fs::File::create_new(&path).expect("Unable to create");
+        watcher.watch(
+            &path,
+            WatchMode {
+                recursive_mode: RecursiveMode::NonRecursive,
+                target_mode: TargetMode::NoTrack,
+            },
+        );
+        watcher.watcher.wait_next_scan().expect("wait next scan");
+        std::fs::remove_file(&path).expect("Unable to remove");
+        rx.sleep_while_exists(&path);
+        rx.wait_ordered_exact([
+            expected(&path).modify_data_any().optional(),
+            expected(&path).remove_file(),
+        ]);
+        std::fs::write(&path, "").expect("write");
+        watcher.watcher.wait_next_scan().expect("wait next scan");
+        watcher.watcher.wait_next_scan().expect("wait next scan");
+        rx.ensure_empty();
     }
 
     #[test]

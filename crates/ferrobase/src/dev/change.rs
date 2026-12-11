@@ -18,6 +18,12 @@ pub type Waiting = Vec<Vec<FileChange>>;
 pub trait ChangeSource: Send {
     /// The batches that wait now; when none waits, the next one. `None` when the source ended.
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Waiting>> + Send + '_>>;
+
+    /// Whether a batch waits now that `next` would give at once. Only the turn log of the loop reads it (a test hook);
+    /// a source that cannot tell says `false`.
+    fn waiting(&self) -> bool {
+        false
+    }
 }
 
 /// One batch from the batches that wait: each path once, with the kind of spec 7's table, sorted by path.
@@ -82,6 +88,10 @@ impl ChannelSource {
 impl ChangeSource for ChannelSource {
     fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Waiting>> + Send + '_>> {
         Box::pin(self.0.recv())
+    }
+
+    fn waiting(&self) -> bool {
+        !self.0.is_empty()
     }
 }
 

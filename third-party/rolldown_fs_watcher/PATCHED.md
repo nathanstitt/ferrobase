@@ -19,7 +19,8 @@ This directory is the crates.io package `rolldown_fs_watcher` 1.3.2 (the file wa
 
 `LOCAL-CHANGES.patch` is the whole change (`patch -R -p1` in a copy of this directory, then the removal of the
 patch file, of this file and of `LICENSE`, gives the package byte for byte). It changes two files; each changed
-place has a comment that starts with "ferrobase patch (lost events)" or "ferrobase patch (rescan last)".
+place has a comment that starts with "ferrobase patch (lost events)", "ferrobase patch (rescan last)" or "ferrobase
+patch (a rescan with no path)".
 
 - `src/event.rs`: `FsEventHandler` gets `handle_rescan(&mut self, paths: Vec<PathBuf>)`, with a default that does
   nothing (as upstream: a handler that does not want it changes nothing).
@@ -28,7 +29,10 @@ place has a comment that starts with "ferrobase patch (lost events)" or "ferroba
   (`rolldown-notify-debouncer-full` 0.8.1, `event_queues.rs`, `debounced_events`) puts a rescan first in its batch,
   also when the other events of the batch happened before it; the handler's walk must see the state after them (review
   of Task 13). The test `ferrobase_tests::a_rescan_goes_to_the_handler_after_the_events_of_its_batch` is in the same
-  file; run it with `cargo test -p rolldown_fs_watcher --lib` (CI's part `rest` runs it).
+  file; run it with `cargo test -p rolldown_fs_watcher --lib` (CI's part `rest` runs it). A rescan with no path
+  goes to `handle_rescan` too (with no path): inotify gives the overflow of its queue so (`third-party/rolldown-notify/
+  PATCHED.md`, "A queue overflow"). The first form of the patch called `handle_rescan` only when a path came, and so
+  dropped each overflow; the test `ferrobase_tests::a_rescan_with_no_path_goes_to_the_handler` was red then.
 
 Why: in a burst, FSEvents drops events and says so with one event with `MustScanSubDirs` and `UserDropped` (or
 `KernelDropped`); `notify` gives it as `EventKind::Other` with the flag `Rescan`. Upstream,

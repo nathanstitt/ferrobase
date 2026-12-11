@@ -143,6 +143,10 @@ impl ChangeSource for EndingSource {
             }
         })
     }
+
+    fn waiting(&self) -> bool {
+        self.inner.waiting()
+    }
 }
 
 /// With the variable set: `source` ends when a line comes on stdin (or stdin ends), after the hook held a write of the

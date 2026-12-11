@@ -235,12 +235,37 @@ impl DevSite {
         }
     }
 
-    /// Keeps a lazy chunk of the web engine (and its map) for its [`payload_url`] until the next web engine. A name
-    /// that is kept already is replaced. With no web engine nothing is kept: no URL could name it.
+    /// Keeps a lazy chunk of the web engine (and its map) for its [`payload_url`] until `remove_lazy_chunk` or the next
+    /// web engine. A name that is kept already is replaced (a page that gets a shared chunk, `DevWeb::lazy`). With no
+    /// web engine nothing is kept: no URL could name it.
     pub fn add_lazy_chunk(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
         if let Some(slot) = self.engines.get_mut(&ClientPlatform::Web) {
             slot.lazy.insert(file.to_string(), payload(file, code, map));
         }
+    }
+
+    /// Stops serving the lazy chunk `file` and its map: no page holds it (`DevWeb::remove_client`).
+    pub fn remove_lazy_chunk(&mut self, file: &str) {
+        if let Some(slot) = self.engines.get_mut(&ClientPlatform::Web) {
+            slot.lazy.remove(file);
+        }
+    }
+
+    /// The lazy chunks of the web engine that the site serves.
+    fn lazy_chunks(&self) -> impl Iterator<Item = &Payload> {
+        self.engines.get(&ClientPlatform::Web).into_iter().flat_map(|slot| slot.lazy.values())
+    }
+
+    /// The count of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_count(&self) -> usize {
+        self.lazy_chunks().count()
+    }
+
+    /// The bytes of the code and the maps of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_bytes(&self) -> usize {
+        self.lazy_chunks().map(|chunk| chunk.code.len() + chunk.map.as_ref().map_or(0, |(_, map)| map.len())).sum()
     }
 
     /// GET and HEAD of `uri` (its query is not part of the path). A payload of a native engine needs `secret` in the
@@ -874,6 +899,22 @@ mod tests {
         site.set_engine(ClientPlatform::Web, 2);
         assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "kept");
         assert_eq!(ok_text(&site, &at(2, "lazy_compile_0.js")).await, "kept lazy");
+    }
+
+    /// Final review, item 1: a lazy chunk that no page holds is no longer served, nor its map; the others stay.
+    #[tokio::test]
+    async fn a_removed_lazy_chunk_is_404() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(ClientPlatform::Web, 1);
+        site.add_lazy_chunk("lazy_compile_0.js", "zero", Some(("lazy_compile_0.js.map", "{}")));
+        site.add_lazy_chunk("lazy_compile_1.js", "one", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "zero", Some(("lazy_compile_0.js.map", "{}")));
+        assert_eq!(site.lazy_chunk_count(), 2, "a chunk added again by its name is one chunk");
+        site.remove_lazy_chunk("lazy_compile_0.js");
+        assert_eq!(status(&site, &at(1, "lazy_compile_0.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(1, "lazy_compile_0.js.map")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_1.js")).await, "one");
+        assert_eq!(site.lazy_chunk_count(), 1);
     }
 
     /// Review of Task 21 (item 5): a dev path that names no kept file is 404, never the page.

@@ -60,15 +60,20 @@ pub enum ClientEvent {
         fingerprint: Option<String>,
     },
     /// The socket of a page that joined closed. The page can connect again with its id (spec D34): the loop keeps its
-    /// state in the engine until the next build, and removes it then (`remove_client`).
+    /// state in the engine until the next build, and removes it then (`remove_client`). A page that went away (a reload,
+    /// a link to another site, a closed tab) is removed at once (final review, item 1).
     Gone {
         /// The client id of the page.
         client: String,
         /// The platform of the client.
         platform: ClientPlatform,
+        /// The page closed its socket with the code 1001 ("going away"), as a browser does when it unloads a page.
+        left: bool,
     },
     /// A patch or a lazy chunk ran in a page.
     Delivered {
+        /// The client id of the page.
+        client: String,
         /// The file name of the payload.
         file: String,
         /// The platform of the client.
@@ -428,10 +433,10 @@ impl Clients {
             close(socket).await;
             return;
         }
-        let mut code = None;
+        let mut end = End::default();
         let error = state.error.or_else(|| state.route_errors.get(&client).cloned());
         if send(&mut socket, &ServerFrame::Ready { build: state.build, error }).await {
-            code = self.run(&mut socket, (&client, platform), &mut frames, &behind).await;
+            end = self.run(&mut socket, (&client, platform), &mut frames, &behind).await;
         }
         {
             // `Gone` under the lock (review of Task 22): a page that connects again with its id after the removal
@@ -441,10 +446,10 @@ impl Clients {
             let mut pages = self.lock_pages();
             pages.remove(&client);
             if let Ok(permit) = permit {
-                permit.send(ClientEvent::Gone { client, platform });
+                permit.send(ClientEvent::Gone { client, platform, left: end.left });
             }
         }
-        match code {
+        match end.close {
             Some(code) => close_with(socket, code, "the page fell behind").await,
             None => close(socket).await,
         }
@@ -458,18 +463,22 @@ impl Clients {
         page: (&str, ClientPlatform),
         frames: &mut mpsc::Receiver<ServerFrame>,
         behind: &tokio::sync::Notify,
-    ) -> Option<u16> {
+    ) -> End {
         let (client, platform) = page;
         let mut logs = LogLimit::default();
-        let code = loop {
+        let end = loop {
             tokio::select! {
                 biased;
-                () = behind.notified() => break Some(CLOSE_BEHIND),
-                () = self.closed() => break None,
-                text = next_text(socket) => {
-                    let Some(text) = text else { break None };
+                () = behind.notified() => break End { close: Some(CLOSE_BEHIND), left: false },
+                () = self.closed() => break End::default(),
+                incoming = next_frame(socket) => {
+                    let text = match incoming {
+                        Incoming::Text(text) => text,
+                        Incoming::Left => break End { close: None, left: true },
+                        Incoming::Ended => break End::default(),
+                    };
                     let event = match parse_client_frame(&text) {
-                        Ok(ClientFrame::Delivered { file }) => ClientEvent::Delivered { file, platform },
+                        Ok(ClientFrame::Delivered { file }) => ClientEvent::Delivered { client: client.to_string(), file, platform },
                         Ok(ClientFrame::Applied { build, result }) => {
                             ClientEvent::Applied { client: client.to_string(), platform, build, result }
                         }
@@ -495,7 +504,7 @@ impl Clients {
                             continue;
                         }
                         // A second `hello`, or a frame that is refused.
-                        _ => break None,
+                        _ => break End::default(),
                     };
                     // A full queue makes the socket wait; an error is a loop that ended.
                     let _ = self.events.send(event).await;
@@ -505,9 +514,9 @@ impl Clients {
                     frames.recv().await
                 } => {
                     // The sender is in the map until this task ends: the queue does not end first.
-                    let Some(frame) = frame else { break None };
+                    let Some(frame) = frame else { break End::default() };
                     if !send(socket, &frame).await {
-                        break None;
+                        break End::default();
                     }
                 }
             }
@@ -515,7 +524,7 @@ impl Clients {
         if let Some(count) = logs.finish() {
             write_line(&dropped_line(platform, client, count));
         }
-        code
+        end
     }
 }
 
@@ -537,14 +546,44 @@ fn write_line(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
+/// How the socket of a page that joined ended.
+#[derive(Default)]
+struct End {
+    /// The code of the server's close, if not the plain close.
+    close: Option<u16>,
+    /// The page closed with the code 1001 ("going away"): a browser that unloads the page does so.
+    left: bool,
+}
+
+/// The close code that a browser sends for each socket of a page that it unloads (RFC 6455, 7.4.1).
+const GOING_AWAY: u16 = 1001;
+
+/// What the page sent.
+enum Incoming {
+    Text(String),
+    /// The page went away (a close with [`GOING_AWAY`]).
+    Left,
+    /// The socket ended or failed, or the page sent a frame that is not text.
+    Ended,
+}
+
+/// The next frame of the page.
+async fn next_frame(socket: &mut WebSocket) -> Incoming {
+    loop {
+        match socket.recv().await {
+            Some(Ok(Message::Text(text))) => return Incoming::Text(text.to_string()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(Some(frame)))) if frame.code == GOING_AWAY => return Incoming::Left,
+            Some(Ok(Message::Binary(_) | Message::Close(_)) | Err(_)) | None => return Incoming::Ended,
+        }
+    }
+}
+
 /// The next text frame of the page; `None` when the socket ended, failed, or sent a frame that is not text.
 async fn next_text(socket: &mut WebSocket) -> Option<String> {
-    loop {
-        match socket.recv().await? {
-            Ok(Message::Text(text)) => return Some(text.to_string()),
-            Ok(Message::Ping(_) | Message::Pong(_)) => {}
-            Ok(Message::Binary(_) | Message::Close(_)) | Err(_) => return None,
-        }
+    match next_frame(socket).await {
+        Incoming::Text(text) => Some(text),
+        Incoming::Left | Incoming::Ended => None,
     }
 }
 

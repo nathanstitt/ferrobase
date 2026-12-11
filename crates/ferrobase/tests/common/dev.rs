@@ -11,7 +11,7 @@ use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
-use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, SessionOptions, Turn};
+use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, KeptCounts, SessionOptions, TurnRecord};
 use ferrobase::test_hooks::NativeHooks;
 use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
@@ -39,9 +39,11 @@ pub struct Harness {
     /// The sockets of the session (its test hooks).
     pub clients: Arc<Clients>,
     /// The turns of the loop, in order (a test hook of the session).
-    pub turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    pub turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
     /// The test hooks of the backend procedure.
     pub hooks: BackendHooks,
+    /// The counts of what the session keeps for its pages.
+    pub kept: KeptCounts,
     /// `event` skips the `backend` events (the tests of the web steps; a config file is a Server path too).
     pub web_only: bool,
     /// The router of the session, for a request with no listener ([`Harness::request`]).
@@ -291,6 +293,7 @@ impl Harness {
         let turns = session.turns();
         let hooks = session.backend_hooks();
         let native_hooks = session.native_hooks();
+        let kept = session.kept();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
         let served = router.clone();
@@ -316,6 +319,7 @@ impl Harness {
             clients,
             turns,
             hooks,
+            kept,
             web_only: false,
             router,
             native_hooks,
@@ -598,6 +602,12 @@ impl DevSocket {
     /// Closes the socket.
     pub async fn close(mut self) {
         let _ = self.stream.close(None).await;
+    }
+
+    /// Closes the socket as a browser does when it unloads the page: with the code 1001 ("going away").
+    pub async fn leave(mut self) {
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        let _ = self.stream.close(Some(CloseFrame { code: CloseCode::Away, reason: "".into() })).await;
     }
 
     /// Waits for the end of the socket: the text frames before it are returned.
