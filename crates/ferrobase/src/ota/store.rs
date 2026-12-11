@@ -45,6 +45,8 @@ pub const DEFAULT_CHANNEL: &str = "production";
 const MANIFEST: &str = "manifest.json";
 /// The name of the index in the store directory.
 const INDEX: &str = "index.json";
+/// The name of the audit file in the store directory: one line for each replaced record.
+const AUDIT: &str = "audit.log";
 /// The name of the generation file in the store directory.
 const GENERATION: &str = "generation";
 /// The directory of the link-set records of iOS binaries, below the store directory.
@@ -209,6 +211,29 @@ impl Index {
     }
 }
 
+/// Whether a read refuses a damaged update ([`Damage`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Strict {
+    Yes,
+    No,
+}
+
+/// A release of the index whose update is not in the store as the release says: no `native.json`, or one of another
+/// platform, fingerprint or bundle id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damage {
+    /// The channel of the line.
+    pub channel: String,
+    /// The platform of the line.
+    pub platform: Platform,
+    /// The fingerprint of the line.
+    pub fingerprint: String,
+    /// The update that the release names.
+    pub update_id: String,
+    /// What is wrong.
+    pub reason: String,
+}
+
 /// The line of a release after the call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Released {
@@ -333,6 +358,50 @@ fn stop_after(_step: Step, _path: &Path) -> Result<(), OtaError> {
     Ok(())
 }
 
+/// In a test: a hold of one read of the index of the store at `root`, between the read of `index.json` and its checks
+/// (it fires one time).
+#[cfg(test)]
+struct ReadHold {
+    root: PathBuf,
+    read: std::sync::mpsc::Sender<()>,
+    go: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static READ_HOLD: std::sync::Mutex<Option<ReadHold>> = std::sync::Mutex::new(None);
+
+/// In a test: the store whose writer says `blocked` when its exclusive lock must wait.
+#[cfg(test)]
+static LOCK_WAIT: std::sync::Mutex<Option<(PathBuf, std::sync::mpsc::Sender<&'static str>)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn read_hold(root: &Path) {
+    let hold = {
+        let mut slot = READ_HOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|hold| hold.root == root) { slot.take() } else { None }
+    };
+    if let Some(hold) = hold {
+        let _ = hold.read.send(());
+        let _ = hold.go.recv();
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn read_hold(_root: &Path) {}
+
+#[cfg(test)]
+fn lock_wait(root: &Path) {
+    let slot = LOCK_WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, sender)) = slot.as_ref().filter(|(at, _)| at == root) {
+        let _ = sender.send("blocked");
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn lock_wait(_root: &Path) {}
+
 /// In a test: records a sync, and fails it for the path of `FAIL_SYNC`.
 #[cfg(test)]
 fn sync_hook(path: &Path) -> Result<(), OtaError> {
@@ -442,6 +511,12 @@ pub enum OtaError {
         /// The fingerprint.
         fingerprint: String,
     },
+    /// A release rollback of a line that is retired (inactive).
+    #[error("{what}: publish an update to the line first")]
+    LineRetired {
+        /// The line, or the retired lines.
+        what: String,
+    },
     /// The store has no link-set record for the fingerprint of an iOS update.
     #[error(
         "the store has no link-set record of the iOS fingerprint {fingerprint}: register the record of the binary with \
@@ -481,6 +556,7 @@ impl OtaError {
             OtaError::Limit { .. } => "ota_limit",
             OtaError::StoreInvalid { .. } => "ota_store_invalid",
             OtaError::UnknownLine { .. } => "ota_unknown_line",
+            OtaError::LineRetired { .. } => "line_retired",
             OtaError::IosRecordMissing { .. } => "ios_link_set_missing",
             OtaError::LinkSet(error) => error.code(),
             OtaError::Io { .. } => "io_error",
@@ -573,7 +649,14 @@ impl Store {
         }
         let path = self.root.join("lock");
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io("open", &path))?;
-        file.lock().map_err(io("lock", &path))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                lock_wait(&self.root);
+                file.lock().map_err(io("lock", &path))?;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(io("lock", &path)(error)),
+        }
         Ok(file)
     }
 
@@ -793,60 +876,121 @@ impl Store {
         }
     }
 
-    /// The index; an absent file is the empty index. Takes no lock: a change replaces the file by a rename.
+    /// The index; an absent file is the empty index. It holds the shared lock of the store over the read and its checks,
+    /// so no change can sweep an update that it names in between (review of Task 13).
     ///
     /// # Errors
     ///
     /// [`OtaError::StoreInvalid`] when the file does not parse, has a key twice, has another `formatVersion`, or
     /// breaks a rule of the index (a channel name, a platform, a fingerprint, an update id, a limit, `current` that is
-    /// not in its list); [`OtaError::Io`] when it cannot be read.
+    /// not in its list), or a release names an update that is not in the store under its own platform and fingerprint
+    /// ([`Damage`]); [`OtaError::Io`] when it cannot be read.
     pub fn read_index(&self) -> Result<Index, OtaError> {
+        self.read_index_with(Ok)
+    }
+
+    /// [`Store::read_index`], and then `then` on the index, under the same shared lock: no change comes between (the
+    /// load of a server reads the index and verifies its updates in one hold).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::read_index`], and of `then`.
+    pub fn read_index_with<R>(&self, then: impl FnOnce(Index) -> Result<R, OtaError>) -> Result<R, OtaError> {
+        let _shared = self.lock_shared()?;
+        then(self.read_index_unlocked(Strict::Yes)?.0)
+    }
+
+    /// The index for `ota status` (shared lock): a release that names a damaged update does not stop the read; each
+    /// one is a [`Damage`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::read_index`] but the damaged updates.
+    pub fn status(&self) -> Result<(Index, Vec<Damage>), OtaError> {
+        let _shared = self.lock_shared()?;
+        self.read_index_unlocked(Strict::No)
+    }
+
+    /// Takes the shared lock of the store, the lock of the readers; none when the store does not exist (nothing to
+    /// read, and a reader makes no store).
+    fn lock_shared(&self) -> Result<Option<std::fs::File>, OtaError> {
+        if std::fs::symlink_metadata(&self.root).is_err() {
+            return Ok(None);
+        }
+        let path = self.root.join("lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io("open", &path))?;
+        file.lock_shared().map_err(io("lock", &path))?;
+        Ok(Some(file))
+    }
+
+    /// The index with its checks, for a caller that holds a lock. With [`Strict::Yes`] a damaged update is
+    /// [`OtaError::StoreInvalid`]; with [`Strict::No`] it is a [`Damage`] of the result.
+    fn read_index_unlocked(&self, strict: Strict) -> Result<(Index, Vec<Damage>), OtaError> {
         let path = self.root.join(INDEX);
         let invalid = |reason: String| OtaError::StoreInvalid { dir: path.clone(), reason };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Index::empty()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Index::empty(), Vec::new())),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(invalid(error.to_string())),
             Err(error) => return Err(io("read", &path)(error)),
         };
+        read_hold(&self.root);
         no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
         let index: Index = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
         index.check().map_err(&invalid)?;
-        self.check_filed(&index).map_err(invalid)?;
-        Ok(index)
+        let damaged = self.damaged(&index);
+        if strict == Strict::Yes
+            && let Some(first) = damaged.first()
+        {
+            return Err(invalid(first.reason.clone()));
+        }
+        Ok((index, damaged))
     }
 
-    /// Each release of the index names an update of the store whose `native.json` has the platform and the
-    /// fingerprint of its line and the bundle id of the release. Reads each `native.json`, and no other file: the files
-    /// of an update are verified where they are served ([`Store::verify_update`]).
-    fn check_filed(&self, index: &Index) -> Result<(), String> {
-        for platforms in index.channels.values() {
+    /// Each release of the index that does not name an update of the store whose `native.json` has the platform and
+    /// the fingerprint of its line and the bundle id of the release. Reads each `native.json`, and no other file: the
+    /// files of an update are verified where they are served ([`Store::verify_update`]).
+    fn damaged(&self, index: &Index) -> Vec<Damage> {
+        let mut damaged = Vec::new();
+        for (channel, platforms) in &index.channels {
             for (platform, lines) in platforms {
+                // `Index::check` checked the key.
+                let Ok(platform_kind) = platform.parse::<Platform>() else { continue };
                 for (fingerprint, line) in lines {
                     for release in &line.releases {
-                        let id = &release.update_id;
-                        let path = self.update_dir(id).join("native.json");
-                        let text = std::fs::read_to_string(&path).map_err(|error| {
-                            format!("{platform} {fingerprint} names the update {id}, which the store does not hold ({error})")
-                        })?;
-                        let native: NativeManifest = serde_json::from_str(&text)
-                            .map_err(|error| format!("the native.json of the update {id} does not read: {error}"))?;
-                        if native.platform != *platform || native.fingerprint.as_deref() != Some(fingerprint.as_str()) {
-                            return Err(format!(
-                                "the update {id} is filed under {platform} {fingerprint}, but it is a bundle of {} {}",
-                                native.platform,
-                                native.fingerprint.as_deref().unwrap_or("no fingerprint")
-                            ));
-                        }
-                        if native.bundle_id != release.bundle_id {
-                            return Err(format!(
-                                "the release of {id} has the bundle id {}, its native.json {}",
-                                release.bundle_id, native.bundle_id
-                            ));
+                        if let Err(reason) = self.filed(platform, fingerprint, release) {
+                            damaged.push(Damage {
+                                channel: channel.clone(),
+                                platform: platform_kind,
+                                fingerprint: fingerprint.clone(),
+                                update_id: release.update_id.clone(),
+                                reason,
+                            });
                         }
                     }
                 }
             }
+        }
+        damaged
+    }
+
+    /// Whether the update of `release` is in the store under `platform` and `fingerprint`, with its bundle id.
+    fn filed(&self, platform: &str, fingerprint: &str, release: &Release) -> Result<(), String> {
+        let id = &release.update_id;
+        let path = self.update_dir(id).join("native.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{platform} {fingerprint} names the update {id}, which the store does not hold ({error})"))?;
+        let native: NativeManifest =
+            serde_json::from_str(&text).map_err(|error| format!("the native.json of the update {id} does not read: {error}"))?;
+        if native.platform != platform || native.fingerprint.as_deref() != Some(fingerprint) {
+            return Err(format!(
+                "the update {id} is filed under {platform} {fingerprint}, but it is a bundle of {} {}",
+                native.platform,
+                native.fingerprint.as_deref().unwrap_or("no fingerprint")
+            ));
+        }
+        if native.bundle_id != release.bundle_id {
+            return Err(format!("the release of {id} has the bundle id {}, its native.json {}", release.bundle_id, native.bundle_id));
         }
         Ok(())
     }
@@ -875,7 +1019,8 @@ impl Store {
 
     /// [`Store::release`] for a caller that holds the lock.
     fn release_locked(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
-        let mut index = self.read_index()?;
+        // A publish stays strict: it does not add to a store that names a damaged update.
+        let (mut index, _) = self.read_index_unlocked(Strict::Yes)?;
         let (native, _) = self.verify_update(update_id)?;
         let dir = self.update_dir(update_id);
         let platform = native.platform.parse::<Platform>().map_err(|reason| OtaError::StoreInvalid { dir: dir.clone(), reason })?;
@@ -948,9 +1093,15 @@ impl Store {
         to: Option<&str>,
     ) -> Result<Released, OtaError> {
         let _lock = self.lock()?;
-        let mut index = self.read_index()?;
+        // A damaged update of another release does not block a rollback; the target must be in the store (below).
+        let (mut index, damaged) = self.read_index_unlocked(Strict::No)?;
         let where_ = format!("{} {platform}", channel.as_str());
-        let no_line = || OtaError::NoEarlierRelease { what: format!("the index has no release for {where_}") };
+        let no_line = || match fingerprint {
+            Some(fingerprint) => {
+                OtaError::UnknownLine { channel: channel.as_str().to_string(), platform, fingerprint: fingerprint.to_string() }
+            }
+            None => OtaError::NoEarlierRelease { what: format!("the channel {} has no release for {platform}", channel.as_str()) },
+        };
         let lines =
             index.channels.get_mut(channel.as_str()).and_then(|platforms| platforms.get_mut(platform.as_str())).ok_or_else(no_line)?;
         let fingerprint = match fingerprint {
@@ -958,7 +1109,10 @@ impl Store {
             None => {
                 let active: Vec<&String> = lines.iter().filter(|(_, line)| line.active).map(|(fingerprint, _)| fingerprint).collect();
                 match active.as_slice() {
-                    [] => return Err(no_line()),
+                    [] => {
+                        let retired = lines.keys().map(String::as_str).collect::<Vec<_>>().join(", ");
+                        return Err(OtaError::LineRetired { what: format!("each line of {where_} is retired ({retired})") });
+                    }
                     [one] => (*one).clone(),
                     many => {
                         let list = many.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(", ");
@@ -969,9 +1123,14 @@ impl Store {
                 }
             }
         };
-        let line = lines
-            .get_mut(&fingerprint)
-            .ok_or_else(|| OtaError::NoEarlierRelease { what: format!("the index has no release for {where_} {fingerprint}") })?;
+        let line = lines.get_mut(&fingerprint).ok_or_else(|| OtaError::UnknownLine {
+            channel: channel.as_str().to_string(),
+            platform,
+            fingerprint: fingerprint.clone(),
+        })?;
+        if !line.active {
+            return Err(OtaError::LineRetired { what: format!("the line {where_} {fingerprint} is retired") });
+        }
         let position = line.releases.iter().position(|release| release.update_id == line.current);
         let target = match to {
             Some(to) => {
@@ -990,6 +1149,9 @@ impl Store {
                 }
             },
         };
+        if let Some(damage) = damaged.iter().find(|damage| damage.update_id == target) {
+            return Err(OtaError::StoreInvalid { dir: self.update_dir(&target), reason: damage.reason.clone() });
+        }
         let changed = line.current != target;
         line.current.clone_from(&target);
         let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current: target, changed };
@@ -1009,7 +1171,8 @@ impl Store {
     /// [`OtaError::UnknownLine`] when the index has no such line; [`OtaError::StoreInvalid`]; [`OtaError::Io`].
     pub fn retire(&self, channel: &Channel, platform: Platform, fingerprint: &str) -> Result<(), OtaError> {
         let _lock = self.lock()?;
-        let mut index = self.read_index()?;
+        // A damaged update does not block a retire (review of Task 13).
+        let (mut index, _) = self.read_index_unlocked(Strict::No)?;
         let line = index
             .channels
             .get_mut(channel.as_str())
@@ -1053,7 +1216,7 @@ impl Store {
         let record = LinkedSet::from_json(&record.to_json()).map_err(OtaError::LinkSet)?;
         let _lock = self.lock()?;
         // A record changes what a server may serve: the change bumps the generation of the index.
-        let mut index = self.read_index()?;
+        let (mut index, _) = self.read_index_unlocked(Strict::No)?;
         if let Some(held) = self.ios_binary(fingerprint)? {
             if held == record {
                 return self.repair_generation(&index);
@@ -1067,20 +1230,72 @@ impl Store {
                 ),
             }));
         }
+        self.write_record(&path, &record)?;
+        self.commit(&mut index)
+    }
+
+    /// `ota register --replace` (review of Task 13): keeps `record` for `fingerprint` also when the store has another
+    /// record or one that does not read (a damaged disk, a hand edit). Under the lock; a line in `<root>/audit.log`
+    /// says what was replaced. Gives the text of the replaced record, or none when there was none (then it is a
+    /// register).
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::BundleInvalid`] for a fingerprint that is not `[0-9a-f]{20}`; [`OtaError::StoreInvalid`];
+    /// [`OtaError::Io`].
+    pub fn replace_ios_binary(&self, fingerprint: &str, record: &LinkedSet) -> Result<Option<String>, OtaError> {
+        let path = self.record_path(fingerprint)?;
+        let record = LinkedSet::from_json(&record.to_json()).map_err(OtaError::LinkSet)?;
+        let _lock = self.lock()?;
+        let (mut index, _) = self.read_index_unlocked(Strict::No)?;
+        let old = match std::fs::read(&path) {
+            Ok(bytes) => Some(String::from_utf8_lossy(&bytes).trim_end().to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io("read", &path)(error)),
+        };
+        self.write_record(&path, &record)?;
+        if let Some(old) = &old {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            let line = format!(
+                "{} replace ios record {fingerprint}: {} -> {}\n",
+                rfc3339(now),
+                serde_json::Value::from(old.as_str()),
+                record.to_json()
+            );
+            let audit = self.root.join(AUDIT);
+            let new_file = std::fs::symlink_metadata(&audit).is_err();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&audit).map_err(io("open", &audit))?;
+            std::io::Write::write_all(&mut file, line.as_bytes()).map_err(io("write", &audit))?;
+            file.sync_all().map_err(io("sync", &audit))?;
+            if new_file {
+                sync(&self.root)?;
+            }
+            tracing::warn!(
+                fingerprint,
+                old = %crate::build_command::printable(old),
+                new = %record.to_json(),
+                "the link-set record of an iOS binary is replaced"
+            );
+        }
+        self.commit(&mut index)?;
+        Ok(old)
+    }
+
+    /// Writes a link-set record by a `tmp-` file of the store (a stopped write is swept by the next release) and a
+    /// rename, and syncs both directories.
+    fn write_record(&self, path: &Path, record: &LinkedSet) -> Result<(), OtaError> {
         let dir = self.root.join(RECORDS);
         if std::fs::symlink_metadata(&dir).is_err() {
             std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
             sync(&self.root.join("binaries"))?;
             sync(&self.root)?;
         }
-        // The file beside it is a `tmp-` entry of the store: a stopped write is swept by the next release.
         let tmp = self.root.join(format!("tmp-{}", random_hex()));
         std::fs::write(&tmp, format!("{}\n", record.to_json())).map_err(io("write", &tmp))?;
         sync(&tmp)?;
-        std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
+        std::fs::rename(&tmp, path).map_err(io("rename", &tmp))?;
         sync(&dir)?;
-        sync(&self.root)?;
-        self.commit(&mut index)
+        sync(&self.root)
     }
 
     /// The link-set record of an iOS binary of `fingerprint`, or none. Takes no lock: a record is written by a rename.
@@ -1590,5 +1805,50 @@ mod tests {
             store.verify_update(&id).unwrap();
         }
         assert_eq!(STOPPED.get(), 2, "each step was reached");
+    }
+
+    /// Review of Task 13, finding 2: a read of the index holds a shared lock over the read and its checks, so a release
+    /// cannot sweep an update that the read names. The test holds the reader between the read of `index.json` and its
+    /// checks, then starts a release that sweeps the oldest update, and waits until that release ends or waits for the
+    /// lock: only then does the reader go on.
+    #[test]
+    fn a_read_of_the_index_never_sees_an_update_that_a_sweep_deletes() {
+        let work = tempfile::tempdir().unwrap();
+        let data = work.path().join("data");
+        let store = Store::open(&data);
+        for n in 0..MAX_RELEASES {
+            let (dir, id) = bundle(work.path(), &format!("r{n}"));
+            store.import(&dir, PlainJs::Refuse).unwrap();
+            store.release(&Channel::production(), &id, Source::Publish, 1).unwrap();
+        }
+        let (next_dir, next) = bundle(work.path(), "next");
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        *READ_HOLD.lock().unwrap() = Some(ReadHold { root: store.root().to_path_buf(), read: read_tx, go: go_rx });
+        *LOCK_WAIT.lock().unwrap() = Some((store.root().to_path_buf(), event_tx.clone()));
+        let writer_data = data.clone();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| Store::open(&data).read_index());
+            read_rx.recv().expect("the reader read index.json");
+            let writer = scope.spawn(move || {
+                let writer_store = Store::open(&writer_data);
+                let result = writer_store
+                    .import(&next_dir, PlainJs::Refuse)
+                    .and_then(|_| writer_store.release(&Channel::production(), &next, Source::Publish, 2));
+                let _ = event_tx.send("done");
+                result
+            });
+            // The writer ended (no shared lock: it swept), or it waits for the lock of the reader.
+            let event = event_rx.recv().expect("an event of the writer");
+            go_tx.send(()).unwrap();
+            let read = reader.join().unwrap();
+            let written = writer.join().unwrap();
+            *READ_HOLD.lock().unwrap() = None;
+            *LOCK_WAIT.lock().unwrap() = None;
+            assert_eq!(event, "blocked", "the release waited for the reader");
+            read.unwrap_or_else(|e| panic!("the read saw a swept update: {e}"));
+            written.unwrap();
+        });
     }
 }

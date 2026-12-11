@@ -661,8 +661,10 @@ fn rollback_with_no_earlier_release_is_refused() {
     // No line at all.
     let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
     assert_eq!(error.code(), "no_earlier_release", "{error}");
+    assert!(error.to_string().contains("no release for android"), "{error}");
+    // A fingerprint that has no line is named (review of Task 13, finding 4).
     let error = store.rollback(&production(), Platform::Android, Some(FINGERPRINT), None).unwrap_err();
-    assert_eq!(error.code(), "no_earlier_release", "{error}");
+    assert_eq!(error.code(), "ota_unknown_line", "{error}");
     import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "only", Source::Publish);
     let before = std::fs::read(store.root().join("index.json")).unwrap();
     let error = store.rollback(&production(), Platform::Android, None, None).unwrap_err();
@@ -910,4 +912,75 @@ fn a_call_under_the_lock_repairs_a_stale_generation_file() {
     // A file that does not read is the store's fault.
     std::fs::write(store.root().join("generation"), "x").unwrap();
     assert_eq!(store.generation().unwrap_err().code(), "ota_store_invalid");
+}
+
+/// Review of Task 13, finding 4: a rollback of a retired line is `line_retired`, with a fingerprint or without one.
+#[test]
+fn a_rollback_of_a_retired_line_is_line_retired() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    three_releases(&store, work.path());
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    let before = std::fs::read(store.root().join("index.json")).unwrap();
+    for fingerprint in [Some(FINGERPRINT), None] {
+        let error = store.rollback(&production(), Platform::Android, fingerprint, None).unwrap_err();
+        assert_eq!(error.code(), "line_retired", "{fingerprint:?}: {error}");
+        assert!(error.to_string().contains(FINGERPRINT), "{error}");
+    }
+    assert_eq!(std::fs::read(store.root().join("index.json")).unwrap(), before);
+    // A publish sets the line active again, and then it rolls back.
+    import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "d", Source::Publish);
+    store.rollback(&production(), Platform::Android, None, None).unwrap();
+}
+
+/// Review of Task 13, finding 3: a line whose update lost its `native.json` does not block `retire`, `rollback` to
+/// another release, or the status; a publish and the server stay strict.
+#[test]
+fn retire_rollback_and_status_work_beside_a_damaged_update() {
+    let work = tempfile::tempdir().unwrap();
+    let store = open_store(&work.path().join("data"));
+    let [a, b, c] = three_releases(&store, work.path());
+    std::fs::remove_file(store.update_dir(&a).join("native.json")).unwrap();
+    assert_eq!(store.read_index().unwrap_err().code(), "ota_store_invalid", "a strict read");
+    let (index, damaged) = store.status().unwrap();
+    assert_eq!(index.channels["production"]["android"][FINGERPRINT].current, c);
+    assert_eq!(damaged.len(), 1, "{damaged:?}");
+    assert_eq!(
+        (damaged[0].channel.as_str(), damaged[0].platform, damaged[0].fingerprint.as_str(), damaged[0].update_id.as_str()),
+        ("production", Platform::Android, FINGERPRINT, a.as_str())
+    );
+    assert!(damaged[0].reason.contains(&a), "{damaged:?}");
+    assert_eq!(store.rollback(&production(), Platform::Android, None, None).unwrap().current, b);
+    let error = store.rollback(&production(), Platform::Android, None, Some(&a)).unwrap_err();
+    assert_eq!(error.code(), "ota_store_invalid", "the target must be in the store: {error}");
+    store.retire(&production(), Platform::Android, FINGERPRINT).unwrap();
+    assert!(!store.status().unwrap().0.channels["production"]["android"][FINGERPRINT].active);
+    let dir = work.path().join("e");
+    std::fs::create_dir_all(&dir).unwrap();
+    hbc_bundle(&dir, "android", Some(FINGERPRINT), "e", 99);
+    let error = store.import_and_release(&dir, PlainJs::Refuse, &production(), Source::Publish, NOW).unwrap_err();
+    assert_eq!(error.code(), "ota_store_invalid", "a publish stays strict: {error}");
+}
+
+/// Review of Task 13, finding 5: a damaged record is replaced by `replace_ios_binary`, under the lock, with a line in
+/// the audit file; the generation moves.
+#[test]
+fn a_damaged_record_is_replaced_with_an_audit_line() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let path = store.root().join(format!("binaries/ios/{FINGERPRINT}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    assert_eq!(store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap_err().code(), "ios_link_set_invalid");
+    let generation = store.generation().unwrap();
+    let old = store.replace_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    assert_eq!(old.as_deref(), Some("{"), "the text of the damaged record");
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(groups(&["maps"])));
+    assert_eq!(store.generation().unwrap(), generation + 1);
+    let audit = std::fs::read_to_string(store.root().join("audit.log")).unwrap();
+    assert_eq!(audit.lines().count(), 1, "{audit}");
+    assert!(audit.contains(FINGERPRINT) && audit.contains("replace") && audit.contains("maps"), "{audit}");
+    // A replace with no record is a register: no audit line.
+    assert_eq!(store.replace_ios_binary(OTHER_FINGERPRINT, &LinkedSet::All).unwrap(), None);
+    assert_eq!(std::fs::read_to_string(store.root().join("audit.log")).unwrap().lines().count(), 1);
 }

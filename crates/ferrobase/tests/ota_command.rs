@@ -273,3 +273,61 @@ fn the_text_status_marks_the_current_release() {
     let output = ota(&["status", "--data", text(&data)]);
     assert_eq!(stdout(&output), expected);
 }
+
+/// Review of Task 13, finding 3: a line whose update lost its `native.json` shows as damaged; `status` and `retire`
+/// still work, and a publish is refused.
+#[test]
+fn the_status_marks_a_damaged_line_and_retire_still_works() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let a = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
+    publish(&data, &bundle(work.path(), "b", "android", Some(FINGERPRINT)), &[]);
+    let a_id = a["updateId"].as_str().unwrap();
+    std::fs::remove_file(data.join("ota/updates").join(a_id).join("native.json")).unwrap();
+    let output = ota(&["status", "--data", text(&data)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let first = stdout(&output).lines().next().unwrap().to_string();
+    assert_eq!(first, format!("production android {FINGERPRINT} active damaged"));
+    assert!(stderr(&output).contains("warning:") && stderr(&output).contains(a_id), "{}", stderr(&output));
+    let output = ota(&["status", "--data", text(&data), "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    serde_json::from_str::<Index>(&stdout(&output)).unwrap();
+    let output = ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", FINGERPRINT, "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let output = ota(&[
+        "publish",
+        "--data",
+        text(&data),
+        "--bundle",
+        text(&bundle(work.path(), "c", "android", Some(FINGERPRINT))),
+        "--allow-plain-js",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json(&output)["error"]["code"], "ota_store_invalid");
+}
+
+/// Review of Task 13, finding 5: `register --replace` replaces a damaged record, with a warning and an audit line.
+#[test]
+fn register_replace_replaces_a_damaged_record() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let record = work.path().join("record.json");
+    std::fs::write(&record, r#"{"groups": [], "frameworks": []}"#).unwrap();
+    let stored = data.join(format!("ota/binaries/ios/{OTHER_FINGERPRINT}.json"));
+    std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    std::fs::write(&stored, "{").unwrap();
+    let args = ["register", "--data", text(&data), "--fingerprint", OTHER_FINGERPRINT, "--record", text(&record), "--json"];
+    let output = ota(&args);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json(&output)["error"]["code"], "ios_link_set_invalid");
+    let mut replace = args.to_vec();
+    replace.push("--replace");
+    let output = ota(&replace);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(json(&output)["replaced"], "{");
+    assert!(stderr(&output).contains("warning:") && stderr(&output).contains("replaced"), "{}", stderr(&output));
+    let audit = std::fs::read_to_string(data.join("ota/audit.log")).unwrap();
+    assert_eq!(audit.lines().count(), 1, "{audit}");
+    assert_eq!(std::fs::read_to_string(&stored).unwrap(), "{\"groups\":[],\"frameworks\":[]}\n");
+}

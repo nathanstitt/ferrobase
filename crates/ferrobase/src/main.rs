@@ -311,6 +311,10 @@ enum OtaCommand {
         /// The record file: "all", or {"groups": [...], "frameworks": [...]}.
         #[arg(long)]
         record: PathBuf,
+        /// Replace the record that the store has for this fingerprint (also one that does not read), with a warning
+        /// and a line in <data>/ota/audit.log.
+        #[arg(long)]
+        replace: bool,
         /// Print one JSON object.
         #[arg(long)]
         json: bool,
@@ -630,7 +634,9 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                     ota::retire(&data, &channel, platform, &fingerprint, json)
                 }
                 OtaCommand::Status { data, json } => ota::status(&data, json),
-                OtaCommand::Register { data, fingerprint, record, json } => ota::register(&data, &fingerprint, &record, json),
+                OtaCommand::Register { data, fingerprint, record, replace, json } => {
+                    ota::register(&data, &fingerprint, &record, replace, json)
+                }
             })
         }
         Command::Serve {

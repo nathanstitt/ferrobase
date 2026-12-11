@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::build_command::{json_line, printable_lines};
 use crate::migrate::Outcome;
-use crate::ota::{Channel, Index, OtaError, PlainJs, Released, Source, Store};
+use crate::ota::{Channel, Damage, Index, OtaError, PlainJs, Released, Source, Store};
 
 /// What `ota publish` releases.
 #[derive(Debug, Clone)]
@@ -99,24 +99,44 @@ pub fn retire(data: &Path, channel: &Channel, platform: Platform, fingerprint: &
 /// release, with `*` at the current one.
 #[must_use]
 pub fn status(data: &Path, json: bool) -> Outcome {
-    match Store::open(data).read_index() {
-        Ok(index) if json => match serde_json::to_value(&index) {
-            Ok(value) => done(true, &value, ""),
+    let (index, damaged) = match Store::open(data).status() {
+        Ok(read) => read,
+        Err(error) => return failed(json, &error),
+    };
+    // A release whose update is damaged does not stop the status (review of Task 13): its line is marked, and each one
+    // is a warning line.
+    let warnings: String = damaged
+        .iter()
+        .map(|damage| {
+            format!(
+                "warning: {} {} {} is damaged: {}\n",
+                damage.channel,
+                damage.platform,
+                damage.fingerprint,
+                printable_lines(&damage.reason)
+            )
+        })
+        .collect();
+    if json {
+        return match serde_json::to_value(&index) {
+            Ok(value) => Outcome { stderr: warnings, ..done(true, &value, "") },
             Err(error) => failed(true, &OtaError::Io { action: "write", path: data.join("ota/index.json"), source: error.into() }),
-        },
-        Ok(index) => Outcome { code: 0, stdout: printable_lines(&status_text(&index)), stderr: String::new() },
-        Err(error) => failed(json, &error),
+        };
     }
+    Outcome { code: 0, stdout: printable_lines(&status_text(&index, &damaged)), stderr: warnings }
 }
 
-/// The text of `ota status`.
-fn status_text(index: &Index) -> String {
+/// The text of `ota status`; a line with a damaged release ends with `damaged`.
+fn status_text(index: &Index, damaged: &[Damage]) -> String {
     let mut text = String::new();
     for (channel, platforms) in &index.channels {
         for (platform, lines) in platforms {
             for (fingerprint, line) in lines {
                 let state = if line.active { "active" } else { "inactive" };
-                text.push_str(&format!("{channel} {platform} {fingerprint} {state}\n"));
+                let damage =
+                    damaged.iter().any(|d| d.channel == *channel && d.platform.as_str() == platform && d.fingerprint == *fingerprint);
+                let mark = if damage { " damaged" } else { "" };
+                text.push_str(&format!("{channel} {platform} {fingerprint} {state}{mark}\n"));
                 for release in &line.releases {
                     let mark = if release.update_id == line.current { "*" } else { " " };
                     let source = match release.source {
@@ -134,7 +154,7 @@ fn status_text(index: &Index) -> String {
 /// `ota register`: keeps the link-set record of an iOS binary (the file that `ota embed` wrote for it) under its
 /// fingerprint.
 #[must_use]
-pub fn register(data: &Path, fingerprint: &str, record: &Path, json: bool) -> Outcome {
+pub fn register(data: &Path, fingerprint: &str, record: &Path, replace: bool, json: bool) -> Outcome {
     let invalid =
         |reason: String| OtaError::LinkSet(ferrobase_build::BuildError::IosLinkSetInvalid { file: record.display().to_string(), reason });
     let read = std::fs::read_to_string(record)
@@ -144,10 +164,28 @@ pub fn register(data: &Path, fingerprint: &str, record: &Path, json: bool) -> Ou
             serde_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
         })
         .and_then(|value| LinkedSet::from_json(&value).map_err(OtaError::LinkSet));
-    match read.and_then(|set| Store::open(data).register_ios_binary(fingerprint, &set).map(|()| set)) {
-        Ok(set) => {
-            let value = json!({"fingerprint": fingerprint, "record": set.to_json()});
-            done(json, &value, &format!("ios {fingerprint}: the record {}", set.to_json()))
+    let store = Store::open(data);
+    let written = read.and_then(|set| {
+        let replaced = if replace {
+            store.replace_ios_binary(fingerprint, &set)?
+        } else {
+            store.register_ios_binary(fingerprint, &set).map(|()| None)?
+        };
+        Ok((set, replaced))
+    });
+    match written {
+        Ok((set, replaced)) => {
+            let mut value = json!({"fingerprint": fingerprint, "record": set.to_json()});
+            let line = format!("ios {fingerprint}: the record {}", set.to_json());
+            let Some(old) = replaced else { return done(json, &value, &line) };
+            // `--replace` of a record that the store had: a warning, and the audit file of the store has a line.
+            value["replaced"] = json!(old);
+            let stderr = format!(
+                "warning: the record of {fingerprint} replaced {} (a line is in {})\n",
+                printable_lines(&old),
+                data.join("ota/audit.log").display()
+            );
+            Outcome { stderr, ..done(json, &value, &line) }
         }
         Err(error) => failed(json, &error),
     }

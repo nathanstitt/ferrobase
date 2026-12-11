@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use ferrobase_build::{NativeManifest, Platform, asset_hash, check_linked};
 use tokio::io::AsyncReadExt;
 
-use super::store::{Channel, OtaError, PlainJs, Store};
+use super::store::{Channel, Index, OtaError, PlainJs, Store};
 use crate::build_command::printable;
 use crate::static_files::{matches_etag, server_error};
 
@@ -369,7 +369,11 @@ fn verify(store: &Store, id: &str, plain_js: PlainJs) -> Result<Arc<Verified>, O
 /// The loaded index of `store` at `generation`: each update that `previous` did not hold is verified, and each iOS
 /// update is checked against the link-set record of its fingerprint.
 fn build(store: &Store, plain_js: PlainJs, generation: u64, previous: &Loaded) -> Result<Loaded, OtaError> {
-    let index = store.read_index()?;
+    // One shared lock over the read of the index and the verification of its updates: no sweep comes between.
+    store.read_index_with(|index| build_from(store, plain_js, generation, previous, &index))
+}
+
+fn build_from(store: &Store, plain_js: PlainJs, generation: u64, previous: &Loaded, index: &Index) -> Result<Loaded, OtaError> {
     let mut loaded = Loaded { generation, ..Loaded::default() };
     for (channel, platforms) in &index.channels {
         for (platform_name, lines) in platforms {
