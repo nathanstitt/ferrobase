@@ -30,6 +30,11 @@ export default function setup(): () => void {
         cpSync(join(import.meta.dirname, 'fixtures', name, 'schema.ts'), join(target, 'schema.ts'))
         execFileSync(binary, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
+    // The web app is built once for the run: each test server serves this directory (`serve --prebuilt`) and builds
+    // only its schemas and server code at a start.
+    const web = join(copyRoot, 'web')
+    execFileSync(binary, ['build', '--app', app, '--out', web], { stdio: ['ignore', 'ignore', 'inherit'] })
     process.env.FERROBASE_TEST_APP = app
+    process.env.FERROBASE_TEST_WEB = web
     return () => rmSync(copyRoot, { recursive: true, force: true })
 }
