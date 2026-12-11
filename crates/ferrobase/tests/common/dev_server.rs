@@ -18,12 +18,20 @@ use super::common::{EXAMPLE, copy_dir, dev_users, ferrobase};
 pub const DEV_FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../e2e/fixture-dev");
 
 /// A copy of the dev fixture in `<dir>/app` and the path of an empty data directory `<dir>/data`; the copy's
-/// `node_modules` is a link to the example's. Returns the directory, the app (canonical) and the data directory.
+/// `node_modules` has a link to each entry of the example's, and `tailwindcss` of the uniwind fixture of the build crate
+/// (the stylesheet of the fixture has Tailwind). Returns the directory, the app (canonical) and the data directory.
 pub fn dev_copy() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let app = dir.path().join("app");
     copy_dir(Path::new(DEV_FIXTURE), &app);
-    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
+    let modules = app.join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(Path::new(EXAMPLE).join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    let tailwind = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-uniwind/node_modules/tailwindcss");
+    std::os::unix::fs::symlink(tailwind.canonicalize().unwrap(), modules.join("tailwindcss")).unwrap();
     let app = app.canonicalize().unwrap();
     let data = dir.path().join("data");
     (dir, app, data)

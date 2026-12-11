@@ -64,7 +64,7 @@ globalThis.__ferrobase_dev__ = {
 };
 ";
 
-/// The globals that the preamble sets in a page with Fast Refresh.
+/// The globals that the refresh script and the dev runtime set in a page with Fast Refresh.
 const REFRESH_GLOBALS: &str = r"
 globalThis.$RefreshReg$ = () => {};
 globalThis.$RefreshSig$ = () => () => {};
@@ -100,6 +100,14 @@ impl Page {
                 declared.push(Module::declare(ctx.clone(), name.as_str(), output.files[name].to_vec()).catch(&ctx).unwrap());
             }
             let promise = Module::evaluate(ctx.clone(), output.entry.as_str(), output.files[&output.entry].to_vec()).catch(&ctx).unwrap();
+            promise.finish::<()>().catch(&ctx).unwrap();
+        });
+    }
+
+    /// Runs `code` as the module `name` (the refresh script of the dev page), with each job it queues.
+    fn run_module(&self, name: &str, code: &str) {
+        self.context.with(|ctx| {
+            let promise = Module::evaluate(ctx.clone(), name, code.as_bytes().to_vec()).catch(&ctx).unwrap();
             promise.finish::<()>().catch(&ctx).unwrap();
         });
     }
@@ -303,21 +311,26 @@ globalThis.console = {
 };
 ";
 
-/// Required by the review of Task 14 (Tasks 27 and 28): the entry of a dev build with the real preamble and the real
-/// `react-refresh` (the example's) runs with this runtime: the preamble puts the refresh runtime into React's global
-/// hook and gives it to the dev runtime, `$RefreshReg$` reaches the runtime for the component of app code, and no
-/// exception goes out (an exception fails `run_entry`) and nothing is written to the console.
+/// Required by the review of Task 14 (Tasks 27 and 28), and the blocker fix of Task 30 (spec 22): the refresh script
+/// with the real `react-refresh` (the example's) runs as a module before the entry, as the dev page has it. It puts the
+/// refresh runtime into React's global hook and keeps it for the dev runtime, which takes it when it starts;
+/// `$RefreshReg$` reaches the runtime for the component of app code, and no exception goes out (an exception fails
+/// `run_entry`) and nothing is written to the console. The entry holds no preamble.
 #[tokio::test]
-async fn the_real_preamble_and_react_refresh_run_with_this_runtime() {
+async fn the_refresh_script_and_react_refresh_run_with_this_runtime() {
     let app = App::of("tests/fixture-dev-react");
     let (dev, task) = DevWeb::start_plain_for_tests(&app.root, "main.jsx", options(true)).await.unwrap();
     assert!(dev.fast_refresh(), "the app has react-refresh: Fast Refresh is on");
+    let script = dev.refresh_script().expect("a build with Fast Refresh has a refresh script");
+    let output = output(&task);
+    assert!(!String::from_utf8_lossy(&output.files[&output.entry]).contains("ferrobase-preamble"), "the entry has a preamble");
     let page = Page::new(REACT_PRELUDE);
-    page.run_entry(output(&task));
+    page.run_module("refresh.js", &script);
+    page.run_entry(output);
     assert_eq!(page.json("globalThis.__runs"), serde_json::json!(["Comp.jsx", "main.jsx"]));
     // The component of app code reached the runtime through `$RefreshReg$`.
     assert_eq!(page.json("globalThis.__registered"), serde_json::json!([["function", "Comp"]]));
-    // The runtime holds React's refresh runtime, which the preamble put into React's global hook.
+    // The runtime holds React's refresh runtime, which the refresh script put into React's global hook.
     let refresh = "__rolldown_runtime__.refresh";
     assert_eq!(page.json(&format!("typeof {refresh}.performReactRefresh")), "function");
     assert_eq!(page.json(&format!("$RefreshSig$ === {refresh}.createSignatureFunctionForTransform")), true);
@@ -341,7 +354,7 @@ async fn a_build_with_fast_refresh_runs_with_this_runtime() {
 
 /// The prelude of the Fast Refresh tests. The shell's `load` evaluates the code that the test stored under the URL (a
 /// URL with no stored code rejects). A stub refresh runtime goes to the dev runtime when Rolldown's runtime module makes
-/// it, before any module runs, as the preamble does in a page.
+/// it, before any module runs, as the refresh script of a page gives it.
 const FAST_PRELUDE: &str = r"
 globalThis.__ferrobase_dev__.patches = {};
 globalThis.__ferrobase_dev__.load = function (url) {
@@ -369,6 +382,60 @@ Object.defineProperty(globalThis, '__rolldown_runtime__', {
     },
 });
 ";
+
+/// The prelude of a native host (ruling for part 5e): the refresh runtime is in `__ferrobase_refresh__` only after
+/// Rolldown's runtime chunk made the dev runtime (a native preamble is the entry's first import), and no one calls
+/// `setRefresh`. The shell's `load` is that of [`FAST_PRELUDE`].
+const LATE_REFRESH_PRELUDE: &str = r"
+globalThis.__ferrobase_dev__.patches = {};
+globalThis.__ferrobase_dev__.load = function (url) {
+    this.loads.push(url);
+    const code = this.patches[url];
+    if (code === undefined) return Promise.reject(new Error('no patch at ' + url));
+    (0, eval)(code);
+    return Promise.resolve();
+};
+globalThis.$RefreshSig$ = () => () => {};
+globalThis.__refresh = {
+    registered: [],
+    refreshes: 0,
+    register(t, id) { this.registered.push(id) },
+    performReactRefresh() { this.refreshes++ },
+    isLikelyComponentType: (t) => typeof t === 'function' && /^[A-Z]/.test(t.name),
+    createSignatureFunctionForTransform: () => () => {},
+};
+Object.defineProperty(globalThis, '__rolldown_runtime__', {
+    configurable: true,
+    get() { return globalThis.__runtime },
+    set(runtime) {
+        globalThis.__runtime = runtime;
+        globalThis.__ferrobase_refresh__ = globalThis.__refresh;
+    },
+});
+";
+
+/// Ruling for part 5e: the dev runtime reads `__ferrobase_refresh__` when it first needs it, not when its chunk
+/// starts. A refresh runtime that a native preamble sets after the runtime chunk started still registers each component
+/// of the first run, and a component change refreshes.
+#[tokio::test]
+async fn a_refresh_runtime_set_after_the_runtime_started_still_refreshes() {
+    let (app, dev, page, _) = started(true, LATE_REFRESH_PRELUDE).await;
+    assert_eq!(page.json("globalThis.__runs"), serde_json::json!(FIRST_RUNS));
+    assert_eq!(
+        page.json("__rolldown_runtime__.refresh === globalThis.__refresh"),
+        true,
+        "the runtime did not take the late refresh runtime"
+    );
+    assert!(
+        page.json("__refresh.registered").as_array().unwrap().iter().any(|id| id == "Comp.jsx Comp"),
+        "the component of the first run is not registered: {}",
+        page.json("__refresh.registered")
+    );
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", COMP_TWO).await), "refresh");
+    assert_eq!(page.json("__refresh.refreshes"), 1);
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1 2");
+    page.assert_stayed();
+}
 
 /// A page with Fast Refresh that ran the entry of the plain fixture.
 async fn fast() -> (App, DevWeb, Page) {
@@ -811,6 +878,60 @@ export const useLabel = () => 'label 3';
     let text = COMP_TWO.replace("' 2'", "' 4'");
     assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", &text).await), "refresh");
     assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 3 4");
+    page.assert_stayed();
+}
+
+/// Writes each file of `files` (name, text, kind) in one change and gives the patch of the page.
+async fn patch_files(app: &App, dev: &DevWeb, files: &[(&str, &str, ChangeKind)]) -> Patch {
+    let mut changes = Vec::new();
+    for (name, text, kind) in files {
+        let path = app.root.join(name);
+        std::fs::write(&path, text).unwrap();
+        changes.push(FileChange { path, kind: *kind });
+    }
+    let task = dev.change(&changes).await;
+    match task.updates.as_slice() {
+        [ClientUpdate::Patch { client, patch }] if client == CLIENT => patch.clone(),
+        other => panic!("the page must get one patch: {other:#?}"),
+    }
+}
+
+/// Review 30, item 1 (probes N1 and N2): a module that an update imports for the first time, and that throws, is
+/// pending. Its half run leaves the module cache, so no later run uses it; the next update runs it again, and its fix
+/// refreshes.
+#[tokio::test]
+async fn a_new_module_that_throws_is_pending_and_its_half_run_is_never_used() {
+    let (app, dev, page) = fast().await;
+    let y = |body: &str| format!("(globalThis.__runs ??= []).push('y.js');\n{body}\nexport const y = 'y';\n");
+    let comp = |v: &str| {
+        format!(
+            "import {{ useLabel }} from './hook.js';
+import {{ y }} from './y.js';
+(globalThis.__runs ??= []).push('Comp.jsx');
+export function Comp() {{ return useLabel() + y + '{v}' }}
+"
+        )
+    };
+    let first = patch_files(
+        &app,
+        &dev,
+        &[("y.js", &y("throw new Error('Y_THROWS');"), ChangeKind::Create), ("Comp.jsx", &comp(" 2"), ChangeKind::Update)],
+    )
+    .await;
+    assert_eq!(page.apply(&first), "none");
+    assert_eq!(page.json("__rolldown_runtime__.isExecuted('y.js')"), false, "the half run of y.js is in the module cache");
+    assert_eq!(page.json("__rolldown_runtime__.pending.has('y.js')"), true, "y.js is not pending");
+    page.run_script("__ferrobase_dev__.errors = [];");
+    let from = page_len(&page, "globalThis.__runs");
+    // A change of the boundary alone: y.js runs again (and throws again); it is never used half run.
+    assert_eq!(page.apply(&patch(&app, &dev, "Comp.jsx", &comp(" 3")).await), "none", "the half run y.js was used");
+    assert!(page.runs_after(from).as_array().unwrap().iter().any(|id| id == "y.js"), "y.js did not run again");
+    assert!(error_messages(&page).iter().any(|m| m.contains("Y_THROWS")), "{:?}", error_messages(&page));
+    page.run_script("__ferrobase_dev__.errors = [];");
+    // The fix of y.js refreshes, and the boundary has the new code of both.
+    assert_eq!(page.apply(&patch(&app, &dev, "y.js", &y("")).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 1y 3");
+    assert_eq!(page.json("__ferrobase_dev__.errors"), serde_json::json!([]));
     page.assert_stayed();
 }
 

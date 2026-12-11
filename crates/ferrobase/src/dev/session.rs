@@ -95,10 +95,6 @@ enum BackendThread {
     Stop(tokio::task::JoinHandle<Result<(), StopError>>),
 }
 
-/// The hold of the first web build: the sender that tells the test, and the receiver of its release.
-#[cfg(feature = "test-support")]
-type FirstBuildHold = Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
-
 /// The test hooks of the starts of a backend: they exist before the first start.
 #[cfg(feature = "test-support")]
 #[derive(Clone)]
@@ -110,8 +106,12 @@ struct ThreadHooks {
     /// The number of cancelled threads that an end waited for.
     awaited: tokio::sync::watch::Sender<u64>,
     /// A hold of the session before its first web build: the test is told, and the start waits for the release.
-    first_build: FirstBuildHold,
+    first_build: Arc<std::sync::Mutex<Option<FirstBuildHold>>>,
 }
+
+/// The hold of [`BackendThreads::hold_first_build`]: the sender that tells the test, the receiver of the release.
+#[cfg(feature = "test-support")]
+type FirstBuildHold = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(feature = "test-support")]
 impl Default for ThreadHooks {
@@ -849,11 +849,15 @@ impl DevSession {
         let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
         let inputs = Arc::new(BackendInputs::load(&app).await?);
+        // Each step that can fail comes before the backend start, so an error here leaves no backend that has no stop
+        // (review 30).
+        let session = session_id()?;
+        let mut layout = layout_of(&app)?;
+        layout.server_read.clone_from(&inputs.read);
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
         let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         let stop_limit = Limit::default();
-        let session = session_id()?;
         let (clients, client_events) = Clients::new(session.clone(), port);
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
         let shared = Shared {
@@ -863,8 +867,6 @@ impl DevSession {
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             lazy,
         };
-        let mut layout = layout_of(&app)?;
-        layout.server_read.clone_from(&inputs.read);
         let mut dev = DevSession {
             app,
             fast_refresh,
@@ -1190,6 +1192,8 @@ impl DevSession {
         let pages = std::mem::take(&mut self.pages);
         match DevWeb::start(&self.app, self.dev_options()).await {
             Ok((web, task)) => {
+                // The page of the next good build runs the refresh script of this engine before its entry (spec 22).
+                write_site(&self.shared.site).set_refresh_script(web.refresh_script().as_deref());
                 // The stale ids are those of the last engine only (review of Task 23): a config batch always gives a new
                 // build number, so a page of an older engine comes back with an older build, which the sockets refuse.
                 self.stale.clear();

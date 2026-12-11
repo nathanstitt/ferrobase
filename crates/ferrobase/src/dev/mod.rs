@@ -232,6 +232,10 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     };
     tokio::select! {
         served = axum::serve(listener, router) => {
+            // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
+            // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
+            // serve loop has no exit today, so no test reaches this branch.)
+            threads.end().await?;
             served.context("the server stopped")?;
             bail!("the server stopped")
         }

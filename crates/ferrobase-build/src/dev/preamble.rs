@@ -1,16 +1,12 @@
-//! The parts of React Fast Refresh that the dev build adds (spec 9, "The dev footer and the preamble"): the refresh
-//! transform of the JSX, the footer at the end of each module of app and package source, and the preamble, a virtual
-//! module that is the first import of the entry.
+//! The parts of React Fast Refresh that dev mode adds (spec 9, "The dev footer and the preamble"; spec 22): the refresh
+//! transform of the JSX, the footer at the end of each module of app and package source, and the refresh script, which
+//! the dev page runs before the entry (it took the place of the preamble module of the entry: the blocker of Task 30).
 use std::path::{Path, PathBuf};
 
 use rolldown::{Either, JsxOptions};
 
 use crate::error::BuildError;
 use crate::sources::node_package_root;
-
-/// The id of the preamble module, and its resolved id.
-pub(crate) const PREAMBLE: &str = "virtual:ferrobase-preamble";
-pub(crate) const PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-preamble";
 
 /// The statement that the build adds at the end of each module of app and package source: it tells the dev runtime
 /// that the `$RefreshReg$` calls that follow belong to this module (spec 11). It follows the last line, so no source
@@ -45,29 +41,58 @@ pub(crate) fn refresh_runtime(app: &Path) -> Result<Option<PathBuf>, BuildError>
     Ok(root(&native, "react-refresh")?.map(|package| runtime_file(&package)).transpose()?.flatten())
 }
 
-/// The canonical `runtime.js` of the package `package` (the export `./runtime` of `react-refresh`), if it is a file.
+/// The canonical `runtime.js` of the package `package` (the export `./runtime` of `react-refresh`), if it and its
+/// development build (which the refresh script holds) are files. A package with no development build is no refresh
+/// runtime: the dev build warns `fast_refresh_unavailable` and runs without Fast Refresh (review 30).
 pub(crate) fn runtime_file(package: &Path) -> Result<Option<PathBuf>, BuildError> {
-    let file = package.join("runtime.js");
+    let Some(found) = existing_file(&package.join("runtime.js"))? else { return Ok(None) };
+    let development = found.parent().unwrap_or(Path::new("")).join(DEVELOPMENT);
+    Ok(existing_file(&development)?.map(|_| found))
+}
+
+/// The canonical path of `file`, if it is a file.
+fn existing_file(file: &Path) -> Result<Option<PathBuf>, BuildError> {
     match file.canonicalize() {
         Ok(found) if found.is_file() => Ok(Some(found)),
         Ok(_) => Ok(None),
         Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
-        Err(source) => Err(BuildError::Io { action: "read", path: file, source }),
+        Err(source) => Err(BuildError::Io { action: "read", path: file.to_path_buf(), source }),
     }
 }
 
-/// The text of the preamble: it imports the refresh runtime at `runtime`, puts it into React's global hook before
-/// `react-dom` starts (fact U2), sets the signature global of the refresh transform, and gives the runtime to the dev
-/// runtime, which sets `$RefreshReg$` (spec 11). It names `globalThis`, not `window`: the same text runs in a page and
-/// in a runtime with no `window` (part 5e).
-pub(crate) fn preamble_module(runtime: &Path) -> String {
-    let specifier = serde_json::Value::String(runtime.to_string_lossy().into_owned());
-    format!(
-        "import RefreshRuntime from {specifier};\n\
+/// The development build of the refresh runtime, which `runtime.js` asks for outside production.
+const DEVELOPMENT: &str = "./cjs/react-refresh-runtime.development.js";
+
+/// The refresh script of the dev page (the blocker fix of Task 30, spec 22, as Vite does): a module script that the page
+/// runs before the entry, so the refresh runtime is in React's global hook before any chunk, a plain shared chunk too,
+/// starts `react-dom`. It holds `runtime` (the `runtime.js` that [`refresh_runtime`] found) and the development build
+/// beside it, each as a CommonJS module, puts the runtime into the hook, sets the signature global of the refresh
+/// transform, and keeps the runtime in `globalThis.__ferrobase_refresh__`, which the dev runtime takes when it starts
+/// (and then sets `$RefreshReg$`, spec 11). It names `globalThis`, not `window`.
+///
+/// # Errors
+///
+/// `BuildError::Io` when `runtime` or its development build cannot be read.
+pub(crate) fn refresh_script(runtime: &Path) -> Result<String, BuildError> {
+    let read = |path: PathBuf| std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path, source });
+    let wrapper = read(runtime.to_path_buf())?;
+    let development = read(runtime.parent().unwrap_or(Path::new("")).join(DEVELOPMENT))?;
+    let wanted = serde_json::Value::String(DEVELOPMENT.to_string());
+    Ok(format!(
+        "// ferrobase dev: React Fast Refresh, before the entry (spec 22).\n\
+         const process = {{ env: {{ NODE_ENV: 'development' }} }};\n\
+         const development = {{ exports: {{}} }};\n\
+         (function (module, exports) {{\n{development}\n}})(development, development.exports);\n\
+         const runtime = {{ exports: {{}} }};\n\
+         (function (module, exports, require) {{\n{wrapper}\n}})(runtime, runtime.exports, (id) => {{\n\
+         \x20   if (id === {wanted}) return development.exports;\n\
+         \x20   throw new Error('ferrobase dev: the refresh runtime asks for ' + id);\n\
+         }});\n\
+         const RefreshRuntime = runtime.exports;\n\
          RefreshRuntime.injectIntoGlobalHook(globalThis);\n\
          globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;\n\
-         globalThis.__rolldown_runtime__.setRefresh(RefreshRuntime);\n"
-    )
+         globalThis.__ferrobase_refresh__ = RefreshRuntime;\n"
+    ))
 }
 
 #[cfg(test)]
@@ -80,6 +105,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"), format!("{{\"name\": \"{name}\"}}")).unwrap();
         std::fs::write(dir.join("runtime.js"), "").unwrap();
+        std::fs::create_dir_all(dir.join("cjs")).unwrap();
+        std::fs::write(dir.join("cjs/react-refresh-runtime.development.js"), "").unwrap();
         dir
     }
 
@@ -113,31 +140,55 @@ mod tests {
         assert_eq!(refresh_runtime(tree.path()).unwrap(), None);
     }
 
-    #[test]
-    fn the_preamble_has_the_four_statements_in_order() {
-        let text = preamble_module(Path::new("/m/node_modules/react-refresh/runtime.js"));
-        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?} in:\n{text}"));
-        let import = at("import RefreshRuntime from \"/m/node_modules/react-refresh/runtime.js\";");
-        let inject = at("RefreshRuntime.injectIntoGlobalHook(globalThis);");
-        let signature = at("globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;");
-        let set = at("globalThis.__rolldown_runtime__.setRefresh(RefreshRuntime);");
-        assert!(import < inject && inject < signature && signature < set, "{text}");
-        // The mark of the spike test of fact U2 is gone (Task 27), and the preamble sets no global of its own.
-        assert!(!text.contains("__hookInjected"), "{text}");
-        assert!(!text.contains("$RefreshReg$"), "the runtime sets $RefreshReg$ in setRefresh:\n{text}");
-        assert_eq!(text.lines().count(), 4, "{text}");
+    /// A `react-refresh` package with the layout of the real one: `runtime.js` asks for the development build in `cjs/`.
+    fn refresh_package(root: &Path) -> PathBuf {
+        let dir = package(root, "react-refresh");
+        std::fs::write(
+            dir.join("runtime.js"),
+            "'use strict';\nif (process.env.NODE_ENV === 'production') {\n  module.exports = require('./cjs/react-refresh-runtime.production.min.js');\n} else {\n  module.exports = require('./cjs/react-refresh-runtime.development.js');\n}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("cjs")).unwrap();
+        std::fs::write(dir.join("cjs/react-refresh-runtime.development.js"), "exports.DEVELOPMENT_MARK = 1;\n").unwrap();
+        dir.join("runtime.js")
     }
 
+    /// The blocker of Task 30 (ruling, spec 22): the refresh script holds the runtime and its development build, then
+    /// puts the runtime into React's hook, sets the signature global, and keeps the runtime for the dev runtime.
     #[test]
-    fn a_path_with_a_quote_is_a_json_string() {
-        let text = preamble_module(Path::new("/a \"b\"\\c/runtime.js"));
-        let first = text.lines().next().unwrap();
-        assert_eq!(first, r#"import RefreshRuntime from "/a \"b\"\\c/runtime.js";"#);
+    fn the_refresh_script_has_the_runtime_then_the_three_statements() {
+        let tree = tempfile::tempdir().unwrap();
+        let runtime = refresh_package(tree.path());
+        let text = refresh_script(&runtime).unwrap();
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?} in:\n{text}"));
+        let development = at("exports.DEVELOPMENT_MARK = 1;");
+        let wrapper = at("module.exports = require('./cjs/react-refresh-runtime.development.js');");
+        let inject = at("RefreshRuntime.injectIntoGlobalHook(globalThis);");
+        let signature = at("globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;");
+        let keep = at("globalThis.__ferrobase_refresh__ = RefreshRuntime;");
+        assert!(development < wrapper && wrapper < inject && inject < signature && signature < keep, "{text}");
+        // The dev runtime sets `$RefreshReg$` when it takes the runtime (`setRefresh`).
+        assert!(!text.contains("$RefreshReg$"), "{text}");
+    }
+
+    /// Review 30, item 5: a `react-refresh` with no development build is no refresh runtime, as an app with none (the
+    /// dev build then warns `fast_refresh_unavailable` and runs without Fast Refresh); the one beside `react-native`
+    /// still counts.
+    #[test]
+    fn a_refresh_runtime_with_no_development_build_is_no_refresh_runtime() {
+        let tree = tempfile::tempdir().unwrap();
+        let app = tree.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let own = refresh_package(&app);
+        std::fs::remove_file(own.parent().unwrap().join("cjs/react-refresh-runtime.development.js")).unwrap();
+        assert_eq!(refresh_runtime(&app).unwrap(), None);
+        let native = package(&app, "react-native");
+        let beside = refresh_package(&native);
+        assert_eq!(refresh_runtime(&app).unwrap(), Some(beside.canonicalize().unwrap()));
     }
 
     #[test]
     fn the_footer_is_one_statement_after_the_last_line() {
         assert_eq!(FOOTER, "\n;import.meta.hot.ferrobaseEnd();");
-        assert_eq!(PREAMBLE_RESOLVED, format!("\0{PREAMBLE}"));
     }
 }

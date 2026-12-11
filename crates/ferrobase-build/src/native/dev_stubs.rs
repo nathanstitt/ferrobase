@@ -40,8 +40,10 @@ pub(crate) fn native_refresh_runtime(app: &Path) -> Result<Option<PathBuf>, Buil
 
 /// The text of the native preamble: imports the runtime at `runtime`, calls `injectIntoGlobalHook(globalThis)`, keeps
 /// the hook that the call made in `globalThis.__ferrobase_refresh_hook` (for the check of fact N4), sets
-/// `globalThis.$RefreshSig$`, and calls `__rolldown_runtime__.setRefresh(runtime)`, which sets `globalThis.$RefreshReg$`
-/// (as the web preamble, `crate::dev::preamble::preamble_module`).
+/// `globalThis.$RefreshSig$`, and keeps the runtime in `globalThis.__ferrobase_refresh__`, as the refresh script of the
+/// web does (`crate::dev::preamble`). The dev runtime takes it from there when it first needs it (`takeRefresh`), and
+/// then sets `globalThis.$RefreshReg$` (plan correction 4, option (a)). A native host has no HTML for a script before
+/// the chunk, so this module of the chunk sets the global, before React Native starts; one copy of `react-refresh`.
 pub(crate) fn native_preamble_module(runtime: &Path) -> String {
     let specifier = serde_json::Value::String(runtime.to_string_lossy().into_owned());
     format!(
@@ -49,7 +51,7 @@ pub(crate) fn native_preamble_module(runtime: &Path) -> String {
          RefreshRuntime.injectIntoGlobalHook(globalThis);\n\
          globalThis.__ferrobase_refresh_hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;\n\
          globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;\n\
-         globalThis.__rolldown_runtime__.setRefresh(RefreshRuntime);\n"
+         globalThis.__ferrobase_refresh__ = RefreshRuntime;\n"
     )
 }
 
@@ -74,6 +76,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"), format!("{{\"name\": \"{name}\"}}")).unwrap();
         std::fs::write(dir.join("runtime.js"), "").unwrap();
+        // 5d (review 30): a refresh runtime needs its development build too.
+        std::fs::create_dir_all(dir.join("cjs")).unwrap();
+        std::fs::write(dir.join("cjs/react-refresh-runtime.development.js"), "").unwrap();
         dir
     }
 
@@ -110,8 +115,10 @@ mod tests {
         let inject = at("RefreshRuntime.injectIntoGlobalHook(globalThis);");
         let kept = at("globalThis.__ferrobase_refresh_hook = globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__;");
         let signature = at("globalThis.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;");
-        let set = at("globalThis.__rolldown_runtime__.setRefresh(RefreshRuntime);");
+        // Correction 4, option (a): the dev runtime takes the refresh runtime from this global when it first needs it.
+        let set = at("globalThis.__ferrobase_refresh__ = RefreshRuntime;");
         assert!(import < inject && inject < kept && kept < signature && signature < set, "{text}");
+        assert!(!text.contains("setRefresh"), "{text}");
         assert_eq!(preamble_import(), format!("import \"{NATIVE_PREAMBLE}\";\n"));
         assert_eq!(NATIVE_PREAMBLE_RESOLVED, format!("\0{NATIVE_PREAMBLE}"));
     }

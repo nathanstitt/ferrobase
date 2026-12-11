@@ -7,9 +7,9 @@
 // The runtime registers the modules, gives the hot contexts, asks the shell for lazy chunks, reports each payload that
 // ran, and applies the `js` part of an update by the Fast Refresh rules of spec 11 (`applyJs`, which the shell calls).
 
-// A module of a library can run before the preamble (its chunk is imported by the entry): the refresh transform
-// calls these two globals at its top level, so they must exist. The preamble replaces them (`$RefreshReg$` through
-// `setRefresh`).
+// The refresh transform calls these two globals at the top level of each module, so they must exist also with no
+// refresh script (no Fast Refresh). The refresh script sets `$RefreshSig$` before this runs; `setRefresh` replaces
+// `$RefreshReg$`.
 globalThis.$RefreshReg$ ??= () => {};
 globalThis.$RefreshSig$ ??= () => (type) => type;
 
@@ -70,6 +70,7 @@ class FerrobaseHotContext {
      * of the source and before the `$RefreshReg$` calls of the module (fact F3): the module is the current module.
      */
     ferrobaseEnd() {
+        this.runtime.takeRefresh();
         this.runtime.currentModule = this.id;
         this.runtime.ended.add(this.id);
     }
@@ -111,7 +112,7 @@ class FerrobaseDevRuntime extends DevRuntime {
     contexts = new Map();
 
     /**
-     * React's refresh runtime, which the preamble gives. `null`: Fast Refresh is off, and no module is a component
+     * React's refresh runtime, which the refresh script of the page gives. `null`: Fast Refresh is off, and no module is a component
      * module.
      * @type {RefreshRuntime | null}
      */
@@ -137,6 +138,25 @@ class FerrobaseDevRuntime extends DevRuntime {
     ended = new Set();
 
     /**
+     * Whether the boundaries of an update run now: `started` and `finished` then record each module.
+     * @type {boolean}
+     */
+    running = false;
+
+    /**
+     * The modules whose factory started during the run of an update (`registerModule`), also a module that the update
+     * imports for the first time and a module with no dev footer.
+     * @type {Set<string>}
+     */
+    started = new Set();
+
+    /**
+     * The modules whose `initModule` returned during the run of an update: their factory came to its end.
+     * @type {Set<string>}
+     */
+    finished = new Set();
+
+    /**
      * The modules of an update that threw whose run did not come to its end (rule 9, ruling of review 29): the module
      * that threw, half run, and each module that the throw kept from running. Each value says whether the module was a
      * boundary before that update. The next update starts its walk from these modules too and runs them again; a module
@@ -155,6 +175,10 @@ class FerrobaseDevRuntime extends DevRuntime {
     constructor(clientId) {
         super(clientId);
         this.shell.applyJs = (js) => this.applyJs(js);
+        // The refresh runtime is read when it is first needed (`takeRefresh`), not here: the refresh script of the web
+        // page sets it before every chunk (spec 22), and a native host sets it in a preamble that runs after this chunk
+        // started (ruling for part 5e). `$RefreshReg$` exists from now on, so a registration reaches `refreshRegister`.
+        globalThis.$RefreshReg$ = (type, name) => this.refreshRegister(type, name);
         // `@ferrobase/client` calls this when it opens a socket. Only a call during the runs of an update counts:
         // `applyJs` sets the count to 0 before them.
         globalThis.__ferrobase_dev_connection__ = () => {
@@ -188,6 +212,9 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @param {boolean | 0 | 1} [isCommonJs]
      */
     registerModule(id, exportsHolder, isCommonJs) {
+        if (this.running) {
+            this.started.add(id);
+        }
         this.currentModule = null;
         this.componentModules.delete(id);
         const context = this.contexts.get(id);
@@ -198,13 +225,38 @@ class FerrobaseDevRuntime extends DevRuntime {
     }
 
     /**
-     * The preamble gives React's refresh runtime (spec 9). `$RefreshReg$` of the refresh transform then reaches
-     * `refreshRegister` of this runtime.
+     * Each factory runs each of its static imports through this (Rolldown's HMR finalizer), so a module whose call
+     * returned came to its end.
+     * @param {string} id
+     * @returns {unknown}
+     */
+    initModule(id) {
+        const exports = super.initModule(id);
+        if (this.running) {
+            this.finished.add(id);
+        }
+        return exports;
+    }
+
+    /**
+     * Takes React's refresh runtime: `takeRefresh` calls it with the runtime that the refresh script of the page (or a
+     * native preamble) kept (spec 22). `$RefreshReg$` of the refresh transform reaches `refreshRegister` of this runtime.
      * @param {RefreshRuntime} runtime
      */
     setRefresh(runtime) {
         this.refresh = runtime;
         globalThis.$RefreshReg$ = (type, name) => this.refreshRegister(type, name);
+    }
+
+    /**
+     * Takes React's refresh runtime from `globalThis.__ferrobase_refresh__` the first time that it is there: at the
+     * first `refreshRegister`, `ferrobaseEnd` or `applyJs` (ruling for part 5e).
+     */
+    takeRefresh() {
+        const refresh = globalThis.__ferrobase_refresh__;
+        if (this.refresh === null && refresh !== undefined) {
+            this.setRefresh(refresh);
+        }
     }
 
     /**
@@ -214,6 +266,7 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @param {string} name
      */
     refreshRegister(type, name) {
+        this.takeRefresh();
         if (this.currentModule === null || this.refresh === null) {
             return;
         }
@@ -246,6 +299,7 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @returns {Promise<'refresh' | 'none' | 'reload'>}
      */
     async applyJs({ url, seq, changedIds }) {
+        this.takeRefresh();
         if (seq !== this.lastSeq + 1) {
             return this.reloadFor('the update ' + seq + ' does not follow the update ' + this.lastSeq);
         }
@@ -442,8 +496,11 @@ class FerrobaseDevRuntime extends DevRuntime {
             }
         }
         this.ended.clear();
+        this.started.clear();
+        this.finished.clear();
         /** @type {{ error: unknown } | null} */
         let acceptError = null;
+        this.running = true;
         try {
             for (const id of plan.updates) {
                 const context = this.contexts.get(id);
@@ -479,7 +536,17 @@ class FerrobaseDevRuntime extends DevRuntime {
                     this.pending.set(id, was.boundary);
                 }
             }
+            // A module that the update imported for the first time and whose run did not end (review 30): its half run
+            // leaves the module cache, so no importer uses it, and the next update runs it again.
+            for (const id of this.started) {
+                if (!before.has(id) && !this.finished.has(id)) {
+                    this.removeModuleCache(id);
+                    this.pending.set(id, false);
+                }
+            }
             return { error };
+        } finally {
+            this.running = false;
         }
         for (const id of plan.updates) {
             this.pending.delete(id);
