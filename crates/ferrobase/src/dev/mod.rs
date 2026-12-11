@@ -30,7 +30,7 @@ use tokio::sync::{
 use crate::{Settings, build_command::Interrupt, dev_users::DevUser};
 use change::ChangeSource;
 use events::Event;
-use session::{DevSession, RunningDatabase, SessionOptions};
+use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions};
 use watcher::{WatchRoots, WatcherSource};
 
 /// What `ferrobase dev` is made from (spec 5).
@@ -117,13 +117,17 @@ where
 /// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
 /// once with the code of the first signal. A stop in order that cannot end (a held write, a build that does not end)
 /// then does not hold the developer (review 26).
-async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<RunningDatabase>>) {
+async fn exit_at_second_signal(mut interrupt: Interrupt, database: Arc<OnceLock<RunningDatabase>>, threads: BackendThreads) {
     interrupt.second().await;
     let stopped = Stopped { signal: interrupt.received().unwrap_or("SIGINT") };
     tracing::warn!("a second signal: the server exits now, with no stop in order");
-    if let Some(database) = database.get() {
-        database.close_within(LAST_CLOSE_LIMIT).await;
-    }
+    let running = async {
+        if let Some(database) = database.get() {
+            database.close_within(LAST_CLOSE_LIMIT).await;
+        }
+    };
+    // Also the database of a start that still runs (review 29): the running database is not that one yet.
+    tokio::join!(running, threads.close_starting_within(LAST_CLOSE_LIMIT));
     let _ = std::io::stdout().flush();
     std::process::exit(i32::from(stopped.exit_code()));
 }
@@ -177,7 +181,8 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
-    tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone()));
+    let threads = BackendThreads::default();
+    tokio::spawn(exit_at_second_signal(interrupt.clone(), database.clone(), threads.clone()));
     let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
     let watcher = WatcherSource::start(&WatchRoots::of(&app, &data)?, watch_poll)?;
     let source: Box<dyn ChangeSource> = Box::new(watcher);
@@ -187,7 +192,6 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    let threads = session::BackendThreads::default();
     let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone() };
     let session = tokio::select! {
         biased;

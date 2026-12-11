@@ -41,7 +41,7 @@ use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page
 use super::guard;
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::site::DevSite;
-use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend};
+use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
@@ -76,6 +76,9 @@ pub struct SessionOptions {
 #[derive(Clone, Default)]
 pub struct BackendThreads {
     cancelled: Arc<std::sync::Mutex<std::collections::VecDeque<Cancelled>>>,
+    /// The databases that the starts opened, as weak references: the last close of a second signal reaches a start that
+    /// still runs (review 29).
+    starting: Arc<std::sync::Mutex<Vec<std::sync::Weak<ferrobase_data::Database>>>>,
     #[cfg(feature = "test-support")]
     hooks: ThreadHooks,
 }
@@ -178,10 +181,49 @@ impl BackendThreads {
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn hold_start(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
-        let (entered, on_entered) = oneshot::channel();
-        let (release, on_release) = std::sync::mpsc::channel();
-        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Hold { entered, release: on_release });
-        (on_entered, release)
+        let (held, entered, release) = Held::new();
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::Hold(held));
+        (entered, release)
+    }
+
+    /// As [`BackendThreads::hold_start`], after the database of the start opened, before its migrations.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_start_after_open(&self) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held, entered, release) = Held::new();
+        self.hooks.starts.lock().unwrap_or_else(PoisonError::into_inner).push_back(StartHook::HoldAfterOpen(held));
+        (entered, release)
+    }
+
+    /// The last close of a second signal for the starts of a backend that run: the writer thread of each database that a
+    /// start opened and that is still alive stops, and its readers close (`Database::shutdown`), each on a thread of its
+    /// own; this waits for them at most `limit`. The number of the databases that closed within the limit.
+    pub async fn close_starting_within(&self, limit: std::time::Duration) -> usize {
+        let databases: Vec<_> =
+            self.starting.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(std::sync::Weak::upgrade).collect();
+        let closes: Vec<_> = databases
+            .into_iter()
+            .map(|database| {
+                let (closed, on_closed) = oneshot::channel();
+                std::thread::spawn(move || {
+                    // The writer thread can have panicked: the process exits all the same.
+                    let _ = database.shutdown();
+                    let _ = closed.send(());
+                });
+                on_closed
+            })
+            .collect();
+        let mut closed = 0;
+        // The closes run at the same time, each on its thread; at the limit they go on, with no one to wait for them.
+        let _ = tokio::time::timeout(limit, async {
+            for close in closes {
+                if close.await.is_ok() {
+                    closed += 1;
+                }
+            }
+        })
+        .await;
+        closed
     }
 
     /// Ends when an end waits for a thread of the backend that a stop cancelled.
@@ -202,7 +244,8 @@ impl BackendThreads {
                 Err(StartHookRun::Fail(number))
             }
             Some(StartHook::Panic) => Err(StartHookRun::Panic),
-            Some(StartHook::Hold { entered, release }) => Err(StartHookRun::Hold { entered, release }),
+            Some(StartHook::Hold(held)) => Err(StartHookRun::Hold(held)),
+            Some(StartHook::HoldAfterOpen(held)) => Err(StartHookRun::HoldAfterOpen(held)),
         }
     }
 }
@@ -327,7 +370,31 @@ enum StartHook {
     /// Its thread panics with the message `test hook: the start panicked`.
     Panic,
     /// Its thread tells the test that it runs, waits until the test releases it, then starts the backend (review 27).
-    Hold { entered: oneshot::Sender<()>, release: std::sync::mpsc::Receiver<()> },
+    Hold(Held),
+    /// As `Hold`, after the database of the start opened (review 29).
+    HoldAfterOpen(Held),
+}
+
+/// A start that a test holds: the thread tells the test, and waits until the test releases it.
+#[cfg(feature = "test-support")]
+struct Held {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Held {
+    fn new() -> (Held, oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, on_entered) = oneshot::channel();
+        let (release, on_release) = std::sync::mpsc::channel();
+        (Held { entered, release: on_release }, on_entered, release)
+    }
+
+    fn wait(self) {
+        // A test that is gone has no one to tell, and a dropped sender releases the start.
+        let _ = self.entered.send(());
+        let _ = self.release.recv();
+    }
 }
 
 /// A start hook that the next start runs on its thread.
@@ -336,26 +403,23 @@ enum StartHookRun {
     /// Fail as start number `n` of the hooks.
     Fail(u64),
     Panic,
-    Hold {
-        entered: oneshot::Sender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    },
+    Hold(Held),
+    HoldAfterOpen(Held),
 }
 
 #[cfg(feature = "test-support")]
 impl StartHookRun {
-    /// Runs on the thread of the start, before `start_backend`: `Some` is the failure of the start in place of
-    /// `start_backend`; `None` goes on to `start_backend`.
-    fn run(self) -> Option<StartFailure> {
+    /// Runs on the thread of the start, before `start_backend`: `Err` is the failure of the start in place of
+    /// `start_backend`; `Ok` goes on to `start_backend`, with the hold to run after the database opened.
+    fn run(self) -> Result<Option<Held>, StartFailure> {
         match self {
-            StartHookRun::Fail(number) => Some(StartFailure::Unchanged(anyhow::anyhow!("test hook: start {number} failed"))),
+            StartHookRun::Fail(number) => Err(StartFailure::Unchanged(anyhow::anyhow!("test hook: start {number} failed"))),
             StartHookRun::Panic => std::panic::panic_any("test hook: the start panicked"),
-            StartHookRun::Hold { entered, release } => {
-                // A test that is gone has no one to tell, and a dropped sender releases the start.
-                let _ = entered.send(());
-                let _ = release.recv();
-                None
+            StartHookRun::Hold(held) => {
+                held.wait();
+                Ok(None)
             }
+            StartHookRun::HoldAfterOpen(held) => Ok(Some(held)),
         }
     }
 }
@@ -640,14 +704,23 @@ fn spawn_start(
     #[cfg(feature = "test-support")]
     let hook = threads.next_start();
     let (data, dev_users, settings) = (data.to_path_buf(), dev_users.to_vec(), settings.clone());
+    let starting = threads.starting.clone();
     let started = tokio::task::spawn_blocking(move || {
         #[cfg(feature = "test-support")]
-        if let Err(hook) = hook
-            && let Some(failure) = hook.run()
-        {
-            return Err(failure);
-        }
-        start_backend(&inputs, &data, &dev_users, &settings)
+        let after_open = match hook {
+            Ok(()) => None,
+            Err(hook) => hook.run()?,
+        };
+        start_backend_with(&inputs, &data, &dev_users, &settings, |database| {
+            let mut starting = starting.lock().unwrap_or_else(PoisonError::into_inner);
+            starting.retain(|known| known.strong_count() > 0);
+            starting.push(Arc::downgrade(database));
+            drop(starting);
+            #[cfg(feature = "test-support")]
+            if let Some(held) = after_open {
+                held.wait();
+            }
+        })
     });
     let thread = OnItsThread { handle: Some(started), threads: threads.clone(), lock: lock.clone(), kind: BackendThread::Start };
     async move {

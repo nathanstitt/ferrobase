@@ -232,6 +232,18 @@ pub(crate) fn start_backend(
     dev_users: &[DevUser],
     settings: &Settings,
 ) -> Result<Backend, StartFailure> {
+    start_backend_with(inputs, data, dev_users, settings, |_| {})
+}
+
+/// [`start_backend`] that gives the database to `opened` as soon as it is open, before its migrations: the dev session
+/// keeps a weak reference to it, so that a last close at a second signal reaches a start that still runs (review 29).
+pub(crate) fn start_backend_with(
+    inputs: &BackendInputs,
+    data: &Path,
+    dev_users: &[DevUser],
+    settings: &Settings,
+    opened: impl FnOnce(&Arc<Database>),
+) -> Result<Backend, StartFailure> {
     let Settings { retention, sync } = settings;
     let limits = Limits {
         max_connections: sync.max_connections,
@@ -257,6 +269,8 @@ pub(crate) fn start_backend(
     let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))
         .map_err(StartFailure::Unchanged)?;
+    let database = Arc::new(database);
+    opened(&database);
     let started = (|| {
         // `open` returns before the writer thread runs the hooks factory; the writer answers this empty batch only
         // after the factory has run, so the failure slot is final after it. An empty batch checks no rule, so its user
@@ -275,11 +289,10 @@ pub(crate) fn start_backend(
     })();
     match started {
         Ok((schema_version, seq)) => {
-            let database = Arc::new(database);
             hub.attach(database.clone(), schema_version.clone());
             Ok(Backend { hub, database, schema_version, seq })
         }
-        Err(failure) => match shutdown_within(Arc::new(database), |end| end.recv_timeout(STOP_LIMIT)) {
+        Err(failure) => match shutdown_within(database, |end| end.recv_timeout(STOP_LIMIT)) {
             Ok(()) => Err(failure),
             Err(stop) => Err(StartFailure::NotStopped(Box::new(failure), stop)),
         },

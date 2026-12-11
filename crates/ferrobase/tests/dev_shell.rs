@@ -208,10 +208,9 @@ fn a_reload_asked_during_an_update_is_its_result() {
 /// the page goes with that reason. With no reload asked, the reason is the rejection.
 #[test]
 fn a_rejected_update_sends_applied_with_reload_and_reloads() {
-    for (body, reason) in [
-        ("__ferrobase_dev__.reload('HELD_REASON'); throw new Error('BOOM');", "HELD_REASON"),
-        ("throw new Error('BOOM');", "BOOM"),
-    ] {
+    for (body, reason) in
+        [("__ferrobase_dev__.reload('HELD_REASON'); throw new Error('BOOM');", "HELD_REASON"), ("throw new Error('BOOM');", "BOOM")]
+    {
         let page = Page::load("s-1", 1, &json!({}));
         page.run(&format!(
             "globalThis.reasons = [];

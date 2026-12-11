@@ -507,6 +507,28 @@ async fn a_stop_during_the_first_start_waits_for_it_with_the_lock_held() {
     assert!(applied > 0, "the migrations of the cancelled start are committed");
 }
 
+/// Review 29, item 5: the last close of a second signal also closes the database of a start that still runs (the
+/// start is held after its database opened). The start then fails, and the end waits for it.
+#[tokio::test]
+async fn the_last_close_closes_the_database_of_a_start_that_runs() {
+    let (_dir, app, data) = dev::copy_app(&example(), &[]);
+    let threads = BackendThreads::default();
+    let (entered, release) = threads.hold_start_after_open();
+    let mut options = Harness::options(&app, &data, 0);
+    options.threads = threads.clone();
+    let (_sender, source) = ChannelSource::new();
+    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not open its database").unwrap();
+    start.abort();
+    assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
+    let closed = threads.close_starting_within(HANG_GUARD).await;
+    assert_eq!(closed, 1, "the last close did not close the database of the start");
+    drop(release);
+    tokio::time::timeout(HANG_GUARD, threads.end()).await.expect("the end did not end within the hang guard").unwrap();
+    let (_lock, held) = lock_is_held(&data);
+    assert!(!held, "the lock of the data directory is held after the end");
+}
+
 /// Ruling 2 (after Task 29): a signal during the stop of the old backend in a restart cancels the turn, but not the
 /// stop: the loop waits for it, with the lock of the data directory held. The test holds a write, so the stop waits for
 /// the writer.
