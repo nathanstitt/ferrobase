@@ -177,6 +177,8 @@ ota_setup() {
     [ "$PLATFORM" != ios ] || record_out=(--record-out "$RUN/link-set.json")
     EMBEDDED=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "${DIR[E]}" ${record_out[@]+"${record_out[@]}"} 2> "$RUN/embed.err") \
         || fail_setup "ferrobase ota embed failed: $(tail -3 "$RUN/embed.err")"
+    # The last read of the fixture's node_modules: run.sh took its lock. The servers below must not inherit it.
+    fixture_lock_release
     if ! prepare_binary "${DIR[E]}" "$EMBEDDED" "$RUN/copy" > "$RUN/prepare.log" 2>&1; then
         fail_setup "the copy of the binary failed: $(tail -3 "$RUN/prepare.log" | tr '\n' ' ') (see $RUN/prepare.log)"
     fi

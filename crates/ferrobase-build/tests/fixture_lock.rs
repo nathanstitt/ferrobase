@@ -167,6 +167,43 @@ fn a_child_of_a_killed_shell_holder_keeps_the_lock_until_it_ends() {
     drop(hold(&file, "a test").expect("the child ended"));
 }
 
+/// The lines of a script of `e2e-native/` that are not comments, with their numbers (from 1).
+fn script_lines(name: &str) -> Vec<(usize, String)> {
+    let text = std::fs::read_to_string(repo_root().join("e2e-native").join(name)).unwrap();
+    text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with('#')).map(|(n, l)| (n + 1, l.to_string())).collect()
+}
+
+/// Review 19, item 1: `build-binaries.sh` runs xcodebuild and Gradle with the lock (descriptor 7 open), so their child
+/// processes change node_modules only while the lock is held. The probe of review 19 showed that neither keeps the
+/// lock after it ends (Gradle runs with `--no-daemon`).
+#[test]
+fn build_binaries_runs_its_build_tools_with_the_lock() {
+    let lines = script_lines("build-binaries.sh");
+    for tool in ["xcodebuild", "./gradlew"] {
+        assert!(lines.iter().any(|(_, l)| l.contains(tool)), "build-binaries.sh has no {tool}");
+    }
+    let closed: Vec<_> = lines.iter().filter(|(_, l)| l.contains("7>&-")).collect();
+    assert!(closed.is_empty(), "build-binaries.sh closes the lock's descriptor for a command: {closed:?}");
+}
+
+/// Review 19, item 2: `run.sh` reads `e2e-native/fixture/node_modules` (the node_modules checks, `ota patch --check`,
+/// `fingerprint`, `build-native`, `ota embed`) only while it holds the lock, also in the flow ota (`lib/ota.sh`).
+#[test]
+fn run_sh_reads_the_fixture_only_with_the_lock() {
+    for script in ["run.sh", "lib/ota.sh"] {
+        let lines = script_lines(script);
+        let at = |what: &str| lines.iter().find(|(_, l)| l.contains(what)).map(|(n, _)| *n);
+        let last = |what: &str| lines.iter().rev().find(|(_, l)| l.contains(what)).map(|(n, _)| *n);
+        let release = last("fixture_lock_release").unwrap_or_else(|| panic!("{script} does not release the fixture lock"));
+        assert!(last("ota embed").is_some_and(|n| n < release), "{script}: the lock is released before its last ota embed");
+        if script == "run.sh" {
+            let take = at("fixture_lock_take").expect("run.sh does not take the fixture lock");
+            let first = at("$FIXTURE/node_modules").expect("run.sh reads no node_modules");
+            assert!(take < first, "run.sh reads $FIXTURE/node_modules (line {first}) before it takes the lock (line {take})");
+        }
+    }
+}
+
 #[test]
 fn a_directory_at_the_lock_path_is_refused_with_a_message() {
     let work = tempfile::tempdir().unwrap();

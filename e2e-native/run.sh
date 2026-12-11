@@ -198,6 +198,13 @@ for tool in node bun deno npm npx pnpm; do
         fail_setup "$tool is on the build PATH /usr/bin:/bin ($found): the build must run with no Node"
     fi
 done
+# The fixture's node_modules is read (the checks below, ota patch --check, fingerprint, build-native, ota embed) only
+# while this run holds its lock (review 19, item 2): build-binaries.sh and the Rust tests change or read the tree under
+# the same lock. The lock is released before a server or a device starts (a process that keeps descriptor 7 keeps it).
+# shellcheck source=lib/fixture-lock.sh
+source "$HERE/lib/fixture-lock.sh"
+export FIXTURE_LOCK="${FIXTURE_LOCK:-$HERE/out/fixture-node-modules.lock}"
+fixture_lock_take "e2e-native/run.sh $PLATFORM" || fail_setup "the fixture's node_modules is in use (the line above names the holder)"
 [ -d "$FIXTURE/node_modules" ] || fail_setup "no $FIXTURE/node_modules: run 'pnpm install --frozen-lockfile' there"
 PATCHED=$(find "$FIXTURE/node_modules" -name '*.vxrn.original' -print -quit)
 [ -z "$PATCHED" ] || fail_setup "$FIXTURE/node_modules is patched ($PATCHED): run 'rm -rf node_modules && pnpm install --frozen-lockfile' there"
@@ -323,6 +330,8 @@ EMBEDDED=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bun
     || fail_setup "ferrobase ota embed failed: $(tail -3 "$RUN/embed.err")"
 EMBEDDED_OFF=$("${BUILD_ENV[@]}" "$FB" ota embed --app "$FIXTURE" --bundle "$RUN/bundle-off" ${RECORD_OUT_OFF[@]+"${RECORD_OUT_OFF[@]}"} \
     2> "$RUN/embed-off.err") || fail_setup "ferrobase ota embed (compiler off) failed: $(tail -3 "$RUN/embed-off.err")"
+# The last read of the fixture's node_modules.
+fixture_lock_release
 # prepare_binary checks each of its steps itself: in a `||` or `!` context, `set -e` does not act inside a function.
 if ! prepare_binary "$RUN/bundle" "$EMBEDDED" "$RUN/copy" > "$RUN/prepare.log" 2>&1; then
     fail_setup "the copy of the binary failed: $(tail -3 "$RUN/prepare.log" | tr '\n' ' ') (see $RUN/prepare.log)"

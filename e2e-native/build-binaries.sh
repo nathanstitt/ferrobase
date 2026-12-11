@@ -161,10 +161,10 @@ if [ "$PLATFORM" = ios ]; then
     rm -rf "$FIXTURE/ios/build/dd"
     cd "$FIXTURE/ios"
     # SKIP_BUNDLING: React Native's bundle phase does not run Metro; the bundle comes from build-native below.
-    # 7>&-: Xcode's build service stays after xcodebuild ends, and must not keep the fixture lock (lib/fixture-lock.sh);
-    # this shell holds it while xcodebuild runs.
+    # xcodebuild and its child processes run with the fixture lock (descriptor 7, lib/fixture-lock.sh): they change
+    # node_modules only while it is held. The probe of review 19 showed that no process of Xcode keeps it after the end.
     SKIP_BUNDLING=1 xcodebuild -workspace Fixture.xcworkspace -scheme Fixture -configuration Release -sdk iphonesimulator \
-        -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd build 7>&- > "$LOGS/ios-xcodebuild.log" 2>&1 \
+        -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd build > "$LOGS/ios-xcodebuild.log" 2>&1 \
         || { grep -E "error:|BUILD FAILED" "$LOGS/ios-xcodebuild.log" | sort -u | head -40; exit 1; }
     DST="$BIN/Fixture-release.app"
     rm -rf "$DST"
@@ -226,10 +226,11 @@ GRADLE
     # --no-daemon: each build runs in a new JVM. A Gradle daemon that earlier builds of the fixture left running keeps
     # their heap (one daemon had 3 GB after a day of clean builds), and the next assembleRelease then failed with
     # "Java heap space" in :one:bundleReleaseAar, lint and the dex merge. The clean rule above deletes Gradle's state
-    # on the disk; this one leaves none in memory. 7>&-: a Kotlin compile daemon can stay after the build, and must not
-    # keep the fixture lock (lib/fixture-lock.sh); this shell holds it while Gradle runs.
+    # on the disk; this one leaves none in memory. Gradle and its child processes run with the fixture lock (descriptor
+    # 7, lib/fixture-lock.sh): they change node_modules only while it is held. The probe of review 19 showed that no
+    # process of Gradle keeps it after the end.
     { ./gradlew --no-daemon generateCodegenArtifactsFromSchema && ./gradlew --no-daemon --init-script "$INIT" assembleRelease; } \
-        7>&- > "$LOGS/android-gradle.log" 2>&1 \
+        > "$LOGS/android-gradle.log" 2>&1 \
         || { grep -E "error|FAILURE|What went wrong" -A3 "$LOGS/android-gradle.log" | head -40; exit 1; }
     grep -q "Task :app:createBundleReleaseJsAndAssets SKIPPED" "$LOGS/android-gradle.log" \
         || { echo "error: the Metro bundle task was not skipped" >&2; exit 1; }
