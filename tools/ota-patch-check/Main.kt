@@ -16,7 +16,7 @@ private fun fail(text: String): Nothing {
 private val groupNames =
     listOf(
         "updateId", "manifest", "refusal", "badUpdate", "bytecodeVersion", "prune", "utf8", "updatesUrl",
-        "state", "selection", "answer"
+        "state", "selection", "answer", "staging"
     )
 
 private var count = 0
@@ -199,6 +199,12 @@ fun main(args: Array<String>) {
         val status = v.number("status").toInt()
         check("answer", "$name limit", FerrobaseOta.answerLimit(status).toString(), v.number("limit").toInt().toString())
         check("answer", "$name verdict", FerrobaseOta.bodyVerdict(status, v.number("count").toInt()), v.text("verdict"))
+    }
+
+    // whether a download that ends is recorded: the manifest URL now must be the one that the fetch read.
+    for ((name, v) in vectors("staging")) {
+        val keep = FerrobaseOta.keepsFetch(v.text("fetchedFrom"), v.optionalText("now"))
+        check("staging", "$name keep", keep.toString(), v.flag("keep").toString())
     }
 
     if (count == 0) fail("no vector ran")

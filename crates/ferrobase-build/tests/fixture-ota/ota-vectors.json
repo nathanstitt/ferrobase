@@ -171,5 +171,11 @@
         {"name": "refusal-body-is-cut-not-refused", "status": 426, "count": 4097, "limit": 4097, "verdict": "ok"},
         {"name": "redirect-is-a-refusal", "status": 300, "count": 0, "limit": 4097, "verdict": "ok"},
         {"name": "status-199-is-a-refusal", "status": 199, "count": 4097, "limit": 4097, "verdict": "ok"}
+    ],
+    "staging": [
+        {"name": "same-server", "fetchedFrom": "https://a.example/ota/v1/production/hbc-99/ios/0123456789abcdef0123/manifest.json", "now": "https://a.example/ota/v1/production/hbc-99/ios/0123456789abcdef0123/manifest.json", "keep": true},
+        {"name": "another-server", "fetchedFrom": "https://a.example/ota/v1/production/hbc-99/ios/0123456789abcdef0123/manifest.json", "now": "https://b.example/ota/v1/production/hbc-99/ios/0123456789abcdef0123/manifest.json", "keep": false},
+        {"name": "another-channel", "fetchedFrom": "https://a.example/ota/v1/production/hbc-99/ios/0123456789abcdef0123/manifest.json", "now": "https://a.example/ota/v1/staging/hbc-99/ios/0123456789abcdef0123/manifest.json", "keep": false},
+        {"name": "disconnected", "fetchedFrom": "https://a.example/ota/v1/production/hbc-99/ios/0123456789abcdef0123/manifest.json", "now": null, "keep": false}
     ]
 }

@@ -105,7 +105,7 @@ guard let parsed = try? JSONSerialization.jsonObject(with: raw) else { fail("\(p
 let root = object(parsed, "the vectors file")
 let groupNames = [
   "updateId", "manifest", "refusal", "badUpdate", "bytecodeVersion", "prune", "utf8", "updatesUrl",
-  "state", "selection", "answer",
+  "state", "selection", "answer", "staging",
 ]
 for name in root.keys where !groupNames.contains(name) { fail("unknown group \"\(name)\"") }
 var count = 0
@@ -251,6 +251,12 @@ for (name, v) in vectors("answer") {
   check("answer", "\(name) limit", String(FerrobaseOta.answerLimit(status: status)), String(Int(number(v["limit"], name))))
   let verdict = FerrobaseOta.bodyVerdict(status: status, count: Int(number(v["count"], name)))
   check("answer", "\(name) verdict", verdict, text(v["verdict"], name))
+}
+
+// whether a download that ends is recorded: the manifest URL now must be the one that the fetch read.
+for (name, v) in vectors("staging") {
+  let keep = FerrobaseOta.keepsFetch(fetchedFrom: text(v["fetchedFrom"], name), now: optionalText(v["now"], name))
+  check("staging", "\(name) keep", String(keep), String(flag(v["keep"], name)))
 }
 
 if count == 0 { fail("no vector ran") }
