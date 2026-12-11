@@ -23,8 +23,9 @@ fn app() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
-fn id_of(root: &Path, file: &str) -> String {
-    format!("{}/{file}?rolldown-lazy=1", root.display())
+/// The id of a lazy route as a page sees it: relative to the app (D31).
+fn id_of(_root: &Path, file: &str) -> String {
+    format!("{file}?rolldown-lazy=1")
 }
 
 fn chunk(result: Result<LazyChunk, LazyError>) -> LazyChunk {
@@ -183,7 +184,7 @@ async fn drop_route_the_cost_of_a_failed_first_visit() {
     for (index, id) in held_back.iter().enumerate() {
         let started = Instant::now();
         if index % 2 == 0 {
-            let file = PathBuf::from(id.trim_end_matches("?rolldown-lazy=1"));
+            let file = root.join(id.trim_end_matches("?rolldown-lazy=1"));
             let text = std::fs::read_to_string(&file).unwrap();
             std::fs::write(&file, format!("import {{ dropMissing }} from '../../../lib/m00'\n{text}export const d = dropMissing\n"))
                 .unwrap();

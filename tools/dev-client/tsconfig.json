@@ -8,5 +8,5 @@
         "lib": ["es2022", "dom"],
         "module": "esnext"
     },
-    "files": ["types.d.ts", "../../crates/ferrobase-build/src/dev/runtime.js"]
+    "files": ["types.d.ts", "../../crates/ferrobase-build/src/dev/runtime.js", "../../crates/ferrobase/src/dev/shell.js"]
 }

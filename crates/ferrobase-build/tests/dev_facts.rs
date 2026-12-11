@@ -703,8 +703,8 @@ const ROUTE_MARKERS: [&str; 5] =
     ["MARKER_ROOT_LAYOUT", "MARKER_HOME_PAGE", "MARKER_NOTES_LAYOUT", "MARKER_NOTES_INDEX", "MARKER_NOTE_PAGE"];
 
 /// The proxy id of the lazy route `file` (relative to the app).
-fn id_of(app: &App, file: &str) -> String {
-    format!("{}/{file}?rolldown-lazy=1", app.root.display())
+fn id_of(_app: &App, file: &str) -> String {
+    format!("{file}?rolldown-lazy=1")
 }
 
 fn chunk(result: Result<LazyChunk, LazyError>) -> LazyChunk {
@@ -1562,7 +1562,7 @@ async fn u6_the_compiler_counts_are_of_the_task() {
     let original = std::fs::read_to_string(&memo).unwrap();
     let changed = original.replace("compiled report", "compiled report U6");
     assert_ne!(changed, original);
-    let memo_id = format!("{}/app/memo.tsx?rolldown-lazy=1", root.display());
+    let memo_id = "app/memo.tsx?rolldown-lazy=1".to_string();
 
     let (dev, first) = DevWeb::start(&root, options()).await.unwrap();
     output(&first);
@@ -1635,7 +1635,7 @@ async fn u9_start() -> (tempfile::TempDir, PathBuf, DevWeb, String) {
     std::fs::write(root.join("app/memo.tsx"), u9_memo("count")).unwrap();
     let (dev, first) = DevWeb::start(&root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
     output(&first);
-    let id = format!("{}/app/memo.tsx?rolldown-lazy=1", root.display());
+    let id = "app/memo.tsx?rolldown-lazy=1".to_string();
     (dir, root, dev, id)
 }
 

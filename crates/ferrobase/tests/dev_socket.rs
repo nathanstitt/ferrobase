@@ -1,0 +1,321 @@
+//! The dev socket (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 13): `hello`, the frames of a page, the
+//! limits, and the checks of an upgrade. Each test serves `Clients::upgrade` on a port of its own and waits on frames
+//! and events, never on time (`HANG_GUARD` is a failure, not a wait).
+use std::sync::Arc;
+
+use axum::{Router, extract::WebSocketUpgrade, http::HeaderMap, routing::get};
+use ferrobase::dev::clients::{ClientEvent, Clients, PageState};
+use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, PageError, ServerFrame};
+use ferrobase::dev::rules::Action;
+use ferrobase_build::Diagnostic;
+use ferrobase_sync::test_support::HANG_GUARD;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::{net::TcpStream, sync::mpsc::UnboundedReceiver};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest, http::HeaderValue},
+};
+
+const SESSION: &str = "s-1";
+const PAGE_A: &str = "0b7f3c4e-2d1a-4c55-9a7e-1f2b3c4d5e6f";
+const PAGE_B: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+
+/// A server with one `Clients` on a port of its own.
+struct Server {
+    port: u16,
+    clients: Arc<Clients>,
+    events: UnboundedReceiver<ClientEvent>,
+}
+
+impl Server {
+    async fn start() -> Server {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (clients, events) = Clients::new(SESSION.to_string(), port);
+        let handler = clients.clone();
+        let router = Router::new().route(
+            "/__ferrobase/dev/ws",
+            get(move |headers: HeaderMap, upgrade: WebSocketUpgrade| {
+                let clients = handler.clone();
+                async move { clients.upgrade(headers, upgrade).await }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Server { port, clients, events }
+    }
+
+    /// The next event of the sockets.
+    async fn event(&mut self) -> ClientEvent {
+        tokio::time::timeout(HANG_GUARD, self.events.recv()).await.expect("no event within the hang guard").expect("the events ended")
+    }
+
+    async fn socket(&self) -> DevSocket {
+        self.socket_with_origin(None).await.unwrap()
+    }
+
+    async fn socket_with_origin(&self, origin: Option<&str>) -> Result<DevSocket, u16> {
+        let mut request = format!("ws://127.0.0.1:{}/__ferrobase/dev/ws", self.port).into_client_request().unwrap();
+        if let Some(origin) = origin {
+            request.headers_mut().insert("origin", HeaderValue::from_str(origin).unwrap());
+        }
+        match connect_async(request).await {
+            Ok((socket, _)) => Ok(DevSocket { socket }),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(other) => panic!("the upgrade failed: {other}"),
+        }
+    }
+
+    /// A socket after `hello` of the current build and its `ready`, and the `Joined` event.
+    async fn joined(&mut self, client: &str) -> DevSocket {
+        let mut socket = self.socket().await;
+        socket.hello(client, SESSION, 1).await;
+        assert_eq!(socket.next().await, json!({"t": "ready", "build": 1}));
+        match self.event().await {
+            ClientEvent::Joined { client: joined } => assert_eq!(joined, client),
+            other => panic!("not Joined: {other:?}"),
+        }
+        socket
+    }
+}
+
+struct DevSocket {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl DevSocket {
+    async fn send(&mut self, frame: Value) {
+        self.send_text(frame.to_string()).await;
+    }
+
+    async fn send_text(&mut self, text: String) {
+        self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    async fn hello(&mut self, client: &str, session: &str, build: u64) {
+        self.send(json!({"t": "hello", "client": client, "session": session, "build": build})).await;
+    }
+
+    /// The next text frame; panics on a close.
+    async fn next(&mut self) -> Value {
+        loop {
+            let frame = tokio::time::timeout(HANG_GUARD, self.socket.next())
+                .await
+                .expect("no frame within the hang guard")
+                .expect("the socket closed")
+                .expect("the socket failed");
+            match frame {
+                Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("not a text frame: {other:?}"),
+            }
+        }
+    }
+
+    /// True when the server closes the socket with no text frame first.
+    async fn closed(&mut self) -> bool {
+        loop {
+            let frame = tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close within the hang guard");
+            match frame {
+                None | Some(Err(_) | Ok(Message::Close(_))) => return true,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(other)) => panic!("a frame before the close: {other:?}"),
+            }
+        }
+    }
+}
+
+fn build_error() -> ErrorBody {
+    ErrorBody {
+        kind: ErrorKind::Build,
+        errors: vec![PageError { diagnostic: Diagnostic::new("syntax_error", "Unexpected token"), source: Vec::new() }],
+    }
+}
+
+#[tokio::test]
+async fn a_hello_of_the_current_build_is_registered_and_gets_ready() {
+    let mut server = Server::start().await;
+    let socket = server.joined(PAGE_A).await;
+    assert_eq!(server.clients.ids(), [PAGE_A]);
+    assert_eq!(server.clients.session(), SESSION);
+    // A closed socket is a page that is gone: the loop removes it from the engine (`remove_client`).
+    drop(socket);
+    match server.event().await {
+        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        other => panic!("not Gone: {other:?}"),
+    }
+    assert!(server.clients.ids().is_empty());
+}
+
+#[tokio::test]
+async fn a_ready_frame_has_the_current_error() {
+    let server = Server::start().await;
+    server.clients.set_state(PageState { build: 1, error: Some(build_error()) });
+    let mut socket = server.socket().await;
+    socket.hello(PAGE_A, SESSION, 1).await;
+    let ready = socket.next().await;
+    assert_eq!((ready["t"].as_str(), ready["build"].as_u64()), (Some("ready"), Some(1)), "{ready}");
+    assert_eq!(ready["error"]["kind"], "build", "{ready}");
+    assert_eq!(ready["error"]["errors"][0]["code"], "syntax_error", "{ready}");
+}
+
+#[tokio::test]
+async fn a_hello_with_an_old_build_gets_reload() {
+    let mut server = Server::start().await;
+    server.clients.set_state(PageState { build: 5, error: None });
+    let mut old = server.socket().await;
+    old.hello(PAGE_A, SESSION, 3).await;
+    assert_eq!(old.next().await, json!({"t": "reload", "build": 5, "reason": "another build"}));
+    // The page of the old build is not registered: the next event is the `Joined` of a good page.
+    let mut good = server.socket().await;
+    good.hello(PAGE_B, SESSION, 5).await;
+    assert_eq!(good.next().await, json!({"t": "ready", "build": 5}));
+    match server.event().await {
+        ClientEvent::Joined { client } => assert_eq!(client, PAGE_B),
+        other => panic!("not the Joined of the good page: {other:?}"),
+    }
+    assert_eq!(server.clients.ids(), [PAGE_B]);
+}
+
+#[tokio::test]
+async fn a_hello_of_another_session_gets_reload() {
+    let mut server = Server::start().await;
+    let mut other = server.socket().await;
+    other.hello(PAGE_A, "s-0", 1).await;
+    assert_eq!(other.next().await, json!({"t": "reload", "build": 1, "reason": "another session"}));
+    let _good = server.joined(PAGE_B).await;
+    assert_eq!(server.clients.ids(), [PAGE_B]);
+}
+
+#[tokio::test]
+async fn delivered_and_applied_reach_the_loop() {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Delivered { file } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+    socket.send(json!({"t": "applied", "build": 2, "result": "refresh"})).await;
+    match server.event().await {
+        ClientEvent::Applied { client, build, result } => assert_eq!((client.as_str(), build, result), (PAGE_A, 2, Action::Refresh)),
+        other => panic!("not Applied: {other:?}"),
+    }
+}
+
+/// A socket that `refused` closes, and the page that it had joined is gone.
+async fn closes_after_join(text: String) {
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    socket.send_text(text).await;
+    assert!(socket.closed().await);
+    match server.event().await {
+        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        other => panic!("not Gone: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_frame_that_does_not_parse_closes_the_socket() {
+    closes_after_join(json!({"t": "run"}).to_string()).await;
+}
+
+#[tokio::test]
+async fn a_frame_over_64_kib_closes_the_socket() {
+    let file = "x".repeat(MAX_CLIENT_FRAME);
+    closes_after_join(json!({"t": "delivered", "file": file}).to_string()).await;
+}
+
+#[tokio::test]
+async fn a_second_hello_closes_the_socket() {
+    closes_after_join(json!({"t": "hello", "client": PAGE_A, "session": SESSION, "build": 1}).to_string()).await;
+}
+
+#[tokio::test]
+async fn a_frame_before_hello_that_is_not_hello_closes_the_socket() {
+    let mut server = Server::start().await;
+    let mut socket = server.socket().await;
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    assert!(socket.closed().await);
+    // No event came from that socket: the first event is the `Joined` of the next page.
+    let _good = server.joined(PAGE_B).await;
+}
+
+/// Required by the review of Task 12: a client id is a UUID. Any other text (the observer's id too) closes the socket
+/// and registers nothing.
+#[tokio::test]
+async fn a_hello_whose_client_is_no_uuid_closes_the_socket() {
+    let mut server = Server::start().await;
+    for client in [
+        "ferrobase-observer",
+        "c1",
+        "",
+        "0B7F3C4E-2D1A-4C55-9A7E-1F2B3C4D5E6F-",
+        "0b7f3c4e2d1a4c559a7e1f2b3c4d5e6f",
+        "0b7f3c4e-2d1a-4c55-9a7e-1f2b3c4d5e6g",
+    ] {
+        let mut socket = server.socket().await;
+        socket.hello(client, SESSION, 1).await;
+        assert!(socket.closed().await, "{client:?}");
+    }
+    let _good = server.joined(PAGE_B).await;
+    assert_eq!(server.clients.ids(), [PAGE_B]);
+}
+
+#[tokio::test]
+async fn the_33rd_socket_gets_503() {
+    let server = Server::start().await;
+    let mut open = Vec::new();
+    for _ in 0..MAX_DEV_SOCKETS {
+        open.push(server.socket().await);
+    }
+    assert_eq!(server.socket_with_origin(None).await.err(), Some(503));
+    // A socket that closes gives its place back.
+    let mut first = open.remove(0);
+    first.socket.close(None).await.unwrap();
+    assert!(first.closed().await);
+    tokio::time::timeout(HANG_GUARD, server.clients.until_sockets(MAX_DEV_SOCKETS - 1)).await.expect("the closed socket kept its place");
+    assert!(server.socket_with_origin(None).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_upgrade_with_another_origin_gets_403() {
+    let server = Server::start().await;
+    for origin in ["http://evil.com", "http://localhost:1", &format!("http://localhost.evil.com:{}", server.port)] {
+        assert_eq!(server.socket_with_origin(Some(origin)).await.err(), Some(403), "{origin}");
+    }
+    assert!(server.socket_with_origin(Some(&format!("http://localhost:{}", server.port))).await.is_ok());
+}
+
+#[tokio::test]
+async fn with_no_origin_it_is_let_in() {
+    let mut server = Server::start().await;
+    let _socket = server.joined(PAGE_A).await;
+}
+
+#[tokio::test]
+async fn a_send_to_one_page_reaches_only_that_page() {
+    let mut server = Server::start().await;
+    let mut a = server.joined(PAGE_A).await;
+    let mut b = server.joined(PAGE_B).await;
+    assert_eq!(server.clients.ids(), [PAGE_A, PAGE_B]);
+    assert!(server.clients.send(PAGE_B, ServerFrame::Reload { build: 2, reason: "for b".into() }));
+    assert!(server.clients.send(PAGE_A, ServerFrame::Reload { build: 2, reason: "for a".into() }));
+    assert_eq!(b.next().await["reason"], "for b");
+    assert_eq!(a.next().await["reason"], "for a");
+    assert!(!server.clients.send("1b7f3c4e-2d1a-4c55-9a7e-1f2b3c4d5e6f", ServerFrame::Reload { build: 2, reason: "x".into() }));
+}
+
+#[test]
+fn the_shell_is_one_script_with_no_import() {
+    let shell = ferrobase::dev::clients::DEV_SHELL;
+    assert!(shell.starts_with("// @ts-check"), "{}", &shell[..40]);
+    for word in ["import ", "export ", "innerHTML", "eval("] {
+        let code: String =
+            shell.lines().filter(|line| !line.trim_start().starts_with("//") && !line.trim_start().starts_with('*')).collect();
+        assert!(!code.contains(word), "the shell has {word:?}");
+    }
+    for needed in ["crypto.randomUUID()", "/__ferrobase/dev/ws", "ferrobase-dev-overlay", "ferrobase:dev", "textContent"] {
+        assert!(shell.contains(needed), "the shell has no {needed:?}");
+    }
+}

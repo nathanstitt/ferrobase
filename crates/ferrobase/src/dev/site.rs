@@ -580,8 +580,8 @@ mod tests {
         let (dev, _) = ferrobase_build::dev::DevWeb::start(&root, options).await.unwrap();
         let client = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
         dev.register_client(client).await;
-        let id = format!("{}/app/index.tsx?rolldown-lazy=1", root.display());
-        let chunk = dev.lazy(&id, client).await.unwrap();
+        let id = "app/index.tsx?rolldown-lazy=1";
+        let chunk = dev.lazy(id, client).await.unwrap();
         let comment = chunk.code.lines().last().unwrap();
         let reference = comment.strip_prefix("//# sourceMappingURL=").unwrap_or_else(|| panic!("no map comment: {comment}"));
         let loaded_from = format!("/__ferrobase/dev/lazy?id={}&client={client}", id.replace('/', "%2F"));

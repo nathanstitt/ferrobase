@@ -51,9 +51,9 @@ impl App {
         std::fs::read_to_string(self.root.join(relative)).unwrap()
     }
 
-    /// The proxy id of the lazy route `file` (relative to the app).
+    /// The proxy id of the lazy route `file` as a page sees it: relative to the app (D31).
     fn id_of(&self, file: &str) -> String {
-        format!("{}/{file}?rolldown-lazy=1", self.root.display())
+        format!("{file}?rolldown-lazy=1")
     }
 }
 
@@ -682,5 +682,57 @@ async fn fast_refresh_is_the_option_of_the_start() {
     dev.close().await.unwrap();
     let (dev, _) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
     assert!(dev.fast_refresh());
+    dev.close().await.unwrap();
+}
+
+/// Required by the review of Task 14 (D31): the ids that a page sees are relative to the app. No file of the output,
+/// no lazy chunk, no patch and no lazy id holds the app's absolute path; `lazy` takes the relative id (a route and a
+/// dynamic import of app code) and refuses an absolute id or one that leaves the app.
+#[tokio::test]
+async fn no_page_file_chunk_patch_or_lazy_id_holds_the_app_path() {
+    let app = App::new();
+    let root = app.root.display().to_string();
+    let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..DevOptions::default() }).await.unwrap();
+    let held_by_page = |name: &str, bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        if let Some(at) = text.find(&root) {
+            panic!("{name} holds the app path {root}:\n{}", &text[at.saturating_sub(200)..(at + 300).min(text.len())]);
+        }
+    };
+    for (name, bytes) in &output(&first).files {
+        held_by_page(name, bytes);
+    }
+    let ids = dev.lazy_ids();
+    assert!(ids.contains(&"app/index.tsx?rolldown-lazy=1".to_string()), "{ids:?}");
+    assert!(text(output(&first), "assets/entry.js").contains("\"app/index.tsx?rolldown-lazy=1\""));
+    dev.register_client("c1").await;
+    let chunk = visit(&dev, &app, "app/index.tsx", "c1").await;
+    held_by_page(&chunk.file, chunk.code.as_bytes());
+    held_by_page("the map of the lazy chunk", chunk.map.as_deref().unwrap_or("").as_bytes());
+    for (name, bytes) in &chunk.output.files {
+        held_by_page(name, bytes);
+    }
+    // A dynamic import of app code: its proxy id in the patch is relative too, and `lazy` takes it.
+    app.write("lib/later.ts", "export const later = 'ENGINE_LATER'\n");
+    let index = app.write("app/index.tsx", format!("{}export const load = () => import('../lib/later')\n", app.read("app/index.tsx")));
+    let task = dev.change(&[update(index)]).await;
+    for (name, bytes) in &output(&task).files {
+        held_by_page(name, bytes);
+    }
+    let patch = patch_of(&task, "c1");
+    held_by_page(&patch.file, patch.code.as_bytes());
+    held_by_page("the map of the patch", patch.map.as_deref().unwrap_or("").as_bytes());
+    assert!(patch.code.contains("\"lib/later.ts?rolldown-lazy=1\""), "{}", patch.code);
+    dev.delivered(&patch.file).await;
+    let later = visit(&dev, &app, "lib/later.ts", "c1").await;
+    assert!(later.code.contains("ENGINE_LATER"), "{}", later.code);
+    held_by_page(&later.file, later.code.as_bytes());
+    for id in [
+        format!("{root}/app/index.tsx?rolldown-lazy=1"),
+        "../app/index.tsx?rolldown-lazy=1".into(),
+        "app/../app/index.tsx?rolldown-lazy=1".into(),
+    ] {
+        assert!(matches!(dev.lazy(&id, "c1").await, Err(LazyError::Unknown)), "{id}");
+    }
     dev.close().await.unwrap();
 }

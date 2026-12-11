@@ -373,19 +373,25 @@ impl DevWeb {
     ///
     /// # Errors
     ///
-    /// `LazyError::Unknown` for an id that `lazy_ids` does not hold, and for the client [`OBSERVER`];
-    /// `LazyError::Failed` with the errors of the compile (the plugin's first, as in a task) or of the build that
-    /// follows it.
+    /// `id` is the id as a page sees it, relative to the app (D31): `<file>?rolldown-lazy=1`.
+    ///
+    /// `LazyError::Unknown` for an id that is not one of `lazy_ids` or of a dynamic import of the build (an absolute
+    /// id and an id that leaves the app too), and for the client [`OBSERVER`]; `LazyError::Failed` with the errors of
+    /// the compile (the plugin's first, as in a task) or of the build that follows it.
     pub async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
-        if client == OBSERVER || !(self.lazy_ids().iter().any(|known| known == id) || self.core.is_proxy(id).await) {
+        let Some(engine_id) = engine_lazy_id(&self.core.app, id) else {
+            return Err(LazyError::Unknown);
+        };
+        if client == OBSERVER || !(self.lazy_ids().iter().any(|known| known == id) || self.core.is_proxy(&engine_id).await) {
             return Err(LazyError::Unknown);
         }
         let core = self.core.clone();
-        let (id, client) = (id.to_string(), client.to_string());
-        joined(tokio::spawn(async move { core.lazy(&id, &client).await })).await
+        let client = client.to_string();
+        joined(tokio::spawn(async move { core.lazy(&engine_id, &client).await })).await
     }
 
-    /// The proxy ids that `lazy` accepts: one for each route file, sorted.
+    /// The proxy ids that `lazy` accepts for the routes, as a page sees them (relative to the app): one for each route
+    /// file, sorted.
     #[must_use]
     pub fn lazy_ids(&self) -> Vec<String> {
         self.core.lazy_ids()
@@ -752,7 +758,8 @@ impl Core {
         };
         // The chunk loads from `/__ferrobase/dev/lazy?id=…`, where a relative map name would resolve to no payload.
         let map_url = compiled.sourcemap_filename.as_deref().map(|map| payload_url(self.engine_number, map));
-        let code = with_delivery(&compiled.code, &compiled.filename, map_url.as_deref());
+        let code = with_delivery(&page_lazy_ids(&compiled.code, &self.app), &compiled.filename, map_url.as_deref());
+        let map = compiled.sourcemap.as_deref().map(|map| page_map(map, &self.app));
         self.compiled.notify_one();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // Ruling (b) of Task 2: a route that a visit judged, with no change since, has the same diagnostics. The call
@@ -764,14 +771,7 @@ impl Core {
         if let Some((output, warnings)) = current {
             // Another page than the one of the first visit can ask: this page holds the route now too.
             self.hold(client, id).await;
-            return Ok(LazyChunk {
-                file: compiled.filename,
-                code,
-                map: compiled.sourcemap,
-                map_file: compiled.sourcemap_filename,
-                output,
-                warnings,
-            });
+            return Ok(LazyChunk { file: compiled.filename, code, map, map_file: compiled.sourcemap_filename, output, warnings });
         }
         self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // When the build with the route fails, a route that no page holds leaves the build again (`after_failure`), as
@@ -791,14 +791,7 @@ impl Core {
             Ok(output) => {
                 lock(&self.judged).insert(id.to_string(), generation);
                 self.hold(client, id).await;
-                Ok(LazyChunk {
-                    file: compiled.filename,
-                    code,
-                    map: compiled.sourcemap,
-                    map_file: compiled.sourcemap_filename,
-                    output,
-                    warnings: task.warnings,
-                })
+                Ok(LazyChunk { file: compiled.filename, code, map, map_file: compiled.sourcemap_filename, output, warnings: task.warnings })
             }
             Err(errors) => Err(LazyError::Failed(errors)),
         }
@@ -853,7 +846,7 @@ impl Core {
 
     /// The body of [`DevWeb::lazy_ids`].
     fn lazy_ids(&self) -> Vec<String> {
-        lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", self.app.join(file).display())).collect()
+        lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", Path::new(file).display())).collect()
     }
 
     /// What the last task gave, each part taken, with the observer's update in place of an update in the task: its
@@ -898,7 +891,7 @@ impl Core {
         let transformed = std::mem::take(&mut *lock(&self.state.transformed)).into_iter().collect();
         let plugin_error = self.state.take_error();
         let env_report = std::mem::take(&mut *lock(&self.state.env_report));
-        let updates = pending.updates.into_iter().map(client_update).collect();
+        let updates = pending.updates.into_iter().map(|update| client_update(&self.app, update)).collect();
         let mut errors: Vec<Diagnostic> = Vec::new();
         let mut rolldown_warnings = pending.asset_warnings;
         match pending.output {
@@ -1019,10 +1012,17 @@ impl Core {
         for output in assets {
             match output {
                 Output::Chunk(chunk) => {
-                    files.insert(format!("assets/{}", chunk.filename), chunk.code.as_bytes().into());
+                    files.insert(format!("assets/{}", chunk.filename), page_lazy_ids(&chunk.code, &self.app).as_bytes().into());
                     if let Some(map) = &chunk.map {
-                        files.entry(format!("assets/{}.map", chunk.filename)).or_insert_with(|| map.to_json_string().into_bytes().into());
+                        files
+                            .entry(format!("assets/{}.map", chunk.filename))
+                            .or_insert_with(|| page_map(&map.to_json_string(), &self.app).into_bytes().into());
                     }
+                }
+                // Rolldown gives the map of a chunk as an asset too.
+                Output::Asset(asset) if asset.filename.ends_with(".map") => {
+                    let map = page_map(&String::from_utf8_lossy(asset.source.as_bytes()), &self.app);
+                    files.insert(format!("assets/{}", asset.filename), map.into_bytes().into());
                 }
                 Output::Asset(asset) => {
                     files.insert(format!("assets/{}", asset.filename), asset.source.as_bytes().into());
@@ -1080,16 +1080,16 @@ fn dedup(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
     found
 }
 
-fn client_update(update: ClientHmrUpdate) -> ClientUpdate {
+fn client_update(app: &Path, update: ClientHmrUpdate) -> ClientUpdate {
     let client = update.client_id;
     match update.update {
         HmrUpdate::Patch(patch) => ClientUpdate::Patch {
             client,
             patch: Patch {
                 // A patch loads from its payload URL, beside its map: the relative name of the map resolves to it.
-                code: with_delivery(&patch.code, &patch.filename, None),
+                code: with_delivery(&page_lazy_ids(&patch.code, app), &patch.filename, None),
                 file: patch.filename,
-                map: patch.sourcemap,
+                map: patch.sourcemap.map(|map| page_map(&map, app)),
                 map_file: patch.sourcemap_filename,
                 seq: patch.seq,
                 changed_ids: patch.changed_ids,
@@ -1150,6 +1150,74 @@ fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
     }
 }
 
+/// `code` with each string literal that is the engine's lazy proxy id of a file of `app` (`"<app>/<file>?rolldown-lazy=1"`,
+/// fact R13) written as a page sees it (D31): `"<file>?rolldown-lazy=1"`, then spaces up to the length of the old
+/// literal, so that no column after it moves and the source map stays right. [`DevWeb::lazy`] maps it back.
+fn page_lazy_ids(code: &str, app: &Path) -> String {
+    let prefix = format!("{}/", app.display());
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    loop {
+        let found = ['"', '\''].iter().filter_map(|&quote| rest.find(&format!("{quote}{prefix}")).map(|at| (at, quote))).min();
+        let Some((at, quote)) = found else {
+            out.push_str(rest);
+            return out;
+        };
+        let start = at + 1 + prefix.len();
+        let Some(length) = rest[start..].find(quote) else {
+            out.push_str(rest);
+            return out;
+        };
+        let file = &rest[start..start + length];
+        let end = start + length + 1;
+        match file.strip_suffix(LAZY_PROXY_QUERY) {
+            Some(path) if !path.contains(['\\', '"', '\'', '\n']) => {
+                out.push_str(&rest[..at]);
+                out.push(quote);
+                out.push_str(file);
+                out.push(quote);
+                out.extend(std::iter::repeat_n(' ', prefix.len()));
+            }
+            _ => out.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
+    }
+}
+
+/// The source map `map` (JSON) with no source text for a lazy proxy module (D31): its text is Rolldown's template,
+/// which never runs and names the target by its absolute path. A map that does not hold the app's path stays as it is.
+fn page_map(map: &str, app: &Path) -> String {
+    if !map.contains(&format!("{}/", app.display())) {
+        return map.to_string();
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(map) else {
+        return map.to_string();
+    };
+    let proxies: Vec<bool> = value["sources"]
+        .as_array()
+        .map(|sources| sources.iter().map(|source| source.as_str().is_some_and(|source| source.ends_with(LAZY_PROXY_QUERY))).collect())
+        .unwrap_or_default();
+    if let Some(texts) = value.get_mut("sourcesContent").and_then(serde_json::Value::as_array_mut) {
+        for (text, proxy) in texts.iter_mut().zip(proxies) {
+            if proxy {
+                *text = serde_json::Value::Null;
+            }
+        }
+    }
+    value.to_string()
+}
+
+/// The engine's id of the lazy proxy that a page names `page_id` (relative to `app`): `None` for an id that is no
+/// proxy, is absolute, or leaves the app.
+fn engine_lazy_id(app: &Path, page_id: &str) -> Option<String> {
+    let file = page_id.strip_suffix(LAZY_PROXY_QUERY)?;
+    let path = Path::new(file);
+    if file.is_empty() || path.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(format!("{}/{file}{LAZY_PROXY_QUERY}", app.display()))
+}
+
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.
 fn canonical(path: &str) -> PathBuf {
     Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path))
@@ -1173,6 +1241,52 @@ mod tests {
         );
         // A name with a quote stays one string of JavaScript.
         assert!(with_delivery("a();", "a\"b.js", None).ends_with("payloadDelivered(\"a\\\"b.js\");\n"));
+    }
+
+    /// D31: a lazy proxy id of a file of the app becomes relative, padded with spaces so no column after it moves; any
+    /// other text stays.
+    #[test]
+    fn a_lazy_id_of_the_app_is_written_relative_with_the_same_length() {
+        let app = Path::new("/w/app");
+        let code = r#"a("x", "/w/app/app/(a)/b.tsx?rolldown-lazy=1"), b('/w/app/lib/c.ts?rolldown-lazy=1'); "/w/app/lib/d.ts"; "/w/apps/e.ts?rolldown-lazy=1";"#;
+        let out = page_lazy_ids(code, app);
+        assert_eq!(out.len(), code.len());
+        assert_eq!(
+            out,
+            r#"a("x", "app/(a)/b.tsx?rolldown-lazy=1"       ), b('lib/c.ts?rolldown-lazy=1'       ); "/w/app/lib/d.ts"; "/w/apps/e.ts?rolldown-lazy=1";"#
+        );
+        assert_eq!(page_lazy_ids("no ids", app), "no ids");
+        assert_eq!(page_lazy_ids("\"/w/app/x", app), "\"/w/app/x", "no end quote");
+    }
+
+    /// D31: the text of a lazy proxy module (Rolldown's template, which never runs) names the target by its absolute
+    /// path; a map gives no text for it. The text of each other source stays.
+    #[test]
+    fn a_map_gives_no_text_for_a_lazy_proxy() {
+        let app = Path::new("/w/app");
+        let map = r#"{"version":3,"sources":["app/a.tsx","app/b.tsx?rolldown-lazy=1"],"sourcesContent":["a()","import(\"/w/app/app/b.tsx\");"],"mappings":"AAAA"}"#;
+        let out: serde_json::Value = serde_json::from_str(&page_map(map, app)).unwrap();
+        assert_eq!(out["sourcesContent"], serde_json::json!(["a()", null]));
+        assert_eq!(out["sources"], serde_json::json!(["app/a.tsx", "app/b.tsx?rolldown-lazy=1"]));
+        assert_eq!(out["mappings"], "AAAA");
+        let plain = r#"{"version":3,"sources":["app/a.tsx"],"sourcesContent":["a()"],"mappings":"AAAA"}"#;
+        assert_eq!(page_map(plain, app), plain, "a map with no app path stays as it is");
+    }
+
+    #[test]
+    fn a_page_lazy_id_maps_back_inside_the_app_only() {
+        let app = Path::new("/w/app");
+        assert_eq!(engine_lazy_id(app, "app/(a)/b.tsx?rolldown-lazy=1").as_deref(), Some("/w/app/app/(a)/b.tsx?rolldown-lazy=1"));
+        for refused in [
+            "/w/app/app/b.tsx?rolldown-lazy=1",
+            "../b.tsx?rolldown-lazy=1",
+            "app/../b.tsx?rolldown-lazy=1",
+            "./b.tsx?rolldown-lazy=1",
+            "app/b.tsx",
+            "?rolldown-lazy=1",
+        ] {
+            assert_eq!(engine_lazy_id(app, refused), None, "{refused}");
+        }
     }
 
     /// Review of Task 21 (item 1): a lazy chunk loads from `/__ferrobase/dev/lazy?id=…`, so its comment names the map

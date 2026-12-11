@@ -1258,6 +1258,13 @@ pub const DEV_SHELL: &str = include_str!("shell.js");
 - [ ] **Step 5: Run.** `$BURI cargo test -p ferrobase --test dev_socket` and `$BURI sh -c 'cd e2e && pnpm exec tsc --noEmit -p ../tools/dev-client'`. Expected: `13 passed`; `tsc` prints nothing.
 - [ ] **Step 6: All checks, then commit.** `git commit -m "Dev: the dev sockets and the shell part of the dev client"`.
 
+**Corrections after Task 22 (as built; later tasks use these):**
+- `Clients::new(session, port)`: the listener's port, for `guard::check` of the upgrade. Task 23 binds the listener before it makes `Clients`. The state starts at build 1 with no error.
+- `clients::is_client_id(text)`: a UUID as `crypto.randomUUID()` writes it (lower case). A `hello` with any other client id closes the socket with no frame. **Task 23:** `/__ferrobase/dev/lazy` answers 400 for a `client` that `is_client_id` refuses, before it looks at `ids()`.
+- A second socket with the client id of a page that is open closes with no frame. A refused `hello` (another session, another build) gets `reload` and then a close. `Clients::until_sockets(count)` is a test hook (feature `test-support`).
+- **D31 (Required by the review of Task 14):** a page sees each lazy proxy id relative to the app (`app/index.tsx?rolldown-lazy=1`). `DevWeb` writes each `"<app>/<file>?rolldown-lazy=1"` literal of the entry, a chunk, a patch and a lazy chunk in that form, padded with spaces to the same length (no column moves, so the maps stay right); a map gives no source text for a lazy proxy module (Rolldown's template, which names the target by its absolute path). `DevWeb::lazy` takes the relative id only (an absolute id, or one with `..` or `.`, is `Unknown`) and maps it back; `DevWeb::lazy_ids` gives the relative ids. The engine never sees a rewritten id, so the stop condition of D31 did not occur. Test: `tests/dev_engine.rs`, `no_page_file_chunk_patch_or_lazy_id_holds_the_app_path`. A dynamic import of a file outside the app (a linked package) keeps its absolute id; no test of this plan has one.
+- **The shell after a lost socket (the implementer's choice; the controller confirms or rules otherwise):** it connects again after 1 second with a new client id, and a `ready` on that socket reloads the page. The server registered the new id with no module of the page, so a later patch would not reach it; a new load keeps the page and the engine in step. So the runtime's `loadLazyChunk` never runs with an old client id. A socket of another session or build gets `reload` from the server, as before.
+
 ### Task 23: The session and its loop (the web engine, the styles, the site, the pages)
 
 **Files:**

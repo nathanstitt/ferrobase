@@ -43,6 +43,9 @@ nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
 
 [dev-dependencies]
 rquickjs.workspace = true
+# The tests of the dev socket connect as a page does.
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 rolldown.workspace = true
 # Plain HTTP to the test server only. Its default features (TLS, gzip) would turn on other features of flate2,
 # which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no

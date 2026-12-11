@@ -169,7 +169,9 @@ async fn a_lazy_request_asks_the_shell_for_the_chunk() {
     // The shell of the harness loads nothing, so the module of the request has no factory: the promise rejects.
     page.wait("__rolldown_runtime__.loadExports('main.js').later().catch((error) => { globalThis.__lazyError = String(error) })");
     let loads = page.json("__ferrobase_dev__.loads");
-    let proxy = format!("{}/lazy.js?rolldown-lazy=1", app.root.display());
+    // The page sees the id relative to the app (D31).
+    let proxy = "lazy.js?rolldown-lazy=1".to_string();
+    let _ = &app;
     let encoded = page.json(&format!("encodeURIComponent({})", serde_json::Value::String(proxy.clone())));
     let expected = format!("/__ferrobase/dev/lazy?id={}&client={CLIENT}", encoded.as_str().unwrap());
     assert_eq!(loads, serde_json::json!([expected]));
