@@ -15,7 +15,7 @@ use std::path::Path;
 use ferrobase_data::{CollectionName, Database, ExpandLimits, Options, PackageName, Scalar, Schema, User, test_id};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "teams": {
             "fields": { "name": { "type": "text", "required": false } },

@@ -2,12 +2,13 @@
 use std::collections::BTreeSet;
 
 use ferrobase_data::{
-    CollectionName, Expr, FieldType, OnDelete, Operand, PackageName, RowRule, Scalar, Schema, SchemaError, UserValue, Value,
+    Analyzer, CollectionName, Expr, FieldType, OnDelete, Operand, PackageName, RowRule, Scalar, Schema, SchemaError, SearchIndex,
+    UserValue, Value,
 };
 
 /// The compiled JSON of the spec's example, as `client/tests/schema.test.ts` gives it.
 const EXAMPLE: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {
@@ -42,7 +43,7 @@ fn address(text: &str) -> CollectionName {
 /// A compiled schema with one collection `things` that has the given fields, indexes and read rule.
 fn one(fields: &str, indexes: &str, read: &str) -> String {
     format!(
-        r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{{fields}}},"indexes":[{indexes}],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":5,"collections":{{"things":{{"fields":{{{fields}}},"indexes":[{indexes}],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
     )
 }
 
@@ -75,7 +76,7 @@ fn refused_field(fields: &str, field: &str, what: &str) {
 
 /// The core schema with `users`, as Task 9 will compile it.
 fn core_users() -> Schema {
-    let json = r#"{"formatVersion":4,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let json = r#"{"formatVersion":5,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     Schema::from_compiled(&PackageName::core(), json).unwrap()
 }
 
@@ -130,7 +131,7 @@ fn a_relation_to_a_collection_of_another_package_is_refused_by_validate() {
 
 #[test]
 fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
-    let json = r#"{"formatVersion":4,"collections":{
+    let json = r#"{"formatVersion":5,"collections":{
         "users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}},
         "tags":{"fields":{"user":{"type":"relation","target":"users","onDelete":"restrict","required":false},
                           "member":{"type":"relation","target":"members","onDelete":"setNull","required":false}},
@@ -144,12 +145,12 @@ fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
 #[test]
 fn an_unknown_format_version_is_refused_and_the_message_names_the_supported_one() {
     let error = refused(r#"{"formatVersion":1,"collections":{}}"#);
-    assert!(error.contains("formatVersion 1") && error.contains("formatVersion 4"), "{error}");
+    assert!(error.contains("formatVersion 1") && error.contains("formatVersion 5"), "{error}");
     assert!(error.contains("package \"notes\""), "the message names the package whose schema has another version: {error}");
-    let error = refused(r#"{"formatVersion":5,"collections":{}}"#);
-    assert!(error.contains('5') && error.contains("formatVersion 4"), "{error}");
+    let error = refused(r#"{"formatVersion":6,"collections":{}}"#);
+    assert!(error.contains("formatVersion 6") && error.contains("formatVersion 5"), "{error}");
     let error = refused(r#"{"collections":{}}"#);
-    assert!(error.contains("formatVersion 4"), "{error}");
+    assert!(error.contains("formatVersion 5"), "{error}");
 }
 
 #[test]
@@ -161,7 +162,7 @@ fn an_unknown_type_is_refused() {
 fn an_unknown_key_is_refused() {
     let error = refused(&one(r#""size":{"type":"int","required":false,"min":0}"#, "", "null"));
     assert!(error.contains("min"), "{error}");
-    let error = refused(r#"{"formatVersion":4,"collections":{},"extra":1}"#);
+    let error = refused(r#"{"formatVersion":5,"collections":{},"extra":1}"#);
     assert!(error.contains("extra"), "{error}");
 }
 
@@ -176,7 +177,7 @@ fn a_bad_field_name_is_refused() {
 fn a_bad_collection_name_is_refused() {
     for bad in ["Things", "_things", "sqlite_things", "table", "a-b"] {
         let json = format!(
-            r#"{{"formatVersion":4,"collections":{{"{bad}":{{"fields":{{}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":5,"collections":{{"{bad}":{{"fields":{{}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
         );
         let error = refused(&json);
         assert!(error.contains(bad), "{error}");
@@ -450,7 +451,7 @@ const FALLBACK: &[&str] = &[
 fn the_keyword_list_matches_what_sqlite_parses() {
     let keywords = ferrobase_data::schema::SQLITE_KEYWORDS;
     assert_eq!(keywords.len(), 147, "SQLite 3.50 has 147 keywords");
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
     let mut accepted = Vec::new();
     for word in keywords {
         let result = conn.execute_batch(&format!("CREATE TABLE t ({word} TEXT); DROP TABLE t;"));
@@ -472,7 +473,7 @@ fn json_rule(kind: &str, rule: &str) -> String {
         .map(|name| format!(r#""{name}":{}"#, if *name == kind { rule } else { "null" }))
         .collect();
     format!(
-        r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
+        r#"{{"formatVersion":5,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
         rules.join(",")
     )
 }
@@ -497,9 +498,9 @@ fn a_rule_with_a_user_value_other_than_id_or_role_is_refused() {
 
 #[test]
 fn validate_refuses_two_collections_with_one_table_name() {
-    let core = r#"{"formatVersion":4,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let core = r#"{"formatVersion":5,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let mut merged = Schema::from_compiled(&PackageName::core(), core).unwrap();
-    let package_y = r#"{"formatVersion":4,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let package_y = r#"{"formatVersion":5,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     merged.merge(Schema::from_compiled(&package("x"), package_y).unwrap()).unwrap();
     let error = chain(&merged.validate().unwrap_err());
     assert!(error.contains("\"x/y\"") && error.contains("\"x_y\"") && error.contains("table"), "{error}");
@@ -561,7 +562,7 @@ fn keys_of_another_type_and_bad_relations_are_refused() {
 #[test]
 fn unknown_keys_at_the_collection_rules_and_index_level_are_refused() {
     let rules = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
-    let collection = |body: &str| format!(r#"{{"formatVersion":4,"collections":{{"things":{{{body}}}}}}}"#);
+    let collection = |body: &str| format!(r#"{{"formatVersion":5,"collections":{{"things":{{{body}}}}}}}"#);
     let error = refused(&collection(&format!(r#""fields":{{}},"indexes":[],{rules},"hooks":{{}}"#)));
     assert!(error.contains("hooks"), "{error}");
     let error =
@@ -580,10 +581,10 @@ fn with_rules(fields: &str, [read, create, update, delete]: [&str; 4]) -> String
     format!(r#"{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}"#)
 }
 
-/// A compiled schema of format 4 with these collections (`"name": {...}` pairs).
+/// A compiled schema of format 5 with these collections (`"name": {...}` pairs).
 fn compiled(collections: &[(&str, String)]) -> String {
     let body: Vec<String> = collections.iter().map(|(name, collection)| format!(r#""{name}":{collection}"#)).collect();
-    format!(r#"{{"formatVersion":4,"collections":{{{}}}}}"#, body.join(","))
+    format!(r#"{{"formatVersion":5,"collections":{{{}}}}}"#, body.join(","))
 }
 
 /// The fields of `members` in `client/tests/schema.test.ts`, with text in place of the relations.
@@ -949,7 +950,7 @@ fn dependents_of_is_right_for_a_merged_schema_that_was_not_validated_and_after_a
 #[test]
 fn a_compiled_schema_of_format_2_is_refused_with_the_version_message() {
     let error = refused(r#"{"formatVersion":2,"collections":{}}"#);
-    assert!(error.contains("formatVersion 2") && error.contains("formatVersion 4"), "{error}");
+    assert!(error.contains("formatVersion 2") && error.contains("formatVersion 5"), "{error}");
     assert!(error.contains("package \"notes\""), "{error}");
 }
 
@@ -958,7 +959,7 @@ fn a_compiled_schema_of_format_2_is_refused_with_the_version_message() {
 #[test]
 fn a_compiled_schema_of_format_3_is_refused_with_the_version_message() {
     let error = refused(r#"{"formatVersion":3,"collections":{}}"#);
-    assert!(error.contains("formatVersion 3") && error.contains("formatVersion 4"), "{error}");
+    assert!(error.contains("formatVersion 3") && error.contains("formatVersion 5"), "{error}");
     assert!(error.contains("package \"notes\""), "{error}");
 }
 
@@ -1030,7 +1031,7 @@ fn a_name_given_twice_is_cut_and_escaped_in_the_message() {
 fn a_key_of_a_struct_given_twice_is_refused() {
     let field = r#""a":{"type":"text","required":false}"#;
     let cases = [
-        r#"{"formatVersion":4,"collections":{},"collections":{}}"#.to_string(),
+        r#"{"formatVersion":5,"collections":{},"collections":{}}"#.to_string(),
         compiled(&[(
             "t",
             format!(
@@ -1065,5 +1066,163 @@ fn a_number_that_is_not_finite_in_a_rule_fails_the_whole_schema_parse() {
     for number in ["1e400", "-1E+400"] {
         let error = refused(&one(r#""title":{"type":"text","required":true}"#, "", &format!(r#"{{"title":{{"_eq":{number}}}}}"#)));
         assert!(!error.contains("things") && !error.contains("title") && !error.contains("read"), "{number}: {error}");
+    }
+}
+
+// ---- Part 1d: the search index of a collection (format 5) ----
+
+/// The fields of `things` for the search tests: two text fields, an int, an enum, a json field, and a text
+/// field with a read rule.
+const SEARCH_FIELDS: &str = r#""title":{"type":"text","required":true},"body":{"type":"text","required":false},"count":{"type":"int","required":false},"state":{"type":"enum","values":["a","b"],"required":false},"data":{"type":"json","required":false},"secret":{"type":"text","required":false,"read":{"_user":{"role":{"_eq":"admin"}}}}"#;
+
+/// A compiled schema of format 5 with one collection `things` that has `SEARCH_FIELDS`, and this `search`
+/// (the JSON text after `"search":`), or no key `search` for `None`.
+fn searched(search: Option<&str>) -> String {
+    let search = search.map(|search| format!(r#","search":{search}"#)).unwrap_or_default();
+    format!(
+        r#"{{"formatVersion":5,"collections":{{"things":{{"fields":{{{SEARCH_FIELDS}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}{search}}}}}}}"#
+    )
+}
+
+/// Asserts that this search is refused as `SchemaError::Invalid` of `notes/things`, for `field` (or for no
+/// field), with this message.
+fn refused_search(search: &str, field: Option<&str>, message: &str) {
+    match Schema::from_compiled(&package("notes"), &searched(Some(search))) {
+        Err(SchemaError::Invalid { collection, field: found, message: found_message }) => {
+            assert_eq!(collection, "notes/things", "{search}");
+            assert_eq!(found.as_deref(), field, "{search}: {found_message}");
+            assert_eq!(found_message, message, "{search}");
+        }
+        other => panic!("{search}: not an Invalid refusal: {other:?}"),
+    }
+}
+
+fn things(schema: &Schema) -> &ferrobase_data::Collection {
+    &schema.collections[&address("notes/things")]
+}
+
+#[test]
+fn from_compiled_reads_search() {
+    let cases = [
+        (r#"{"fields":["title","body"],"analyzer":"words","prefixIndex":true}"#, vec!["title", "body"], Analyzer::Words, true),
+        (r#"{"fields":["body"],"analyzer":"english","prefixIndex":false}"#, vec!["body"], Analyzer::English, false),
+        (r#"{"fields":["body","title"],"analyzer":"trigram","prefixIndex":false}"#, vec!["body", "title"], Analyzer::Trigram, false),
+        // With trigram, prefixIndex is read as given; the engine does not use it.
+        (r#"{"fields":["title"],"analyzer":"trigram","prefixIndex":true}"#, vec!["title"], Analyzer::Trigram, true),
+    ];
+    for (search, fields, analyzer, prefix_index) in cases {
+        let schema = Schema::from_compiled(&package("notes"), &searched(Some(search))).unwrap();
+        let expected = SearchIndex { fields: fields.into_iter().map(str::to_owned).collect(), analyzer, prefix_index };
+        assert_eq!(things(&schema).search, Some(expected), "{search}");
+    }
+    // A collection with no key `search` has no index.
+    assert_eq!(things(&Schema::from_compiled(&package("notes"), &searched(None)).unwrap()).search, None);
+}
+
+#[test]
+fn format_4_is_refused_and_the_message_names_5() {
+    let error = refused(r#"{"formatVersion":4,"collections":{}}"#);
+    assert!(error.contains("formatVersion 4") && error.contains("this server reads formatVersion 5"), "{error}");
+    assert!(error.contains("package \"notes\""), "{error}");
+}
+
+#[test]
+fn a_search_index_with_no_field_is_refused() {
+    refused_search(r#"{"fields":[],"analyzer":"words","prefixIndex":true}"#, None, "a search index needs at least one field");
+}
+
+#[test]
+fn a_search_index_with_more_than_8_fields_is_refused() {
+    let nine = r#"["title","body","title","body","title","body","title","body","title"]"#;
+    refused_search(&format!(r#"{{"fields":{nine},"analyzer":"words","prefixIndex":true}}"#), None, "a search index has at most 8 fields");
+}
+
+#[test]
+fn a_search_index_on_a_field_that_does_not_exist_is_refused() {
+    refused_search(
+        r#"{"fields":["title","nope"],"analyzer":"words","prefixIndex":true}"#,
+        Some("nope"),
+        "a search index names a field that does not exist",
+    );
+}
+
+#[test]
+fn a_search_index_on_id_is_refused() {
+    refused_search(r#"{"fields":["id"],"analyzer":"words","prefixIndex":true}"#, Some("id"), "a search index cannot hold id");
+}
+
+#[test]
+fn a_search_index_on_a_field_that_is_not_text_is_refused() {
+    for (field, type_name) in [("count", "int"), ("state", "enum"), ("data", "json")] {
+        refused_search(
+            &format!(r#"{{"fields":["title","{field}"],"analyzer":"words","prefixIndex":true}}"#),
+            Some(field),
+            &format!("a search index holds only text fields; this field is of type {type_name}"),
+        );
+    }
+}
+
+#[test]
+fn a_search_index_that_names_a_field_two_times_is_refused() {
+    refused_search(
+        r#"{"fields":["title","body","title"],"analyzer":"words","prefixIndex":true}"#,
+        Some("title"),
+        "a search index names the field more than once",
+    );
+}
+
+#[test]
+fn a_search_index_on_a_field_with_a_read_rule_is_refused() {
+    refused_search(
+        r#"{"fields":["title","secret"],"analyzer":"words","prefixIndex":true}"#,
+        Some("secret"),
+        r#"the search index holds the field "secret", which has a read rule; a search index cannot hold one"#,
+    );
+}
+
+#[test]
+fn a_search_index_with_an_unknown_analyzer_is_refused() {
+    refused_search(
+        r#"{"fields":["title"],"analyzer":"porter","prefixIndex":true}"#,
+        None,
+        r#"unknown analyzer "porter"; use words, english or trigram"#,
+    );
+}
+
+#[test]
+fn search_null_and_an_unknown_key_of_search_are_refused() {
+    for search in [
+        "null",
+        r#"{"fields":["title"],"analyzer":"words","prefixIndex":true,"tokenize":"porter"}"#,
+        // The compiled form always has the three keys.
+        r#"{"fields":["title"],"analyzer":"words"}"#,
+        r#"{"fields":["title"],"analyzer":"words","prefixIndex":"yes"}"#,
+    ] {
+        match Schema::from_compiled(&package("notes"), &searched(Some(search))) {
+            Err(SchemaError::Parse(_)) => {}
+            other => panic!("{search}: not a Parse error: {other:?}"),
+        }
+    }
+}
+
+/// The check is in `check_collection`, so a schema that code changed is refused by `validate` and `merge` too.
+#[test]
+fn validate_refuses_a_search_index_that_code_set() {
+    let mut schema = Schema::from_compiled(&package("notes"), &searched(None)).unwrap();
+    let index = SearchIndex { fields: vec!["title".into(), "secret".into()], analyzer: Analyzer::Words, prefix_index: true };
+    schema.collections.get_mut(&address("notes/things")).unwrap().search = Some(index);
+    let expected = r#"the search index holds the field "secret", which has a read rule; a search index cannot hold one"#;
+    match schema.clone().validate() {
+        Err(SchemaError::Invalid { collection, field, message }) => {
+            assert_eq!((collection.as_str(), field.as_deref(), message.as_str()), ("notes/things", Some("secret"), expected));
+        }
+        other => panic!("validate did not refuse: {other:?}"),
+    }
+    let mut core = core_users();
+    match core.merge(schema) {
+        Err(SchemaError::Invalid { collection, field, message }) => {
+            assert_eq!((collection.as_str(), field.as_deref(), message.as_str()), ("notes/things", Some("secret"), expected));
+        }
+        other => panic!("merge did not refuse: {other:?}"),
     }
 }

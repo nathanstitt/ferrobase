@@ -4,7 +4,6 @@
 mod support;
 
 use ferrobase_migrate::{ColumnChange, Difference, Shape, compare, create_statements, read_shape, wanted_shape};
-use rusqlite::Connection;
 use support::things;
 
 /// The canonical SQL of `app_things` with each `(from, to)` replaced; each `from` must occur.
@@ -19,7 +18,7 @@ fn edited(edits: &[(&str, &str)]) -> String {
 
 /// The shape of a database with the canonical `users` and the given SQL.
 fn shape_of(sql: &str) -> Shape {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for statement in create_statements(&things(), "users").expect("ddl") {
         conn.execute_batch(&statement).expect("users");
     }
@@ -409,7 +408,7 @@ fn a_conflict_clause_on_not_null() {
 #[test]
 fn a_conflict_clause_on_a_table_check_is_part_of_its_text() {
     // SQLite refuses the clause on a column CHECK, and takes (and ignores) it on a table CHECK.
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     assert!(conn.execute_batch("CREATE TABLE t (a INTEGER CHECK (a > 0) ON CONFLICT IGNORE)").is_err());
     conn.execute_batch("CREATE TABLE t (a INTEGER, CHECK (a > 0) ON CONFLICT IGNORE)").expect("table check");
     assert!(conn.execute_batch("INSERT INTO t VALUES (-1)").is_err(), "the clause does not make the insert a no-op");

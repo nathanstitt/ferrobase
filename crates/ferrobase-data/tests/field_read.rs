@@ -13,7 +13,7 @@ mod support;
 /// rule cannot name a field that has a read rule).
 /// `pay`: the row's read rule reads `amount`, which nobody but an admin may read.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "people": {
             "fields": {

@@ -394,7 +394,7 @@ mod tests {
     /// The native parts (SQLite with the preupdate hook, QuickJS, Rolldown) must build and run on each target.
     #[test]
     fn native_dependencies_work() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let db = ferrobase_data::connection::open_in_memory().unwrap();
         let options: Vec<String> =
             db.prepare("PRAGMA compile_options").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
         assert!(options.iter().any(|o| o == "ENABLE_PREUPDATE_HOOK"), "SQLite has no preupdate hook: {options:?}");

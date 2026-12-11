@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, UserId};
 use ferrobase_sync::{
-    limits::{AllowedOrigin, HubConfig, Limits, OriginError, PRE_HELLO_TIMEOUT},
+    limits::{AllowedOrigin, HubConfig, Limits, MAX_SEARCH_SUBSCRIPTIONS, OriginError, PRE_HELLO_TIMEOUT},
     protocol::MAX_ID_BYTES,
     server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNKNOWN_USER, CLOSE_UNSUPPORTED_PROTOCOL},
     test_support::{Client, TestServer, start_with_config, test_id},
@@ -12,7 +12,7 @@ use ferrobase_sync::{
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -133,6 +133,13 @@ async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
 }
 
 // ---- ready ----
+
+#[test]
+fn by_default_a_connection_holds_8_searches_and_a_search_reads_at_most_5_000_000_operations() {
+    assert_eq!((MAX_SEARCH_SUBSCRIPTIONS, ferrobase_data::MAX_SEARCH_OPS), (8, 5_000_000));
+    let limits = Limits::default();
+    assert_eq!((limits.search_subscriptions, limits.search_ops), (MAX_SEARCH_SUBSCRIPTIONS, ferrobase_data::MAX_SEARCH_OPS));
+}
 
 #[tokio::test]
 async fn ready_tells_the_limits_of_the_server() {

@@ -1,9 +1,9 @@
 //! The helpers of the tests that run the real binary: the command with an empty `PATH`, a server on
 //! the example app or on a copy of it, and the copy.
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
     sync::OnceLock,
 };
 
@@ -58,6 +58,42 @@ pub fn serve_command(app: &Path, data: &Path) -> Command {
         ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
     command.args(dev_users());
     command
+}
+
+/// Runs a command that must stop with no server: a `serve` that is refused, or another command. It waits for
+/// the first of two events: the end of the output on stdout (the process exited) and a ready line. A ready
+/// line stops the server and fails the test with a line that says so, so a server that starts does not make
+/// the test wait for an exit that never comes.
+pub fn exit_output(command: &mut Command) -> Output {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    // The pipe of stderr is read on its own thread, so that a process that writes much to it never blocks.
+    let stderr = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut stdout = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line).unwrap() == 0 {
+            break;
+        }
+        let ready = serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|value| value["event"] == "ready");
+        if ready {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let stderr = stderr.join().unwrap().unwrap();
+            panic!(
+                "the server started (ready line {}), but the test expects it to stop with no server; it is stopped now; stderr: {}",
+                String::from_utf8_lossy(&line).trim_end(),
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+        stdout.extend_from_slice(&line);
+    }
+    let status = child.wait().unwrap();
+    Output { status, stdout, stderr: stderr.join().unwrap().unwrap() }
 }
 
 /// Starts `serve` of `app` on `data` and waits for its ready line.

@@ -61,6 +61,10 @@ pub const MAX_CONNECTION_KEY_VALUES: usize = 100_000;
 /// frames of the other rows go out without.
 pub const MAX_PREFETCH_ROWS: usize = 100;
 
+/// The most live subscriptions with `search` of one connection (1d spec section 10.4): each costs one query for each
+/// commit that changes its collection. More is `too_many_subscriptions`.
+pub const MAX_SEARCH_SUBSCRIPTIONS: usize = 8;
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
 /// tests change the others.
@@ -112,8 +116,13 @@ pub struct Limits {
     pub connection_key_values: usize,
     /// The most rows that one subscription of a dependent collection holds
     /// ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]): the rows of its snapshot, and the rows that its `keyed`
-    /// answers and its change feed add. Tests use a small limit.
+    /// answers and its change feed add. A subscription with `search` holds at most as many. Tests use a small limit.
     pub queried_rows: usize,
+    /// The most live subscriptions with `search` of one connection ([`MAX_SEARCH_SUBSCRIPTIONS`]).
+    pub search_subscriptions: usize,
+    /// The budget of each answer of a search, in progress-handler operations ([`ferrobase_data::MAX_SEARCH_OPS`], 1d
+    /// spec section 8.7): the snapshot of a `sub`, and each query of a live search. Tests use a small budget.
+    pub search_ops: u64,
 }
 
 impl Default for Limits {
@@ -140,6 +149,8 @@ impl Default for Limits {
             key_set_bytes: MAX_KEY_SET_BYTES,
             connection_key_values: MAX_CONNECTION_KEY_VALUES,
             queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
+            search_subscriptions: MAX_SEARCH_SUBSCRIPTIONS,
+            search_ops: ferrobase_data::MAX_SEARCH_OPS,
         }
     }
 }

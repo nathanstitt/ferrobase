@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": true } },
@@ -143,9 +143,13 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     };
     assert_eq!(serde_json::to_string(&keys).unwrap(), r#"{"t":"error","code":"invalid_keys","message":"m","id":"k","n":3}"#);
     // `limit` names the limit that refused the frame: the client can cure only some of them.
-    for (limit, text) in
-        [(Limit::Answer, "answer"), (Limit::Subscription, "subscription"), (Limit::Connection, "connection"), (Limit::Set, "set")]
-    {
+    for (limit, text) in [
+        (Limit::Answer, "answer"),
+        (Limit::Subscription, "subscription"),
+        (Limit::Connection, "connection"),
+        (Limit::Set, "set"),
+        (Limit::Search, "search"),
+    ] {
         let limited = ServerMessage::Error {
             code: "too_many_rows".into(),
             message: "m".into(),
@@ -233,6 +237,7 @@ async fn a_hello_with_an_unsupported_protocol_gets_the_refusal_then_close_4001_a
     let server = serve().await;
     for hello in [
         json!({"t": "hello", "userId": test_id("alice")}),
+        json!({"t": "hello", "protocol": 5, "userId": test_id("alice")}),
         json!({"t": "hello", "protocol": 4, "userId": test_id("alice")}),
         json!({"t": "hello", "protocol": 3, "userId": test_id("alice")}),
         json!({"t": "hello", "protocol": 7, "userId": test_id("alice")}),

@@ -152,7 +152,7 @@ fn schema_with_read_rule(read: &str) -> String {
     let member_fields = [text("project"), text("user"), text("role")].join(",");
     let rules = |read: &str| format!(r#"{{"read":{read},"create":null,"update":null,"delete":null}}"#);
     format!(
-        r#"{{"formatVersion":4,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
+        r#"{{"formatVersion":5,"collections":{{"members":{{"fields":{{{member_fields}}},"indexes":[],"rules":{}}},"tasks":{{"fields":{{{task_fields}}},"indexes":[],"rules":{}}}}}}}"#,
         rules("null"),
         rules(read)
     )

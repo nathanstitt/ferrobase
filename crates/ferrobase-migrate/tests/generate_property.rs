@@ -9,7 +9,10 @@
 //!    `up` then `down`, every value of a field in both schemas that neither direction lists as lost
 //!    is the original value; after `up`, rows that the app writes with B's nulls (probe rows) keep, in
 //!    `down`, the value of every field of the same kind that `down` does not list as lost; rows are
-//!    never lost or duplicated;
+//!    never lost or duplicated; a row of a table that has `_doc` (a collection with search) before
+//!    and after keeps its `_doc`, and a table that gains `_doc` has a distinct integer key in each row;
+//!    after `up` and after `down`, each search index passes its check, and a search for a word of one
+//!    row's first index field gives that row; `fills` names exactly the tables whose index `up` fills;
 //! 4. `generate` on the result is `Ok(None)`, `generate` is deterministic, and `render` then `parse`
 //!    gives the same statements.
 //!
@@ -28,7 +31,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use ferrobase_data::{FieldType, Schema};
+use ferrobase_data::{FieldType, Schema, engine};
 use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, Needed, Shape, compare, generate, parse, read_shape, render, wanted_shape,
 };
@@ -125,7 +128,35 @@ fn run_fixed(name: &str, cases: u32, hand: bool) {
             "{name}: {arm} takes {count} of {cases} cases: the strategy is too weak there"
         );
     }
+    for counter in SEARCH_COUNTERS {
+        assert!(stats.get(counter) > 0, "{name}: no case reaches '{counter}'");
+    }
+    // Each kind of search edit takes at least `SEARCH_EDIT_PERCENT` % of the cases.
+    for counter in SEARCH_EDITS {
+        let count = stats.get(counter);
+        assert!(
+            count * 100 >= usize::try_from(cases).expect("cases") * SEARCH_EDIT_PERCENT,
+            "{name}: '{counter}' takes {count} of {cases} cases, less than {SEARCH_EDIT_PERCENT} %: the strategy is too weak there"
+        );
+    }
 }
+
+/// The search edits, each of which must take at least `SEARCH_EDIT_PERCENT` % of the fixed-seed cases.
+const SEARCH_EDITS: [&str; 3] = ["cases with search added", "cases with search removed", "cases with search changed"];
+const SEARCH_EDIT_PERCENT: usize = 4;
+
+/// The changes of the table layout with `_doc` and of the search index that the fixed-seed runs must reach.
+const SEARCH_COUNTERS: [&str; 9] = [
+    "cases where down fills an index",
+    "cases with search added",
+    "cases with search removed",
+    "cases with a rebuild that keeps _doc",
+    "cases with search changed",
+    "cases with an index checked after up",
+    "cases with an index checked after down",
+    "cases with search and another change of the table",
+    "cases with a row found by a word of its first index field",
+];
 
 #[test]
 fn a_generated_migration_reaches_the_new_schema_keeps_the_values_and_reverses() {
@@ -330,6 +361,124 @@ fn arm_of(error: &str, prediction: Prediction) -> Option<&'static str> {
     }
 }
 
+/// The tables of `schema` with search whose `_doc` is null or not distinct in the rows.
+fn doc_problems(schema: &Schema, rows: &Rows) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, collection) in schema.collections.iter().filter(|(_, c)| c.search.is_some()) {
+        let t = name.table();
+        let mut seen = BTreeSet::new();
+        for row in &rows[&t] {
+            match row.get("_doc") {
+                Some(Sql::Integer(doc)) if seen.insert(*doc) => {}
+                other => out.push(format!("{t} {:?}: _doc {other:?} (a key of another row, or not an integer)", row["id"])),
+            }
+        }
+        if collection.fields.contains_key("_doc") {
+            out.push(format!("{t}: a field named _doc"));
+        }
+    }
+    out
+}
+
+/// Counts the cases where a table of A gets search in B, loses it, or keeps it through a rebuild that
+/// copies `_doc`.
+fn count_search_changes(a: &Schema, b: &Schema, up: &Mapping, migration: &Migration, stats: &Stats) {
+    let (mut added, mut removed, mut kept, mut changed, mut with_another) = (false, false, false, false, false);
+    for (name, collection) in &b.collections {
+        let t = name.table();
+        let Some(source_table) = up.tables.get(&t) else { continue };
+        let Some(source) = collection_of(a, source_table) else { continue };
+        let copy = format!("INSERT INTO \"_new_{t}\"");
+        match (&source.search, &collection.search) {
+            (None, Some(_)) => added = true,
+            (Some(_), None) => removed = true,
+            (Some(old), Some(new)) => {
+                kept |= migration.up.iter().any(|statement| statement.starts_with(&copy) && statement.contains("\"_doc\""));
+                changed |= old != new;
+            }
+            (None, None) => {}
+        }
+        let other_change = source_table != &t || source.fields != collection.fields || source.indexes != collection.indexes;
+        with_another |= source.search != collection.search && other_change;
+    }
+    for (flag, counter) in [
+        (added, "cases with search added"),
+        (removed, "cases with search removed"),
+        (kept, "cases with a rebuild that keeps _doc"),
+        (changed, "cases with search changed"),
+        (with_another, "cases with search and another change of the table"),
+    ] {
+        if flag {
+            stats.add(counter);
+        }
+    }
+}
+
+/// A word of a value that every analyzer finds as itself: a run of 3 or more ASCII letters and digits whose
+/// neighbours are ASCII characters that are not letters or digits (or the ends of the value). A neighbour
+/// that is not ASCII could be part of the token for `unicode61`.
+fn a_word(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !bytes[start].is_ascii_alphanumeric() {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            end += 1;
+        }
+        let before_ok = start == 0 || bytes[start - 1].is_ascii();
+        let after_ok = end == bytes.len() || bytes[end].is_ascii();
+        if end - start >= 3 && before_ok && after_ok {
+            return value.get(start..end);
+        }
+        start = end;
+    }
+    None
+}
+
+/// For each table of `schema` with a search index: the index passes its check, and one row (from `seed`)
+/// whose first index field holds a word is found by a search for that word. `step` names the counters.
+fn check_indexes(conn: &Connection, schema: &Schema, seed: u64, step: &str, stats: &Stats) -> Result<(), String> {
+    let (mut checked, mut found) = (false, false);
+    for (name, collection) in &schema.collections {
+        let Some(index) = &collection.search else { continue };
+        let t = name.table();
+        conn.execute_batch(&engine().names(&t).check).map_err(|e| format!("the index of {t} fails its check after {step}: {e}"))?;
+        checked = true;
+        let field = ferrobase_migrate::sql::ident(&index.fields[0]);
+        let mut statement = conn.prepare(&format!(r#"SELECT "id", {field} FROM "{t}" ORDER BY "id""#)).map_err(|e| e.to_string())?;
+        let values: Vec<(String, Option<String>)> =
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(|e| e.to_string())?;
+        let count = values.len();
+        let start = usize::try_from(seed % u64::try_from(count.max(1)).expect("count")).expect("start");
+        let pick = (0..count)
+            .map(|offset| &values[(start + offset) % count])
+            .find_map(|(id, value)| value.as_deref().and_then(a_word).map(|word| (id.clone(), word.to_string())));
+        let Some((id, word)) = pick else { continue };
+        let query = ferrobase_data::read_text(&word, false).map_err(|e| format!("{word:?}: {e}"))?;
+        let condition = engine().condition(&t, index, &query, ferrobase_data::Scope::All);
+        let mut search = conn.prepare(&format!(r#"SELECT r."id" FROM "{t}" AS r WHERE {}"#, condition.text)).map_err(|e| e.to_string())?;
+        let ids: Vec<String> = search
+            .query_map(rusqlite::params_from_iter(&condition.params), |r| r.get(0))
+            .and_then(Iterator::collect)
+            .map_err(|e| format!("the search of {word:?} in {t} after {step}: {e}"))?;
+        if !ids.contains(&id) {
+            return Err(format!("after {step}, a search of {word:?} in {t} ({:?}) does not give the row {id}: {ids:?}", index.analyzer));
+        }
+        found = true;
+    }
+    if checked {
+        stats.add(&format!("cases with an index checked after {step}"));
+    }
+    if found {
+        stats.add("cases with a row found by a word of its first index field");
+    }
+    Ok(())
+}
+
 fn arm_name(arm: &str, step: &str) -> String {
     let what = match arm {
         "(i)" => "fails foreign_key_check",
@@ -375,6 +524,8 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
         return Err(format!("the wanted shape of A cannot be made: {:?}{}", wanted_shape(&a).err(), context(None, None)));
     }
     let conn = database_at(&a, Some(&rows), hand);
+    // The rows as the database holds them: with the `_doc` that SQLite assigned to a table with search.
+    let rows = db::read_rows(&conn, &a);
     if hand {
         match generate(&read_shape(&conn).expect("read"), &a, &package(), &Decisions::default()) {
             Ok(None) => {}
@@ -414,6 +565,33 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
         return Err(ctx(format!("render then parse differs: {parsed:?}")));
     }
 
+    // `fills` names each table whose index `up` fills, and no other.
+    let mut filled: Vec<String> = b
+        .collections
+        .keys()
+        .map(ferrobase_data::CollectionName::table)
+        .filter(|t| migration.up.contains(&engine().names(t).fill))
+        .collect();
+    filled.sort();
+    let mut fills = migration.fills.clone();
+    fills.sort();
+    if fills != filled {
+        return Err(ctx(format!("fills {:?}, and up fills {filled:?}", migration.fills)));
+    }
+    // `down_fills` names each table whose index `down` fills, and no other (a table of A: down goes back to A).
+    let down = down_statements.clone().unwrap_or_default();
+    let mut down_filled: Vec<String> =
+        a.collections.keys().map(ferrobase_data::CollectionName::table).filter(|t| down.contains(&engine().names(t).fill)).collect();
+    down_filled.sort();
+    let mut down_fills = migration.down_fills.clone();
+    down_fills.sort();
+    if down_fills != down_filled {
+        return Err(ctx(format!("down_fills {:?}, and down fills {down_filled:?}", migration.down_fills)));
+    }
+    if !down_fills.is_empty() {
+        stats.add("cases where down fills an index");
+    }
+
     // Property 3, the model of up.
     let up_map = up_mapping(&a, &b, decisions);
     let fill_up = |t: &str, c: &str| decided.backfill.get(&(t.to_string(), c.to_string())).cloned();
@@ -449,7 +627,13 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
     if !wrong.is_empty() {
         return Err(ctx(format!("the values after up are not the model's: {wrong:#?}")));
     }
+    let wrong = doc_problems(&b, &after_up);
+    if !wrong.is_empty() {
+        return Err(ctx(format!("the document keys after up are wrong: {wrong:#?}")));
+    }
     stats.add("cases with values checked after up");
+    count_search_changes(&a, &b, &up_map, &migration, stats);
+    check_indexes(&conn, &b, input.rows_seed, "up", stats).map_err(ctx)?;
     match generate(&read_shape(&conn).expect("read"), &b, &package(), &Decisions::default()) {
         Ok(None) => {}
         other => return Err(ctx(format!("generate after up is not Ok(None): {other:?}"))),
@@ -507,11 +691,16 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
             if !wrong.is_empty() {
                 return Err(ctx(format!("the values after down are not the model's: {wrong:#?}")));
             }
+            let wrong = doc_problems(&a, &after_down);
+            if !wrong.is_empty() {
+                return Err(ctx(format!("the document keys after down are wrong: {wrong:#?}")));
+            }
             let wrong = round_trip(&a, &b, &up_map, &migration, &rows, &after_down);
             if !wrong.is_empty() {
                 return Err(ctx(format!("up then down changes values that neither direction lists as lost: {wrong:#?}")));
             }
             stats.add("cases with values checked after down");
+            check_indexes(&conn, &a, input.rows_seed, "down", stats).map_err(ctx)?;
         }
     }
 
