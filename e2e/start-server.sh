@@ -16,6 +16,9 @@ DATA="$(mktemp -d)"
 # a directory of this run in /tmp (a short path, so that a control socket fits below it).
 TEST_HOME="$(mktemp -d /tmp/fbhome.XXXXXX)"
 mkdir -m 700 "$TEST_HOME/run"
+# The home goes at each exit, also when Playwright stops the script with a signal.
+trap 'rm -rf "$TEST_HOME"' EXIT
+trap 'exit 143' TERM INT
 # Makes one user with `ferrobase auth create-user` while no server runs (the direct path): the id, the email, the role,
 # the name, and the password (on stdin).
 make_user() {
@@ -37,6 +40,5 @@ fi
 # kills at its start (a damaged binary) writes nothing itself, and "exited early" alone does not tell why.
 status=0
 env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" "$@" || status=$?
-rm -rf "$TEST_HOME"
 echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
 exit "$status"
