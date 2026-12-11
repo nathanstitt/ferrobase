@@ -2,7 +2,7 @@ import { newId } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
-import { createSettle, type Settleable } from '../lib/settle'
+import { createSettle, type Outcome, type Settleable } from '../lib/settle'
 import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
@@ -20,6 +20,8 @@ type ListedNote = Note & { authorName: string | undefined }
 function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
     const { data: authors, isReady } = useLiveQuery((query) => query.from({ author: authorsCollection }).where(({ author }) => eq(author.id, userId)))
     const hasAuthor = authors.length > 0
+    // The server code keeps the count (its `beforeCommit` hook on notes); the page only reads it.
+    const noteCount = authors[0]?.note_count ?? 0
     const [name, setName] = useState('')
 
     const saveName = () => {
@@ -35,17 +37,20 @@ function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
     // Deleting the author row takes the name off every note that showed it: the server sets their `author` to null.
     const deleteName = () => settle(authorsCollection.delete(userId))
 
-    return { isReady, hasAuthor, name, setName, saveName, deleteName }
+    return { isReady, hasAuthor, noteCount, name, setName, saveName, deleteName }
 }
 
 function useNotes() {
     const { isAdmin } = useCurrentUser()
-    const [error, setError] = useState('')
+    const [outcome, setOutcome] = useState<Outcome>({ message: '' })
+    // A rejection that names the title shows under the title input; each other one shows on the error line.
+    const titleError = outcome.field === 'title' ? outcome.message : ''
+    const error = outcome.field === 'title' ? '' : outcome.message
     const hasError = error !== ''
 
     // Optimistic changes revert when the server rejects them; the rejection is the message to show. A late success of an
     // older write does not clear a newer rejection (see `createSettle`).
-    const settle = useMemo(() => createSettle(setError), [])
+    const settle = useMemo(() => createSettle(setOutcome), [])
     const author = useAuthor(settle)
 
     // The view asks the server for the author of each note with the notes (`expand`, a prefetch). The client keeps the
@@ -85,7 +90,7 @@ function useNotes() {
             })
         )
 
-    return { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate, toggleSigned }
+    return { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, titleError, addNote, deleteNote, togglePrivate, toggleSigned }
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
@@ -192,6 +197,7 @@ function DeleteButton({ isVisible, id, onPress }: DeleteButtonProps) {
 interface AuthorFormProps {
     isVisible: boolean
     hasAuthor: boolean
+    noteCount: number
     name: string
     onChangeName: (name: string) => void
     onSave: () => void
@@ -199,7 +205,7 @@ interface AuthorFormProps {
 }
 
 // "Your name": saves the user's author row (an insert the first time, then an update), or deletes it.
-function AuthorForm({ isVisible, hasAuthor, name, onChangeName, onSave, onDelete }: AuthorFormProps) {
+function AuthorForm({ isVisible, hasAuthor, noteCount, name, onChangeName, onSave, onDelete }: AuthorFormProps) {
     if (!isVisible) return null
     return (
         <View style={styles.form}>
@@ -208,7 +214,38 @@ function AuthorForm({ isVisible, hasAuthor, name, onChangeName, onSave, onDelete
                 <Text>Save name</Text>
             </Pressable>
             <DeleteNameButton isVisible={hasAuthor} onPress={onDelete} />
+            <AuthorNoteCount isVisible={hasAuthor} count={noteCount} />
         </View>
+    )
+}
+
+interface AuthorNoteCountProps {
+    isVisible: boolean
+    count: number
+}
+
+// The notes that show the user's name.
+function AuthorNoteCount({ isVisible, count }: AuthorNoteCountProps) {
+    if (!isVisible) return null
+    return (
+        <Text>
+            Notes: <Text testID="author-note-count">{count}</Text>
+        </Text>
+    )
+}
+
+interface FieldErrorProps {
+    message: string
+    testID: string
+}
+
+// The server's message for one field of the form, under its input.
+function FieldError({ message, testID }: FieldErrorProps) {
+    if (message === '') return null
+    return (
+        <Text style={styles.error} role="alert" testID={testID}>
+            {message}
+        </Text>
     )
 }
 
@@ -318,7 +355,8 @@ function PublicCount({ isVisible, total }: PublicCountProps) {
 }
 
 export default function NotesScreen() {
-    const { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate, toggleSigned } = useNotes()
+    const { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, titleError, addNote, deleteNote, togglePrivate, toggleSigned } =
+        useNotes()
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
@@ -341,19 +379,29 @@ export default function NotesScreen() {
             <AuthorForm
                 isVisible={author.isReady}
                 hasAuthor={author.hasAuthor}
+                noteCount={author.noteCount}
                 name={author.name}
                 onChangeName={author.setName}
                 onSave={author.saveName}
                 onDelete={author.deleteName}
             />
             <View style={styles.form}>
-                <TextInput style={styles.input} value={title} onChangeText={setTitle} placeholder="Title" testID="note-title-input" />
+                <TextInput
+                    style={styles.input}
+                    value={title}
+                    onChangeText={setTitle}
+                    placeholder="Title"
+                    aria-label="Title"
+                    aria-invalid={titleError !== ''}
+                    testID="note-title-input"
+                />
                 <Text>Private</Text>
                 <Switch value={isPrivate} onValueChange={setIsPrivate} testID="note-private-switch" />
                 <Pressable style={styles.button} onPress={addNote} testID="note-add">
                     <Text>Add</Text>
                 </Pressable>
             </View>
+            <FieldError message={titleError} testID="note-title-error" />
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
             <SyncProblem message={countProblem} />

@@ -12,7 +12,9 @@
 //! calls that wait.
 //!
 //! Run it in a release build: `cargo run --release -p ferrobase-js --features test-support --example call_load --
-//! <dir>/server/index.js 10000`.
+//! <dir>/server/index.js 10000`. With a third argument `--empty-job` the calls run the added empty job, also when the
+//! bundle has jobs: the load of the bundle with a call that does nothing (the jobs of a real app read their payload
+//! and the database, which the measurement does not give them; plan 2, Task 8, Step 3b).
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -50,8 +52,9 @@ fn main() {
     let mut code = format!("{text}{WAIT_JOB}");
     let (probe, raw) = start(&code, kind(1, 0));
     drop(probe);
+    let empty_job = arguments.get(3).is_some_and(|argument| argument == "--empty-job");
     let mut jobs = raw.iter().enumerate().filter(|(_, registration)| registration.kind == RegistrationKind::Job).map(|(index, _)| index);
-    let first = jobs.next();
+    let first = jobs.next().filter(|_| !empty_job);
     let wait_index = raw.iter().position(|registration| registration.job.as_deref() == Some("call-load-wait"));
     let (job, wait) = match (first, wait_index) {
         (Some(job), Some(wait)) if job != wait => (job, wait),
@@ -86,13 +89,18 @@ fn main() {
     );
 }
 
-/// The schema of the pool of the measurement: the collection `notes/notes`, for a bundle with a hook on it (the
-/// server code of the npm fixture).
+/// The schema of the pool of the measurement: the collections `notes/notes` and `notes/authors`, for a bundle with
+/// hooks on them (the server code of the npm fixture, and of the example app).
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
     "collections": {
         "notes": {
             "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "authors": {
+            "fields": { "name": { "type": "text", "required": false } },
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
         }

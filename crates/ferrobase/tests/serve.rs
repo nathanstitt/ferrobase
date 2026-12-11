@@ -1261,3 +1261,72 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
     let _b1 = Client::connect(port, &test_id("bob")).await;
     assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
 }
+
+/// The author row of `user`: its id is the user's id (as the page makes it).
+fn author_insert(user: &str, name: &str) -> serde_json::Value {
+    json!([{ "op": "insert", "collection": "notes/authors", "row": { "id": test_id(user), "name": name, "user": test_id(user) } }])
+}
+
+/// Spec 16.3: the guard of the example refuses a note whose author is the author row of another user, with the field
+/// `author`; the twin, a note with the caller's own author row, commits and counts on that author.
+#[tokio::test]
+async fn the_example_guard_refuses_another_users_author() {
+    let (server, _data) = start();
+    let port = server.port();
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let mut bob = Client::connect(port, &test_id("bob")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    assert!(bob.write("b1", author_insert("bob", "Bob")).await["error"].is_null());
+    let note = |id: &str, owner: &str, author: &str| {
+        json!([{ "op": "insert", "collection": "notes/notes", "row": {
+            "id": test_id(id), "title": "a note", "private": false, "owner": test_id(owner), "author": test_id(author)
+        } }])
+    };
+    let refused = bob.write("b2", note("guarded", "bob", "alice")).await;
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["reason"], "not_your_author", "{refused}");
+    assert_eq!(refused["error"]["field"], "author", "{refused}");
+    let own = bob.write("b3", note("own", "bob", "bob")).await;
+    assert!(own["error"].is_null(), "{own}");
+}
+
+/// Spec 16.3: the job of the example runs. A new author row enqueues `note-digest` with a delay of 1 s of real time;
+/// the test waits for the log event of the job on stderr, not for a time. `HANG_GUARD` is a failure path only.
+#[tokio::test]
+async fn the_example_job_runs() {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(Path::new(EXAMPLE), data.path())
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let (sent, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in stderr.lines() {
+            let Ok(line) = line else { break };
+            if sent.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    let found = tokio::task::spawn_blocking(move || {
+        loop {
+            match lines.recv_timeout(ferrobase_sync::test_support::HANG_GUARD) {
+                Ok(line) if line.contains("the digest of an author") => return line,
+                Ok(_) => {}
+                Err(error) => panic!("no digest event on stderr: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(found.contains(&test_id("alice")), "{found}");
+}

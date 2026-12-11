@@ -91,7 +91,8 @@ test('a note with a blank title is rejected: the error shows and the row does no
     const before = (await alice.getByTestId('notes-count').textContent()) ?? ''
 
     await add(alice, '   ')
-    await expect(alice.getByTestId('note-error')).toHaveText('A note needs a title')
+    // The server names the field: the message shows under the title input (server-code.spec.ts has the field error).
+    await expect(alice.getByTestId('note-title-error')).toHaveText('A note needs a title')
     await expect(alice.getByTestId('notes-count')).toHaveText(before)
     await expect.poll(async () => (await rawTitles(alice)).filter((title) => title.trim() === '')).toEqual([])
 

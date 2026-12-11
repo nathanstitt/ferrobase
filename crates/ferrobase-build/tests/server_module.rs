@@ -308,6 +308,20 @@ async fn the_filter_module_and_no_schema_module_are_in_the_bundle() {
     assert!(sources.iter().all(|s| !s.starts_with('/') && !s.starts_with("..")), "{sources:?}");
 }
 
+/// Spec 16.3: the server bundle of the example holds no code of the schema module (`@ferrobase/client/schema` or a
+/// `schema.ts` of a package): the source map lists the server code and the filter module of the client, and no
+/// `schema.ts`.
+#[tokio::test]
+async fn the_server_bundle_of_the_example_holds_no_code_of_the_schema_module() {
+    let module = build(&repo().join("example")).await;
+    let sources = sources(&module.map);
+    assert!(sources.iter().any(|s| s == "server/index.ts"), "{sources:?}");
+    assert!(sources.iter().any(|s| s == "server/ferrobase-fields.ts"), "the generated fields are bundled: {sources:?}");
+    assert!(sources.iter().any(|s| s.ends_with("/src/filter-core.ts")), "the filter module is bundled: {sources:?}");
+    assert!(!sources.iter().any(|s| s.ends_with("schema.ts")), "{sources:?}");
+    assert!(!module.code.contains("defineSchema"), "the bundle holds code of the schema module");
+}
+
 #[tokio::test]
 async fn the_read_rule_applies_to_server_code() {
     let dir = app(&[
