@@ -193,8 +193,14 @@ fn install_repairs_its_objects() {
     let wanted: Vec<(String, String)> = TRIGGERS.iter().map(|(name, sql)| ((*name).to_string(), (*sql).to_string())).collect();
     assert_eq!(texts(&db), wanted);
     assert_eq!(other(&db), other_before, "a trigger that is not in the list is not touched");
-    // A listed trigger that is dropped comes back at the next install.
-    raw(&db, "DROP TRIGGER users_last_superuser_delete".into()).expect("a drop passes the guard");
+    // Outside the scope server code cannot drop a listed trigger (review of Task 6, item 1).
+    let error = raw(&db, "DROP TRIGGER users_last_superuser_delete".into()).expect_err("the guard refuses a drop");
+    assert!(error.contains("users"), "{error}");
+    // A migration runs before the guard (a new process before `install`): a listed trigger that it drops comes back at
+    // the next install.
+    drop(db);
+    let (db, _) = open_bare(dir.path());
+    raw(&db, "DROP TRIGGER users_last_superuser_delete".into()).expect("a migration");
     assert!(!triggers(&db).contains("users_last_superuser_delete"));
     install(&db).expect("install");
     assert_eq!(texts(&db), wanted);
@@ -306,6 +312,9 @@ fn guard_survives_a_table_rebuild() {
     let dir = tempfile::tempdir().expect("dir");
     let (db, _) = open(dir.path());
     system(&db, vec![user("root", true, false)]).expect("root");
+    // A migration runs before the guard: the next process, before `install`.
+    drop(db);
+    let (db, _) = open_bare(dir.path());
     // The generator's rebuild sequence for `users`: a new table, a copy, a drop and a rename. The drop takes the triggers.
     let create: String = db
         .auth_read(|conn| conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'users'", [], |r| r.get(0)))
@@ -347,10 +356,17 @@ fn the_shape_check_skips_the_listed_objects() {
             })
             .collect();
         assert_eq!(extra, PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
-        // A trigger on `users` that is not in the list still stops the check.
+    }
+    {
+        // A trigger on `users` that is not in the list (made by a migration, before the guard) still stops the check.
+        let (db, _) = open_bare(dir.path());
         raw(&db, "CREATE TRIGGER users_other AFTER UPDATE ON users BEGIN SELECT 1; END".into()).expect("another trigger");
+        install(&db).expect("install");
         let error = check(&db, PRIVATE_OBJECTS).expect_err("an unlisted trigger");
         assert!(error.to_string().contains("users_other"), "{error}");
+    }
+    {
+        let (db, _) = open_bare(dir.path());
         raw(&db, "DROP TRIGGER users_other".into()).expect("drop");
     }
     // A second start.
@@ -367,8 +383,11 @@ const USER_ROWS_DELETED: &[&str] =
 /// ended-session set after a restart), history, a flow that ends by its own expiry, and the change itself.
 const USER_ROWS_KEPT: &[&str] = &["_sessions", "_auth_events", "_oauth_flows", "_impersonation_commits", "_auth_changes"];
 
-/// The columns of `table`: (name, declared type, not null).
-fn columns(db: &Database, table: &'static str) -> Vec<(String, String, bool)> {
+/// The columns of a table: (name, declared type, not null).
+type Columns = Vec<(String, String, bool)>;
+
+/// The columns of `table`.
+fn columns(db: &Database, table: &'static str) -> Columns {
     db.auth_read(move |conn| {
         conn.prepare("SELECT name, type, \"notnull\" FROM pragma_table_info(?1) ORDER BY cid")?
             .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -398,7 +417,7 @@ fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
     system(&db, vec![user("gone", false, false), user("stays", false, false)]).expect("users");
     // The writer empties `_auth_changes` after each write, so it has no rows to count.
     let tables: Vec<&'static str> = with_user.iter().copied().filter(|table| *table != "_auth_changes").collect();
-    let shapes: Vec<(&'static str, Vec<(String, String, bool)>)> = tables.iter().map(|table| (*table, columns(&db, table))).collect();
+    let shapes: Vec<(&'static str, Columns)> = tables.iter().map(|table| (*table, columns(&db, table))).collect();
     db.system_write(Vec::new(), move |tx| {
         for (table, columns) in &shapes {
             for (n, who) in ["gone", "stays"].into_iter().enumerate() {

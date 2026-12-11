@@ -41,23 +41,75 @@ pub struct AuthGuard {
     pub triggers: &'static [&'static str],
 }
 
-/// What the guard refused: a table, and the column for an update or a read. It holds no value. SQLite's own text
-/// (`not authorized`) names no column, so [`explain`] builds the message from this.
+/// What the guard refused. It holds no value. SQLite's own text (`not authorized`) names no column, so [`explain`]
+/// builds the message from this.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Denied {
-    /// The table.
-    pub table: String,
-    /// The column, for an update or a read.
-    pub column: Option<String>,
+pub enum Denied {
+    /// A use of a table: a read, a write or a schema change; with the column for an update or a read of one column.
+    Table {
+        /// The table.
+        table: String,
+        /// The column, for an update or a read of one column.
+        column: Option<String>,
+    },
+    /// A pragma that is not on the list of the reads that the server needs.
+    Pragma {
+        /// The name of the pragma.
+        name: String,
+    },
+    /// A new object (a view) with the name of a trigger of the auth crate: its reads would pass as the trigger's.
+    Name {
+        /// The name.
+        name: String,
+    },
 }
 
 impl fmt::Display for Denied {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.column {
-            Some(column) => write!(f, "the auth guard refuses the use of {}.{column}: only the auth crate can use it", self.table),
-            None => write!(f, "the auth guard refuses the use of the table {}: only the auth crate can use it", self.table),
+        match self {
+            Denied::Table { table, column: Some(column) } => {
+                write!(f, "the auth guard refuses the use of {table}.{column}: only the auth crate can use it")
+            }
+            Denied::Table { table, column: None } => {
+                write!(f, "the auth guard refuses the use of the table {table}: only the auth crate can use it")
+            }
+            Denied::Pragma { name } => {
+                write!(f, "the auth guard refuses the pragma {name}: outside the auth crate a pragma can only read a value")
+            }
+            Denied::Name { name } => write!(f, "the auth guard refuses an object named {name}: the auth crate has a trigger of that name"),
         }
     }
+}
+
+/// The pragmas that server code may run outside the auth scope with an argument: each reads the shape of a table or
+/// an index, whose name is the argument, and changes nothing.
+const SHAPE_PRAGMAS: &[&str] =
+    &["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check"];
+
+/// The pragmas that server code may run outside the auth scope with no value: each reads a value, and the writer reads
+/// some of them after each `with_writer` closure. With a value each would change the connection.
+const READ_PRAGMAS: &[&str] = &[
+    "recursive_triggers",
+    "foreign_keys",
+    "synchronous",
+    "journal_mode",
+    "query_only",
+    "compile_options",
+    "data_version",
+    "user_version",
+    "schema_version",
+    "application_id",
+    "page_size",
+    "page_count",
+    "freelist_count",
+    "encoding",
+    "busy_timeout",
+];
+
+/// True for a pragma that reads only, by the two lists. The name can have a schema (`main.table_info`).
+fn read_only_pragma(name: &str, value: Option<&str>) -> bool {
+    let name = name.to_ascii_lowercase();
+    SHAPE_PRAGMAS.contains(&name.as_str()) || (value.is_none() && READ_PRAGMAS.contains(&name.as_str()))
 }
 
 /// The auth scope of one connection.
@@ -95,27 +147,44 @@ thread_local! {
     static DENIED: RefCell<Option<Denied>> = const { RefCell::new(None) };
 }
 
+/// The table that holds the counters of `AUTOINCREMENT`.
+const SEQUENCE_TABLE: &str = "sqlite_sequence";
+
+/// A refusal of a use of `table`. An empty column (the read of `count(*)`) names the table alone.
 fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
-    Err(Denied { table: table.to_owned(), column: column.map(str::to_owned) })
+    Err(Denied::Table { table: table.to_owned(), column: column.filter(|column| !column.is_empty()).map(str::to_owned) })
 }
 
-/// The decision of the guard for one authorizer call. `Ok` lets the action pass.
+/// The decision of the guard for one authorizer call. `Ok` lets the action pass. The guard protects against the
+/// runtime (server code, rules, clients); migrations and `install` are trusted code and run before it is set.
 ///
-/// Outside the scope it refuses: an `UPDATE` of a column of [`AuthGuard::users_columns`]; a read, insert, update or
-/// delete of a private table, but for the statements of the listed triggers (their insert into the changes table, and
-/// their read and delete of private rows when a user goes); a schema statement on a private table; and a new trigger
-/// with a listed name, which would take over the exception. A drop of a listed trigger passes: a table rebuild of `users`
-/// drops it, and `install` makes it again at the next start (ruling R-g).
+/// Outside the scope it refuses:
+/// - an `UPDATE` of `users.id` (ids do not change) or of a column of [`AuthGuard::users_columns`];
+/// - a read, insert, update or delete of a private table, but for the statements of the listed triggers (their insert
+///   into the changes table, and their read and delete of private rows when a user goes). The accessor is taken only
+///   for a listed name, and no view can have such a name: a view with one is refused here, and `install` refuses a
+///   database that has one;
+/// - a write of the `AUTOINCREMENT` counters (`sqlite_sequence`): no private table has one, and the counter of an app
+///   table is not server code's to set;
+/// - each schema change of `users` or of a private table: alter, rename, drop, and each index or trigger on it (a
+///   trigger on `users` with any name), and a view with the name of a listed trigger;
+/// - each pragma that is not a read on the lists of this module.
 pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_>) -> Result<(), Denied> {
     if in_scope {
         return Ok(());
     }
     let private = |table: &str| guard.private_tables.contains(&table);
-    let listed_trigger = context.accessor.is_some_and(|accessor| guard.triggers.contains(&accessor));
+    let guarded = |table: &str| table == USERS_TABLE || private(table);
+    let listed = |name: &str| guard.triggers.contains(&name);
+    let listed_trigger = context.accessor.is_some_and(listed);
     match context.action {
-        AuthAction::Update { table_name, column_name } if table_name == USERS_TABLE && guard.users_columns.contains(&column_name) => {
+        AuthAction::Update { table_name, column_name }
+            if table_name == USERS_TABLE && (column_name == "id" || guard.users_columns.contains(&column_name)) =>
+        {
             denied(table_name, Some(column_name))
         }
+        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } if table_name == SEQUENCE_TABLE => denied(table_name, None),
+        AuthAction::Update { table_name, .. } if table_name == SEQUENCE_TABLE => denied(table_name, None),
         AuthAction::Insert { table_name } if private(table_name) => {
             if listed_trigger && table_name == guard.changes_table {
                 Ok(())
@@ -140,22 +209,38 @@ pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_
         AuthAction::Update { table_name, column_name } if private(table_name) => denied(table_name, Some(column_name)),
         AuthAction::CreateTable { table_name }
         | AuthAction::CreateTempTable { table_name }
-        | AuthAction::DropTable { table_name }
-        | AuthAction::AlterTable { table_name, .. }
         | AuthAction::Analyze { table_name }
-        | AuthAction::CreateIndex { table_name, .. }
-        | AuthAction::DropIndex { table_name, .. }
-        | AuthAction::DropTrigger { table_name, .. }
         | AuthAction::CreateVtable { table_name, .. }
         | AuthAction::DropVtable { table_name, .. }
             if private(table_name) =>
         {
             denied(table_name, None)
         }
-        AuthAction::CreateTrigger { trigger_name, table_name } | AuthAction::CreateTempTrigger { trigger_name, table_name }
-            if private(table_name) || guard.triggers.contains(&trigger_name) =>
+        AuthAction::DropTable { table_name }
+        | AuthAction::DropTempTable { table_name }
+        | AuthAction::AlterTable { table_name, .. }
+        | AuthAction::CreateIndex { table_name, .. }
+        | AuthAction::CreateTempIndex { table_name, .. }
+        | AuthAction::DropIndex { table_name, .. }
+        | AuthAction::DropTempIndex { table_name, .. }
+        | AuthAction::CreateTrigger { table_name, .. }
+        | AuthAction::CreateTempTrigger { table_name, .. }
+        | AuthAction::DropTrigger { table_name, .. }
+        | AuthAction::DropTempTrigger { table_name, .. }
+            if guarded(table_name) =>
         {
             denied(table_name, None)
+        }
+        AuthAction::CreateTrigger { trigger_name: name, .. }
+        | AuthAction::CreateTempTrigger { trigger_name: name, .. }
+        | AuthAction::CreateView { view_name: name, .. }
+        | AuthAction::CreateTempView { view_name: name, .. }
+            if listed(name) =>
+        {
+            Err(Denied::Name { name: name.to_owned() })
+        }
+        AuthAction::Pragma { pragma_name, pragma_value } if !read_only_pragma(pragma_name, pragma_value) => {
+            Err(Denied::Pragma { name: pragma_name.to_owned() })
         }
         _ => Ok(()),
     }

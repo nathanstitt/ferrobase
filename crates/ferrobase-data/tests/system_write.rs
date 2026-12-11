@@ -137,3 +137,31 @@ fn system_write_ignores_private_tables() {
     // The guard of the fixture names `_secrets`: the system write ran in the auth scope.
     assert!(GUARD.private_tables.contains(&"_secrets"));
 }
+
+/// Review 6 item 7: a call of the writer from the writer thread itself (a `with_writer` closure, a hook, a callback)
+/// would wait for an answer that only it can give. It is an error at once. The channel's limit only turns a hang into a
+/// failure; the test does not measure time.
+#[test]
+fn a_call_from_the_writer_thread_is_an_error_at_once() {
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    let db = std::sync::Arc::new(db);
+    let inner = db.clone();
+    let (sent, got) = std::sync::mpsc::channel();
+    let outer = db.clone();
+    std::thread::spawn(move || {
+        let answer = outer.with_writer(move |_| {
+            let again = inner.with_writer(|_| ()).map_err(|error| error.to_string());
+            let system = inner.system_write(Vec::new(), |_| Ok(())).map(|_| ()).map_err(|error| error.to_string());
+            (again, system)
+        });
+        let _ = sent.send(answer);
+    });
+    let (again, system) = got.recv_timeout(HANG_GUARD).expect("the call from the writer thread hangs").expect("writer");
+    assert!(again.as_ref().is_err_and(|error| error.contains("called from the writer thread")), "{again:?}");
+    assert!(system.as_ref().is_err_and(|error| error.contains("called from the writer thread")), "{system:?}");
+    // The positive control: the same calls from another thread pass.
+    db.with_writer(|_| ()).expect("with_writer");
+    db.system_write(Vec::new(), |_| Ok(())).expect("system_write");
+}

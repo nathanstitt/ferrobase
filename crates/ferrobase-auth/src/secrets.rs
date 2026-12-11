@@ -420,6 +420,11 @@ pub fn remove_stale_key_files(data: &Path) -> AuthResult<usize> {
 /// offline command while it makes the key file: a server that starts then waits for it, and cannot remove the
 /// temporary key file as a stale one. `None` when another process holds the lock (a running server). The OS drops the
 /// lock with the file.
+///
+/// The limits of the lock: it is an advisory `flock` (Linux, macOS). It stops only the processes that take it too (a
+/// `ferrobase` server or command); a program that opens the files and takes no lock (a shell, a copy, `sqlite3`) is
+/// not stopped. On a network file system (NFS, SMB) `flock` can be local to one machine, so two machines can each hold
+/// it. A process that ends while it holds the lock frees it at once, also when it leaves a temporary key file.
 fn hold_directory(data: &Path) -> AuthResult<Option<std::fs::File>> {
     let path = data.join(LOCK_FILE);
     let failed = |error: &dyn fmt::Display| AuthError::storage(format!("the lock {} cannot be taken: {error}", path.display()));

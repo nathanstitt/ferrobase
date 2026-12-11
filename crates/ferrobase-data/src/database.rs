@@ -666,6 +666,10 @@ pub enum WriterError {
     /// [`Database::guard_auth`] got a guard that it cannot take.
     #[error("{0}")]
     Guard(String),
+    /// A call of the writer from the writer thread itself (a closure, a hook, a callback): it would wait for an answer
+    /// that only it can give.
+    #[error("the database writer was called from the writer thread; the call would wait for itself")]
+    OnWriterThread,
 }
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
@@ -1766,7 +1770,12 @@ fn writer_loop(
                     continue;
                 }
                 let ran = std::panic::catch_unwind(AssertUnwindSafe(|| job(&mut conn)));
-                if let Err(problem) = restore_writer(&conn) {
+                // In the scope: the guard refuses a pragma that sets a value, and the restore may set one.
+                let restored = {
+                    let _scope = scope.enter();
+                    restore_writer(&conn)
+                };
+                if let Err(problem) = restored {
                     // Serving clients on this connection would lose cascades or keep a transaction
                     // open, so the writer stops: every later call gets its "stopped" error.
                     tracing::error!(problem = %problem, "the writer connection cannot be restored after a closure; the writer stops");
@@ -2490,6 +2499,7 @@ impl Database {
     /// when the columns cannot be read afterwards, and [`WriterError::Stopped`], also when the
     /// connection cannot be restored: the writer thread then stops, and every later call fails.
     pub fn with_writer<T: Send + 'static>(&self, work: impl FnOnce(&mut Connection) -> T + Send + 'static) -> Result<T, WriterError> {
+        self.not_on_writer()?;
         let (reply, answer) = mpsc::channel();
         let (done, status) = mpsc::channel();
         let job: Box<dyn FnOnce(&mut Connection) + Send> = Box::new(move |conn| {
@@ -2514,6 +2524,7 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
+        self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let (value_tx, value_rx) = mpsc::channel();
         let also: AlsoJob = Box::new(move |tx| {
             let value = also(tx)?;
@@ -2545,12 +2556,22 @@ impl Database {
                 guard.changes_table
             )));
         }
+        self.not_on_writer()?;
         if self.guard.get_or_init(|| guard) != &guard {
             return Err(WriterError::Guard("the database has another auth guard already".into()));
         }
         let (done, status) = mpsc::channel();
         self.writer.send(WriterCommand::Guard { guard, done }).map_err(|_| WriterError::Stopped)?;
         status.recv().map_err(|_| WriterError::Stopped)?
+    }
+
+    /// `Err` on the writer thread of this database: a command sent from there would wait for its own answer.
+    fn not_on_writer(&self) -> Result<(), WriterError> {
+        let here = std::thread::current().id();
+        match &self.writer_thread {
+            Some(writer) if writer.thread().id() == here => Err(WriterError::OnWriterThread),
+            _ => Ok(()),
+        }
     }
 
     /// The decision of the guard for one authorizer call: `Ok` lets it pass. MERGE NOTE (ruling R-i, fact B20 note 3):
@@ -3386,6 +3407,7 @@ impl Database {
     /// The first operation that fails ends the batch, and nothing of it is stored. `WriteError::code`
     /// gives the code for the client.
     pub fn write(&self, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
+        self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let (reply, answer) = mpsc::channel();
         self.writer
             .send(WriterCommand::Write { user: user.clone(), ops, key: None, span: tracing::Span::current(), reply })
@@ -3411,6 +3433,7 @@ impl Database {
     ///
     /// As [`Database::write`], and `KeyReused`.
     pub fn write_keyed(&self, user: &User, key: &WriteKey, ops: Vec<Op>) -> Result<u64, WriteError> {
+        self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let hash = payload_hash(&ops);
         let (reply, answer) = mpsc::channel();
         self.writer
@@ -3481,6 +3504,7 @@ impl Database {
     ///
     /// A stopped writer, or a SQLite failure ([`WriterError::Storage`]).
     pub fn trim_now(&self) -> Result<TrimReport, WriterError> {
+        self.not_on_writer()?;
         let (reply, answer) = mpsc::channel();
         self.writer.send(WriterCommand::Trim { span: tracing::Span::current(), reply }).map_err(|_| WriterError::Stopped)?;
         answer.recv().map_err(|_| WriterError::Stopped)?

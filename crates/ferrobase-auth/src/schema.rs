@@ -113,7 +113,7 @@ CREATE INDEX IF NOT EXISTS "_impersonation_commits_session" ON "_impersonation_c
 CREATE TABLE IF NOT EXISTS "_settings" (
     "key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL, "updated_at" INTEGER NOT NULL, "updated_by" TEXT
 ) STRICT;
-CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY AUTOINCREMENT, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS "_auth_changes" ("n" INTEGER PRIMARY KEY, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
 "#;
 
 /// Each trigger on `users`: its name and the text that SQLite keeps for it (the text of `CREATE TRIGGER` with no
@@ -200,6 +200,18 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
 /// `storage` on a database error.
 pub fn install(db: &Database) -> AuthResult<()> {
     db.system_write(Vec::new(), |tx| {
+        // An object that is not a trigger and has a listed name (a view) would read the private tables as the trigger:
+        // the guard takes a statement's accessor by its name (review of Task 6, item 2).
+        let mut other = tx.prepare("SELECT type, name FROM sqlite_schema WHERE type <> 'trigger' AND name = ?1")?;
+        for name in PRIVATE_OBJECTS {
+            let found: Option<(String, String)> = other.query_row([name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if let Some((kind, name)) = found {
+                return Err(WriteError::Storage(format!(
+                    "the database has a {kind} named {name}, the name of an auth trigger on users; drop it with a migration"
+                )));
+            }
+        }
+        drop(other);
         tx.execute_batch(TABLES)?;
         for (name, text) in TRIGGERS {
             let stored: Option<Option<String>> =
