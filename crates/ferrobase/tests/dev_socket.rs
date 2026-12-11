@@ -141,10 +141,26 @@ async fn a_hello_of_the_current_build_is_registered_and_gets_ready() {
     // A closed socket is a page that is gone: the loop removes it from the engine (`remove_client`).
     drop(socket);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, left } => assert_eq!((client.as_str(), left), (PAGE_A, false)),
         other => panic!("not Gone: {other:?}"),
     }
     assert!(server.clients.ids().is_empty());
+}
+
+/// Final review, item 1: a page that closes its socket with 1001 ("going away"), as a browser does when it unloads the
+/// page, has left; a socket that ends in any other way is a page that can come back with its id (D34).
+#[tokio::test]
+async fn a_close_with_going_away_is_a_page_that_left() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let mut server = Server::start().await;
+    for (page, code, left) in [(PAGE_A, CloseCode::Away, true), (PAGE_B, CloseCode::Normal, false)] {
+        let mut socket = server.joined(page).await;
+        socket.socket.close(Some(CloseFrame { code, reason: "".into() })).await.unwrap();
+        match server.event().await {
+            ClientEvent::Gone { client, left: gone_left } => assert_eq!((client.as_str(), gone_left), (page, left), "{code}"),
+            other => panic!("not Gone: {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -193,7 +209,7 @@ async fn delivered_and_applied_reach_the_loop() {
     let mut socket = server.joined(PAGE_A).await;
     socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
     match server.event().await {
-        ClientEvent::Delivered { file } => assert_eq!(file, "hmr_patch_1.js"),
+        ClientEvent::Delivered { client, file } => assert_eq!((client.as_str(), file.as_str()), (PAGE_A, "hmr_patch_1.js")),
         other => panic!("not Delivered: {other:?}"),
     }
     socket.send(json!({"t": "applied", "build": 2, "result": "refresh"})).await;
@@ -210,7 +226,7 @@ async fn closes_after_join(text: String) {
     socket.send_text(text).await;
     assert!(socket.closed().await);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
 }
@@ -339,7 +355,7 @@ async fn a_page_that_falls_behind_closes_with_the_reload_code() {
     };
     assert_eq!(code, CLOSE_BEHIND);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
 }
@@ -352,7 +368,7 @@ async fn a_page_connects_again_with_its_own_id() {
     let first = server.joined(PAGE_A).await;
     drop(first);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
     let _again = server.joined(PAGE_A).await;

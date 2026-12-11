@@ -56,7 +56,7 @@ pub struct DevSite {
     engine: Option<u64>,
     /// The last [`KEPT_PATCHES`] patches of the engine, the oldest first.
     patches: VecDeque<Payload>,
-    /// The lazy chunks of the engine, each kept for the engine's life (a page can load a route at any time).
+    /// The lazy chunks of the engine that a page holds (final review, item 1: the engine says when no page holds one).
     lazy_chunks: Vec<Payload>,
     /// The refresh script of the engine (Fast Refresh), at [`REFRESH_PATH`]; the page runs it before the entry.
     refresh: Option<Bytes>,
@@ -183,11 +183,22 @@ impl DevSite {
         }
     }
 
-    /// Keeps a lazy chunk (and its map) for its [`payload_url`] until the next engine. A name that is kept already is
-    /// replaced.
+    /// Keeps a lazy chunk (and its map) for its [`payload_url`] until `remove_lazy_chunk` or the next engine. A name that
+    /// is kept already is replaced (a page that gets a shared chunk, `DevWeb::lazy`).
     pub fn add_lazy_chunk(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
         self.lazy_chunks.retain(|chunk| chunk.file != file);
         self.lazy_chunks.push(payload(file, code, map));
+    }
+
+    /// Stops serving the lazy chunk `file` and its map: no page holds it (`DevWeb::remove_client`).
+    pub fn remove_lazy_chunk(&mut self, file: &str) {
+        self.lazy_chunks.retain(|chunk| chunk.file != file);
+    }
+
+    /// The count of the lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunk_count(&self) -> usize {
+        self.lazy_chunks.len()
     }
 
     /// GET and HEAD of `uri` (its query is not part of the path). Each response has `Cache-Control: no-store`,
@@ -615,6 +626,22 @@ mod tests {
         site.set_engine(2);
         assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "kept");
         assert_eq!(ok_text(&site, &at(2, "lazy_compile_0.js")).await, "kept lazy");
+    }
+
+    /// Final review, item 1: a lazy chunk that no page holds is no longer served, nor its map; the others stay.
+    #[tokio::test]
+    async fn a_removed_lazy_chunk_is_404() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_lazy_chunk("lazy_compile_0.js", "zero", Some(("lazy_compile_0.js.map", "{}")));
+        site.add_lazy_chunk("lazy_compile_1.js", "one", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "zero", Some(("lazy_compile_0.js.map", "{}")));
+        assert_eq!(site.lazy_chunk_count(), 2, "a chunk added again by its name is one chunk");
+        site.remove_lazy_chunk("lazy_compile_0.js");
+        assert_eq!(status(&site, &at(1, "lazy_compile_0.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(1, "lazy_compile_0.js.map")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_1.js")).await, "one");
+        assert_eq!(site.lazy_chunk_count(), 1);
     }
 
     /// Review of Task 21 (item 5): a dev path that names no kept file is 404, never the page.

@@ -260,7 +260,51 @@ pub struct Kept {
     pub resolutions: usize,
     /// The modules in the parse cache of the importer search.
     pub parsed_modules: usize,
+    /// The lazy chunks that a page holds (each chunk once).
+    pub lazy_chunks: usize,
 }
+
+/// The record of a client in the engine (its ship map, or the modules that its entry ran): each module id with its
+/// stamp, sorted.
+type Stamps = Vec<(arcstr::ArcStr, u32)>;
+
+/// What the engine records for the pages that run a kept chunk.
+#[derive(Clone)]
+enum Carried {
+    /// The page of the compile has not reported the chunk as run.
+    Waiting,
+    /// The modules of the chunk and their stamps: the engine records them for each other page that runs the chunk.
+    Known(Stamps),
+    /// The report of the page of the compile did not show them (another payload ran between the compile and the
+    /// report, or the engine had dropped the payload): the chunk goes to no other page.
+    Unknown,
+}
+
+/// A lazy chunk that the engine compiled, kept while a page holds it (final review, item 1). A page whose record is
+/// the record of the compile, with the same source, gets this chunk and its name: the compile would give the same
+/// code.
+struct KeptChunk {
+    /// The proxy id of the route (the engine's id).
+    proxy: String,
+    /// The generation of the source at the compile.
+    generation: u64,
+    code: String,
+    map: Option<String>,
+    map_file: Option<String>,
+    /// The client of the compile and its record then.
+    compiled_for: String,
+    shipped: Stamps,
+    evaluated: Stamps,
+    carried: Carried,
+    /// The clients that got the chunk and are not removed. With none, the chunk is kept only while it can go to a new
+    /// page (a reload is a new page): at most [`KEPT_UNHELD`] such chunks, of the current source.
+    holders: HashSet<String>,
+    /// When a page last got the chunk (a count of [`Core::uses`]): the oldest chunk that no page holds goes first.
+    used: u64,
+}
+
+/// The most lazy chunks that no page holds and that the engine keeps for the next pages of their routes.
+const KEPT_UNHELD: usize = 16;
 
 /// Why [`DevWeb::lazy`] gave no chunk.
 #[derive(Debug)]
@@ -334,12 +378,26 @@ struct Core {
     /// `remove_client` (a page that goes; a reload is a new client): a visit of a client with no entry holds nothing,
     /// because nothing would ever remove the hold.
     held: Mutex<HashMap<String, HashSet<String>>>,
+    /// The lazy chunks that pages hold, by file name (final review, item 1).
+    chunks: Mutex<HashMap<String, KeptChunk>>,
+    /// Raised each time a page gets a kept chunk.
+    uses: std::sync::atomic::AtomicU64,
+    /// The count of the lazy compiles that the engine ran (for a test of a shared chunk).
+    #[cfg(feature = "test-support")]
+    compiles: std::sync::atomic::AtomicUsize,
     /// Held for writing by a test: a `lazy` call then waits before it records the route (`DevWeb::hold_lazy_ends`).
     #[cfg(feature = "test-support")]
     lazy_gate: Arc<tokio::sync::RwLock<()>>,
     /// The count of the modules that the last patch of the observer carried (for a test of its record of modules).
     #[cfg(feature = "test-support")]
     observer_factories: std::sync::atomic::AtomicUsize,
+}
+
+/// The entries of a record of the engine, sorted.
+fn stamps<'a>(record: impl IntoIterator<Item = (&'a arcstr::ArcStr, &'a u32)>) -> Stamps {
+    let mut stamps: Stamps = record.into_iter().map(|(id, stamp)| (id.clone(), *stamp)).collect();
+    stamps.sort_unstable();
+    stamps
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -411,6 +469,12 @@ impl DevWeb {
     /// the warnings of the last build that built and does not wait (ruling (b) of Task 2); the engine's rebuild still
     /// runs.
     ///
+    /// A chunk is shared by route and content (final review, item 1): when such a judged route was compiled for a page
+    /// whose record in the engine (its ship map and the modules that its entry ran) is the record of this page, and
+    /// that page reported the chunk as run, this page gets the same chunk, with its name, and nothing compiles. Each
+    /// new page of a route with no edit is such a page. The page reports the chunk with [`DevWeb::delivered_by`]. The
+    /// engine keeps a chunk until no page holds it ([`DevWeb::remove_client`]).
+    ///
     /// # Errors
     ///
     /// `id` is the id as a page sees it (D31): `<file>?rolldown-lazy=1` relative to the app, or the token `@ext/<n>` of
@@ -438,10 +502,21 @@ impl DevWeb {
         self.core.lazy_ids()
     }
 
-    /// The page reports that the patch or lazy chunk `file` ran: its modules are then the page's, and a later patch
-    /// for the page carries them when they change. A name that the engine did not make does nothing.
+    /// The page that the patch or lazy chunk `file` was made for reports that it ran: its modules are then the page's,
+    /// and a later patch for the page carries them when they change. A name that the engine did not make does nothing.
     pub async fn delivered(&self, file: &str) {
-        self.core.engine.notify_payload_delivered(file).await;
+        let compiled_for = lock(&self.core.chunks).get(file).map(|chunk| chunk.compiled_for.clone());
+        match compiled_for {
+            Some(client) => self.delivered_by(&client, file).await,
+            None => self.core.engine.notify_payload_delivered(file).await,
+        }
+    }
+
+    /// The page `client` reports that the patch or lazy chunk `file` ran. For a lazy chunk that the page got as a
+    /// shared chunk ([`DevWeb::lazy`]), the engine records the chunk's modules for the page, as it does for the page
+    /// of the compile. A chunk that the page did not get does nothing.
+    pub async fn delivered_by(&self, client: &str, file: &str) {
+        self.core.delivered_by(client, file).await;
     }
 
     /// Registers the client `client`: the HMR stage of each later task gives it one update. [`OBSERVER`] is always
@@ -495,12 +570,22 @@ impl DevWeb {
     /// drops its payloads that wait, and it holds no route any more. A route that no other page holds then leaves
     /// the build at its next failure, as a route that no page ever held. [`OBSERVER`] is never removed; a call with it
     /// does nothing.
-    pub async fn remove_client(&self, client: &str) {
+    ///
+    /// Returns the file names of the lazy chunks that no page holds after the removal: the caller stops serving them.
+    pub async fn remove_client(&self, client: &str) -> Vec<String> {
         if client == OBSERVER {
-            return;
+            return Vec::new();
         }
         self.core.engine.remove_client(client).await;
         lock(&self.core.held).remove(client);
+        let mut chunks = lock(&self.core.chunks);
+        let mut released: Vec<String> = chunks
+            .iter_mut()
+            .filter_map(|(file, chunk)| (chunk.holders.remove(client) && chunk.holders.is_empty()).then(|| file.clone()))
+            .collect();
+        self.core.prune(&mut chunks);
+        released.sort();
+        released
     }
 
     /// The count of the modules that the last patch of [`OBSERVER`] carried (for a test).
@@ -564,7 +649,15 @@ impl DevWeb {
             resolution_importers: resolved.len(),
             resolutions: resolved.values().map(BTreeMap::len).sum(),
             parsed_modules: lock(&core.exports).len(),
+            lazy_chunks: lock(&core.chunks).len(),
         }
+    }
+
+    /// The count of the lazy compiles that the engine ran (for a test).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn lazy_compiles(&self) -> usize {
+        self.core.compiles.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Closes the engine. A call whose future was dropped still has its task; the close waits for its build.
@@ -680,6 +773,10 @@ impl Core {
             judged: Mutex::default(),
             current: Mutex::default(),
             held: Mutex::default(),
+            chunks: Mutex::default(),
+            uses: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "test-support")]
+            compiles: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             lazy_gate: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -711,7 +808,7 @@ impl Core {
             .collect();
         let _turn = self.turn.lock().await;
         self.begin().await;
-        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.new_generation();
         let deletes_a_module = changes
             .iter()
             .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
@@ -744,6 +841,12 @@ impl Core {
         }
         self.settle(None).await;
         self.take_task().await
+    }
+
+    /// The source can differ from that of an earlier visit: a new generation, and the kept chunks that no page holds go.
+    fn new_generation(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.prune(&mut lock(&self.chunks));
     }
 
     /// The start of a turn: what an earlier call left behind is dropped. A call whose future was dropped (a page that
@@ -802,7 +905,7 @@ impl Core {
         let scan = scan_routes(&self.app)?;
         let _turn = self.turn.lock().await;
         self.begin().await;
-        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.new_generation();
         *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
@@ -816,6 +919,13 @@ impl Core {
     async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
         let _turn = self.turn.lock().await;
         self.begin().await;
+        // The record that the compile reads (`DevEngine::compile_lazy_entry` takes the same two maps).
+        let record = self.record_of(client).await;
+        if let Some(chunk) = self.shared_chunk(id, client, record.as_ref()).await {
+            return Ok(chunk);
+        }
+        #[cfg(feature = "test-support")]
+        self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -846,7 +956,9 @@ impl Core {
         if let Some((output, warnings)) = current {
             // Another page than the one of the first visit can ask: this page holds the route now too.
             self.hold(client, id).await;
-            return Ok(LazyChunk { file: compiled.filename, code, map, map_file: compiled.sourcemap_filename, output, warnings });
+            let chunk = LazyChunk { file: compiled.filename, code, map, map_file: compiled.sourcemap_filename, output, warnings };
+            self.keep_chunk(id, generation, client, record, &chunk);
+            return Ok(chunk);
         }
         self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // When the build with the route fails, a route that no page holds leaves the build again (`after_failure`), as
@@ -866,9 +978,139 @@ impl Core {
             Ok(output) => {
                 lock(&self.judged).insert(id.to_string(), generation);
                 self.hold(client, id).await;
-                Ok(LazyChunk { file: compiled.filename, code, map, map_file: compiled.sourcemap_filename, output, warnings: task.warnings })
+                let chunk = LazyChunk {
+                    file: compiled.filename,
+                    code,
+                    map,
+                    map_file: compiled.sourcemap_filename,
+                    output,
+                    warnings: task.warnings,
+                };
+                self.keep_chunk(id, generation, client, record, &chunk);
+                Ok(chunk)
             }
             Err(errors) => Err(LazyError::Failed(errors)),
+        }
+    }
+
+    /// The record of the registered client `client`: its ship map and the modules that its entry ran, sorted.
+    async fn record_of(&self, client: &str) -> Option<(Stamps, Stamps)> {
+        let clients = self.engine.clients.lock().await;
+        let session = clients.get(client)?;
+        Some((stamps(session.shipped.iter()), stamps(session.top_level_evaluated.iter())))
+    }
+
+    /// The kept chunk of the proxy `id` for a page with the record `record` (final review, item 1): a chunk of a route
+    /// that a visit judged with no change since (as in ruling (b) of Task 2), whose compile read the same record, and
+    /// whose modules are known. The page then holds the chunk and the route. `None` when the route must compile.
+    async fn shared_chunk(&self, id: &str, client: &str, record: Option<&(Stamps, Stamps)>) -> Option<LazyChunk> {
+        let (shipped, evaluated) = record?;
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        if lock(&self.judged).get(id) != Some(&generation) {
+            return None;
+        }
+        let (output, warnings) = lock(&self.current).clone()?;
+        let (file, code, map, map_file) = {
+            let mut chunks = lock(&self.chunks);
+            let (file, chunk) = chunks.iter_mut().find(|(_, chunk)| {
+                chunk.proxy == id
+                    && chunk.generation == generation
+                    && matches!(chunk.carried, Carried::Known(_))
+                    && chunk.shipped == *shipped
+                    && chunk.evaluated == *evaluated
+            })?;
+            chunk.holders.insert(client.to_string());
+            chunk.used = self.uses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (file.clone(), chunk.code.clone(), chunk.map.clone(), chunk.map_file.clone())
+        };
+        self.hold(client, id).await;
+        Some(LazyChunk { file, code, map, map_file, output, warnings })
+    }
+
+    /// Keeps the chunk that the compile of the proxy `id` gave the client `client`, whose record was `record`.
+    fn keep_chunk(&self, id: &str, generation: u64, client: &str, record: Option<(Stamps, Stamps)>, chunk: &LazyChunk) {
+        // A client that the engine does not know has no record: its chunk is kept for it, and goes to no other page.
+        let (shipped, evaluated, carried) = match record {
+            Some((shipped, evaluated)) => (shipped, evaluated, Carried::Waiting),
+            None => (Vec::new(), Vec::new(), Carried::Unknown),
+        };
+        // A client removed while its call ran holds nothing (as in `hold`): its chunk goes at once.
+        let holders = if lock(&self.held).contains_key(client) { HashSet::from([client.to_string()]) } else { HashSet::new() };
+        let kept = KeptChunk {
+            proxy: id.to_string(),
+            generation,
+            code: chunk.code.clone(),
+            map: chunk.map.clone(),
+            map_file: chunk.map_file.clone(),
+            compiled_for: client.to_string(),
+            shipped,
+            evaluated,
+            carried,
+            holders,
+            used: self.uses.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        };
+        let mut chunks = lock(&self.chunks);
+        chunks.insert(chunk.file.clone(), kept);
+        self.prune(&mut chunks);
+    }
+
+    /// Drops each kept chunk that no page holds and that no new page can get (of an older source, or with modules
+    /// that are not known), and the oldest of the others past [`KEPT_UNHELD`].
+    fn prune(&self, chunks: &mut HashMap<String, KeptChunk>) {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        chunks
+            .retain(|_, chunk| !chunk.holders.is_empty() || (chunk.generation == generation && matches!(chunk.carried, Carried::Known(_))));
+        let mut unheld: Vec<(u64, String)> =
+            chunks.iter().filter(|(_, chunk)| chunk.holders.is_empty()).map(|(file, chunk)| (chunk.used, file.clone())).collect();
+        if let Some(over) = unheld.len().checked_sub(KEPT_UNHELD).filter(|over| *over > 0) {
+            unheld.sort_unstable();
+            for (_, file) in &unheld[..over] {
+                chunks.remove(file);
+            }
+        }
+    }
+
+    /// The body of [`DevWeb::delivered_by`].
+    async fn delivered_by(&self, client: &str, file: &str) {
+        let kept = lock(&self.chunks)
+            .get(file)
+            .map(|chunk| (chunk.holders.contains(client), chunk.compiled_for == client, chunk.carried.clone(), chunk.shipped.clone()));
+        let Some((holder, compiled_for, carried, basis)) = kept else {
+            self.engine.notify_payload_delivered(file).await;
+            return;
+        };
+        if !holder {
+            return;
+        }
+        match (compiled_for, carried) {
+            (true, Carried::Waiting) => {
+                // The engine records the chunk's modules for the page of the compile; what it added is what the chunk
+                // carries, when the page's ship map is still the one that the compile read.
+                let before = self.record_of(client).await.map(|(shipped, _)| shipped);
+                self.engine.notify_payload_delivered(file).await;
+                let after = self.record_of(client).await.map(|(shipped, _)| shipped);
+                let carried = match (before, after) {
+                    (Some(before), Some(after)) if before == basis => {
+                        let added: Stamps = after.into_iter().filter(|entry| before.binary_search(entry).is_err()).collect();
+                        if added.is_empty() { Carried::Unknown } else { Carried::Known(added) }
+                    }
+                    _ => Carried::Unknown,
+                };
+                if let Some(chunk) = lock(&self.chunks).get_mut(file) {
+                    chunk.carried = carried;
+                }
+            }
+            (true, _) => self.engine.notify_payload_delivered(file).await,
+            (false, Carried::Known(carried)) => {
+                // As `notify_payload_delivered` writes it: each stamp only goes up.
+                let mut clients = self.engine.clients.lock().await;
+                if let Some(session) = clients.get_mut(client) {
+                    for (id, stamp) in carried {
+                        session.shipped.entry(id).and_modify(|held| *held = (*held).max(stamp)).or_insert(stamp);
+                    }
+                }
+            }
+            (false, _) => {}
         }
     }
 

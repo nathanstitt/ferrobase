@@ -708,9 +708,35 @@ pub struct DevSession {
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    /// The count of `pages` after the last turn (a test hook).
+    #[cfg(feature = "test-support")]
+    kept_pages: Arc<std::sync::atomic::AtomicUsize>,
     /// The test hooks of the backend procedure.
     #[cfg(feature = "test-support")]
     hooks: BackendHooks,
+}
+
+/// What a session keeps for its pages, counted (a test hook, final review, item 1).
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+pub struct KeptCounts {
+    site: Arc<RwLock<DevSite>>,
+    pages: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "test-support")]
+impl KeptCounts {
+    /// The lazy chunks that the site serves.
+    #[must_use]
+    pub fn lazy_chunks(&self) -> usize {
+        read_site(&self.site).lazy_chunk_count()
+    }
+
+    /// The clients that the engine has (open pages, and pages away that can come back), after the last turn.
+    #[must_use]
+    pub fn pages(&self) -> usize {
+        self.pages.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl Drop for DevSession {
@@ -909,6 +935,8 @@ impl DevSession {
             lazy_failed: BTreeMap::new(),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
+            #[cfg(feature = "test-support")]
+            kept_pages: Arc::default(),
         };
         dev.hooks_after_batch();
         #[cfg(feature = "test-support")]
@@ -943,6 +971,13 @@ impl DevSession {
         self.turns.clone()
     }
 
+    /// The counts of what the session keeps for its pages. A test hook.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn kept(&self) -> KeptCounts {
+        KeptCounts { site: self.shared.site.clone(), pages: self.kept_pages.clone() }
+    }
+
     /// The test hooks of the backend procedure.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -970,7 +1005,10 @@ impl DevSession {
     /// Records one turn of the loop (a test hook; nothing in the product).
     fn record(&self, turn: Turn) {
         #[cfg(feature = "test-support")]
-        self.turns.lock().unwrap_or_else(PoisonError::into_inner).push(turn);
+        {
+            self.kept_pages.store(self.pages.len(), std::sync::atomic::Ordering::SeqCst);
+            self.turns.lock().unwrap_or_else(PoisonError::into_inner).push(turn);
+        }
         #[cfg(not(feature = "test-support"))]
         let _ = turn;
     }
@@ -1819,12 +1857,20 @@ impl DevSession {
             .map(|(client, _)| client.clone())
             .collect();
         for client in away {
-            self.pages.remove(&client);
-            if let Some(web) = &self.web {
-                web.remove_client(&client).await;
-            }
-            self.lazy_failed.remove(&client);
+            self.release(&client).await;
             self.stale.insert(client);
+        }
+    }
+
+    /// The engine drops the client `client`, and the site stops serving each lazy chunk that no page holds then.
+    async fn release(&mut self, client: &str) {
+        self.pages.remove(client);
+        self.lazy_failed.remove(client);
+        let Some(web) = &self.web else { return };
+        let released = web.remove_client(client).await;
+        let mut site = write_site(&self.shared.site);
+        for file in released {
+            site.remove_lazy_chunk(&file);
         }
     }
 
@@ -1845,16 +1891,23 @@ impl DevSession {
                 }
                 self.pages.insert(client, true);
             }
-            ClientEvent::Gone { client } => {
+            ClientEvent::Gone { client, left } => {
+                // A page that the browser unloaded (a reload is a new page) never comes back with its id: the engine
+                // drops its state, and its chunks go when no other page holds them (final review, item 1). A page
+                // restored from the back-forward cache reloads (the shell).
+                if left {
+                    self.release(&client).await;
+                    return;
+                }
                 if let Some(connected) = self.pages.get_mut(&client) {
                     *connected = false;
                 }
                 // The error of a route that did not open stays with the page until the next good build (D34, review
                 // 26): the page can connect again with its id, and `ready` then carries the error.
             }
-            ClientEvent::Delivered { file } => {
+            ClientEvent::Delivered { client, file } => {
                 if let Some(web) = &self.web {
-                    web.delivered(&file).await;
+                    web.delivered_by(&client, &file).await;
                 }
             }
             ClientEvent::Applied { client, build, result } => self.emit(Event::Applied { client, build, result }),

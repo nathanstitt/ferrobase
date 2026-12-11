@@ -41,11 +41,23 @@
      * @type {string | null | undefined}
      */
     let heldReload = undefined;
+    /**
+     * A reload that came while an error covered the page (spec 11, "A reload in these rules"): the page waits, and the
+     * next message that is no error reloads it in its place.
+     * @type {(() => void) | null}
+     */
+    let waitingReload = null;
+
+    /** @returns {boolean} True when an error covers the page: a reload then waits (`waitingReload`). */
+    function covered() {
+        const shown = overlayKind();
+        return shown !== null && covering.includes(shown);
+    }
 
     /** @param {string} reason */
     function reloadNow(reason) {
-        const shown = overlayKind();
-        if (shown !== null && covering.includes(shown)) {
+        if (covered()) {
+            waitingReload = () => reloadNow(reason);
             return;
         }
         console.info('[ferrobase dev] reload: ' + reason);
@@ -85,6 +97,10 @@
      * @param {string} reason
      */
     function reloadFor(build, reason) {
+        if (covered()) {
+            waitingReload = () => reloadFor(build, reason);
+            return;
+        }
         /** @type {unknown} */
         let seen = [];
         try {
@@ -216,6 +232,14 @@
 
     /** @param {ServerFrame} frame */
     async function run(frame) {
+        const stillCovered = frame.t === 'error' || (frame.t === 'ready' && frame.error && covering.includes(frame.error.kind));
+        if (waitingReload !== null && !stillCovered) {
+            const reload = waitingReload;
+            waitingReload = null;
+            removeOverlay();
+            reload();
+            return;
+        }
         switch (frame.t) {
             case 'ready':
                 // A socket that connected again keeps the client id: the server kept the page's state when no build
@@ -314,6 +338,14 @@
             setTimeout(connect, 1000);
         });
     }
+
+    // The browser closed the socket with 1001 when it put the page into the back-forward cache, and the server dropped
+    // the page's state then: a page restored from that cache loads again.
+    window.addEventListener('pageshow', (event) => {
+        if (event.persisted) {
+            location.reload();
+        }
+    });
 
     connect();
 })();

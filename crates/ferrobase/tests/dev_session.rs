@@ -344,8 +344,10 @@ async fn a_built_event_with_no_task_has_the_state_of_the_compiler() {
     let (mut socket, _) = h.socket().await;
     let (_, events) = h.visit(&mut socket, "app/_layout.tsx").await;
     let [event] = events.as_slice() else { panic!("one event for the first stylesheet: {events:#?}") };
-    let (_, changed, _, compiler) = built(event.clone());
+    let (_, changed, first_action, compiler) = built(event.clone());
     assert_eq!(changed, Vec::<String>::new());
+    // Final review, item 5 (README, the `built` row): the first visit that adds CSS is `css` for the pages.
+    assert_eq!(first_action, Action::Css);
     assert_eq!(compiler["state"], "on", "{compiler}");
     assert_eq!(compiler["compiledFiles"], 0, "{compiler}");
     h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "8px")));
@@ -591,6 +593,42 @@ async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404
     assert_eq!(h.lazy("/etc/passwd?rolldown-lazy=1", &socket.client).await.0, 404);
     assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", &h.new_client()).await.0, 404, "a client that is no page");
     assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
+}
+
+/// The name of the lazy chunk `code`: the file that its delivery statement names.
+fn chunk_name(code: &str) -> String {
+    let at = code.rfind("payloadDelivered(\"").expect("the chunk reports its delivery") + "payloadDelivered(\"".len();
+    code[at..at + code[at..].find('"').unwrap()].to_string()
+}
+
+/// A page on the home page (it ran the route's chunk); the name of the chunk goes into `names`.
+async fn page_on_home_with_name(h: &mut dev::Harness, names: &mut std::collections::BTreeSet<String>) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let (code, _) = h.visit(&mut socket, "app/index.tsx").await;
+    names.insert(chunk_name(&code));
+    socket
+}
+
+/// Final review, item 1: 200 loads of `/` with no edit, each page unloaded (its socket closes with 1001) before the next
+/// loads, give one chunk name; the engine drops each page that left, and the site serves one chunk at most.
+#[tokio::test]
+async fn two_hundred_loads_with_no_edit_share_one_chunk_and_the_site_stays_bounded() {
+    let mut h = start().await;
+    let mut names = std::collections::BTreeSet::new();
+    let mut most = (0, 0);
+    for _ in 0..200 {
+        let socket = page_on_home_with_name(&mut h, &mut names).await;
+        most = (most.0.max(h.kept.lazy_chunks()), most.1.max(h.kept.pages()));
+        socket.leave().await;
+        // The `Gone` of the page is in the queue of the loop before its socket ends.
+        h.clients.until_sockets(0).await;
+    }
+    // One more page: its `applied` comes after each `Gone` in the queue of the loop.
+    page_on_home_with_name(&mut h, &mut names).await;
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(most, (1, 1), "the most chunks of the site and pages of the engine during the loads");
+    assert_eq!((h.kept.lazy_chunks(), h.kept.pages()), (1, 1));
 }
 
 /// The answer of the lazy path for a route that did not compile (Task 26): 200 with a module that waits for ever and

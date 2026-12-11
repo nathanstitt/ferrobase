@@ -46,6 +46,9 @@ globalThis.crypto = { randomUUID: () => '6f1c2b9e-4a7d-4e2f-9b3a-0c5d8e7f1a2b' }
 globalThis.console = { info() {}, error() {}, log() {} };
 globalThis.timers = [];
 globalThis.setTimeout = (callback, ms) => { timers.push(ms); };
+globalThis.windowListeners = {};
+globalThis.addEventListener = (type, listener) => { (windowListeners[type] ??= []).push(listener); };
+globalThis.fireWindow = (type, event) => { for (const listener of windowListeners[type] ?? []) listener(event); };
 globalThis.dispatched = [];
 globalThis.dispatchEvent = (event) => { dispatched.push(event.detail); };
 globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
@@ -225,6 +228,40 @@ fn a_rejected_update_sends_applied_with_reload_and_reloads() {
         let reasons = page.json("reasons");
         assert!(reasons.as_array().unwrap().iter().any(|text| text.as_str().unwrap().contains(reason)), "{body}: {reasons}");
     }
+}
+
+/// Final review, item 4 (spec 11, "A reload in these rules"): a `reload` frame that comes while a build error covers
+/// the page does not reload it: the page waits. A next error keeps it waiting; the next other message reloads the page
+/// in its place (the update does not run on the old code).
+#[test]
+fn a_reload_waits_while_a_build_error_covers_the_page() {
+    let page = Page::load("s-1", 1, &json!({}));
+    page.run("globalThis.applies = 0; __ferrobase_dev__.applyJs = async () => { applies += 1; return 'refresh'; };");
+    page.frame(0, &json!({"t": "ready", "build": 1}));
+    page.frame(0, &json!({"t": "error", "kind": "build", "errors": [{"code": "syntax_error", "message": "x"}]}));
+    page.frame(0, &json!({"t": "reload", "build": 2, "reason": "a change"}));
+    assert_eq!(page.reloads(), 0, "a reload while the build error shows");
+    page.frame(0, &json!({"t": "error", "kind": "build", "errors": [{"code": "syntax_error", "message": "y"}]}));
+    page.frame(0, &json!({"t": "ready", "build": 1, "error": {"kind": "build", "errors": [{"code": "syntax_error", "message": "y"}]}}));
+    assert_eq!(page.reloads(), 0, "a reload while the build error still shows");
+    let js = json!({"url": "/__ferrobase/dev/payload/1/p.js", "seq": 1, "changedIds": ["a.js"]});
+    page.frame(0, &json!({"t": "update", "build": 3, "js": js}));
+    assert_eq!((page.reloads(), page.json("applies")), (1, json!(0)));
+    // With no error on the page, a reload frame reloads at once.
+    let plain = Page::load("s-1", 1, &json!({}));
+    plain.frame(0, &json!({"t": "reload", "build": 2, "reason": "a change"}));
+    assert_eq!(plain.reloads(), 1);
+}
+
+/// Final review, item 1: the server drops the state of a page whose socket closed with 1001, as the browser closes it
+/// when it puts the page into the back-forward cache. A page restored from that cache loads again; a first show does not.
+#[test]
+fn a_page_restored_from_the_back_forward_cache_reloads() {
+    let page = Page::load("s-1", 1, &json!({}));
+    page.run("fireWindow('pageshow', { persisted: false })");
+    assert_eq!(page.reloads(), 0);
+    page.run("fireWindow('pageshow', { persisted: true })");
+    assert_eq!(page.reloads(), 1);
 }
 
 /// Review of Task 23 (item 6): a `ready` with no error clears the overlay that shows (the error was fixed while the

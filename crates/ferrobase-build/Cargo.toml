@@ -23,6 +23,9 @@ rolldown_dev.workspace = true
 rolldown_utils.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
+# The key type of the engine's record of a client (`ClientSession::shipped`), to write the record of a page that runs
+# a shared lazy chunk (the version of Cargo.lock).
+arcstr = "=1.2.0"
 oxc_resolver.workspace = true
 # `semantic`: the scope analysis of the importer search of dev mode (`dev/exports.rs`).
 oxc = { workspace = true, features = ["ast_visit", "semantic"] }

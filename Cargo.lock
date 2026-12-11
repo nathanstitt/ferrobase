@@ -976,6 +976,7 @@ name = "ferrobase-build"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "arcstr",
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
