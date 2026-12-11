@@ -98,10 +98,11 @@ fn long_data_dir(base: &std::path::Path) -> std::path::PathBuf {
     data
 }
 
-/// The ruling after Task 18 (plan Task 19): when the socket path of the data directory is longer than the platform's
-/// limit, the server binds in `/tmp/ferrobase-<uid>/` (mode 0700) under a name made from a hash of the data
-/// directory's canonical path, and writes the pointer file `control.sock.path` in the data directory. The CLI's
-/// `reach` reads the pointer and gets the socket; a clean exit removes the socket and the pointer.
+/// The ruling after Task 18 (plan Task 19; review 19, item 3): when the socket path of the data directory is longer
+/// than the platform's limit, the server binds in the first short private directory of [`control::short_dirs`] (mode
+/// 0700) under a name made from a hash of the data directory's canonical path, and writes the pointer file
+/// `control.sock.path` in the data directory. The CLI's `reach` reads the pointer and gets the socket; a clean exit
+/// removes the socket and the pointer.
 #[tokio::test]
 async fn a_long_data_path_binds_in_a_short_private_directory() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -122,7 +123,7 @@ async fn a_long_data_path_binds_in_a_short_private_directory() {
     assert!(is_bound.await.is_ok(), "the server did not bind its socket for a long data path: {:?}", server.await);
     let pointer = data.join(control::CONTROL_POINTER);
     let named = std::path::PathBuf::from(std::fs::read_to_string(&pointer).expect("the pointer file"));
-    let short = std::path::PathBuf::from(format!("/tmp/ferrobase-{}", own_uid()));
+    let short = control::short_dirs().into_iter().next().expect("a short directory");
     assert_eq!(named.parent(), Some(short.as_path()), "{}", named.display());
     assert!(named.as_os_str().len() <= control::MAX_SOCKET_PATH, "{}", named.display());
     let canonical = data.canonicalize().expect("canonical");
@@ -161,6 +162,138 @@ fn the_short_directory_is_private() {
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     std::os::unix::fs::symlink(&target, linked.path().join(format!("ferrobase-{own}"))).expect("a link");
     assert_eq!(refused(linked.path(), own), "storage", "a symbolic link");
+}
+
+/// A control socket server of `data` with the short directories `dirs`, started until its bind is done.
+struct Served {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<ferrobase_auth::AuthResult<()>>,
+}
+
+impl Served {
+    async fn start(auth: &TestAuth, data: &std::path::Path, dirs: Vec<std::path::PathBuf>) -> Served {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn({
+            let (auth, data) = (auth.auth().clone(), data.to_path_buf());
+            async move {
+                control::serve_with(auth, &data, &dirs, async move {
+                    let _ = bound.send(());
+                    let _ = stopped.await;
+                })
+                .await
+            }
+        });
+        assert!(is_bound.await.is_ok(), "the server did not start: {:?}", task.await);
+        Served { stop, task }
+    }
+
+    async fn stop(self) {
+        self.stop.send(()).expect("the server runs");
+        self.task.await.expect("the task").expect("a clean exit");
+    }
+}
+
+fn reached(reach: ferrobase_auth::AuthResult<control::Reach>) -> String {
+    match reach {
+        Ok(control::Reach::Socket(_)) => "socket".into(),
+        Ok(control::Reach::Direct(_)) => "direct".into(),
+        Ok(control::Reach::Unreachable { cause }) => format!("unreachable {cause:?}"),
+        Err(error) => format!("error {}", error.code),
+    }
+}
+
+/// A new directory in `/tmp` for the short directories of a test: a socket path in the platform's temporary directory
+/// can be too long on macOS.
+fn short_base() -> tempfile::TempDir {
+    tempfile::Builder::new().prefix("fb").tempdir_in("/tmp").expect("a directory in /tmp")
+}
+
+/// Review 19, item 1 (probe R1): a copy of a data directory keeps the pointer file. The CLI on the copy computes the
+/// socket name from the copy's canonical path, which is not the name in the pointer, so it ignores the pointer: the
+/// lock of the copy is free, and the CLI works directly. The positive control: the CLI on the original reaches the
+/// server.
+#[tokio::test]
+async fn a_copied_pointer_is_ignored() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let base = tempfile::tempdir().expect("dir");
+    let (one, two) = (long_data_dir(&base.path().join("a")), long_data_dir(&base.path().join("b")));
+    let short = short_base();
+    let dirs = vec![short.path().join("s")];
+    let served = Served::start(&auth, &one, dirs.clone()).await;
+    std::fs::copy(one.join(control::CONTROL_POINTER), two.join(control::CONTROL_POINTER)).expect("copy the pointer");
+    assert_eq!(reached(control::reach_with(&two, &dirs)), "direct", "the copy does not reach the original's server");
+    assert_eq!(reached(control::reach_with(&one, &dirs)), "socket");
+    served.stop().await;
+}
+
+/// Review 19, item 2 (probe R2): the server and the CLI decide "long" or "short" from the canonical data path. A
+/// server started with a long path that is a link to a short directory binds `<data>/control.sock` of the short
+/// directory, and the CLI reaches it by the short path and by the long path.
+#[tokio::test]
+async fn the_server_and_the_cli_decide_from_the_canonical_path() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let base = tempfile::tempdir().expect("dir");
+    let real = base.path().join("d");
+    std::fs::create_dir(&real).expect("the data directory");
+    let canonical = real.canonicalize().expect("canonical");
+    assert!(canonical.join("control.sock.d/socket").as_os_str().len() <= control::MAX_SOCKET_PATH, "{}", canonical.display());
+    let parent = base.path().join("l".repeat(60)).join("m".repeat(60));
+    std::fs::create_dir_all(&parent).expect("dir");
+    let alias = parent.join("data");
+    std::os::unix::fs::symlink(&canonical, &alias).expect("a link");
+    let dirs = vec![base.path().join("s")];
+    let served = Served::start(&auth, &alias, dirs.clone()).await;
+    assert!(canonical.join(CONTROL_SOCKET).exists(), "the socket is in the data directory");
+    assert!(!canonical.join(control::CONTROL_POINTER).exists(), "no pointer file");
+    assert_eq!(reached(control::reach_with(&canonical, &dirs)), "socket", "by the short path");
+    assert_eq!(reached(control::reach_with(&alias, &dirs)), "socket", "by the long path");
+    served.stop().await;
+}
+
+/// Review 19, item 3: the server prefers the first short directory that it can use; a refused one (another user can
+/// make `/tmp/ferrobase-<uid>` first) is skipped. When each is refused, `serve` starts with no control socket, and the
+/// CLI says that the server runs and cannot be reached, with the cause. The default list ends with `/tmp`.
+#[tokio::test]
+async fn a_refused_short_directory_is_skipped() {
+    let defaults = control::short_dirs();
+    assert_eq!(defaults.last(), Some(&std::path::PathBuf::from(format!("/tmp/ferrobase-{}", own_uid()))), "{defaults:?}");
+    if cfg!(target_os = "macos") {
+        assert!(defaults.first().is_some_and(|dir| dir.ends_with("Library/Caches/ferrobase/s")), "{defaults:?}");
+    }
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let base = tempfile::tempdir().expect("dir");
+    let data = long_data_dir(&base.path().join("a"));
+    let short = short_base();
+    let (first, second) = (short.path().join("first"), short.path().join("second"));
+    std::fs::create_dir(&first).expect("dir");
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let dirs = vec![first.clone(), second.clone()];
+    let served = Served::start(&auth, &data, dirs.clone()).await;
+    let named = std::path::PathBuf::from(std::fs::read_to_string(data.join(control::CONTROL_POINTER)).expect("the pointer"));
+    assert_eq!(named.parent(), Some(second.as_path()), "the refused first directory is skipped");
+    assert_eq!(reached(control::reach_with(&data, &dirs)), "socket");
+    served.stop().await;
+    // The positive control of the order: the first directory, when it is private, wins.
+    std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let served = Served::start(&auth, &data, dirs.clone()).await;
+    let named = std::path::PathBuf::from(std::fs::read_to_string(data.join(control::CONTROL_POINTER)).expect("the pointer"));
+    assert_eq!(named.parent(), Some(first.as_path()));
+    served.stop().await;
+    // Each refused: the server starts with no socket; the CLI (the lock is held) names the cause.
+    for dir in &dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock")).expect("the lock file");
+    lock.try_lock().expect("the server's lock");
+    let served = Served::start(&auth, &data, dirs.clone()).await;
+    assert!(!data.join(control::CONTROL_POINTER).exists());
+    let answer = reached(control::reach_with(&data, &dirs));
+    assert!(answer.starts_with("unreachable Some("), "{answer}");
+    assert!(answer.contains(first.to_str().expect("a path")) && answer.contains(second.to_str().expect("a path")), "{answer}");
+    served.stop().await;
+    assert!(!data.join(control::CONTROL_REFUSED).exists(), "a clean exit removes the cause");
+    drop(lock);
 }
 
 /// One request on the socket at `path`, and its answer.

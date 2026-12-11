@@ -638,7 +638,7 @@ impl TestAuth {
     ///
     /// As [`TestAuth::control`].
     pub async fn control_bytes(&self, bytes: &[u8]) -> Value {
-        let path = crate::control::socket_path(self.data_dir()).expect("the socket path");
+        let path = crate::control::socket_path(self.data_dir()).expect("the socket path").expect("a control socket");
         let mut stream = tokio::net::UnixStream::connect(&path).await.expect("a connection to the control socket");
         // The server may answer before it read each byte (a line that is too long); the answer is read all the same.
         let _ = stream.write_all(bytes).await;

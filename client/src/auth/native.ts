@@ -23,16 +23,23 @@ export interface SecureStorageOptions {
  */
 export function secureStorage(options: SecureStorageOptions = {}): TokenStorage {
     const warn = options.onWarning ?? ((message: string) => globalThis.console?.warn(message))
-    // The security level of the writes, read one time: undefined on iOS (no levels).
+    // The security level of the writes, read one time: undefined on iOS (no levels). A read that fails is not kept: the
+    // next write reads it again (review of Task 19).
     let level: Promise<SECURITY_LEVEL | undefined> | null = null
     const securityLevel = () => {
-        level ??= getSecurityLevel().then((best) => {
-            if (best === null) return undefined
-            if (best !== SECURITY_LEVEL.SECURE_HARDWARE) {
-                warn(`The key store of this device has no SECURE_HARDWARE level; the refresh token is kept at the level ${best}`)
+        level ??= getSecurityLevel().then(
+            (best) => {
+                if (best === null) return undefined
+                if (best !== SECURITY_LEVEL.SECURE_HARDWARE) {
+                    warn(`The key store of this device has no SECURE_HARDWARE level; the refresh token is kept at the level ${best}`)
+                }
+                return best
+            },
+            (error: unknown) => {
+                level = null
+                throw error
             }
-            return best
-        })
+        )
         return level
     }
     return {

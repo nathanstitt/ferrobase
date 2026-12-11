@@ -402,7 +402,11 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<Outcome> {
             Ok(answer) => answer,
             Err(error) => failure("storage", &format!("{error:#}")),
         },
-        Ok(Reach::Unreachable) => {
+        Ok(Reach::Unreachable { cause: Some(cause) }) => failure(
+            "server_unreachable",
+            &format!("a server holds the data directory, and runs with no control socket: {cause}; nothing was written"),
+        ),
+        Ok(Reach::Unreachable { cause: None }) => {
             failure("server_unreachable", "a process holds the data directory, and its control socket does not answer; nothing was written")
         }
         Err(error) => failure(error.code, &error.message),
@@ -468,7 +472,7 @@ async fn reset_secrets(common: &Common, yes: bool) -> Value {
     }
     let lock = match control::reach(&common.data) {
         Ok(Reach::Direct(lock)) => lock,
-        Ok(Reach::Socket(_) | Reach::Unreachable) => {
+        Ok(Reach::Socket(_) | Reach::Unreachable { .. }) => {
             return failure(
                 "server_running",
                 "a server holds this data directory: stop the server first; reset-secrets runs only with no server",

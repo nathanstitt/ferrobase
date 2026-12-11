@@ -84,6 +84,29 @@ export interface SignOutResult {
 /** The default of `requestTimeoutMs`. */
 export const REQUEST_TIMEOUT_MS = 30_000
 
+/** The default of `storageTimeoutMs`. */
+export const STORAGE_TIMEOUT_MS = 10_000
+
+/**
+ * `store` with a time limit on each operation: an operation that does not settle in `timeoutMs` fails with `storage`.
+ * A late failure of the operation is then dropped (it is no unhandled rejection).
+ */
+function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+    const limited = <T>(operation: () => Promise<T>, what: string): Promise<T> => {
+        const work = operation()
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const late = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new FerrobaseError('storage', `The store did not ${what} within ${timeoutMs} ms`)), timeoutMs)
+        })
+        work.catch(() => undefined)
+        return Promise.race([work, late]).finally(() => clearTimeout(timer))
+    }
+    return {
+        get: (key) => limited(() => store.get(key), 'answer a read'),
+        set: (key, value) => limited(() => store.set(key, value), 'answer a write'),
+    }
+}
+
 export interface CreateAuthOptions {
     /** The server's URL: `https://app.example.com`. */
     url: string
@@ -101,6 +124,11 @@ export interface CreateAuthOptions {
      * network. Left out: {@link REQUEST_TIMEOUT_MS}.
      */
     requestTimeoutMs?: number
+    /**
+     * The longest wait for one read or write of `storage` or `plainStorage`, in ms; then the operation fails with
+     * `storage`, and the next store operations run (review of Task 19). Left out: {@link STORAGE_TIMEOUT_MS}.
+     */
+    storageTimeoutMs?: number
 }
 
 export interface Auth {
@@ -221,8 +249,9 @@ const ENDED_CODES: ReadonlySet<string> = new Set(['invalid_refresh', 'user_disab
 export function createAuth(options: CreateAuthOptions): Auth {
     const base = options.url.replace(/\/+$/, '')
     const fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
-    const storage = options.storage ?? memoryStorage()
-    const plainStorage = options.plainStorage ?? localStorageOf() ?? memoryStorage()
+    const storageTimeoutMs = options.storageTimeoutMs ?? STORAGE_TIMEOUT_MS
+    const storage = timedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
+    const plainStorage = timedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
     const store = createAuthStore()
     const keys = keysOf(base)
     const signOutListeners = new Set<() => void | Promise<void>>()
@@ -368,11 +397,19 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // No token is given while no user is signed in, also from the first step of a sign-out (review of Task 17).
     const givesNoToken = (state: AuthState) => state === 'signedOut' || state === 'pending' || state === 'signingOut'
 
+    // A failure of a renewal after a sign-out or a sign-in that came while it ran is of the session before: the caller
+    // gets null, as for any call after a sign-out, and not the error of a store (review of Task 19).
     async function accessToken(): Promise<string | null> {
         if (givesNoToken(store.fields.state)) {
             return null
         }
-        return liveToken() ?? renew()
+        const began = generation
+        try {
+            return liveToken() ?? (await renew())
+        } catch (error) {
+            if (began !== generation) return null
+            throw error
+        }
     }
 
     // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more, else null.

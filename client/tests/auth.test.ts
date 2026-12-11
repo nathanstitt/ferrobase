@@ -23,12 +23,20 @@ const keychain = vi.hoisted(() => ({
     level: null as string | null,
     // The options of each `setGenericPassword` but the service.
     options: [] as { accessible?: string; securityLevel?: string }[],
+    // The next calls of `getSecurityLevel` that reject, and the count of its calls.
+    levelFailures: 0,
+    levelCalls: 0,
 }))
 
 vi.mock('react-native-keychain', () => ({
     ACCESSIBLE: { AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 'AccessibleAfterFirstUnlockThisDeviceOnly' },
     SECURITY_LEVEL: { ANY: 'ANY', SECURE_SOFTWARE: 'SECURE_SOFTWARE', SECURE_HARDWARE: 'SECURE_HARDWARE' },
     async getSecurityLevel() {
+        keychain.levelCalls += 1
+        if (keychain.levelFailures > 0) {
+            keychain.levelFailures -= 1
+            throw new Error('E_LEVEL')
+        }
         return keychain.level
     },
     async getGenericPassword(options?: { service?: string }) {
@@ -335,6 +343,21 @@ describe('secureStorage (native)', () => {
         ])
         expect(warnings).toHaveLength(1)
         expect(warnings[0]).toContain('SECURE_HARDWARE')
+        keychain.level = null
+    })
+
+    it('a failed read of the security level is not kept: the next write reads it again (review of Task 19)', async () => {
+        keychain.items.clear()
+        keychain.level = 'SECURE_HARDWARE'
+        keychain.levelCalls = 0
+        keychain.levelFailures = 1
+        const storage = secureStorage({ onWarning: () => undefined })
+        await expect(storage.set('ferrobase.refresh.l', 'token')).rejects.toThrow('E_LEVEL')
+        await storage.set('ferrobase.refresh.l', 'token')
+        expect(keychain.items.get('ferrobase.refresh.l')).toBe('token')
+        // A level that was read is kept: a third write reads nothing.
+        await storage.set('ferrobase.refresh.l', 'token 2')
+        expect(keychain.levelCalls).toBe(2)
         keychain.level = null
     })
 

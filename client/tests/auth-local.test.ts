@@ -2,7 +2,7 @@
 // refresh in flight, a change of the user under an open connection, the origin of `auth.fetch`, the close of each
 // connection at a sign-out, and the local sign-out mark. Each wait is on an event.
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Auth, createAuth } from '../src/auth/index.ts'
 import { keysOf } from '../src/auth/storage.ts'
 import { type Connection, connect } from '../src/connection.ts'
@@ -436,7 +436,16 @@ describe('the local sign-out mark', () => {
 /** A store whose reads and writes can fail, and whose next write can be held until the test lets it go. */
 function controlledStorage() {
     const inner = memoryStorage()
-    const control = { failGet: false, failSet: false, hold: null as ReturnType<typeof deferred<void>> | null, writing: deferred<void>() }
+    const control = {
+        failGet: false,
+        failSet: false,
+        hold: null as ReturnType<typeof deferred<void>> | null,
+        writing: deferred<void>(),
+        // The held write fails when its hold ends.
+        failHeld: false,
+        // A write of a value never settles.
+        hang: false,
+    }
     return {
         control,
         values: inner.values,
@@ -446,11 +455,16 @@ function controlledStorage() {
         },
         async set(key: string, value: string | null) {
             if (control.failSet) throw new Error('E_CRYPTO_FAILED')
+            if (control.hang && value !== null) {
+                control.writing.resolve()
+                return new Promise<void>(() => undefined)
+            }
             const hold = control.hold
             if (hold !== null && value !== null) {
                 control.hold = null
                 control.writing.resolve()
                 await hold.promise
+                if (control.failHeld) throw new Error('E_SET_LATE')
             }
             return inner.set(key, value)
         },
@@ -535,5 +549,70 @@ describe('the sign-out and the key store (review of Task 18)', () => {
         })
         await fresh.signIn('a', 'pw')
         expect(fresh.state).toBe('signedIn')
+    })
+})
+
+describe('the stores of the auth module (review of Task 19)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    it('Q3: a store write that never settles fails with storage after storageTimeoutMs, and the writes after it run', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const fake = fakeFetch({ '/api/auth/sign-in': (_path, init) => json(answer(String(JSON.parse(String(init?.body)).name), 's1')) })
+        const storage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        storage.control.hang = true
+        let outcome = 'pending'
+        void auth.signIn('A', 'pw').then(
+            () => {
+                outcome = 'signed in'
+            },
+            (error: unknown) => {
+                outcome = error instanceof FerrobaseError ? `rejected ${error.code}` : `rejected ${String(error)}`
+            }
+        )
+        await storage.control.writing.promise
+        // The product's timeout: the clock moves past it.
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(outcome).toBe('rejected storage')
+        expect(auth.state).not.toBe('signedIn')
+        // The chain of writes is free: a sign-out writes its stores, and a new sign-in signs in.
+        storage.control.hang = false
+        const local = await (await auth.signOut()).storage
+        expect(local.stored).toBe(true)
+        await auth.signIn('B', 'pw')
+        expect([auth.state, auth.user?.id]).toEqual(['signedIn', 'B'])
+    })
+
+    it('Q2: during a sign-out, accessToken() gives null and not the error of a store write that fails late', async () => {
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
+            '/api/auth/refresh': () => json({ ...answer('A', 's1'), refreshToken: 'fb_rt_s1_2' }),
+        })
+        const storage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await auth.signIn('a', 'pw')
+        const hold = deferred<void>()
+        storage.control.hold = hold
+        storage.control.failHeld = true
+        // The token in memory is near its end: the call refreshes, and the write of the new refresh token is held.
+        const token = auth.accessToken()
+        await storage.control.writing.promise
+        const result = await auth.signOut()
+        hold.resolve()
+        await expect(token).resolves.toBeNull()
+        expect((await result.storage).stored).toBe(true)
+        // The positive control: with no sign-out, the late failure is the caller's error.
+        const other = controlledStorage()
+        const again = createAuth({ url: URL, storage: other, plainStorage: memoryStorage(), fetch: fake.fetcher })
+        await again.signIn('a', 'pw')
+        const held = deferred<void>()
+        other.control.hold = held
+        other.control.failHeld = true
+        const failing = again.accessToken()
+        await other.control.writing.promise
+        held.resolve()
+        await expect(failing).rejects.toThrow('E_SET_LATE')
     })
 })
