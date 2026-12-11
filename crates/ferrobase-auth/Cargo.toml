@@ -36,6 +36,9 @@ serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
 tokio.workspace = true
+# The password hash (spec 13), and NFKC of names and passwords (spec 5.3).
+argon2.workspace = true
+unicode-normalization.workspace = true
 tempfile = { workspace = true, optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
 
@@ -46,8 +49,6 @@ nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"]
 [dev-dependencies]
 # The tests of this crate use its test helpers.
 ferrobase-auth = { path = ".", features = ["test-support", "test-routes"] }
-# The example `hash_cost` measures one Argon2id hash with the parameters of the spec (fact B4).
-argon2.workspace = true
 # `TestClock`: a clock that only the test moves.
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # The core `users` table as the generator makes it, and the shape check that skips the auth triggers (ruling R-g).

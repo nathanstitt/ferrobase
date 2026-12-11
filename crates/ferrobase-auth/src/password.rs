@@ -1,0 +1,335 @@
+//! Passwords (spec 13, 14.1): the Argon2id hash as a PHC text, the check of a password against a stored text (or the
+//! dummy hash when there is none), the bounded queue of the hash, the password rules, and the check of an imported
+//! hash (`passwordHash`).
+//!
+//! A hash runs on a blocking thread. At most `auth.hashConcurrency` hashes run at a time; at most [`QUEUE`] calls wait
+//! for one; the next call gets 503 `busy` with `retryAfter` [`BUSY_RETRY_SECONDS`]. A check and a hash share the queue.
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+use argon2::{ARGON2ID_IDENT, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, Version};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use unicode_normalization::UnicodeNormalization;
+use zeroize::Zeroizing;
+
+use crate::{AuthError, AuthResult, names::normal, random, settings::AuthSettings};
+
+/// The most calls that wait for a hash (spec 13).
+pub const QUEUE: usize = 32;
+
+/// The `retryAfter` of `busy`, in seconds (spec 13).
+pub const BUSY_RETRY_SECONDS: u64 = 2;
+
+/// The most bytes of a password (spec 13).
+pub const MAX_PASSWORD_BYTES: usize = 256;
+
+/// The bytes of a salt (spec 13).
+pub const SALT_BYTES: usize = 16;
+
+/// The bytes of the output of a hash (spec 13).
+pub const OUTPUT_BYTES: usize = 32;
+
+/// The largest parameters that a stored or imported text may have: the largest values of the settings (spec 24.3).
+/// A larger text would let one check take more memory or time than any setting allows.
+const MAX_MEMORY_KIB: u32 = 4_194_304;
+const MAX_ITERATIONS: u32 = 100;
+const MAX_LANES: u32 = 16;
+
+/// The fixed text that the dummy hash hashes. It is no secret: no account has it.
+const DUMMY_TEXT: &[u8] = b"ferrobase dummy password, for the same work in each case";
+
+/// The common list: the file has a header of `#` lines, an empty line, then one password on each line.
+static COMMON: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let text = include_str!("common_passwords.txt");
+    let body = text.split_once("\n\n").map_or("", |(_, body)| body);
+    body.lines().filter(|line| !line.is_empty()).collect()
+});
+
+/// The embedded list of about 10 000 common passwords, in lower case, sorted by bytes (spec 13).
+#[must_use]
+pub fn common_passwords() -> &'static [&'static str] {
+    &COMMON
+}
+
+/// The names of a user that a password must not equal (spec 13).
+#[derive(Debug, Clone, Copy)]
+pub struct UserNames<'a> {
+    /// The email, if any.
+    pub email: Option<&'a str>,
+    /// The username, if any.
+    pub username: Option<&'a str>,
+    /// The shown name (it can be empty).
+    pub name: &'a str,
+}
+
+/// The result of a check of a password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verified {
+    /// The password does not match, or there was no stored text.
+    Wrong,
+    /// The password matches. `rehash` is true when the stored text has other parameters than the settings: the caller
+    /// stores a new hash (spec 13).
+    Right {
+        /// Store a new hash.
+        rehash: bool,
+    },
+}
+
+/// A function that each hash calls on its blocking thread before it starts (the tests hold a hash with it).
+#[cfg(feature = "test-support")]
+pub type Gate = Arc<dyn Fn() + Send + Sync>;
+
+/// The password hash of the server: the parameters of the settings, the dummy hash, and the queue.
+pub struct Hasher {
+    params: Params,
+    min_length: usize,
+    concurrency: usize,
+    dummy: String,
+    /// One permit for each hash that runs.
+    running: Arc<Semaphore>,
+    /// One permit for each call that runs or waits: `concurrency + QUEUE`.
+    admitted: Arc<Semaphore>,
+    runs: Arc<AtomicU64>,
+    #[cfg(feature = "test-support")]
+    gate: Option<Gate>,
+}
+
+impl std::fmt::Debug for Hasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hasher").field("params", &self.params).field("min_length", &self.min_length).finish_non_exhaustive()
+    }
+}
+
+/// The parameters of a stored text, and its salt and output.
+struct Stored {
+    params: Params,
+    salt: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl Hasher {
+    /// The hasher of `settings`. It makes the dummy hash with the current parameters (spec 14.1).
+    ///
+    /// # Errors
+    ///
+    /// `storage` when the parameters are not valid or the system gives no random bytes.
+    pub fn new(settings: &AuthSettings) -> AuthResult<Hasher> {
+        let params = Params::new(settings.argon2_memory_kib, settings.argon2_iterations, settings.argon2_lanes, Some(OUTPUT_BYTES))
+            .map_err(|error| AuthError::storage(format!("the Argon2 parameters are not valid: {error}")))?;
+        let dummy = hash_now(&params, DUMMY_TEXT)?;
+        let concurrency = usize::try_from(settings.hash_concurrency).unwrap_or(1).max(1);
+        Ok(Hasher {
+            params,
+            min_length: usize::try_from(settings.password_min_length).unwrap_or(usize::MAX),
+            concurrency,
+            dummy: dummy.to_string(),
+            running: Arc::new(Semaphore::new(concurrency)),
+            admitted: Arc::new(Semaphore::new(concurrency + QUEUE)),
+            runs: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "test-support")]
+            gate: None,
+        })
+    }
+
+    /// The hasher with a function that each hash calls before it starts.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_gate(mut self, gate: Gate) -> Hasher {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// The PHC text of `password` (made NFKC first), with a new salt.
+    ///
+    /// # Errors
+    ///
+    /// `busy` (503, `retryAfter` 2) when the queue is full; `storage` when the hash fails.
+    pub async fn hash(&self, password: &str) -> AuthResult<String> {
+        let input = nfkc(password);
+        let params = self.params.clone();
+        self.run(move || hash_now(&params, input.as_bytes()).map(|phc| phc.to_string())).await
+    }
+
+    /// Checks `password` (made NFKC first) against the stored text `phc`. With no stored text, it checks against the
+    /// dummy hash and gives [`Verified::Wrong`], so each case runs exactly one hash (spec 14.1). A stored text that
+    /// does not parse also runs the dummy hash and gives `Wrong`; the log says so, with no part of the text.
+    ///
+    /// # Errors
+    ///
+    /// `busy` (503, `retryAfter` 2) when the queue is full; `storage` when the hash fails.
+    pub async fn verify(&self, password: &str, phc: Option<&str>) -> AuthResult<Verified> {
+        let input = nfkc(password);
+        let stored = match phc.map(parse) {
+            Some(Ok(stored)) => Some(stored),
+            Some(Err(problem)) => {
+                tracing::error!(problem, "a stored password hash does not parse; the check uses the dummy hash");
+                None
+            }
+            None => None,
+        };
+        let (target, real) = match stored {
+            Some(stored) => (stored, true),
+            None => (parse(&self.dummy).map_err(|problem| AuthError::storage(format!("the dummy hash: {problem}")))?, false),
+        };
+        let current = self.params.clone();
+        self.run(move || {
+            let mut output = Zeroizing::new(vec![0_u8; target.output.len()]);
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, target.params.clone())
+                .hash_password_into(input.as_bytes(), &target.salt, &mut output)
+                .map_err(|error| AuthError::storage(format!("the password check failed: {error}")))?;
+            let same: bool = output.as_slice().ct_eq(&target.output).into();
+            Ok(if real && same { Verified::Right { rehash: !same_params(&target.params, &current) } } else { Verified::Wrong })
+        })
+        .await
+    }
+
+    /// The number of hashes that ran (made and checked), for the tests.
+    #[must_use]
+    pub fn hashes_run(&self) -> u64 {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    /// The calls that hold a hash slot now.
+    #[must_use]
+    pub fn running(&self) -> usize {
+        self.concurrency - self.running.available_permits()
+    }
+
+    /// The calls that wait for a hash slot now.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        (self.concurrency + QUEUE - self.admitted.available_permits()).saturating_sub(self.running())
+    }
+
+    /// The rules of spec 13: at least `auth.passwordMinLength` characters (of the NFKC form), at most
+    /// [`MAX_PASSWORD_BYTES`] bytes, not in the common list (in lower case), and not equal to the user's email,
+    /// username or name (in the normal form of section 5.3). The message says which rule failed and never quotes the
+    /// password.
+    ///
+    /// # Errors
+    ///
+    /// `weak_password` (422).
+    pub fn check_rules(&self, password: &str, user: &UserNames<'_>) -> AuthResult<()> {
+        let weak = |rule: String| AuthError::new("weak_password", 422, rule);
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(weak(format!("a password has at most {MAX_PASSWORD_BYTES} bytes")));
+        }
+        let form = nfkc(password);
+        if form.chars().count() < self.min_length {
+            return Err(weak(format!("a password has at least {} characters", self.min_length)));
+        }
+        let lower = Zeroizing::new(form.to_lowercase());
+        if COMMON.binary_search(&lower.as_str()).is_ok() {
+            return Err(weak("the password is one of the most common passwords".to_string()));
+        }
+        let same = Zeroizing::new(normal(password));
+        for (field, value) in [("email", user.email), ("username", user.username), ("name", Some(user.name))] {
+            let Some(value) = value else { continue };
+            let value = normal(value);
+            if !value.is_empty() && bool::from(value.as_bytes().ct_eq(same.as_bytes())) {
+                return Err(weak(format!("the password equals your {field}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks an imported hash (`passwordHash`): an Argon2id PHC text, version 0x13, whose parameters are at or above
+    /// the settings and at or below the largest values that the settings allow, with a salt of at least
+    /// [`SALT_BYTES`] bytes and an output of 32 to 64 bytes. The message never quotes the text.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_request` (400), with the rule that failed.
+    pub fn check_phc(&self, phc: &str) -> AuthResult<()> {
+        let refused = |rule: &str| AuthError::new("invalid_request", 400, format!("passwordHash: {rule}"));
+        let stored = parse(phc).map_err(refused)?;
+        let (got, min) = (&stored.params, &self.params);
+        if got.m_cost() < min.m_cost() || got.t_cost() < min.t_cost() || got.p_cost() < min.p_cost() {
+            return Err(refused(&format!(
+                "the parameters must be at least m={}, t={}, p={} (the settings)",
+                min.m_cost(),
+                min.t_cost(),
+                min.p_cost()
+            )));
+        }
+        if stored.salt.len() < SALT_BYTES {
+            return Err(refused(&format!("the salt must have at least {SALT_BYTES} bytes")));
+        }
+        if stored.output.len() < OUTPUT_BYTES {
+            return Err(refused(&format!("the hash must have at least {OUTPUT_BYTES} bytes")));
+        }
+        Ok(())
+    }
+
+    /// Runs `work` on a blocking thread behind the queue.
+    async fn run<T: Send + 'static>(&self, work: impl FnOnce() -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
+        let Ok(_admitted) = self.admitted.clone().try_acquire_owned() else {
+            let mut error = AuthError::new("busy", 503, "the server is busy with password checks; try again");
+            error.retry_after = Some(BUSY_RETRY_SECONDS);
+            return Err(error);
+        };
+        let _running = self.running.clone().acquire_owned().await.map_err(|_| AuthError::storage("the password hash queue is closed"))?;
+        let runs = self.runs.clone();
+        #[cfg(feature = "test-support")]
+        let gate = self.gate.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "test-support")]
+            if let Some(gate) = gate {
+                gate();
+            }
+            runs.fetch_add(1, Ordering::SeqCst);
+            work()
+        })
+        .await
+        .map_err(|error| AuthError::storage(format!("the password hash did not end: {error}")))?
+    }
+}
+
+/// The NFKC form of a password, erased on drop.
+fn nfkc(password: &str) -> Zeroizing<String> {
+    Zeroizing::new(password.nfkc().collect())
+}
+
+/// One Argon2id hash of `input` with a new salt, on this thread.
+fn hash_now(params: &Params, input: &[u8]) -> AuthResult<PasswordHash> {
+    let salt = Zeroizing::new(random::bytes::<SALT_BYTES>()?);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone())
+        .hash_password_with_salt(input, salt.as_slice())
+        .map_err(|error| AuthError::storage(format!("the password hash failed: {error}")))
+}
+
+/// The parts of an Argon2id text of version 0x13 with parameters in the bounds of the settings. The problem never
+/// quotes the text.
+fn parse(phc: &str) -> Result<Stored, &'static str> {
+    let hash = PasswordHash::new(phc).map_err(|_| "the text is not a PHC text")?;
+    if hash.algorithm != ARGON2ID_IDENT {
+        return Err("the algorithm must be argon2id");
+    }
+    if hash.version != Some(0x13) {
+        return Err("the version must be v=19");
+    }
+    let params = Params::try_from(&hash).map_err(|_| "the parameters are not valid Argon2 parameters")?;
+    if !params.keyid().is_empty() || !params.data().is_empty() {
+        return Err("the text must have no keyid and no data");
+    }
+    if params.m_cost() > MAX_MEMORY_KIB || params.t_cost() > MAX_ITERATIONS || params.p_cost() > MAX_LANES {
+        return Err("the parameters are above the largest values of the settings");
+    }
+    let salt = hash.salt.as_ref().map(|salt| salt.as_ref().to_vec()).ok_or("the text has no salt")?;
+    let output = hash.hash.as_ref().map(|output| output.as_bytes().to_vec()).ok_or("the text has no hash")?;
+    if output.len() > 64 {
+        return Err("the hash has more than 64 bytes");
+    }
+    Ok(Stored { params, salt, output })
+}
+
+/// True when a stored text has the parameters of the settings and an output of [`OUTPUT_BYTES`].
+fn same_params(stored: &Params, current: &Params) -> bool {
+    stored.m_cost() == current.m_cost()
+        && stored.t_cost() == current.t_cost()
+        && stored.p_cost() == current.p_cost()
+        && stored.output_len() == Some(OUTPUT_BYTES)
+}

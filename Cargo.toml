@@ -71,6 +71,8 @@ data-encoding = "2.11"
 # and the URL templates.
 ipnet = "2.12"
 url = "2.5"
+# NFKC of the sign-in names and the passwords of the auth crate (part 1c, spec sections 5.3 and 13).
+unicode-normalization = "0.1"
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock
 # has them.
@@ -122,6 +124,14 @@ cast_possible_truncation = "warn"
 cast_possible_wrap = "warn"
 cast_precision_loss = "warn"
 cast_sign_loss = "warn"
+
+# Argon2id with the parameters of spec 13 (19 MiB, 2 iterations) takes seconds in an unoptimized build; the tests of
+# the auth crate run many hashes. These two crates are optimized also in the dev and test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 debug = false
