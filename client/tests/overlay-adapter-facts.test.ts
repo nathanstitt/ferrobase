@@ -273,10 +273,12 @@ describe('facts: the hold without a queue, and the overlay, with the Ferrobase a
     })
 
     it('T4 overlay: a row that a key set holds is kept after an overlay of it ends, by ok and by a refusal', async () => {
-        const bob = writer()
-        await writer(ALICE).write([insertOp(AUTHORS, { id: ALICE, name: 'Alice', user: ALICE })])
-        const first = noteRow('t4n1', BOB, ALICE)
-        await bob.write([insertOp(NOTES, first)])
+        // The example's guard (server/index.ts) refuses a note whose author is not the writer's own: Alice writes the
+        // notes of her author on a second connection.
+        const other = writer(ALICE)
+        await other.write([insertOp(AUTHORS, { id: ALICE, name: 'Alice', user: ALICE })])
+        const first = noteRow('t4n1', ALICE, ALICE)
+        await other.write([insertOp(NOTES, first)])
         const alice = open({ held: false })
         // The example's query: the notes with their author, through the key set of the authors.
         const query = mounted(
@@ -296,8 +298,8 @@ describe('facts: the hold without a queue, and the overlay, with the Ferrobase a
         await untilChanged([query], () => nameIn(first.id) === 'Alice X')
         refuseOverlay(refused)
         // A later change of the server is the event after which the sweep of the ended overlays has run.
-        const after = noteRow('t4n2', BOB, ALICE)
-        await bob.write([insertOp(NOTES, after)])
+        const after = noteRow('t4n2', ALICE, ALICE)
+        await other.write([insertOp(NOTES, after)])
         await untilChanged([query], () => has(query, after.id))
         expect(nameIn(first.id)).toBe('Alice R')
         expect(alice.authors.base.get(ALICE)?.name).toBe('Alice R')
