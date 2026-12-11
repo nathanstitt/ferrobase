@@ -10,6 +10,7 @@
     },
     "dependencies": {
         "@ferrobase/client": "link:../client",
+        "@op-engineering/op-sqlite": "18.2.5",
         "@react-navigation/native": "8.0.0-alpha.51",
         "@tanstack/db": "1.0.0-rc.1.6",
         "@tanstack/react-db": "1.0.0-rc.1.6",

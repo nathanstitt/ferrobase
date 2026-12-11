@@ -123,6 +123,7 @@ function recordingConnection() {
         write: () => Promise.resolve(),
         status: () => 'open',
         close: () => {},
+        signOut: () => Promise.resolve(),
     }
     return { connection, handlers }
 }

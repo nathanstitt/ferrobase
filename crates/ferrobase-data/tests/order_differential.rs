@@ -32,7 +32,7 @@ use proptest::{
 mod support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "parents": {
             "fields": {},

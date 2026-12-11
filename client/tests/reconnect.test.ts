@@ -375,6 +375,9 @@ describe('reconnect by sequence number on the real server', () => {
         await bob.preload()
         await untilChanged([bob.all], () => bob.shown().all.some((row) => row.startsWith(`${testId('w1')}:`)))
         expect(outcome).toBe('pending')
+        // Bob can see the row before the server sends Alice her answer: the answer must have come (and been dropped)
+        // before the gate opens, else it reaches her on this socket and no write is sent again.
+        await gate.untilDelivered(() => gate.droppedTypes.includes('writeResult'))
 
         gate.dropped.clear()
         proxy.cut()
@@ -383,8 +386,8 @@ describe('reconnect by sequence number on the real server', () => {
         expect(settled).toBe(1)
         const last = sockets.at(-1)
         // The resent write got the stored answer, and the resumed subscriptions got deltas.
-        expect(last?.sent.filter((frame) => frame.t === 'write')).toHaveLength(1)
-        expect(resumedAnswers(last ?? { sent: [], received: [], closed: false, listeners: new Set() }).every(({ answer }) => answer === 'delta')).toBe(true)
+        expect(last?.sent.filter((frame) => frame.t === 'write'), frames()).toHaveLength(1)
+        expect(resumedAnswers(last ?? { sent: [], received: [], closed: false, listeners: new Set() }).every(({ answer }) => answer === 'delta'), frames()).toBe(true)
         await untilLoaded(mine.notes)
         expect(mine.shown().all.filter((row) => row.startsWith(`${testId('w1')}:`))).toEqual([`${testId('w1')}:written:false`])
         expect((await freshShown()).all.filter((row) => row.startsWith(`${testId('w1')}:`))).toEqual([`${testId('w1')}:written:false`])

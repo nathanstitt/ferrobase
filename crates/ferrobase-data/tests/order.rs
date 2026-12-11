@@ -17,7 +17,7 @@ mod support;
 /// an admin only: hidden from a member in every row). `notes` is dependent: a member of its project
 /// reads it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "parents": {
             "fields": {},

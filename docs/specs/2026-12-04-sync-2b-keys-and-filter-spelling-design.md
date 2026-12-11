@@ -244,14 +244,15 @@ The rules of `n` on an `error`:
 The rules of `limit` on an `error`:
 
 1. `limit` names the limit that refused the frame or ended the subscription. It is a string with one of the values in the table below. An `error` with a different code has no `limit`.
-2. Every `too_many_rows` has `limit`: `"answer"`, `"subscription"` or `"connection"`. This applies to a `sub` with `keys`, a `sub` with `where`, and a `keys` frame, and also to an error that ends a subscription.
+2. Every `too_many_rows` has `limit`: `"answer"`, `"subscription"`, `"connection"` or `"search"` (part 1d). This applies to a `sub` with `keys`, a `sub` with `where`, and a `keys` frame, and also to an error that ends a subscription.
 3. An `invalid_keys` that a limit caused has `limit`: `"set"` or `"connection"`. An `invalid_keys` for a bad field or a bad value (not a ULID, an empty `values` in `sub`) has no `limit`.
 
 | `limit` | Code | The limit | What the client can do |
 |---|---|---|---|
 | `answer` | `too_many_rows` | The rows of one answer (a `snapshot`, a `delta` or a `keyed`) pass `MAX_SNAPSHOT_ROWS` (10 000). | Send fewer values in one frame (section 20). |
-| `subscription` | `too_many_rows` | The rows of one subscription pass `MAX_SNAPSHOT_ROWS`. For a refused frame, this is a subscription of a dependent collection: the answer fits, but the subscription would hold more rows than the limit (section 9.5). For an error with no `n` (the end of a subscription), the rows of a live subscription grew past the limit. | Fewer values in a frame do not help. Only a smaller set helps (`remove`, or a second subscription). |
+| `subscription` | `too_many_rows` | The rows of one subscription pass `MAX_SNAPSHOT_ROWS`. For a refused frame, this is a subscription of a dependent collection or a subscription with `search` (part 1d): the answer fits, but the subscription would hold more rows than the limit (section 9.5). For an error with no `n` (the end of a subscription), the rows of a live subscription grew past the limit. | Fewer values in a frame do not help. Only a smaller set helps (`remove`, or a second subscription). |
 | `connection` | `too_many_rows` | The subscriptions of the connection would hold more than `MAX_CONNECTION_ROWS` (100 000) rows. The server checks this before the query (the connection is at the limit) and after the query (the answer does not fit). | Send `unsub`, or `remove` values in a subscription. Fewer values in a frame help only when the connection is below the limit. |
+| `search` | `too_many_rows` | A search read more than its budget of progress-handler operations (`Limits::search_ops`, default `MAX_SEARCH_OPS` 5 000 000; the 1d spec, section 8.7), at a `sub` or in a live search. | Only another search text helps: narrow the search. The client does not split or send again the `sub`. |
 | `set` | `invalid_keys` | One key set or one frame: more than `MAX_KEY_VALUES` values or `MAX_KEY_SET_BYTES` bytes in the set, or a list of a `keys` frame longer than `MAX_KEY_VALUES` (section 9.4). | Send fewer values, or use a second subscription. |
 | `connection` | `invalid_keys` | The key sets of the connection would hold more than `MAX_CONNECTION_KEY_VALUES` values (section 9.5). | Send `unsub`, or `remove` values in a subscription. |
 

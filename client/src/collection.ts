@@ -90,11 +90,13 @@
 //    (`subscription.ts`, `releaseAcquisition`), also after a load that failed.
 
 import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
-import type { Connection, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
+import { type Connection, type QueueLink, queueLinkOf, type SubscriptionHandlers, type SubscriptionQuery, type WindowEnd } from './connection.ts'
 import { Filer, type KeyLoad, winnerOf } from './filing.ts'
 import { constantOf, foldComparison, foldList } from './fold.ts'
-import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
+import { checkWriteOps, type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
+import type { StoredMutation } from './queue-storage.ts'
 import { registryOf } from './registry.ts'
+import { type MutationCollection, type PlacedMutation, refuseShown, showTracked } from './restore.ts'
 import type { CollectionHandle, CompiledCollection, CompiledField, ExpandPath, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
@@ -474,12 +476,140 @@ function windowRange(term: OrderTerm, end: Scalar): Expr {
     return term.nulls === 'first' ? { or: [isNull, bound] } : bound
 }
 
-// The parts of a TanStack DB PendingMutation that become a write.
-interface MutationLike {
+/** The parts of a TanStack DB PendingMutation that become a write, and that the queue keeps to show the change again. */
+export interface MutationLike {
     type: 'insert' | 'update' | 'delete'
     key: string | number
     modified: object
+    original: object
     changes: object
+    collection: MutationCollection
+}
+
+/** What a handler reads of its transaction: the mutations, and its place in the order of the collection's transactions. */
+export interface HandledTransaction {
+    mutations: readonly MutationLike[]
+    createdAt: Date
+    sequenceNumber: number
+}
+
+// A copy of a row of a mutation as the queue keeps it: no key that starts with `$` (TanStack DB's virtual properties),
+// no `undefined` value. `_version` stays: the screen shows the row as it was.
+function storedRow(value: object): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(value).filter(([key, field]) => !key.startsWith('$') && field !== undefined))
+}
+
+/** One mutation of a transaction as an entry of the queue keeps it, to show the change again (also after a restart). */
+export function storedMutation(address: string, mutation: MutationLike): StoredMutation {
+    return {
+        collection: address,
+        type: mutation.type,
+        key: String(mutation.key),
+        modified: storedRow(mutation.modified),
+        original: storedRow(mutation.original),
+        changes: storedRow(mutation.changes),
+    }
+}
+
+/** What `writeMutations` and the restore need of an adapter: in the config as `utils.ferrobase`. */
+export interface AdapterInfo {
+    connection: Connection
+    address: string
+    definition: CompiledCollection
+    jsonFields: ReadonlySet<string>
+}
+
+// Each `AdapterInfo` that `adapterConfig` made, by itself: `writeMutations` reads `utils.ferrobase` of a collection of
+// any kind and takes only an object that is here (fact S1.12; no cast of a value of `utils`).
+const adapterInfos = new WeakMap<object, AdapterInfo>()
+
+function adapterInfoOf(collection: MutationCollection): AdapterInfo | undefined {
+    const info: unknown = collection.utils.ferrobase
+    return typeof info === 'object' && info !== null ? adapterInfos.get(info) : undefined
+}
+
+/**
+ * A mutation function for `createTransaction`: it sends the mutations of all Ferrobase collections of the transaction as one
+ * batch, in the order of the mutations, and gives the queue what it needs to keep them on the screen, also after a restart.
+ * With a queue it resolves when the entry is stored; with none, when the server answered.
+ *
+ * @example
+ * const transaction = createTransaction({ mutationFn: writeMutations(connection) })
+ * transaction.mutate(() => {
+ *     authors.insert(author)
+ *     notes.insert({ ...note, author: author.id })
+ * })
+ */
+export function writeMutations(connection: Connection): (params: { transaction: HandledTransaction }) => Promise<void> {
+    return ({ transaction }) => {
+        const infos = new Map<MutationLike, AdapterInfo>()
+        const ops: WriteOp[] = []
+        const byCollection = new Map<AdapterInfo, WriteOp[]>()
+        for (const mutation of transaction.mutations) {
+            const info = adapterInfoOf(mutation.collection)
+            if (info === undefined || info.connection !== connection) {
+                return Promise.reject(
+                    new FerrobaseError('unregistered_collection', 'writeMutations got a mutation of a collection that is not a Ferrobase collection of this connection')
+                )
+            }
+            infos.set(mutation, info)
+            const made = toWriteOps(info.address, [mutation])
+            ops.push(...made)
+            byCollection.set(info, [...(byCollection.get(info) ?? []), ...made])
+        }
+        const jsonFields = new Set<string>()
+        for (const [info, collectionOps] of byCollection) {
+            const problem = checkOps(info.address, info.definition, collectionOps) ?? checkWriteOps(collectionOps, info.jsonFields)
+            if (problem) {
+                return Promise.reject(problem)
+            }
+            for (const field of info.jsonFields) jsonFields.add(field)
+        }
+        const link = queueLinkOf(connection)
+        const addressOf = (mutation: MutationLike) => infos.get(mutation)?.address ?? ''
+        if (link !== undefined) {
+            return queueWrite(link, transaction, ops, addressOf, jsonFields)
+        }
+        if (ops.length === 0) {
+            return Promise.resolve()
+        }
+        // The exact check of each collection ran above; the connection's own check with the union cannot refuse what they passed.
+        return connection.write(ops, { jsonFields, mutations: transaction.mutations.map((mutation) => storedMutation(addressOf(mutation), mutation)) })
+    }
+}
+
+/**
+ * Gives `ops` to the queue of `link` with the mutations of `transaction`, and shows them as one overlay at the place of
+ * the transaction (2c spec section 9). It runs in the tick of the handler (inside `commit()` of the app's transaction).
+ * The result is `stored`: the app's transaction completes when the entry is on the device, and TanStack DB then drops
+ * its optimistic state while the overlay shows the same rows at the same place (facts O1, O6). A write that the queue
+ * does not take: the overlay is refused first, then the handler rejects and the app's transaction rolls back.
+ */
+function queueWrite(link: QueueLink, transaction: HandledTransaction, ops: WriteOp[], addressOf: (mutation: MutationLike) => string, jsonFields: ReadonlySet<string>): Promise<void> {
+    if (ops.length === 0) {
+        // Nothing is shown and nothing is stored; `answered` of the transaction resolves (plan decision 15).
+        link.track(transaction, Promise.resolve())
+        return Promise.resolve()
+    }
+    const mutations: StoredMutation[] = []
+    const placed: PlacedMutation[] = []
+    for (const mutation of transaction.mutations) {
+        const kept = storedMutation(addressOf(mutation), mutation)
+        mutations.push(kept)
+        placed.push({ stored: kept, collection: mutation.collection })
+    }
+    // The overlay shows before the write goes to the queue, so its end follows `answered` through this promise. It is
+    // tracked, so that a collection that registers again (a module hot reload) gets it (`moveShown`).
+    let follow: (answered: Promise<void>) => void = () => undefined
+    const settled = new Promise<void>((resolve) => {
+        follow = resolve
+    })
+    const tracked = showTracked(link, placed, { of: transaction }, settled)
+    const write = link.write(ops, { jsonFields, mutations }, { createdAt: transaction.createdAt, sequenceNumber: transaction.sequenceNumber })
+    follow(write.answered)
+    link.track(transaction, write.answered)
+    write.stored.catch(() => refuseShown(tracked.overlay))
+    return write.stored
 }
 
 // A row that the app reads has keys that are not fields: the server's `_version`, and TanStack DB's
@@ -870,13 +1000,22 @@ export function adapterConfig<C extends CollectionHandle>(
     }
     const schemaOf = (target: string) => registry.target(target)?.definition
     const jsonFields: ReadonlySet<string> = new Set(Object.keys(definition.fields).filter((name) => definition.fields[name]?.type === 'json'))
+    const info: AdapterInfo = { connection, address, definition, jsonFields }
+    adapterInfos.set(info, info)
     type T = FerrobaseRow<C>
 
-    function persist({ transaction }: { transaction: { mutations: readonly MutationLike[] } }): Promise<void> {
+    // With a queue, the transaction completes when the entry is stored, and an overlay keeps the change on the screen
+    // until the answer (2c spec section 9 and decision 28). With no queue, the transaction persists until the answer
+    // (spec decision 29: the behaviour of 2a).
+    function persist({ transaction }: { transaction: HandledTransaction }): Promise<void> {
         const ops = toWriteOps(address, transaction.mutations)
         const problem = checkOps(address, definition, ops)
         if (problem) {
             return Promise.reject(problem)
+        }
+        const link = queueLinkOf(connection)
+        if (link !== undefined) {
+            return queueWrite(link, transaction, ops, () => address, jsonFields)
         }
         // An update whose keys were all `undefined` sends nothing.
         if (ops.length === 0) {
@@ -898,6 +1037,8 @@ export function adapterConfig<C extends CollectionHandle>(
         onInsert: persist,
         onUpdate: persist,
         onDelete: persist,
+        // Read by `writeMutations` in the mutation function of a transaction (as `mutation.collection.utils.ferrobase`).
+        utils: { ferrobase: info },
         sync: {
             // An `update` frame carries the whole visible row: `full` makes TanStack DB replace the stored row
             // (its default, `partial`, merges), so a field that becomes hidden leaves the row.
@@ -1274,6 +1415,12 @@ export function adapterConfig<C extends CollectionHandle>(
                         },
                         onError: (error) => {
                             filing.recovered(subset)
+                            if (!subset.established && error.code === 'closed') {
+                                // The app closed the connection: the load ends with no rows and no error. A rejected
+                                // first load fails its live queries, and TanStack DB logs each one as an error.
+                                end(subset)
+                                return
+                            }
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
                                 // The rejection comes first, so that `end` cannot resolve the load.

@@ -1,0 +1,14 @@
+# Spike S4, part 1 (app/sqlite.tsx), after sqlite.yaml: stop the app and start it again with its data. The page logs
+# the row 2 that the first flow stored; a tap adds row 3 (AUTOINCREMENT does not give 1 or 2 again).
+appId: ${APP_ID}
+---
+- stopApp
+- launchApp:
+    clearState: false
+- tapOn:
+    id: "go-sqlite"
+- assertVisible: "sqlite ready"
+- tapOn:
+    id: "sqlite-add"
+- assertVisible: "n:3"
+- runFlow: mark.yaml

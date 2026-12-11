@@ -26,17 +26,30 @@
 //!   ([`GenerateError::ObjectsNotDeclared`]): the generator never drops what it did not make, and a
 //!   rebuild would drop a trigger of the table without a word.
 //!
+//! - The search objects of a table (the virtual table and the triggers of its search index, spec section
+//!   7.2) never make a rebuild. The drop statements come from the CURRENT shape of the old table: each
+//!   trigger in name order, then the virtual table (the triggers before the virtual table, always). A
+//!   rebuild of a table with search objects always drops them first, and a rebuild into a table that
+//!   has search makes them after the rename and fills the index
+//!   (`ferrobase_data::engine().names(..).fill`). With no rebuild, the objects are dropped and made
+//!   again, with the fill, only when they differ. A new table gets its objects after its indexes, with no
+//!   fill (it has no rows); a dropped table loses its objects before its `DROP TABLE`. The index is
+//!   derived from the rows, so no change of search needs a decision or loses data.
+//!
 //! The order of `up`: new tables (in name order; a `REFERENCES` to a table that does not exist yet is
-//! legal), then rebuilds and in-place steps (tables in name order), then the dropped tables.
+//! legal), then rebuilds and in-place steps (tables in name order), then the dropped tables. Each
+//! rebuild or in-place step starts with the drop of its old search objects and ends with its new ones.
 //!
 //! # The rebuild
 //!
 //! ```sql
+//! DROP TRIGGER "_<old>:fts_..."; DROP TABLE "_<old>:fts";   -- when the old table has search objects
 //! CREATE TABLE "_new_<t>" (...) STRICT;   -- the canonical DDL; constraint names use <t>
 //! INSERT INTO "_new_<t>" (<columns>) SELECT <expressions> FROM "<old>";
 //! DROP TABLE "<old>";
 //! ALTER TABLE "_new_<t>" RENAME TO "<t>";
 //! CREATE INDEX ...;                        -- every wanted index of <t>
+//! CREATE VIRTUAL TABLE "_<t>:fts" ...; INSERT ... ('rebuild'); CREATE TRIGGER ...;   -- when <t> has search
 //! ```
 //!
 //! - The runner runs it with foreign keys off, in one transaction, and runs `foreign_key_check` before
@@ -63,7 +76,20 @@
 //! - a new column: its `--backfill` literal when it is `NOT NULL` with no default; else it is left out
 //!   of the column list, and SQLite writes its default or null.
 //!
-//! `id`, `_version` and `_seq` copy as they are. Every value goes through [`crate::sql::literal`].
+//! `id`, `_version`, `_seq` and `_doc` copy as they are. Every value goes through [`crate::sql::literal`].
+//!
+//! # `_doc`
+//!
+//! The table of a collection with search has the document key `_doc` ([`crate::DOC_COLUMN`]), its
+//! `INTEGER PRIMARY KEY`, and `id` is `NOT NULL UNIQUE` (see [`crate::create_statements`]). The search
+//! index refers to a row by `_doc`, so a rebuild must keep it. The rules of a rebuild:
+//!
+//! - When the old and the new table have `_doc`, the copy has `"_doc"`: each row keeps its key.
+//! - When only the new table has it (search is added), the copy leaves it out and SQLite assigns it, in
+//!   the order in which the copy reads the old rows.
+//! - When only the old table has it (search is removed), the copy leaves it out. It is never a gone
+//!   column: it needs no `--allow-drop` and is not in `loses_on_up` or `loses_on_down`.
+//! - It is never a new column that a gone column may be renamed to, and never added in place.
 //!
 //! # `_seq`
 //!
@@ -150,14 +176,14 @@ use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, V
 use crate::{
     compare::{Difference, compare},
     ddl::{
-        DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements,
-        range_check, schema_field, schema_index, seq_index_name, seq_index_statement, shape_column_addable, shape_column_definition,
-        shape_index_statement, shape_table_statement, wanted_shape,
+        DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement,
+        index_statements, range_check, schema_field, schema_index, search_statements, seq_index_name, seq_index_statement,
+        shape_column_addable, shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
     lex::{self, TokenKind},
     read::ShapeError,
-    shape::{Column, IndexShape, SchemaObject, Shape, Table},
+    shape::{Column, IndexShape, ObjectKind, SchemaObject, SearchObject, Shape, Table},
     sql::{LiteralError, ident, literal},
 };
 
@@ -176,6 +202,11 @@ pub struct Migration {
     /// json to text, enum or relation): text written after `up` such as `123` comes back as the
     /// number. Each is in `loses_on_down` too.
     pub reads_json_on_down: Vec<String>,
+    /// The tables whose search index `up` fills: the migration reads every row of each.
+    pub fills: Vec<String>,
+    /// The tables whose search index `down` fills (the down of a change that removes or changes an index);
+    /// empty when the down section is omitted.
+    pub down_fills: Vec<String>,
 }
 
 /// The down section of a migration.
@@ -325,16 +356,20 @@ pub fn generate_part(
     let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
     let old = Source::Shape(current);
     let backward = Planner::plan(&wanted, current, &choices.reversed(), &names, &old)?;
-    let (down, loses_on_down, reads_json_on_down) = if backward.needed.is_empty() {
+    let (down, loses_on_down, reads_json_on_down, down_fills) = if backward.needed.is_empty() {
         match emit(&backward, &old) {
-            Ok(statements) => (Down::Statements(statements), backward.loses, backward.reads_json),
+            Ok(statements) => {
+                let down_fills = backward.fills();
+                (Down::Statements(statements), backward.loses, backward.reads_json, down_fills)
+            }
             Err(DdlError::NotWritable { table, reason }) => {
-                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new())
+                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new(), Vec::new())
             }
             Err(error) => return Err(GenerateError::Ddl(error)),
         }
     } else {
-        (Down::Omitted(backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ")), Vec::new(), Vec::new())
+        let reason = backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ");
+        (Down::Omitted(reason), Vec::new(), Vec::new(), Vec::new())
     };
     tracing::debug!(
         package = %package,
@@ -345,7 +380,8 @@ pub fn generate_part(
         down = match &down { Down::Statements(statements) => statements.len(), Down::Omitted(_) => 0 },
         "generated a migration"
     );
-    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down }))
+    let fills = forward.fills();
+    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down, fills, down_fills }))
 }
 
 /// Maps the short names of decisions to the tables of the package.
@@ -635,12 +671,37 @@ impl Source<'_> {
         }
     }
 
+    /// The statements that make the search objects of `table`: the virtual table, the fill when `fill`, the triggers.
+    /// From the schema: `engine().objects(..).create`. From a shape: the stored SQL of `Table.search`, each with `;`.
+    fn search_create(&self, table: &str, fill: bool) -> Result<Vec<String>, DdlError> {
+        let (virtual_tables, triggers): (Vec<String>, Vec<String>) = match self {
+            Source::Schema(schema) => {
+                // The virtual table first, then the triggers.
+                let mut statements = search_statements(schema, table)?;
+                let triggers = if statements.is_empty() { Vec::new() } else { statements.split_off(1) };
+                (statements, triggers)
+            }
+            Source::Shape(shape) => {
+                let search = &Source::shape_table(shape, table)?.search;
+                let sql = |kind: ObjectKind| search.iter().filter(move |o| o.kind == kind).map(|o| format!("{};", o.sql));
+                (sql(ObjectKind::VirtualTable).collect(), sql(ObjectKind::Trigger).collect())
+            }
+        };
+        let mut statements = virtual_tables;
+        if fill && !statements.is_empty() {
+            statements.push(ferrobase_data::engine().names(table).fill);
+        }
+        statements.extend(triggers);
+        Ok(statements)
+    }
+
     fn addable(&self, table: &str, column: &Column) -> bool {
         match self {
             Source::Schema(schema) => match column.name.as_str() {
                 // System columns with a default.
                 "_version" | SEQ_COLUMN => true,
-                "id" => false,
+                // `_doc` is the primary key, which `ADD COLUMN` cannot add.
+                "id" | DOC_COLUMN => false,
                 name => schema_field(schema, table, name).is_some_and(addable_in_place),
             },
             Source::Shape(_) => shape_column_addable(column),
@@ -648,22 +709,55 @@ impl Source<'_> {
     }
 }
 
+/// The statements that remove the old search objects of a table and that make the new ones, each with its `;`.
+#[derive(Default)]
+struct SearchChange {
+    drop: Vec<String>,
+    create: Vec<String>,
+}
+
 /// One table's change.
 enum TableOp {
-    InPlace { table: String, drop_indexes: Vec<String>, add_columns: Vec<String>, create_indexes: Vec<IndexShape> },
-    Rebuild { old: String, new: String, copies: Vec<(String, String)> },
+    InPlace { table: String, drop_indexes: Vec<String>, add_columns: Vec<String>, create_indexes: Vec<IndexShape>, search: SearchChange },
+    Rebuild { old: String, new: String, copies: Vec<(String, String)>, search: SearchChange },
+}
+
+/// The statements that drop the search objects of a table of the current shape: each trigger in name
+/// order, then the virtual table (the triggers before the virtual table, always: F9).
+fn search_drop(table: &Table) -> Vec<String> {
+    let of = |kind: ObjectKind| table.search.iter().filter(move |o| o.kind == kind);
+    let mut triggers: Vec<&SearchObject> = of(ObjectKind::Trigger).collect();
+    triggers.sort_by(|a, b| a.name.cmp(&b.name));
+    let triggers = triggers.into_iter().map(|o| format!("DROP TRIGGER {};", ident(&o.name)));
+    triggers.chain(of(ObjectKind::VirtualTable).map(|o| format!("DROP TABLE {};", ident(&o.name)))).collect()
 }
 
 #[derive(Default)]
 struct Plan {
     creates: Vec<String>,
     ops: Vec<TableOp>,
-    drops: Vec<String>,
+    /// The dropped tables, each with the statements that drop its search objects.
+    drops: Vec<(String, Vec<String>)>,
     loses: Vec<String>,
     /// The columns whose conversion reads text that is valid JSON as JSON.
     reads_json: Vec<String>,
     needed: Vec<Needed>,
     used: Used,
+}
+
+impl Plan {
+    /// The tables whose search index the plan fills: each op that makes the objects again (a new table
+    /// has no fill), in the order of the ops.
+    fn fills(&self) -> Vec<String> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                TableOp::InPlace { table, search, .. } | TableOp::Rebuild { new: table, search, .. } => {
+                    (!search.create.is_empty()).then(|| table.clone())
+                }
+            })
+            .collect()
+    }
 }
 
 /// The kind of a column, as the cast matrix sees it (see the module documentation).
@@ -858,7 +952,7 @@ impl Planner<'_> {
             match &choices.explicit {
                 Some(explicit) if !explicit.drop_tables.contains(old) => planner.gone_table(old),
                 _ => {
-                    planner.plan.drops.push(old.clone());
+                    planner.plan.drops.push((old.clone(), search_drop(&current.tables[old])));
                     planner.plan.loses.push(old.clone());
                 }
             }
@@ -920,13 +1014,20 @@ impl Planner<'_> {
             })
             .collect();
         let kept: BTreeSet<&str> = sources.iter().filter_map(|(_, source)| source.map(|s| s.name.as_str())).collect();
-        let fresh: Vec<&Column> = sources.iter().filter(|(_, source)| source.is_none()).map(|(column, _)| *column).collect();
+        // `_doc` is never a rename target: SQLite assigns it.
+        let fresh: Vec<&Column> =
+            sources.iter().filter(|(column, source)| source.is_none() && column.name != DOC_COLUMN).map(|(column, _)| *column).collect();
         let mut rebuild = old != new || !renamed.is_empty();
         // The new columns that an undecided gone column may be renamed to: a backfill for one of them
         // is asked only after the decision, which may make it unused.
         let mut offered: BTreeSet<String> = BTreeSet::new();
         for gone in current.columns.iter().filter(|column| !kept.contains(column.name.as_str())) {
             rebuild = true;
+            // A gone `_doc` (the collection no longer has search) needs no decision and loses no data:
+            // it is a key that SQLite assigned, and only the search index refers to it.
+            if gone.name == DOC_COLUMN {
+                continue;
+            }
             match &self.choices.explicit {
                 Some(explicit) if !explicit.drop_columns.contains(&(old.to_string(), gone.name.clone())) => {
                     let kind = Kind::of(gone);
@@ -956,13 +1057,29 @@ impl Planner<'_> {
             if differences.is_empty() {
                 return Ok(());
             }
-            if let Some(op) = self.in_place(new, &differences, current, wanted) {
+            // With no rebuild, the search objects change only when they differ.
+            let search = if current.search == wanted.search {
+                SearchChange::default()
+            } else {
+                SearchChange { drop: search_drop(current), create: self.search_create(new, wanted)? }
+            };
+            if let Some(op) = self.in_place(new, &differences, current, wanted, search) {
                 self.plan.ops.push(op);
                 return Ok(());
             }
         }
-        self.plan.ops.push(TableOp::Rebuild { old: old.to_string(), new: new.to_string(), copies });
+        // A rebuild drops the old table with its triggers, so it always drops and makes the objects again.
+        let search = SearchChange { drop: search_drop(current), create: self.search_create(new, wanted)? };
+        self.plan.ops.push(TableOp::Rebuild { old: old.to_string(), new: new.to_string(), copies, search });
         Ok(())
+    }
+
+    /// The statements that make the wanted search objects of `table`, with the fill; none when it has none.
+    fn search_create(&self, table: &str, wanted: &Table) -> Result<Vec<String>, GenerateError> {
+        if wanted.search.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.source.search_create(table, true).map_err(GenerateError::Ddl)
     }
 
     fn gone_column(&mut self, old: &str, new: &str, gone: &Column, fresh: &[&Column]) {
@@ -986,11 +1103,13 @@ impl Planner<'_> {
         self.plan.needed.push(Needed { path, reason: "the schema no longer has this field".into(), alternatives });
     }
 
-    /// The in-place steps for these differences, or `None` when one of them needs a rebuild.
-    fn in_place(&self, table: &str, differences: &[Difference], current: &Table, wanted: &Table) -> Option<TableOp> {
+    /// The in-place steps for these differences, or `None` when one of them needs a rebuild. A difference
+    /// of the search objects never needs one: `search` drops and makes them.
+    fn in_place(&self, table: &str, differences: &[Difference], current: &Table, wanted: &Table, search: SearchChange) -> Option<TableOp> {
         let (mut drop_indexes, mut add_columns, mut create_indexes) = (Vec::new(), Vec::new(), Vec::new());
         for difference in differences {
             match difference {
+                Difference::SearchMissing { .. } | Difference::SearchExtra { .. } | Difference::SearchChanged { .. } => {}
                 Difference::ColumnMissing { column, .. } if self.source.addable(table, wanted.column(column)?) => {
                     add_columns.push(column.clone());
                 }
@@ -1004,7 +1123,7 @@ impl Planner<'_> {
         if create_indexes.iter().any(|index| kept.contains(index.name.as_str())) {
             return None;
         }
-        Some(TableOp::InPlace { table: table.to_string(), drop_indexes, add_columns, create_indexes })
+        Some(TableOp::InPlace { table: table.to_string(), drop_indexes, add_columns, create_indexes, search })
     }
 
     /// The value for the rows of a column that need one: the backfill (up) or the old default (down).
@@ -1188,10 +1307,16 @@ fn emit(plan: &Plan, source: &Source<'_>) -> Result<Vec<String>, DdlError> {
     for table in &plan.creates {
         out.push(source.create(table, table)?);
         out.extend(source.indexes(table)?);
+        // A new table has no rows: its index needs no fill.
+        out.extend(source.search_create(table, false)?);
     }
     for op in &plan.ops {
+        let search = match op {
+            TableOp::InPlace { search, .. } | TableOp::Rebuild { search, .. } => search,
+        };
+        out.extend(search.drop.iter().cloned());
         match op {
-            TableOp::InPlace { table, drop_indexes, add_columns, create_indexes } => {
+            TableOp::InPlace { table, drop_indexes, add_columns, create_indexes, .. } => {
                 out.extend(drop_indexes.iter().map(|name| format!("DROP INDEX {};", ident(name))));
                 for column in add_columns {
                     out.push(format!("ALTER TABLE {} ADD COLUMN {};", ident(table), source.column(table, column)?));
@@ -1200,7 +1325,7 @@ fn emit(plan: &Plan, source: &Source<'_>) -> Result<Vec<String>, DdlError> {
                     out.push(source.index(table, index)?);
                 }
             }
-            TableOp::Rebuild { old, new, copies } => {
+            TableOp::Rebuild { old, new, copies, .. } => {
                 let temporary = format!("{TEMPORARY}{new}");
                 out.push(source.create(new, &temporary)?);
                 if !copies.is_empty() {
@@ -1219,7 +1344,11 @@ fn emit(plan: &Plan, source: &Source<'_>) -> Result<Vec<String>, DdlError> {
                 out.extend(source.indexes(new)?);
             }
         }
+        out.extend(search.create.iter().cloned());
     }
-    out.extend(plan.drops.iter().map(|table| format!("DROP TABLE {};", ident(table))));
+    for (table, search_drop) in &plan.drops {
+        out.extend(search_drop.iter().cloned());
+        out.push(format!("DROP TABLE {};", ident(table)));
+    }
     Ok(out)
 }

@@ -407,6 +407,11 @@ pub fn migrate(from: &Schema, rows: &Rows, to: &Schema, mapping: &Mapping, fill:
             cells.insert("id".to_string(), Cell::Exact(row["id"].clone()));
             cells.insert("_version".to_string(), Cell::Exact(row["_version"].clone()));
             cells.insert("_seq".to_string(), Cell::Exact(row["_seq"].clone()));
+            // A table with search has `_doc`: the copy keeps the source row's key, and SQLite assigns
+            // one when the source table has none (`one_case` checks that the keys are distinct).
+            if collection.search.is_some() {
+                cells.insert("_doc".to_string(), row.get("_doc").map_or(Cell::AnyInt, |doc| Cell::Exact(doc.clone())));
+            }
             for (field_name, field) in collection.fields.iter().filter(|(n, _)| *n != "id") {
                 let key = format!("{table}.{field_name}");
                 let mut needs = false;

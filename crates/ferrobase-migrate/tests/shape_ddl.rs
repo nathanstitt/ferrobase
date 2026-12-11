@@ -3,7 +3,6 @@ mod support;
 
 use ferrobase_migrate::{DdlError, Shape, create_from_shape, create_statements, read_shape, wanted_shape};
 use proptest::prelude::*;
-use rusqlite::Connection;
 use support::things;
 
 /// The canonical SQL of `app_things` with each `(from, to)` replaced; each `from` must occur.
@@ -18,7 +17,7 @@ fn edited(edits: &[(&str, &str)]) -> String {
 
 /// The shape of a database with the canonical `users` and the given SQL.
 fn shape_of(sql: &str) -> Shape {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for statement in create_statements(&things(), "users").expect("ddl") {
         conn.execute_batch(&statement).expect("users");
     }
@@ -28,7 +27,7 @@ fn shape_of(sql: &str) -> Shape {
 
 /// The shape of a new database made by `create_from_shape` of every table of `shape`.
 fn written_back(shape: &Shape) -> Shape {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for (name, table) in &shape.tables {
         for statement in create_from_shape(name, table).unwrap_or_else(|e| panic!("{name}: {e}")) {
             conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));

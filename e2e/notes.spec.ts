@@ -1,4 +1,5 @@
-import { type Browser, expect, type Page, test as base } from '@playwright/test'
+import { type BrowserContext, expect, type Page, test as base } from '@playwright/test'
+import { contextList } from './contexts'
 import { testId } from './test-id'
 
 interface Opened {
@@ -6,23 +7,24 @@ interface Opened {
     errors: string[]
 }
 
-// Each test collects the page errors and console errors of the pages it opens;
-// the fixture asserts that the list is empty when the test ends.
+// Each test collects the page errors and console errors of the pages it opens; the fixture closes their contexts and
+// asserts that the list is empty when the test ends.
 const test = base.extend<{ open: (user: string) => Promise<Page> }>({
-    open: async ({ browser }, use) => {
+    open: async ({ browser }, use, testInfo) => {
+        const contexts = contextList()
         const opened: Opened[] = []
         await use(async (user) => {
-            const result = await openPage(browser, user)
+            const result = await openPage(await contexts.newContext(browser), user)
             opened.push(result)
             return result.page
         })
+        await contexts.closeAll(testInfo)
         for (const { errors } of opened) expect(errors).toEqual([])
     },
 })
 
-// Opens a page of the user named `user`: the URL holds the user id, `testId(user)`.
-const openPage = async (browser: Browser, user: string): Promise<Opened> => {
-    const context = await browser.newContext()
+// Opens a page of the user named `user` in `context`: the URL holds the user id, `testId(user)`.
+const openPage = async (context: BrowserContext, user: string): Promise<Opened> => {
     const page = await context.newPage()
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -77,11 +79,11 @@ test('a private note is hidden from Bob, appears when made public, and leaves wh
 })
 
 // What the count comparison proves: after the rejection the count equals the value it had before. It
-// cannot show that the optimistic row was on screen first. Probe: right after the click, a poll for
-// `before + 1` over 500 ms never saw it (seven polls all read `before`), so the revert is too fast to
-// observe here. The test therefore proves the end state: the error text shows, the count is back, and
+// cannot show that the optimistic row was on screen first. The test proves the end state: the refusal of the
+// server's hook is in the list of refused writes with its code and message (the example uses the offline queue,
+// so a refusal does not come through the write's transaction: sync 2c spec, decision 28), the count is back, and
 // no row with a blank title stays on Alice's page or, after a marker note, on Bob's page.
-test('a note with a blank title is rejected: the error shows and the row does not stay', async ({ open }) => {
+test('a note with a blank title is refused: the refusal shows and the row does not stay', async ({ open }) => {
     const alice = await open('alice')
     const bob = await open('bob')
     // `notes-count` appears when the first sync has loaded, and a first note makes `before` include the
@@ -91,7 +93,10 @@ test('a note with a blank title is rejected: the error shows and the row does no
     const before = (await alice.getByTestId('notes-count').textContent()) ?? ''
 
     await add(alice, '   ')
-    await expect(alice.getByTestId('note-error')).toHaveText('A note needs a title')
+    const refused = alice.locator('[data-testid^="refused-row-"]')
+    await expect(refused.locator('[data-testid^="refused-message-"]')).toHaveText('A note needs a title')
+    await expect(refused.locator('[data-testid^="refused-code-"]')).toHaveText('hook_rejected')
+    await expect(alice.getByTestId('note-error')).toHaveCount(0)
     await expect(alice.getByTestId('notes-count')).toHaveText(before)
     await expect.poll(async () => (await rawTitles(alice)).filter((title) => title.trim() === '')).toEqual([])
 
@@ -142,6 +147,8 @@ test('a reload shows the stored notes',async ({ open }) => {
     const alice = await open('alice')
     await add(alice, 'Note six stays')
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()
+    // The row shows before the write is stored (the offline queue's overlay): a reload before the store loses it.
+    await expect(alice.getByTestId('queue-saving')).toHaveText('0')
     await alice.reload()
     await expect(rowWithTitle(alice, 'Note six stays')).toBeVisible()
 })

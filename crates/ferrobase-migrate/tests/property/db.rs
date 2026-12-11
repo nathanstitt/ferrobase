@@ -8,7 +8,7 @@ use super::rows::{Row, Rows, text_of};
 
 /// A database at the canonical DDL of `schema`, with foreign keys on.
 pub fn canonical(schema: &Schema) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
     for name in schema.collections.keys() {
         for statement in create_statements(schema, &name.table()).expect("ddl") {

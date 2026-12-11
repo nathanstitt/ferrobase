@@ -1,0 +1,12 @@
+# Every SQLite connection is opened by `ferrobase_data::connection`, which turns double-quoted text off (decision 33 of
+# the 1d spec). That module is the one place that may call these functions.
+disallowed-methods = [
+    { path = "rusqlite::Connection::open", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::open_with_flags", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::open_in_memory", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::open_in_memory_with_flags", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::open_with_flags_and_vfs", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::open_in_memory_with_flags_and_vfs", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::from_handle", reason = "open connections with ferrobase_data::connection" },
+    { path = "rusqlite::Connection::from_handle_owned", reason = "open connections with ferrobase_data::connection" },
+]

@@ -21,7 +21,7 @@ mod support;
 /// `notes` is dependent: a note is visible to a member of its project. `members` has a pure read rule:
 /// a user reads the own member rows. `members` declares an index on `project`.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },

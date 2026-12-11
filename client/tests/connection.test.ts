@@ -898,6 +898,24 @@ describe('aggregate on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
+    it('close() ends a subscription, an aggregate and a key subscription that wait for their answer with closed (the app ended them), not offline', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION))
+        const { handlers, seen } = record()
+        connection.aggregate('notes/notes', QUERY, handlers)
+        const subErrors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error) => subErrors.push(error) })
+        const keyErrors: FerrobaseError[] = []
+        const keyed = connection.subscribeKeys('notes/notes', { field: 'id' }, { onRows: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onSent: () => {}, onKeysError: () => {}, onReset: () => [], onError: (error) => keyErrors.push(error) })
+        keyed.change({ add: [testId('n1')], remove: [] })
+        await Promise.resolve()
+        connection.close()
+        await Promise.resolve()
+        const closed = ['closed', 'The connection was closed before the server answered']
+        expect([seen.errors, subErrors, keyErrors].map((errors) => errors.map((error) => [error.code, error.message]))).toEqual([[closed], [closed], [closed]])
+    })
+
     it('aggregate and subscribe after close() fail with offline, as a write does, and send nothing; the handler runs after the call returns', async () => {
         const { connection, socket } = openFake()
         socket(0).fireOpen()

@@ -1,4 +1,5 @@
 import { type Browser, expect, type Page, test as base, type WebSocket } from '@playwright/test'
+import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
@@ -20,22 +21,25 @@ interface Opened {
 }
 
 const opened: Opened[] = []
+const contexts = contextList()
 let proxy: Proxy | undefined
 
 const test = base.extend({})
 
-test.afterEach(async () => {
+// The pages close before the proxy. A proxy that closes first ends the WebSocket of a page behind it, and that page
+// connects again (after 250 ms) to a port that nobody listens on: its console error came into `errors` whenever the
+// contexts took longer than that to close (under load).
+test.afterEach(async ({}, testInfo) => {
+    const pages = opened.splice(0)
+    await contexts.closeAll(testInfo)
     await proxy?.close()
     proxy = undefined
-    for (const { page, errors } of opened.splice(0)) {
-        await page.context().close()
-        expect(errors).toEqual([])
-    }
+    for (const { errors } of pages) expect(errors).toEqual([])
 })
 
 // Opens a page of the user named `user` at `base`: the URL holds the user id, `testId(user)`.
 async function open(browser: Browser, base: string, user: string): Promise<Opened> {
-    const page = await (await browser.newContext()).newPage()
+    const page = await (await contexts.newContext(browser)).newPage()
     const result: Opened = { page, errors: [], received: [], sent: [], closed: [] }
     page.on('pageerror', (error) => result.errors.push(error.message))
     page.on('console', (message) => {

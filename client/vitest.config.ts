@@ -14,6 +14,15 @@ export default defineConfig({
         reporters: ['default', 'junit'],
         outputFile: { junit: '.vitest/results.xml' },
         // The type tests are checked by tsc (`expectTypeOf` does nothing at run time).
-        typecheck: { enabled: true, include: ['tests/schema-types.test.ts', 'tests/aggregate-types.test.ts', 'tests/expand-types.test.ts'] },
+        typecheck: {
+            enabled: true,
+            include: [
+                'tests/schema-types.test.ts',
+                'tests/aggregate-types.test.ts',
+                'tests/expand-types.test.ts',
+                'tests/search-schema-types.test.ts',
+                'tests/queue-types.test.ts',
+            ],
+        },
     },
 })

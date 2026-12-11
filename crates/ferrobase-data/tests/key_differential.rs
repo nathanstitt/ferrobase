@@ -59,7 +59,7 @@ fn schema(shape: &Shape) -> Schema {
     let secret = if shape.secret_rule { r#", "read": { "owner": { "_eq": { "_user": "id" } } }"# } else { "" };
     let json = format!(
         r#"{{
-        "formatVersion": 4,
+        "formatVersion": 5,
         "collections": {{
             "teams": {{
                 "fields": {{ "name": {{ "type": "text", "required": false }} }},

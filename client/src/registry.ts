@@ -3,8 +3,9 @@
 // registers a `FiledTarget` here, under its address; the key sets of the connection (filing.ts) file their rows
 // through it.
 
-import type { Connection } from './connection.ts'
+import { type Connection, queueLinkOf } from './connection.ts'
 import { Filing, type FilingTarget } from './filing.ts'
+import { createRestorer, type MutationCollection } from './restore.ts'
 
 /** A collection that related rows can be filed into: a registered collection of the connection. */
 export interface FiledTarget extends FilingTarget {
@@ -15,6 +16,8 @@ export interface FiledTarget extends FilingTarget {
      * again): the target ends its hold and takes no more rows.
      */
     retire?(): void
+    /** The TanStack DB collection of the target, for the restore. */
+    collection?(): MutationCollection
 }
 
 /** The collections of one connection, by address, and the key sets that file rows into them. */
@@ -37,10 +40,14 @@ function newRegistry(connection: Connection): Registry {
     const targets = new Map<string, FiledTarget>()
     const warned = new Set<string>()
     const filing = new Filing(connection, (address) => targets.get(address))
+    // With a queue, the restored writes of the connection show on the registered collections (2c spec section 9).
+    const link = queueLinkOf(connection)
+    const restorer = link === undefined ? null : createRestorer(link, (address) => targets.get(address)?.collection?.())
     const registry: Registry = {
         register(address, target) {
             const old = targets.get(address)
             targets.set(address, target)
+            restorer?.registered(address)
             if (old === undefined) {
                 return
             }

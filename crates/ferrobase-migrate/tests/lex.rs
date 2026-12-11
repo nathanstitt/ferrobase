@@ -194,7 +194,7 @@ fn sqlite_reads_one_number(conn: &rusqlite::Connection, text: &str) -> bool {
 
 #[test]
 fn the_tokenizer_reads_a_number_where_sqlite_does() {
-    let conn = rusqlite::Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for text in [
         "5", ".5", "5.", "1e5", "1E+5", "1e-5", "0x1F", "0X1f", "1_000", "1_000.5", "1.5_5", "1e1_0", "0x1_F", "1__0", "1_", "0x_1", "1e",
         "1e+", "5..", "0x", "1_e5", "1._5",

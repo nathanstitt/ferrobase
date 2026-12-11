@@ -1,1 +1,5 @@
 packages: []
+# As example/: the install script of esbuild does not run. esbuild works without it (its binary comes from an optional
+# dependency for each platform), and pnpm refuses an install that leaves a build script without a decision.
+allowBuilds:
+    esbuild: false

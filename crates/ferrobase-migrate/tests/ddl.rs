@@ -2,7 +2,6 @@
 //! with a row, with foreign keys on.
 use ferrobase_data::{CollectionName, Field, FieldType, OnDelete, PackageName, Value};
 use ferrobase_migrate::{addable_in_place, column_definition};
-use rusqlite::Connection;
 
 fn users() -> CollectionName {
     CollectionName::new(&PackageName::core(), "users").expect("name")
@@ -51,7 +50,7 @@ fn cases() -> Vec<(String, Field)> {
 #[test]
 fn addable_in_place_says_what_alter_table_add_column_does_on_a_table_with_rows() {
     for (name, field) in cases() {
-        let conn = Connection::open_in_memory().expect("open");
+        let conn = ferrobase_data::connection::open_in_memory().expect("open");
         let on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).expect("pragma");
         assert!(on, "the bundled SQLite turns foreign keys on");
         conn.execute_batch(
@@ -84,7 +83,7 @@ fn an_int_and_a_date_column_check_their_range_and_a_nullable_one_takes_null() {
         let field = Field { field_type, required: false, default: None, read: None, write: None };
         let definition = column_definition("t", "v", &field).expect("definition");
         assert_eq!(definition, format!(r#""v" INTEGER {check}"#));
-        let conn = Connection::open_in_memory().expect("open");
+        let conn = ferrobase_data::connection::open_in_memory().expect("open");
         conn.execute_batch(&format!("CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, {definition}) STRICT;")).expect("create");
         let insert = |value: Option<i64>| conn.execute("INSERT INTO t (id, v) VALUES (?1, ?2)", (format!("{value:?}"), value));
         for value in [Some(max), Some(-max), Some(0), None] {

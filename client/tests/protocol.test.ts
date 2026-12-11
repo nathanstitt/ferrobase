@@ -1,9 +1,18 @@
 import { and, createCollection, createLiveQueryCollection, eq, inArray, isNull, isUndefined, not, or } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
-import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
+import {
+    checkWriteOps,
+    type ClientMessage,
+    type Expr,
+    FerrobaseError,
+    parseServerMessage,
+    PROTOCOL_VERSION,
+    type ServerErrorCode,
+    type WriteOp,
+} from '../src/protocol.ts'
 import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, READY_TIME, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
@@ -106,14 +115,14 @@ describe('parseServerMessage', () => {
         ratePerSecond: 50,
         rateBurst: 200,
     }
-    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, limits }
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
-        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'limits']) {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'limits']) {
             const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
@@ -188,12 +197,77 @@ describe('parseServerMessage', () => {
     })
 })
 
+describe('ready (protocol 6)', () => {
+    it('a ready with no time is not valid', () => {
+        // JSON.stringify leaves out a key whose value is undefined.
+        expect(parseServerMessage(JSON.stringify({ ...ready(), time: undefined }))).toBeNull()
+    })
+
+    it('a ready with a time that is not a number is not valid', () => {
+        expect(parseServerMessage(JSON.stringify({ ...ready(), time: 'x' }))).toBeNull()
+    })
+
+    it('a ready with a time that is not finite is not valid', () => {
+        // JSON.parse reads 1e400 as Infinity: a number, but no time.
+        const text = JSON.stringify(ready()).replace(`"time":${READY_TIME}`, '"time":1e400')
+        expect(text).toContain('"time":1e400')
+        expect(parseServerMessage(text)).toBeNull()
+    })
+
+    it('a ready with a time is valid and keeps it', () => {
+        expect(parseServerMessage(JSON.stringify(ready()))).toMatchObject({ t: 'ready', time: READY_TIME })
+    })
+})
+
+describe('frames of protocol 6: search', () => {
+    const snapshot = { t: 'snapshot', sub: 's7', rows: [{ id: testId('n1'), title: 'The quick fox', _version: 3 }], seq: 91 }
+
+    it('speaks protocol 6', () => {
+        expect(PROTOCOL_VERSION).toBe(6)
+    })
+
+    it('has a sub with search (the JSON of 1d spec section 8.1) and the code invalid_search', () => {
+        const sub: ClientMessage = {
+            t: 'sub',
+            id: 's7',
+            collection: 'notes/notes',
+            where: null,
+            search: { text: 'quick fo', prefix: true, fields: ['title'], snippets: [{ field: 'body', tokens: 16 }] },
+            orderBy: [{ field: 'id', direction: 'desc', nulls: 'last' }],
+            limit: 50,
+        }
+        const code: ServerErrorCode = 'invalid_search'
+        expect([sub.t, code]).toEqual(['sub', 'invalid_search'])
+    })
+
+    it('reads a snapshot whose row has _snippets and keeps them', () => {
+        const row = { ...snapshot.rows[0], _snippets: { body: ['Then the ', 'quick', ' brown ', 'fox', ' went …'] } }
+        const withSnippets = { ...snapshot, until: { value: testId('n1') }, rows: [row] }
+        expect(parseServerMessage(JSON.stringify(withSnippets))).toEqual(withSnippets)
+    })
+
+    it('reads the ignored terms of a snapshot and keeps them; refuses ignored that is not a list of strings', () => {
+        const withIgnored = { ...snapshot, ignored: ['ox', 'zz'] }
+        expect(parseServerMessage(JSON.stringify(withIgnored))).toEqual(withIgnored)
+        expect(parseServerMessage(JSON.stringify(snapshot))).toEqual(snapshot)
+        for (const ignored of [null, 'ox', [1], [['ox']]]) {
+            expect(parseServerMessage(JSON.stringify({ ...snapshot, ignored })), JSON.stringify(ignored)).toBeNull()
+        }
+    })
+
+    it('reads an error with invalid_search', () => {
+        const error = { t: 'error', code: 'invalid_search', message: 'a sub with search has no until', id: 's7' }
+        expect(parseServerMessage(JSON.stringify(error))).toEqual(error)
+    })
+
+    it('reads an error with too_many_rows and the limit search, and keeps the limit', () => {
+        const error = { t: 'error', code: 'too_many_rows', message: 'the search reads too many rows; narrow the search', id: 's7', limit: 'search' }
+        expect(parseServerMessage(JSON.stringify(error))).toEqual(error)
+    })
+})
+
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
-
-    it('speaks protocol 5', () => {
-        expect(PROTOCOL_VERSION).toBe(5)
-    })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
         const snapshot = { t: 'aggSnapshot', agg: 'a1', seq: 57, groups: [group, { key: [], values: { all: 5 } }, { key: [null, 1, 'x', false], values: {} }] }
@@ -361,11 +435,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 5', async () => {
+    it('hello sends protocol 6', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 5 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 6 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

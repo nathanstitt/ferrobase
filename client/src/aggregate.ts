@@ -124,7 +124,7 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
 }
 
 // The codes of a connection that is closed by the app (`offline`) or stopped for good: the connection reports these.
-const CLOSED_CODES: ReadonlySet<string> = new Set(['offline', 'unsupported_protocol', 'unknown_user'])
+const CLOSED_CODES: ReadonlySet<string> = new Set(['offline', 'closed', 'unsupported_protocol', 'unknown_user'])
 
 /**
  * The options of a read-only TanStack DB collection with one row for each group of a live aggregate:
@@ -322,6 +322,14 @@ export function ferrobaseAggregate<
                             if (!CLOSED_CODES.has(error.code)) {
                                 reportError(error)
                             }
+                            return
+                        }
+                        if (!isReady && !failed && error.code === 'closed') {
+                            // The app closed the connection: the collection is ready with no groups and no error. A
+                            // failed first load fails its live queries, and TanStack DB logs each one as an error.
+                            failed = true
+                            isReady = true
+                            markReady()
                             return
                         }
                         if (isReady) {

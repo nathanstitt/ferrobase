@@ -11,7 +11,7 @@ use ferrobase_data::{CollectionName, Database, MAX_INT, Op, Options, PackageName
 use ferrobase_js::HookRuntime;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "hooked": {
             "fields": { "n": { "type": "int", "required": false }, "data": { "type": "json", "required": false } },

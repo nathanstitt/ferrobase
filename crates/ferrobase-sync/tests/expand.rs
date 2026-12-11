@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 /// - `tasks` is dependent: a user reads the tasks of a project that a `members` row of the user names. Its
 ///   `author` points to `authors` and has an index.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": {
@@ -339,6 +339,7 @@ fn snapshot_change_and_delta_with_expanded_serialize_to_the_json_of_the_spec() {
             node("author", "notes/authors", vec![json!({"id": "a1", "name": "Alice", "user": "u1", "_version": 3})], None),
             node("comments_via_note", "notes/comments", vec![json!({"id": "c1", "note": "n1", "body": "hi", "_version": 1})], Some(vec![])),
         ]),
+        ignored: Vec::new(),
     };
     // The spec's example, with the keys of each row in the order that the server sends them (by name).
     assert_eq!(
@@ -349,7 +350,7 @@ fn snapshot_change_and_delta_with_expanded_serialize_to_the_json_of_the_spec() {
             r#"{"path":"comments_via_note","collection":"notes/comments","rows":[{"_version":1,"body":"hi","id":"c1","note":"n1"}],"capped":[]}]}"#
         )
     );
-    let plain = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None, expanded: None };
+    let plain = ServerMessage::Snapshot { sub: "s1".into(), rows: Vec::new(), seq: 3, until: None, expanded: None, ignored: Vec::new() };
     assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"t":"snapshot","sub":"s1","rows":[],"seq":3}"#);
 
     let insert = ServerMessage::Change {
@@ -392,7 +393,7 @@ fn snapshot_change_and_delta_with_expanded_serialize_to_the_json_of_the_spec() {
 /// Package `notes` of the example of spec section 8: `notes.author` to `authors`, `comments.note` to `notes`
 /// (indexed). Every user reads every author and comment, and the notes that are not private and the own ones.
 const EXAMPLE: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": false }, "user": { "type": "text", "required": true } },

@@ -553,6 +553,10 @@ async fn the_example_bundle_has_one_copy_of_tanstack_db_and_of_react() {
             ("tanstack_db_parent_context", 1),
             ("__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE", internals),
             ("react.activity", 2),
+            // The offline queue of the web build is on IndexedDB: no SQLite queue and no op-sqlite (native.rs,
+            // `the_example_queue_is_on_sqlite_on_native`).
+            ("op-sqlite gave a value of type", 0),
+            ("Base module not found", 0),
         ] {
             assert_eq!(count(&files, needle), expected, "{needle} ({react_compiler:?})");
         }

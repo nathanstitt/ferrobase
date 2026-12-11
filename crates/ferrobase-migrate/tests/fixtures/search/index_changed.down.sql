@@ -1,0 +1,1 @@
+DROP INDEX "ix_notes_notes:title";

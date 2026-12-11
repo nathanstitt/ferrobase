@@ -1,0 +1,21 @@
+DROP TRIGGER "_notes_notes:fts_ad";
+DROP TRIGGER "_notes_notes:fts_ai";
+DROP TRIGGER "_notes_notes:fts_au";
+DROP TABLE "_notes_notes:fts";
+CREATE VIRTUAL TABLE "_notes_notes:fts" USING fts5(
+    "title",
+    content='notes_notes', content_rowid='_doc',
+    tokenize='unicode61 remove_diacritics 2', prefix='2 3'
+);
+INSERT INTO "_notes_notes:fts"("_notes_notes:fts") VALUES ('rebuild');
+CREATE TRIGGER "_notes_notes:fts_ai" AFTER INSERT ON "notes_notes" BEGIN
+    INSERT INTO "_notes_notes:fts"(rowid, "title") VALUES (new."_doc", new."title");
+END;
+CREATE TRIGGER "_notes_notes:fts_ad" AFTER DELETE ON "notes_notes" BEGIN
+    INSERT INTO "_notes_notes:fts"("_notes_notes:fts", rowid, "title") VALUES ('delete', old."_doc", old."title");
+END;
+CREATE TRIGGER "_notes_notes:fts_au" AFTER UPDATE OF "title", "_doc" ON "notes_notes"
+WHEN old."title" IS NOT new."title" OR old."_doc" IS NOT new."_doc" BEGIN
+    INSERT INTO "_notes_notes:fts"("_notes_notes:fts", rowid, "title") VALUES ('delete', old."_doc", old."title");
+    INSERT INTO "_notes_notes:fts"(rowid, "title") VALUES (new."_doc", new."title");
+END;

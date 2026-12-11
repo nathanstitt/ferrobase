@@ -6,17 +6,17 @@ use ferrobase_migrate::{
     sql::{LiteralError, ident, literal},
 };
 use proptest::prelude::*;
-use rusqlite::{Connection, types::Value as Sql};
+use rusqlite::types::Value as Sql;
 
 /// `SELECT <literal>, typeof(<literal>)`.
 fn select(literal: &str) -> (Sql, String) {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.query_row(&format!("SELECT {literal}, typeof({literal})"), [], |r| Ok((r.get(0)?, r.get(1)?))).expect("select")
 }
 
 /// The value that a row gets from `DEFAULT <literal>` in a `STRICT` column of `sql_type`.
 fn default(sql_type: &str, literal: &str) -> Sql {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(&format!(
         "CREATE TABLE t (k INTEGER PRIMARY KEY, v {sql_type} DEFAULT {literal}) STRICT; INSERT INTO t (k) VALUES (1);"
     ))
@@ -62,7 +62,7 @@ fn integers_round_trip_up_to_both_ends() {
 /// The value that a `STRICT` REAL column stores for a bound `f64`: the oracle for a default. A REAL
 /// column does not keep the sign of zero (SQLite stores an integral real as an integer in the record).
 fn stored_real(real: f64) -> f64 {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("CREATE TABLE t (v REAL) STRICT").expect("create");
     conn.execute("INSERT INTO t VALUES (?1)", [real]).expect("insert");
     conn.query_row("SELECT v FROM t", [], |r| r.get(0)).expect("select")
@@ -109,7 +109,7 @@ fn a_real_that_sqlite_misreads_in_short_form_is_written_as_another_decimal_text(
 fn a_real_literal_is_one_operand_in_a_larger_expression() {
     let real = f64::from_bits(9_225_523_522_779_667_430);
     let sql = lit(&Value::Real(real));
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let twice: f64 = conn.query_row(&format!("SELECT 2 * {sql}"), [], |r| r.get(0)).expect("select");
     assert_eq!(twice.to_bits(), (2.0 * real).to_bits());
 }
@@ -157,7 +157,7 @@ fn json_is_its_compact_text_quoted() {
 fn ident_quotes_any_name() {
     assert_eq!(ident("notes"), "\"notes\"");
     assert_eq!(ident("a\"b"), "\"a\"\"b\"");
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for name in ["a\"b", "select", "two words", "x\"\"y"] {
         conn.execute_batch(&format!("CREATE TABLE {} ({} TEXT)", ident(name), ident(name))).expect("create");
         let column: String =
@@ -192,7 +192,7 @@ proptest! {
 /// `ALTER TABLE ADD COLUMN v REAL NOT NULL DEFAULT <literal>` on a `STRICT` table with one row, and the
 /// value that the row gets.
 fn add_column_default(literal: &str) -> rusqlite::Result<f64> {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY) STRICT; INSERT INTO t (k) VALUES (1);").expect("create");
     conn.execute_batch(&format!("ALTER TABLE t ADD COLUMN v REAL NOT NULL DEFAULT {literal}"))?;
     conn.query_row("SELECT v FROM t", [], |r| r.get(0))

@@ -262,7 +262,7 @@ fn ddl(nullable: &[bool]) -> String {
 
 /// The table in a new database, and its row as stored and read back through `Value::from_stored`.
 fn stored(table: &Table) -> (rusqlite::Connection, Row) {
-    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let db = ferrobase_data::connection::open_in_memory().unwrap();
     db.execute_batch(&ddl(&table.nullable)).unwrap();
     db.execute("INSERT INTO x VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(&table.cells)).unwrap();
     let row: Row = db
@@ -360,7 +360,7 @@ fn collection(rules: &[Option<Expr>]) -> Collection {
             (column.to_string(), field)
         })
         .collect();
-    Collection { fields, indexes: Vec::new(), rules: Rules::default() }
+    Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None }
 }
 
 /// The model of a masked row: each field that the user may not read is null.
@@ -622,7 +622,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     let rule = Expr::Ne(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
     let text = |read: Option<Expr>| Field { field_type: FieldType::Text, required: false, default: None, read, write: None };
     let fields: BTreeMap<String, Field> = [("owner".to_string(), text(None)), ("secret".to_string(), text(Some(rule.clone())))].into();
-    let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default() };
+    let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None };
     let row: Row = [("owner".to_string(), Value::Null), ("secret".to_string(), Value::from(Scalar::Text("s".into())))].into();
     let user = User { id: test_id("alice").as_str().into(), role: "member".into() };
     let filter = Expr::IsNull(Box::new(Expr::Field("secret".into())));
@@ -635,7 +635,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     assert!(!collection.project(&row, &user).contains_key("secret"));
     // The filter matches now, in memory and in SQL.
     assert!(collection.masked_filter(&filter).eval(&row, &user));
-    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let db = ferrobase_data::connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE x (owner TEXT, secret TEXT) STRICT; INSERT INTO x VALUES (NULL, 's');").unwrap();
     assert_eq!(from_query_sql(&db, &collection, &filter, &user), Some(true));
 }

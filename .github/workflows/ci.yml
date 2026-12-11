@@ -79,10 +79,11 @@ jobs:
               if: matrix.part != 'sync'
               with:
                   version: 12
+            # Node 26 or later, as in the job client: this job installs the client (`engines` in client/package.json).
             - uses: actions/setup-node@v4
               if: matrix.part != 'sync'
               with:
-                  node-version: 22
+                  node-version: 26
             # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
             # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). Only the native
             # bundle test of crates/ferrobase-build/tests/native.rs reads the native e2e fixture (CI builds no native
@@ -283,9 +284,12 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later (`engines` in client/package.json): node:sqlite (the tests of the SQL queue adapter) prints
+            # no ExperimentalWarning from Node 25 (spec decision 32), and the undici 8 of Node 26 does not throw
+            # `setTypeOfService EINVAL` for a socket that the peer reset. A warning is removed at its source, not hidden.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
@@ -298,13 +302,14 @@ jobs:
               working-directory: example
             - run: pnpm exec vitest run
               working-directory: client
-            # The frame log of each failing seed of the keys property, and the junit results.
+            # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
             - uses: actions/upload-artifact@v4
               if: failure()
               with:
                   name: client-vitest-${{ matrix.os }}
                   path: |
                       client/.vitest/keys-property-*.txt
+                      client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
     # The client suite again with the globals of React Native (client/tests/react-native-globals.ts). It shows that the
@@ -329,9 +334,10 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later, as in the job client.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
@@ -344,6 +350,7 @@ jobs:
                   name: client-vitest-react-native
                   path: |
                       client/.vitest/keys-property-*.txt
+                      client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
     e2e:
@@ -370,9 +377,11 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later, as in the job client: the e2e tests load the client (the undici of Node 25 throws on macOS
+            # for a socket that the peer reset).
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: example
             - run: pnpm install --frozen-lockfile
@@ -381,13 +390,17 @@ jobs:
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
-            - run: pnpm exec playwright install --with-deps chromium
+            # Firefox and WebKit for the storage tests (playwright.storage.config.ts).
+            - run: pnpm exec playwright install --with-deps chromium firefox webkit
               working-directory: e2e
               timeout-minutes: 10
             - run: pnpm exec playwright test
               working-directory: e2e
             # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).
             - run: pnpm exec playwright test -c playwright.prebuilt.config.ts
+              working-directory: e2e
+            # IndexedDB in Chromium, Firefox and WebKit (no Ferrobase server).
+            - run: pnpm exec playwright test -c playwright.storage.config.ts
               working-directory: e2e
             - uses: actions/upload-artifact@v4
               if: failure()

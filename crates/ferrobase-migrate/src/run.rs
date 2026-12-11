@@ -488,7 +488,7 @@ fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunEr
     let Some(core) = packages.iter().find(|migrations| migrations.package.is_core()) else {
         return Ok(BTreeSet::new());
     };
-    let scratch = Connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
+    let scratch = ferrobase_data::connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
     for file in &core.files {
         for statement in parsed(&core.package, file)?.up {
             scratch.execute_batch(&statement).map_err(|source| RunError::Sql {
@@ -736,8 +736,8 @@ impl Drop for Restore<'_> {
 }
 
 /// The foreign-key procedure: (a) no open transaction; (b) foreign keys off; (c) read back as off;
-/// (d) `BEGIN IMMEDIATE`; (e) the work; (f) `foreign_key_check`; (g) `COMMIT`; (h) on every path out,
-/// a rollback if the transaction is still open, and foreign keys on, read back. `files` are the
+/// then the pragmas of `ferrobase_data::search::WRITER_PRAGMAS`; (d) `BEGIN IMMEDIATE`; (e) the work;
+/// (f) `foreign_key_check`; (g) `COMMIT`; (h) on every path out, a rollback if the transaction is still open, and foreign keys on, read back. `files` are the
 /// migration files that `work` runs, for the error of (f).
 fn in_migration_transaction<T>(
     conn: &Connection,
@@ -754,6 +754,7 @@ fn in_migration_transaction<T>(
         if found != 0 {
             return Err(RunError::ForeignKeysNotOff { found });
         }
+        conn.execute_batch(ferrobase_data::search::WRITER_PRAGMAS).map_err(step("turn recursive triggers on"))?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(step("begin the migration transaction"))?;
         let out = work(conn)?;
         check_foreign_keys(conn, files)?;
@@ -855,7 +856,10 @@ fn table_of(difference: &Difference) -> &str {
         | Difference::CheckMissing { table, .. }
         | Difference::CheckExtra { table, .. }
         | Difference::IndexMissing { table, .. }
-        | Difference::IndexExtra { table, .. } => table,
+        | Difference::IndexExtra { table, .. }
+        | Difference::SearchMissing { table, .. }
+        | Difference::SearchExtra { table, .. }
+        | Difference::SearchChanged { table, .. } => table,
         Difference::ObjectExtra { object } | Difference::ObjectMissing { object } => &object.table,
     }
 }
@@ -898,7 +902,7 @@ mod tests {
 
     #[test]
     fn a_panic_in_the_work_ends_the_transaction_and_turns_foreign_keys_on() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = ferrobase_data::connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE t (x);").unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: Result<(), RunError> = in_migration_transaction(&conn, &[], |conn| {

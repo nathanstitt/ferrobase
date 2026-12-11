@@ -30,7 +30,7 @@ fn compile(salary: &str, bonus: &str, note: &str) -> Result<Collection, ferrobas
         field("text", note)
     );
     let json = format!(
-        r#"{{"formatVersion":4,"collections":{{"people":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":5,"collections":{{"people":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
     );
     let schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json)?;
     Ok(schema.collections[&CollectionName::parse("notes/people").unwrap()].clone())

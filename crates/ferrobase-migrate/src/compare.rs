@@ -5,10 +5,10 @@
 //! when it refuses to start, so each names the table and the column and gives both values.
 //!
 //! The order is fixed: by table name, then by kind (table, table options, columns, table checks,
-//! indexes, other objects), then by name.
+//! indexes, search objects, other objects), then by name.
 use std::{collections::BTreeMap, fmt};
 
-use crate::shape::{Check, Clause, Column, IndexShape, Reference, SchemaObject, Shape, Table};
+use crate::shape::{Check, Clause, Column, IndexShape, Reference, SchemaObject, SearchObject, Shape, Table};
 
 /// One difference between the current shape and the wanted shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,31 @@ pub enum Difference {
         table: String,
         /// The index in the database.
         index: IndexShape,
+    },
+    /// The schema wants an object of the table's search index that the database does not have.
+    SearchMissing {
+        /// The table.
+        table: String,
+        /// The object that the schema wants.
+        object: SearchObject,
+    },
+    /// The table has an object of a search index that the schema does not want.
+    SearchExtra {
+        /// The table.
+        table: String,
+        /// The object in the database.
+        object: SearchObject,
+    },
+    /// An object of the search index is in both, with another normal text.
+    SearchChanged {
+        /// The table.
+        table: String,
+        /// The name of the object.
+        name: String,
+        /// The normal text in the database.
+        current: String,
+        /// The normal text that the schema wants.
+        wanted: String,
     },
     /// The database has a view, trigger or virtual table that the schema does not declare.
     ObjectExtra {
@@ -288,6 +313,23 @@ fn compare_tables(name: &str, current: &Table, wanted: &Table, out: &mut Vec<Dif
     let (extra, missing) = multiset_difference(&current.indexes, &wanted.indexes);
     out.extend(missing.into_iter().map(|index| Difference::IndexMissing { table: table(), index: index.clone() }));
     out.extend(extra.into_iter().map(|index| Difference::IndexExtra { table: table(), index: index.clone() }));
+    let by_name = |t: &'_ Table| t.search.iter().map(|o| (o.name.clone(), o.clone())).collect::<BTreeMap<_, _>>();
+    let (current_search, wanted_search) = (by_name(current), by_name(wanted));
+    for (name, wanted_object) in &wanted_search {
+        match current_search.get(name) {
+            None => out.push(Difference::SearchMissing { table: table(), object: wanted_object.clone() }),
+            Some(current_object) if current_object != wanted_object => out.push(Difference::SearchChanged {
+                table: table(),
+                name: name.clone(),
+                current: current_object.normal.clone(),
+                wanted: wanted_object.normal.clone(),
+            }),
+            Some(_) => {}
+        }
+    }
+    for object in current_search.iter().filter(|(name, _)| !wanted_search.contains_key(*name)).map(|(_, object)| object) {
+        out.push(Difference::SearchExtra { table: table(), object: object.clone() });
+    }
 }
 
 impl Difference {
@@ -305,8 +347,11 @@ impl Difference {
             Difference::CheckExtra { table, check } => (table, 8, check.text.clone()),
             Difference::IndexMissing { table, index } => (table, 9, format!("{index}")),
             Difference::IndexExtra { table, index } => (table, 10, format!("{} {index}", index.name)),
-            Difference::ObjectMissing { object } => (&object.table, 11, object.name.clone()),
-            Difference::ObjectExtra { object } => (&object.table, 12, object.name.clone()),
+            Difference::SearchMissing { table, object } => (table, 11, object.name.clone()),
+            Difference::SearchExtra { table, object } => (table, 12, object.name.clone()),
+            Difference::SearchChanged { table, name, .. } => (table, 13, name.clone()),
+            Difference::ObjectMissing { object } => (&object.table, 14, object.name.clone()),
+            Difference::ObjectExtra { object } => (&object.table, 15, object.name.clone()),
         }
     }
 }
@@ -428,6 +473,13 @@ impl fmt::Display for Difference {
             Difference::IndexExtra { table, index } => {
                 let article = if index.unique { "a" } else { "an" };
                 write!(f, "the table {table} has the index {}, {article} {index}, which the schema does not declare", index.name)
+            }
+            Difference::SearchMissing { table, object } => write!(f, "the table {table} has no {object} of its search index"),
+            Difference::SearchExtra { table, object } => {
+                write!(f, "the table {table} has the {object} of a search index, which the schema does not declare")
+            }
+            Difference::SearchChanged { table, name, current, wanted } => {
+                write!(f, "the search object {name} of the table {table} is `{current}` in the database and `{wanted}` in the schema")
             }
             Difference::ObjectExtra { object } => write!(f, "the database has {object}, which the schema does not declare"),
             Difference::ObjectMissing { object } => write!(f, "the schema declares {object}, which the database does not have"),

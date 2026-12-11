@@ -19,7 +19,7 @@ mod support;
 /// user. A row is readable when `e` is not `draft`, or by its owner. `notes` is dependent: a note is
 /// readable by a member of its project.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "parents": {
             "fields": {},

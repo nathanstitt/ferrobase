@@ -36,7 +36,7 @@ const PRIVATE = { _or: [{ id: { _eq: { _user: 'id' } } }, { _user: { role: { _in
 
 /** The compiled core schema: `users` with the fields and rules of spec 1c, section 5.1. */
 const CORE_COMPILED = {
-    formatVersion: 4,
+    formatVersion: 5,
     collections: {
         users: {
             fields: {
@@ -77,7 +77,7 @@ const notes = () =>
 describe('compiled schema', () => {
     it('compiles the example of the spec, with the keys in a fixed order', () => {
         const expected = {
-            formatVersion: 4,
+            formatVersion: 5,
             collections: {
                 notes: {
                     fields: {
@@ -928,7 +928,7 @@ describe('the same bytes on two evaluations', () => {
     })
 })
 
-describe('the JSON form of the compiled schema (format 4)', () => {
+describe('the JSON form of the compiled schema (format 5)', () => {
     it('writes a row rule in the Hasura spelling: _or, _eq, a value of the user, and a user value on the left', () => {
         const { compiled } = defineSchema({
             notes: collection({
@@ -936,7 +936,7 @@ describe('the JSON form of the compiled schema (format 4)', () => {
                 rules: { read: (row) => or(eq(row.owner, user.id), eq(user.role, 'admin')) },
             }),
         })
-        expect(compiled.formatVersion).toBe(4)
+        expect(compiled.formatVersion).toBe(5)
         expect(compiled.collections.notes?.rules.read).toEqual({ _or: [{ owner: { _eq: { _user: 'id' } } }, { _user: { role: { _eq: 'admin' } } }] })
     })
 
@@ -954,7 +954,7 @@ describe('the JSON form of the compiled schema (format 4)', () => {
         expect(compiled.collections.docs?.fields.body?.read).toEqual({ owner: { _is_null: false } })
     })
 
-    it('the core schema has format 4 and its read rules in the JSON form, with the manager roles marker', () => {
+    it('the core schema has format 5 and its read rules in the JSON form, with the manager roles marker', () => {
         expect(MANAGER_ROLES_MARKER).toBe('$managerRoles')
         expect(coreSchema.compiled).toEqual(CORE_COMPILED)
         // The server hashes the text of the compiled file, so the order of the fields is part of the result.

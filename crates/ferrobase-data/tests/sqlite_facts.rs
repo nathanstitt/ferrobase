@@ -15,7 +15,7 @@ fn int(conn: &Connection, sql: &str) -> i64 {
 
 #[test]
 fn sqlite_version_is_recorded() {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0)).expect("version");
     println!("SQLite version: {version}");
     assert_eq!(version, "3.50.2", "the facts in section 12 of the spec were proved on this version");
@@ -68,7 +68,7 @@ fn taken(events: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
 }
 
 fn conn_a() -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("pragma");
     conn.execute_batch(TABLES_A).expect("tables");
     conn
@@ -132,7 +132,7 @@ fn preupdate_hook_for_drop_table_implicit_deletes() {
 // ---- Fact B: a table rebuild inside a transaction ----
 
 fn conn_b() -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
@@ -314,7 +314,7 @@ fn foreign_keys_on_with_only_a_set_null_child_nulls_the_column_and_the_commit_su
 
 /// Sequence 1 with foreign keys on and one referencing table: the rows vanish or turn null, and the commit succeeds.
 fn assert_single_child_rebuild(action: &str) {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(&format!(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE parent(id TEXT PRIMARY KEY, v TEXT);
@@ -382,7 +382,7 @@ fn rebuild_with_foreign_keys_on_works_when_the_referencing_tables_are_rebuilt_to
 
 #[test]
 fn strict_tables_enforce_types_and_keep_constraint_names() {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(
         "CREATE TABLE t(
             id TEXT PRIMARY KEY,
@@ -424,7 +424,7 @@ fn strict_tables_enforce_types_and_keep_constraint_names() {
 
 #[test]
 fn a_restrict_delete_fails_with_the_trigger_code_and_a_missing_parent_with_the_foreign_key_code() {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE parent(id TEXT PRIMARY KEY) STRICT;
@@ -451,7 +451,7 @@ fn a_restrict_delete_fails_with_the_trigger_code_and_a_missing_parent_with_the_f
 /// A STRICT table of one id, one int, one real, one text and one bool column, in a temporary database file.
 fn conn_aggregates() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let conn = Connection::open(dir.path().join("aggregates.db")).expect("open");
+    let conn = ferrobase_data::connection::open(dir.path().join("aggregates.db")).expect("open");
     conn.execute_batch(
         "CREATE TABLE t(
             id INTEGER PRIMARY KEY,
@@ -600,7 +600,7 @@ fn aggregates_a_c_min_of_zeros_keeps_the_first_and_a_real_column_stores_no_negat
 /// child field `note`. Child `c5` of `p1` is private to `bob`, so the read rule hides it from `ann`.
 fn conn_children() -> (tempfile::TempDir, Connection) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let conn = Connection::open(dir.path().join("children.db")).expect("open");
+    let conn = ferrobase_data::connection::open(dir.path().join("children.db")).expect("open");
     conn.execute_batch(
         "CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT, \"_version\" INTEGER NOT NULL) STRICT;
          CREATE TABLE comments(

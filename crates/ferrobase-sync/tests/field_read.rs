@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// `staff`: every row is readable and writable. `salary` is readable by the row's owner; `grade` by an
 /// admin. `docs` is dependent: a doc is readable by a member of its project, and its `secret` by its owner.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "staff": {
             "fields": {

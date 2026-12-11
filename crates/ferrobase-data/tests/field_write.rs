@@ -12,7 +12,7 @@ mod support;
 /// writable by an admin; `title` has no rules. The create and update rules deny a row whose title is
 /// `frozen`, so that a test can fail the row rule and a field rule at once.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "pay": {
             "fields": {
@@ -326,7 +326,7 @@ fn a_batch_with_one_denied_field_stores_nothing() {
 /// (which has no read rule). `shared`: the same, but a user reads a row when a `members` row links the
 /// user to the row's project (a read rule with `exists`).
 const UNREADABLE: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },

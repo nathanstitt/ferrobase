@@ -1,0 +1,1 @@
+CREATE INDEX "ix_notes_notes:title" ON "notes_notes" ("title");

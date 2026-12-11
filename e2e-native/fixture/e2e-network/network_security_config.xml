@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    FOR THE NATIVE E2E FIXTURE ONLY. Never copy this file into a product app or a template.
+
+    A release build of React Native's template refuses cleartext traffic (usesCleartextTraffic=false). The flow
+    `queue` of e2e-native/run.sh connects to a local test server over plain ws:// on the host: the emulator reaches
+    the host as 10.0.2.2. This config permits cleartext to that address and to localhost only; every other host
+    keeps the platform's rule (no cleartext). A production app connects with wss:// and needs no such config.
+
+    e2e-native/build-binaries.sh copies this file to res/xml/ of the generated project and names it in the manifest
+    (android:networkSecurityConfig). package.json lists it in ferrobase.nativeFiles.android: it is an input of the
+    Android fingerprint, so a change of it needs a new APK.
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.0.2.2</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

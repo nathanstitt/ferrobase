@@ -272,7 +272,7 @@ mod tests {
     fn key() -> KeyField {
         let schema = Schema::from_compiled(
             &PackageName::parse("app").unwrap(),
-            r#"{"formatVersion":4,"collections":{"items":{"fields":{"team":{"type":"text","required":false}},"indexes":[],"rules":{"read":{}}}}}"#,
+            r#"{"formatVersion":5,"collections":{"items":{"fields":{"team":{"type":"text","required":false}},"indexes":[],"rules":{"read":{}}}}}"#,
         )
         .unwrap();
         schema.key_field(&CollectionName::parse("app/items").unwrap(), "id").unwrap()

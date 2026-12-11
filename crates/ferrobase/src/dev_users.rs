@@ -210,7 +210,7 @@ mod tests {
     /// path does (spec 2b, section 11.4); a new id starts at 1.
     #[test]
     fn a_dev_user_whose_id_has_a_tombstone_starts_above_its_version() {
-        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = ferrobase_data::connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'member', _version INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE _tombstones (collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
