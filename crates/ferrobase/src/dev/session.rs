@@ -1466,6 +1466,13 @@ async fn shell() -> Response {
         .into_response()
 }
 
+/// The answer of the lazy path for a route that did not compile (Task 26). The page has the `error` frame (the overlay
+/// covers it) and reloads after the fix. A failed status or a module that throws would give console errors (the failed
+/// load, and the router's "Error loading route"), and a page could reload before the frame came; so the import waits for
+/// ever, and the router shows no error of its own.
+const FAILED_ROUTE: &str =
+    "// ferrobase dev: this route did not compile. The overlay of the page has the errors; the page loads again after the fix.\nawait new Promise(() => {})\n";
+
 /// `GET /__ferrobase/dev/lazy`: 400 for a client id that is no UUID; else the loop's answer.
 async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Response {
     if !is_client_id(&query.client) {
@@ -1476,17 +1483,20 @@ async fn lazy_chunk(lazy: &mpsc::Sender<LazyRequest>, query: LazyQuery) -> Respo
     if lazy.send(LazyRequest { id: query.id, client: query.client, answer }).await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    match answered.await {
-        Ok(LazyAnswer::Code(code)) => (
+    let module = |code: String| {
+        (
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static("text/javascript; charset=utf-8")),
                 (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             ],
             code,
         )
-            .into_response(),
+            .into_response()
+    };
+    match answered.await {
+        Ok(LazyAnswer::Code(code)) => module(code),
         Ok(LazyAnswer::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Ok(LazyAnswer::Failed) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Ok(LazyAnswer::Failed) => module(FAILED_ROUTE.to_string()),
         // The loop ended.
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }

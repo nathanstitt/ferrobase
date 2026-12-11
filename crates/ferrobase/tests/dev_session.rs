@@ -410,6 +410,15 @@ async fn a_lazy_route_is_served_for_a_registered_client_and_an_unknown_id_is_404
     assert_eq!(h.lazy("app/index.tsx?rolldown-lazy=1", "c1").await.0, 400, "a client id that is no UUID");
 }
 
+/// The answer of the lazy path for a route that did not compile (Task 26): 200 with a module that waits for ever and
+/// registers nothing. A failed status, or a module that throws, is a console error of the page (the browser's failed
+/// load and the router's "Error loading route"), and a build error is not a console error; the `error` frame gives the
+/// overlay, and the page reloads after the fix.
+fn assert_failed_route(status: u16, code: &str) {
+    assert_eq!(status, 200, "{code}");
+    assert!(code.contains("await new Promise(() => {})") && !code.contains("registerFactory("), "{code}");
+}
+
 /// Required by the review of Task 2: a page holds the home page, a change breaks it, another page asks for another
 /// route: its `error` frame names the file of the other route and says so.
 #[tokio::test]
@@ -419,8 +428,8 @@ async fn a_route_that_cannot_open_while_another_route_is_broken_says_so() {
     h.send_one(h.write("app/index.tsx", "export default function Home( {\n"));
     failed(h.event().await);
     let (mut other, _) = h.socket().await;
-    let (status, _) = h.lazy("app/about.tsx?rolldown-lazy=1", &other.client).await;
-    assert_eq!(status, 500);
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &other.client).await;
+    assert_failed_route(status, &code);
     let (frame, _) = other.next_of("error").await;
     let first = &frame["errors"][0];
     assert_eq!(first["file"], "app/index.tsx", "{frame}");
@@ -658,8 +667,8 @@ async fn a_page_whose_route_failed_reloads_with_a_new_build_number() {
     added[3] = ("app/about.tsx", "export default function About( {\n");
     let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
     let (mut page, ready) = h.socket().await;
-    let (status, _) = h.lazy("app/about.tsx?rolldown-lazy=1", &page.client).await;
-    assert_eq!(status, 500);
+    let (status, code) = h.lazy("app/about.tsx?rolldown-lazy=1", &page.client).await;
+    assert_failed_route(status, &code);
     page.next_of("error").await;
     h.send_one(h.write("lib/unused.ts", "export const unused = 1\n"));
     let (build, _) = built_for(&mut h, &["lib/unused.ts"]).await;
