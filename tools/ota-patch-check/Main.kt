@@ -181,7 +181,9 @@ fun main(args: Array<String>) {
                 }
                 "staged" -> selection = FerrobaseOta.select(selection, step.text("id"), running)
                 "launch" -> {
-                    val launched = FerrobaseOta.winner(selection, step.texts("candidates").toSet())
+                    val (launched, next) =
+                        FerrobaseOta.launch(selection, step.texts("candidates").toSet(), step.flag("hasUrl"))
+                    selection = next
                     check("selection", "$label launched", launched, step.optionalText("launched"))
                     running = launched ?: embeddedId
                 }

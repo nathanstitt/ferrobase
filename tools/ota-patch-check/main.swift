@@ -232,7 +232,9 @@ for (name, v) in vectors("selection") {
       selection = FerrobaseOta.select(selection, id: text(step["id"], label), running: running)
     case "launch":
       let candidates = Set(list(step["candidates"], label).map { text($0, label) })
-      let launched = FerrobaseOta.winner(selection, candidates: candidates)
+      let (launched, next) = FerrobaseOta.launch(
+        selection, candidates: candidates, hasURL: flag(step["hasUrl"], label))
+      selection = next
       check("selection", "\(label) launched", launched, optionalText(step["launched"], label))
       running = launched ?? embeddedId
     default:

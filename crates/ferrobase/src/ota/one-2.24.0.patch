@@ -1,8 +1,8 @@
 diff --git a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
-index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92bda06044 100644
+index d8d212001da3bef44defb4bedefe278c713385ad..b6d389c0db5f97966c23587b75b47d8e9339677f 100644
 --- a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
 +++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
-@@ -24,6 +24,348 @@ import kotlin.concurrent.thread
+@@ -24,6 +24,360 @@ import kotlin.concurrent.thread
  import org.json.JSONArray
  import org.json.JSONObject
  
@@ -328,6 +328,18 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
 +        return null
 +    }
 +
++    // the choice at a launch, and the selection that the state file keeps after it. With no
++    // update URL (the app disconnected), the embedded bundle launches and the selection is
++    // cleared, so a later server starts from the embedded bundle.
++    fun launch(
++        selection: FerrobaseSelection,
++        candidates: Set<String>,
++        hasUrl: Boolean
++    ): Pair<String?, FerrobaseSelection> {
++        if (!hasUrl) return Pair(null, FerrobaseSelection(null, null))
++        return Pair(winner(selection, candidates), selection)
++    }
++
 +    fun jsonString(text: String): String {
 +        val out = StringBuilder("\"")
 +        for (char in text) {
@@ -351,7 +363,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
  // launch selection, download, rollback, and reaping for One.Updates. the
  // prebuild patch builds the app's ReactHost on OneUpdatesReactHostDelegate,
  // whose jsBundleLoader asks this launcher on every access, before React
-@@ -35,7 +377,7 @@ import org.json.JSONObject
+@@ -35,7 +389,7 @@ import org.json.JSONObject
  //   one-updates/state.json          every downloaded update plus launching
  //   one-updates/<id>/main.jsbundle  the hermes bundle react native loads
  //   one-updates/<id>/<path>         each asset where the resolver looks
@@ -360,7 +372,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
  object OneUpdatesLauncher {
      const val BUNDLE_FILE_NAME = "main.jsbundle"
      private const val EMBEDDED_MANIFEST_NAME = "one-updates-embedded.json"
-@@ -72,7 +414,9 @@ object OneUpdatesLauncher {
+@@ -72,7 +426,9 @@ object OneUpdatesLauncher {
          val createdAtMillis: Long,
          val runtimeVersion: String,
          val launchAsset: ManifestAsset,
@@ -371,7 +383,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      )
  
      data class Embedded(
-@@ -94,7 +438,12 @@ object OneUpdatesLauncher {
+@@ -94,7 +450,12 @@ object OneUpdatesLauncher {
  
      private data class LauncherState(
          val updates: MutableMap<String, StoredUpdate>,
@@ -385,7 +397,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      )
  
      // MARK: - config and paths
-@@ -111,7 +460,14 @@ object OneUpdatesLauncher {
+@@ -111,7 +472,14 @@ object OneUpdatesLauncher {
          return info.metaData?.getString(name)?.takeIf { it.isNotEmpty() }
      }
  
@@ -401,7 +413,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
  
      fun runtimeVersion(): String? = metaData(RUNTIME_VERSION_META_DATA)
  
-@@ -119,7 +475,9 @@ object OneUpdatesLauncher {
+@@ -119,7 +487,9 @@ object OneUpdatesLauncher {
          // build type, not the debuggable flag: a debuggable release build
          // still takes updates, which is how the suite reaches its files.
          if (ReactBuildConfig.DEBUG) return false
@@ -412,7 +424,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      }
  
      fun directory(): File = File(context().filesDir, DIRECTORY_NAME)
-@@ -132,7 +490,8 @@ object OneUpdatesLauncher {
+@@ -132,7 +502,8 @@ object OneUpdatesLauncher {
          val base = updatesUrl() ?: return null
          val version = runtimeVersion() ?: return null
          val root = if (base.endsWith("/")) base.dropLast(1) else base
@@ -422,7 +434,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      }
  
      // MARK: - install
-@@ -263,7 +622,10 @@ object OneUpdatesLauncher {
+@@ -263,7 +634,10 @@ object OneUpdatesLauncher {
              val launching =
                  if (json.isNull("launching")) null
                  else json.optString("launching", "").takeIf { it.isNotEmpty() }
@@ -434,7 +446,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
          } catch (_: Exception) {
              LauncherState(mutableMapOf(), null)
          }
-@@ -286,6 +648,13 @@ object OneUpdatesLauncher {
+@@ -286,6 +660,13 @@ object OneUpdatesLauncher {
          val launching = state.launching
          if (launching != null) json.put("launching", launching)
          else json.put("launching", JSONObject.NULL)
@@ -448,7 +460,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
          directory().mkdirs()
          writeAtomically(stateFile(), json.toString().toByteArray())
      }
-@@ -327,14 +696,24 @@ object OneUpdatesLauncher {
+@@ -327,14 +708,24 @@ object OneUpdatesLauncher {
              for (index in 0 until raw.length()) assets.add(asset(raw.getJSONObject(index)))
              val id = root.getString("id")
              root.getJSONObject("metadata")
@@ -477,7 +489,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              )
          } catch (_: Exception) {
              null
-@@ -346,9 +725,6 @@ object OneUpdatesLauncher {
+@@ -346,9 +737,6 @@ object OneUpdatesLauncher {
      private fun isPlainName(name: String) =
          name.isNotEmpty() && !name.startsWith(".") && !name.contains('/')
  
@@ -487,7 +499,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      // the bundle re-hashes and every asset exists, like selection checks.
      private fun updateIsComplete(id: String, manifest: Manifest): Boolean {
          val dir = updateDirectory(id)
-@@ -368,6 +744,16 @@ object OneUpdatesLauncher {
+@@ -368,6 +756,16 @@ object OneUpdatesLauncher {
          return embedded().createdAtMillis
      }
  
@@ -504,7 +516,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      // MARK: - selection
  
      // picks the bundle before React Native starts and records launching for a
-@@ -397,6 +783,13 @@ object OneUpdatesLauncher {
+@@ -397,6 +795,13 @@ object OneUpdatesLauncher {
                      val entry = state.updates[launching]
                      if (entry != null && entry.successes == 0) {
                          state.updates[launching] = entry.copy(failed = true)
@@ -518,7 +530,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
                      }
                      state.launching = null
                      dirty = true
-@@ -404,9 +797,8 @@ object OneUpdatesLauncher {
+@@ -404,9 +809,8 @@ object OneUpdatesLauncher {
              }
  
              for ((id, entry) in state.updates.toMap()) {
@@ -530,7 +542,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
                      updateDirectory(id).deleteRecursively()
                      state.updates.remove(id)
                      dirty = true
-@@ -415,11 +807,7 @@ object OneUpdatesLauncher {
+@@ -415,11 +819,7 @@ object OneUpdatesLauncher {
  
              val skip = skipOnce
              skipOnce = null
@@ -543,7 +555,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              for ((id, entry) in state.updates) {
                  if (id == skip) continue
                  if (entry.failed && entry.successes == 0) continue
-@@ -434,14 +822,10 @@ object OneUpdatesLauncher {
+@@ -434,13 +834,17 @@ object OneUpdatesLauncher {
                      dirty = true
                      continue
                  }
@@ -555,13 +567,20 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
 -                    winnerId = id
 -                }
 +                candidates.add(id)
-             }
++            }
 +            // Ferrobase: the update the server named wins, not the newest (FerrobaseOta.winner).
-+            val winner = FerrobaseOta.winner(FerrobaseSelection(state.selected, state.previous), candidates)
++            // With no update URL the embedded bundle launches and the selection is cleared
++            // (FerrobaseOta.launch).
++            val current = FerrobaseSelection(state.selected, state.previous)
++            val (winner, kept) = FerrobaseOta.launch(current, candidates, updatesUrl() != null)
++            if (kept != current) {
++                state.selected = kept.selected
++                state.previous = kept.previous
++                dirty = true
+             }
  
              launchProven = false
-             if (winner != null) {
-@@ -506,6 +890,10 @@ object OneUpdatesLauncher {
+@@ -506,6 +910,10 @@ object OneUpdatesLauncher {
                      "update $launching failed before first render, rolling back: ${error.message}"
                  )
                  val entry = state.updates[launching]
@@ -572,7 +591,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
                  if (entry != null) state.updates[launching] = entry.copy(failed = true)
                  state.launching = null
                  saveState(state)
-@@ -550,42 +938,13 @@ object OneUpdatesLauncher {
+@@ -550,42 +958,13 @@ object OneUpdatesLauncher {
  
      // MARK: - reaper
  
@@ -619,7 +638,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
          for (id in state.updates.keys.toList()) {
              if (id !in keep) {
                  updateDirectory(id).deleteRecursively()
-@@ -722,6 +1081,25 @@ object OneUpdatesLauncher {
+@@ -722,6 +1101,25 @@ object OneUpdatesLauncher {
          data object NotFound : FetchResult
  
          data object Failed : FetchResult
@@ -645,7 +664,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      }
  
      private fun openConnection(url: URL): HttpURLConnection? {
-@@ -737,20 +1115,24 @@ object OneUpdatesLauncher {
+@@ -737,20 +1135,24 @@ object OneUpdatesLauncher {
          return try {
              val connection = openConnection(url) ?: return FetchResult.Failed
              connection.connect()
@@ -677,7 +696,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              }
          } catch (_: Exception) {
              FetchResult.Failed
-@@ -788,48 +1170,129 @@ object OneUpdatesLauncher {
+@@ -788,48 +1190,129 @@ object OneUpdatesLauncher {
  
      // MARK: - check and fetch
  
@@ -841,7 +860,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              }
          }
          return promise
-@@ -839,51 +1302,83 @@ object OneUpdatesLauncher {
+@@ -839,51 +1322,83 @@ object OneUpdatesLauncher {
          val promise = Promise<OneUpdatesFetchResult>()
          val url = if (isEnabled()) manifestUrl() else null
          if (url == null) {
@@ -960,7 +979,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
      // downloads every file into a temp directory, hard-linking bytes already
      // on disk, verifies every hash, then renames into place and records the
      // update atomically. any failure stages nothing.
-@@ -911,14 +1406,25 @@ object OneUpdatesLauncher {
+@@ -911,14 +1426,25 @@ object OneUpdatesLauncher {
              }
          }
  
@@ -990,7 +1009,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              if (source != null) {
                  try {
                      destination.parentFile?.mkdirs()
-@@ -961,7 +1467,7 @@ object OneUpdatesLauncher {
+@@ -961,7 +1487,7 @@ object OneUpdatesLauncher {
                          return
                      }
                  }
@@ -999,7 +1018,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
                      tmp.deleteRecursively()
                      promise.reject(
                          OneNativeError(
-@@ -971,8 +1477,22 @@ object OneUpdatesLauncher {
+@@ -971,8 +1497,22 @@ object OneUpdatesLauncher {
                  }
              }
          }
@@ -1022,7 +1041,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
              // verify every hash once more over the staged tree, then rename
              // into place and record the update. no partial state survives a
              // failure.
-@@ -1009,6 +1529,10 @@ object OneUpdatesLauncher {
+@@ -1009,6 +1549,10 @@ object OneUpdatesLauncher {
                          failed = false,
                          manifestJson = manifestJson
                      )
@@ -1498,10 +1517,10 @@ index a2ceb7358e3bfcfab7531777abdcc10ee2a5070d..8706d91c59fd4e55c2d5a1771a4ad1ed
  
  export { nativeOneMembers };
 diff --git a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
-index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412bbb52a574 100644
+index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..3483f79ad40d0fa3853a6e9a883815c0997ec41b 100644
 --- a/ios/Nitro/OneUpdatesLauncher.swift
 +++ b/ios/Nitro/OneUpdatesLauncher.swift
-@@ -3,6 +3,371 @@ import Foundation
+@@ -3,6 +3,381 @@ import Foundation
  import NitroModules
  import React
  
@@ -1850,6 +1869,16 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
 +    return nil
 +  }
 +
++  // the choice at a launch, and the selection that the state file keeps after it. With no update
++  // URL (the app disconnected), the embedded bundle launches and the selection is cleared, so a
++  // later server starts from the embedded bundle.
++  static func launch(_ selection: FerrobaseSelection, candidates: Set<String>, hasURL: Bool)
++    -> (launched: String?, selection: FerrobaseSelection)
++  {
++    guard hasURL else { return (nil, FerrobaseSelection(selected: nil, previous: nil)) }
++    return (winner(selection, candidates: candidates), selection)
++  }
++
 +  static func jsonString(_ text: String) -> String {
 +    var out = "\""
 +    for scalar in text.unicodeScalars {
@@ -1873,7 +1902,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
  // launch selection, download, rollback, and reaping for One.Updates. the
  // prebuild patch points the release bundleURL at this class, which answers
  // before React Native starts and is re-read on every reload. there is no
-@@ -13,7 +378,7 @@ import React
+@@ -13,7 +388,7 @@ import React
  //   one-updates/state.json          every downloaded update plus launching
  //   one-updates/<id>/main.jsbundle  the bundle react native loads
  //   one-updates/<id>/<path>         each asset where the resolver looks
@@ -1882,7 +1911,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
  
  // the static manifest shape, shared with the publish command and the js api.
  struct OneUpdatesAsset: Codable {
-@@ -75,6 +440,24 @@ struct OneUpdatesStoredUpdate: Codable {
+@@ -75,6 +450,24 @@ struct OneUpdatesStoredUpdate: Codable {
  struct OneUpdatesStateFile: Codable {
    var updates: [String: OneUpdatesStoredUpdate]
    var launching: String?
@@ -1907,7 +1936,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
  }
  
  @objc public final class OneUpdatesLauncher: NSObject {
-@@ -104,7 +487,14 @@ struct OneUpdatesStateFile: Codable {
+@@ -104,7 +497,14 @@ struct OneUpdatesStateFile: Codable {
    // MARK: - config and paths
  
    static var updatesURL: String? {
@@ -1923,7 +1952,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
    }
  
    static var runtimeVersion: String? {
-@@ -115,7 +505,8 @@ struct OneUpdatesStateFile: Codable {
+@@ -115,7 +515,8 @@ struct OneUpdatesStateFile: Codable {
      #if DEBUG
      return false
      #else
@@ -1933,7 +1962,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      guard let version = runtimeVersion, !version.isEmpty else { return false }
      return true
      #endif
-@@ -211,24 +602,26 @@ struct OneUpdatesStateFile: Codable {
+@@ -211,24 +612,26 @@ struct OneUpdatesStateFile: Codable {
        return nil
      }
      guard dateOf(createdAt: manifest.createdAt) != nil else { return nil }
@@ -1969,7 +1998,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      guard let manifest = parseManifest(json: json) else { return nil }
      return (manifest, json)
    }
-@@ -255,6 +648,15 @@ struct OneUpdatesStateFile: Codable {
+@@ -255,6 +658,15 @@ struct OneUpdatesStateFile: Codable {
      return dateOf(createdAt: embedded().createdAt) ?? .distantPast
    }
  
@@ -1985,7 +2014,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
    // MARK: - selection
  
    // picks the bundle before React Native starts and records launching for a
-@@ -267,7 +669,6 @@ struct OneUpdatesStateFile: Codable {
+@@ -267,7 +679,6 @@ struct OneUpdatesStateFile: Codable {
      var state = loadState()
      var dirty = false
      let embeddedUpdate = embedded()
@@ -1993,7 +2022,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
  
      // a crashed fetch leaves its temp directory behind; no fetch runs during
      // selection, so every temp directory is stale.
-@@ -287,6 +688,11 @@ struct OneUpdatesStateFile: Codable {
+@@ -287,6 +698,11 @@ struct OneUpdatesStateFile: Codable {
        if let launching = state.launching {
          if let entry = state.updates[launching], entry.successes == 0 {
            state.updates[launching]?.failed = true
@@ -2005,7 +2034,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
          }
          state.launching = nil
          dirty = true
-@@ -294,8 +700,8 @@ struct OneUpdatesStateFile: Codable {
+@@ -294,8 +710,8 @@ struct OneUpdatesStateFile: Codable {
      }
  
      for (id, entry) in state.updates {
@@ -2016,7 +2045,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
          try? FileManager.default.removeItem(at: updateDirectory(id: id))
          state.updates[id] = nil
          dirty = true
-@@ -304,11 +710,7 @@ struct OneUpdatesStateFile: Codable {
+@@ -304,11 +720,7 @@ struct OneUpdatesStateFile: Codable {
  
      let skip = skipOnce
      skipOnce = nil
@@ -2029,7 +2058,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      for (id, entry) in state.updates {
        if id == skip { continue }
        if entry.failed && entry.successes == 0 { continue }
-@@ -322,13 +724,11 @@ struct OneUpdatesStateFile: Codable {
+@@ -322,12 +734,17 @@ struct OneUpdatesStateFile: Codable {
          dirty = true
          continue
        }
@@ -2040,14 +2069,20 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
 -        winnerId = id
 -      }
 +      candidates.insert(id)
++    }
++    // Ferrobase: the update the server named wins, not the newest (FerrobaseOta.winner). With no
++    // update URL the embedded bundle launches and the selection is cleared (FerrobaseOta.launch).
++    let current = FerrobaseSelection(selected: state.selected, previous: state.previous)
++    let (winner, kept) = FerrobaseOta.launch(
++      current, candidates: candidates, hasURL: updatesURL != nil)
++    if kept != current {
++      state.selected = kept.selected
++      state.previous = kept.previous
++      dirty = true
      }
-+    // Ferrobase: the update the server named wins, not the newest (FerrobaseOta.winner).
-+    let winner = FerrobaseOta.winner(
-+      FerrobaseSelection(selected: state.selected, previous: state.previous), candidates: candidates)
  
      if let winner {
-       runningId = winner
-@@ -410,6 +810,10 @@ struct OneUpdatesStateFile: Codable {
+@@ -410,6 +827,10 @@ struct OneUpdatesStateFile: Codable {
    private static func rollBack(launching: String, reason: String) {
      NSLog("[OneUpdates] update %@ failed before first render, rolling back: %@", launching, reason)
      var state = loadState()
@@ -2058,7 +2093,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      state.updates[launching]?.failed = true
      state.launching = nil
      saveState(state)
-@@ -430,41 +834,13 @@ struct OneUpdatesStateFile: Codable {
+@@ -430,41 +851,13 @@ struct OneUpdatesStateFile: Codable {
  
    // MARK: - reaper
  
@@ -2104,7 +2139,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      for id in state.updates.keys where !keep.contains(id) {
        try? FileManager.default.removeItem(at: updateDirectory(id: id))
        state.updates[id] = nil
-@@ -645,109 +1021,198 @@ struct OneUpdatesStateFile: Codable {
+@@ -645,109 +1038,198 @@ struct OneUpdatesStateFile: Codable {
  
    // MARK: - check and fetch
  
@@ -2385,7 +2420,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      return promise
    }
  
-@@ -793,8 +1258,10 @@ struct OneUpdatesStateFile: Codable {
+@@ -793,8 +1275,10 @@ struct OneUpdatesStateFile: Codable {
      }
      lock.unlock()
  
@@ -2398,7 +2433,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      // the bundle lands at the fixed name; assets land at their paths.
      var files: [(asset: OneUpdatesAsset, relative: String)] = [
        (manifest.launchAsset, bundleFileName)
-@@ -817,6 +1284,16 @@ struct OneUpdatesStateFile: Codable {
+@@ -817,6 +1301,16 @@ struct OneUpdatesStateFile: Codable {
      sources: [String: URL],
      promise: Promise<OneUpdatesFetchResult>
    ) {
@@ -2415,7 +2450,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      if index >= files.count {
        finishStaging(
          manifest: manifest, manifestJson: manifestJson, tmp: tmp, promise: promise)
-@@ -829,7 +1306,9 @@ struct OneUpdatesStateFile: Codable {
+@@ -829,7 +1323,9 @@ struct OneUpdatesStateFile: Codable {
          files: files, index: index + 1, manifest: manifest, manifestJson: manifestJson,
          manifestURL: manifestURL, tmp: tmp, sources: sources, promise: promise)
      }
@@ -2426,7 +2461,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
        do {
          try FileManager.default.createDirectory(
            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-@@ -864,6 +1343,22 @@ struct OneUpdatesStateFile: Codable {
+@@ -864,6 +1360,22 @@ struct OneUpdatesStateFile: Codable {
      }
    }
  
@@ -2449,7 +2484,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
    static func finishStaging(
      manifest: OneUpdatesManifest,
      manifestJson: String,
-@@ -872,6 +1367,14 @@ struct OneUpdatesStateFile: Codable {
+@@ -872,6 +1384,14 @@ struct OneUpdatesStateFile: Codable {
    ) {
      lock.lock()
      defer { lock.unlock() }
@@ -2464,7 +2499,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
      // verify every hash once more over the staged tree, then rename into
      // place and record the update. no partial state survives a failure.
      let bundle = tmp.appendingPathComponent(bundleFileName)
-@@ -902,6 +1405,11 @@ struct OneUpdatesStateFile: Codable {
+@@ -902,6 +1422,11 @@ struct OneUpdatesStateFile: Codable {
          failed: false,
          manifestJson: manifestJson
        )
