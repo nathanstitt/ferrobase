@@ -406,7 +406,8 @@ jobs:
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
-            # uniwind and Tailwind for the browser test of the uniwind adapter.
+            # uniwind and Tailwind for the browser test of the uniwind adapter, and Tailwind for e2e/dev.spec.ts (its
+            # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.

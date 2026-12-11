@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -43,6 +43,17 @@ export async function startDev(port: number, flags: string[], edit?: (app: strin
     }
 }
 
+/** `node_modules` of `app`: a link to each entry of the example's, and `tailwindcss` of the uniwind fixture of the build
+ * crate (the stylesheet of the fixture has Tailwind), as the Rust harness `crates/ferrobase/tests/common/dev.rs` does. */
+function linkModules(app: string) {
+    const modules = join(app, 'node_modules')
+    mkdirSync(modules)
+    for (const name of readdirSync(join(root, 'example/node_modules'))) {
+        symlinkSync(join(root, 'example/node_modules', name), join(modules, name))
+    }
+    symlinkSync(join(root, 'crates/ferrobase-build/tests/fixture-uniwind/node_modules/tailwindcss'), join(modules, 'tailwindcss'))
+}
+
 /** The body of `startDev` in its two directories; `remove` deletes them. A failure stops the server first. */
 async function startIn(
     work: string,
@@ -54,7 +65,7 @@ async function startIn(
 ): Promise<DevServer> {
     const app = join(work, 'app')
     cpSync(fixture, app, { recursive: true })
-    symlinkSync(join(root, 'example/node_modules'), join(app, 'node_modules'))
+    linkModules(app)
     edit?.(app)
     const args = ['dev', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--insecure-dev-auth', '--dev-user', testId('alice'), ...flags]
     const child = spawn(join(root, 'target/release/ferrobase'), args, {

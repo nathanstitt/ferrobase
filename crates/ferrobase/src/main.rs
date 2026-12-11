@@ -208,13 +208,15 @@ enum Command {
     /// Serve the app for development, and build it again when a file changes.
     ///
     /// The server listens on 127.0.0.1 only. It watches the app's files, builds only what changed, keeps the web
-    /// output in memory (nothing goes into the app directory or into <data>/web), and tells each open page to load
-    /// the change. A change of server code or of a schema starts the backend again in the process. It is for
-    /// development only: it serves the source text of the app and accepts an unverified user id. Stdout has one JSON
-    /// line for each event (ready, built, failed, backend, applied); the log goes to stderr. A build error of the app
-    /// does not stop the server. SIGINT and SIGTERM stop it in order (the sockets close and the database stops):
-    /// exit 130 or 143. Exit 1: a failure at start that is no build error of the app (a locked data directory, a port
-    /// in use), or a stop that failed. Exit 2: a usage error.
+    /// output in memory (nothing goes into the app directory or into <data>/web), and sends the change to each open
+    /// page: a component change is a hot update with React Fast Refresh (the state of the page stays), a style change
+    /// swaps the stylesheet, and other changes reload the page. A change of server code or of a schema starts the
+    /// backend again in the process. It is for development only: it serves the source text of the app and accepts an
+    /// unverified user id. Stdout has one JSON line for each event (ready, built, failed, backend, applied); the log
+    /// goes to stderr. A build error of the app does not stop the server. SIGINT and SIGTERM stop it in order (the
+    /// sockets close and the database stops): exit 130 or 143. A second signal exits at once with the same code.
+    /// Exit 1: a failure at start that is no build error of the app (a locked data directory, a port in use), or a
+    /// stop that failed. Exit 2: a usage error.
     Dev {
         /// The app directory.
         #[arg(long)]
@@ -231,7 +233,8 @@ enum Command {
         /// Add this user to `users` at start when it is missing, as for `serve`. Only with --insecure-dev-auth.
         #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
         dev_user: Vec<DevUser>,
-        /// A JavaScript change gives a full reload of the page. A style change still gives a stylesheet update.
+        /// No React Fast Refresh: a JavaScript change gives a full reload of the page. A style change still gives a
+        /// stylesheet update.
         #[arg(long)]
         no_fast_refresh: bool,
         /// Read the file system at an interval, for a file system that gives no change events.
