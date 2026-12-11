@@ -1428,6 +1428,8 @@ pub struct Database {
     writer: Sender<WriterCommand>,
     writer_thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
+    /// The writer's clock (`Options::clock`).
+    clock: Arc<dyn Clock>,
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -2228,6 +2230,7 @@ impl Database {
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
         let wait_for_disk = options.wait_for_disk;
+        let clock = options.clock.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -2256,7 +2259,13 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
+        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers), clock })
+    }
+
+    /// The time of the writer's clock, in milliseconds since the Unix epoch: the clock that stamps a write key and that the trim reads.
+    #[must_use]
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
     }
 
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns

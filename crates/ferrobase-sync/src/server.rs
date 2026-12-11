@@ -1902,8 +1902,14 @@ impl Connection {
             return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
         };
         let (registration, commits) = self.hub.register(self.id);
-        let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
-        let (seq, database_id) = match read {
+        // The time is read after the sequence number: a write key that the client got before this `ready` has a
+        // time at or before it.
+        let read = blocking(move || {
+            let seq = database.seq()?;
+            Ok::<_, QueryError>((seq, database.now_ms(), database.database_id()?))
+        })
+        .await;
+        let (seq, time, database_id) = match read {
             Ok(Ok(read)) => read,
             Ok(Err(failure)) => {
                 tracing::error!(error = %failure, "cannot read the sequence number");
@@ -1933,7 +1939,7 @@ impl Connection {
         self.places.user = Some(user_slot);
         self.new_commits = Some(commits);
         // `ready` names the version of the `hello`: the connection is answered in it.
-        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
+        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, time, limits: self.hub.wire_limits() }]
     }
 
     /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it

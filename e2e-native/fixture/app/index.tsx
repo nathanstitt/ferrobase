@@ -59,6 +59,12 @@ export default function Home() {
             <Link testID="go-worklet" href="/worklet">
                 <Text>Worklet</Text>
             </Link>
+            <Link testID="go-sqlite" href="/sqlite">
+                <Text>SQLite</Text>
+            </Link>
+            <Link testID="go-queue" href="/queue">
+                <Text>Queue</Text>
+            </Link>
         </View>
     )
 }

@@ -6,18 +6,24 @@
 #   JAVA_HOME=<JDK 17> e2e-native/run.sh ios
 #   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
-# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 (q6 = the 13 uniwind
-# steps; memo = the React Compiler lab page with the compiler on, then with the compiler off).
+# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue (q6 = the 13
+# uniwind steps; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two
+# steps of op-sqlite, the second after a stop of the app; queue = two steps of the offline write queue on SQLite:
+# writes with no server, then a start of the app with the runner's server).
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
-# node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), and the release binary of
-# e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
+# node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), the example's node_modules (the flow queue
+# serves example/), and the release binary of e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and
+# lib/android.sh (environment variables there).
 #
 # What it does:
 #  1. Builds target/release/ferrobase when a source of crates/ or the Hermes compiler is newer than it.
 #  2. Runs `ferrobase fingerprint` and `ferrobase build-native` for the fixture with PATH=/usr/bin:/bin and no other
-#     environment than TMPDIR and FERROBASE_PUBLIC_E2E_NONCE (it stops when node, bun, deno, npm, npx or pnpm is on
-#     that PATH): no Node in the build. The nonce is new for each run; the build inlines it into the bundle's code,
-#     and the app logs it in its start line: so the checks prove that the running app executes THIS run's bundle.
+#     environment than TMPDIR, FERROBASE_PUBLIC_E2E_NONCE and FERROBASE_PUBLIC_E2E_SERVER (it stops when node, bun,
+#     deno, npm, npx or pnpm is on that PATH): no Node in the build. The nonce is new for each run; the build inlines
+#     it into the bundle's code, and the app logs it in its start line: so the checks prove that the running app
+#     executes THIS run's bundle. The server value is the WebSocket address of the server of the flow queue: the
+#     port of the runner's relay (lib/relay.py, bound at the start and held to the end), on the host's loopback as
+#     the device reaches it.
 #     It runs `build-native` two times: with React Compiler on (the bundle of every step) and with
 #     `--no-react-compiler` (the bundle of the step memo-off only). The JSON of each build must show its state.
 #  3. Stale check of the binary: the binary and its record (bin/<binary>.record, written by build-binaries.sh,
@@ -83,6 +89,9 @@ source "$HERE/lib/record.sh"
 expected_checks() {
     case "$1" in
         smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 5 ;;
+        sqlite | sqlite-again) echo 6 ;;
+        queue-write) echo 8 ;;
+        queue-read) echo 9 ;;
         styled | depfix | location-ios | location-android | q6-system-light | q6-ocean-system-dark | q6-ocean-system-light \
             | q6-system | q6-hold | q6-disabled) echo 4 ;;
         assets | q6-system-dark) echo 10 ;;
@@ -93,11 +102,12 @@ expected_checks() {
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6)
-EXPECTED_STEPS_ALL=24
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite queue)
+EXPECTED_STEPS_ALL=28
 # 8 checks before the device (bytecode, native.json, warnings, React Compiler on, the build with the compiler off,
-# binary record, the copy, the copy with the compiler off), 198 of the 24 steps, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=210
+# binary record, the copy, the copy with the compiler off), 231 of the 28 steps, 1 that the server of the flow queue
+# was ready, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=244
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -141,10 +151,96 @@ else
     echo "target/release/ferrobase is newer than its sources"
 fi
 
+# The server of the flow queue. The build inlines its address, so the address must exist before the build, and no
+# server may run before the step queue-read. The relay (lib/relay.py) binds port 0 at the start of the run, prints
+# the port that it got, and holds it to the end: no other process can take it. Until the server is ready it closes
+# each connection at once (a host with no server); then it relays to the server's own port (`--port 0`, read from
+# the server's ready line), which the runner writes into the relay's target file.
+QUEUE_RELAY_PID=
+QUEUE_SERVER_PID=
+QUEUE_DRAIN_PID=
+QUEUE_TARGET="$RUN/queue-relay.target"
+# queue_relay_start: starts the relay and reads its port (the first line of its output: an event) into QUEUE_PORT.
+queue_relay_start() {
+    local fifo="$RUN/queue-relay.fifo"
+    rm -f "$QUEUE_TARGET"
+    mkfifo "$fifo"
+    python3 -I "$HERE/lib/relay.py" "$QUEUE_TARGET" > "$fifo" 2> "$RUN/queue-relay.err" &
+    QUEUE_RELAY_PID=$!
+    exec 4< "$fifo"
+    IFS= read -r QUEUE_PORT <&4 || QUEUE_PORT=
+    exec 4<&-
+    case "$QUEUE_PORT" in '' | *[!0-9]*) return 1 ;; esac
+}
+queue_relay_stop() {
+    if [ -n "$QUEUE_RELAY_PID" ]; then
+        kill "$QUEUE_RELAY_PID" 2> /dev/null || true
+        wait "$QUEUE_RELAY_PID" 2> /dev/null || true
+        QUEUE_RELAY_PID=
+    fi
+}
+# queue_server_start: starts `ferrobase serve` of the example app (a new data directory, port 0) and waits for its
+# ready line on stdout (an event: the line, or the end of the server's output when it exits first); then the relay
+# forwards to the port of that line. Its output: queue-server.log and queue-server.err in $RUN.
+queue_server_start() {
+    local data fifo="$RUN/queue-server.fifo" line ready= port
+    data=$(mktemp -d "${TMPDIR:-/tmp}/ferrobase-queue-XXXXXX") || return 1
+    echo "$data" > "$RUN/queue-server.data"
+    mkfifo "$fifo"
+    # --allow-origin: React Native on Android sends the endpoint's own origin (`http://10.0.2.2:<relay port>`) in the
+    # upgrade, and the server lets in only localhost origins and the ones that this flag names.
+    "$FB" serve --app "$REPO/example" --data "$data" --port 0 --insecure-dev-auth \
+        --allow-origin "http://$HOST_LOOPBACK:$QUEUE_PORT" \
+        --dev-user 0616C696365000000000000000 > "$fifo" 2> "$RUN/queue-server.err" &
+    QUEUE_SERVER_PID=$!
+    echo "  waiting for the ready line of the server (pid $QUEUE_SERVER_PID; $RUN/queue-server.err)"
+    exec 3< "$fifo"
+    while IFS= read -r line <&3; do
+        echo "$line" >> "$RUN/queue-server.log"
+        case "$line" in *'"event":"ready"'*) ready=1; break ;; esac
+    done
+    if [ -z "$ready" ]; then
+        exec 3<&-
+        return 1
+    fi
+    # The rest of the server's output, so that a later line never blocks it.
+    cat <&3 >> "$RUN/queue-server.log" &
+    QUEUE_DRAIN_PID=$!
+    exec 3<&-
+    port=$(sed -n 's/.*"url":"http:\/\/127\.0\.0\.1:\([0-9]*\)".*/\1/p' <<< "$line")
+    [ -n "$port" ] || return 1
+    QUEUE_SERVER_PORT=$port
+    # A whole file at once: the relay reads it at each new connection.
+    echo "$port" > "$QUEUE_TARGET.tmp"
+    mv "$QUEUE_TARGET.tmp" "$QUEUE_TARGET"
+}
+# queue_server_stop: the relay closes new connections again; the server ends (SIGTERM); its data directory goes.
+queue_server_stop() {
+    rm -f "$QUEUE_TARGET"
+    if [ -n "$QUEUE_SERVER_PID" ]; then
+        kill "$QUEUE_SERVER_PID" 2> /dev/null || true
+        wait "$QUEUE_SERVER_PID" 2> /dev/null || true
+        QUEUE_SERVER_PID=
+    fi
+    if [ -n "$QUEUE_DRAIN_PID" ]; then
+        wait "$QUEUE_DRAIN_PID" 2> /dev/null || true
+        QUEUE_DRAIN_PID=
+    fi
+    if [ -f "$RUN/queue-server.data" ]; then
+        rm -rf "$(cat "$RUN/queue-server.data")"
+        rm -f "$RUN/queue-server.data"
+    fi
+}
+trap 'queue_server_stop; queue_relay_stop' EXIT
+
 echo "== fingerprint and build-native (PATH=/usr/bin:/bin, no Node)"
 NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 [ ${#NONCE} = 16 ] || fail_setup "no nonce from /dev/urandom"
-BUILD_ENV=(env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" FERROBASE_PUBLIC_E2E_NONCE="$NONCE")
+queue_relay_start || fail_setup "the relay of the flow queue gave no port: $(cat "$RUN/queue-relay.err")"
+echo "the relay of the flow queue listens on port $QUEUE_PORT"
+QUEUE_SERVER="ws://$HOST_LOOPBACK:$QUEUE_PORT/ws"
+BUILD_ENV=(env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" FERROBASE_PUBLIC_E2E_NONCE="$NONCE"
+    FERROBASE_PUBLIC_E2E_SERVER="$QUEUE_SERVER")
 RV=$("${BUILD_ENV[@]}" "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM" 2> "$RUN/fingerprint.err") \
     || fail_setup "ferrobase fingerprint failed: $(cat "$RUN/fingerprint.err")"
 "${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle" \
@@ -161,27 +257,37 @@ PY
 read -r BUNDLE_ID BYTECODE MANIFEST_ID MANIFEST_RV <<< "$(head -1 <<< "$BUILD_FACTS")"
 WARNINGS=$(grep '^warning ' <<< "$BUILD_FACTS" | cut -d' ' -f2- | sort || true)
 echo "fingerprint $RV, bundle id $BUNDLE_ID, bytecode $BYTECODE, nonce $NONCE"
-[ "$BYTECODE" = 99 ] && record ok "build-native: bytecode 99" || record FAIL "build-native: bytecode $BYTECODE (want 99)"
-[ "$MANIFEST_ID" = "$BUNDLE_ID" ] && [ "$MANIFEST_RV" = "$RV" ] \
-    && record ok "native.json: bundle id $MANIFEST_ID and fingerprint $MANIFEST_RV" \
-    || record FAIL "native.json: bundle id $MANIFEST_ID / fingerprint $MANIFEST_RV (want $BUNDLE_ID / $RV)"
-[ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ] \
-    && record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))" \
-    || record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+if [ "$BYTECODE" = 99 ]; then
+    record ok "build-native: bytecode 99"
+else
+    record FAIL "build-native: bytecode $BYTECODE (want 99)"
+fi
+if [ "$MANIFEST_ID" = "$BUNDLE_ID" ] && [ "$MANIFEST_RV" = "$RV" ]; then
+    record ok "native.json: bundle id $MANIFEST_ID and fingerprint $MANIFEST_RV"
+else
+    record FAIL "native.json: bundle id $MANIFEST_ID / fingerprint $MANIFEST_RV (want $BUNDLE_ID / $RV)"
+fi
+if [ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ]; then
+    record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))"
+else
+    record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+fi
 # The second bundle, for the step memo-off: the same sources, nonce and fingerprint, with React Compiler off.
 "${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle-off" \
     --fingerprint "$RV" --no-react-compiler --json > "$RUN/build-off.json" 2> "$RUN/build-off.err" \
     || fail_setup "ferrobase build-native --no-react-compiler failed: $(grep -E '^error' "$RUN/build-off.err" | head -5)"
 # Two lines: the result of the check of each build's React Compiler report (`ok <text>` or `FAIL <text>`), then the
-# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly three functions:
-# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import) and Q6 (a ref in render).
-# So the components of app/worklet.tsx and the other parents of the lab page are compiled.
+# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly five functions:
+# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import), Q6 (a ref in render),
+# and Depfix and LocationScreen (each uses a catch parameter: the build's catch rule, README "Known limits").
+# So the components of app/worklet.tsx, app/sqlite.tsx and the other parents of the lab page are compiled.
 COMPILER_FACTS=$(python3 -I - "$RUN/build.json" "$RUN/build-off.json" <<'PY'
 import json, sys
 on, off = (json.load(open(path)) for path in sys.argv[1:])
 report, off_report = on['reactCompiler'], off['reactCompiler']
 skipped = sorted((s['file'], s.get('name')) for s in report['skipped'])
-want = [('app/index.tsx', 'Home'), ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
+want = [('app/depfix.tsx', 'Depfix'), ('app/index.tsx', 'Home'), ('app/location.tsx', 'LocationScreen'),
+        ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
 if report['state'] == 'on' and report['compiledFiles'] > 0 and report['failedFiles'] == 0 and skipped == want:
     print(f"ok build-native: React Compiler on, {report['compiledFiles']} files, skipped {skipped}")
 else:
@@ -228,6 +334,8 @@ record ok "the copy with the compiler off holds its bundle.hbc (byte for byte), 
 
 echo "== device"
 cleanup() {
+    queue_server_stop
+    queue_relay_stop
     log_reader_stop
     if [ -n "${DEVICE:-}" ]; then
         appearance light 2> /dev/null || true
@@ -441,6 +549,36 @@ memo_steps() {
     fi
 }
 
+# Spike S4, part 1 (docs/plans/2026-12-07-sync-2c-offline.md, Task 4): op-sqlite stores rows that stay over a stop of
+# the app. The first step starts with no app data; the second stops the app and starts it with its data.
+sqlite_steps() {
+    step sqlite sqlite 1 -- 'line:^\[fixture\] sqlite rows=0 last=0 journal=wal$' 'line:^\[fixture\] sqlite added n=2$'
+    step sqlite-again sqlite-again 1 -- 'line:^\[fixture\] sqlite rows=1 last=2 journal=wal$' \
+        'line:^\[fixture\] sqlite added n=3$'
+}
+
+# Spike S4, part 2 (docs/plans/2026-12-07-sync-2c-offline.md, Task 19): the offline write queue on SQLite. The step
+# queue-write makes two writes with no server and stops the app (its flow); the runner then starts the server; the
+# step queue-read starts the app with its data. The rows of the subscription come only from the server, so `rows=2`
+# with the two titles proves that the stored writes reached it, each one time.
+queue_steps() {
+    step queue-write queue-write 1 -- 'line:^\[fixture\] queue entries=2 mode=persistent socket=(connecting|closed)$' \
+        'line:^\[fixture\] queue stored=2$' 'noline:^\[fixture\] queue rows=' 'noline:^\[fixture\] queue error'
+    [ -z "$STOPPED" ] || return 0
+    if queue_server_start; then
+        record ok "queue: the server of example/ is ready on port $QUEUE_SERVER_PORT, behind the relay on port $QUEUE_PORT"
+    else
+        record FAIL "queue: the server ended before its ready line: $(tail -3 "$RUN/queue-server.err" | tr '\n' ' ')(see $RUN/queue-server.err); queue-read does not run"
+        queue_server_stop
+        return 0
+    fi
+    # The first status line after the load has the two stored writes; the last, after the server's answers, none.
+    step queue-read queue-read 1 -- 'line:^\[fixture\] queue entries=2 mode=persistent socket=(connecting|open)$' \
+        'line:^\[fixture\] queue entries=0 mode=persistent socket=open$' 'line:^\[fixture\] queue rows=2$' \
+        'line:^\[fixture\] queue titles=native 1,native 2$' 'noline:^\[fixture\] queue error'
+    queue_server_stop
+}
+
 run_flow() {
     case "$1" in
         smoke) step smoke smoke 1 -- 'line:^\[fixture\] env FIXTURE_NOT_SET=undefined$' ;;
@@ -455,7 +593,9 @@ run_flow() {
         location) step "location-$PLATFORM" "location-$PLATFORM" 1 -- ;;
         deep-link) step deep-link deep-link 1 -- 'noline:^\[fixture-gesture\] err' ;;
         q6) q6_steps ;;
-        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix memo worklet location deep-link q6)" ;;
+        sqlite) sqlite_steps ;;
+        queue) queue_steps ;;
+        *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]})" ;;
     esac
 }
 
@@ -472,12 +612,14 @@ echo "== the whole log"
 for log in ${STEP_LOGS[@]+"${STEP_LOGS[@]}"}; do cat "$log" >> "$RUN/steps/all.log"; done
 check_lines all "$RUN/steps/all.log" "noline:$ERRORS" "count:$LAUNCHES:^\\[fixture\\] start " \
     "every:^\\[fixture\\] start ::$ANY_START_LINE"
-[ "$STEPS_RUN" -gt 0 ] && record ok "$STEPS_RUN steps ran" || record FAIL "no step ran"
+if [ "$STEPS_RUN" -gt 0 ]; then record ok "$STEPS_RUN steps ran"; else record FAIL "no step ran"; fi
 if [ "${FLOWS[*]}" = "${ALL_FLOWS[*]}" ]; then
     CHECKS=$(grep -c '^  \(ok\|FAIL\)' "$RESULT" || true)
-    [ "$STEPS_RUN" = "$EXPECTED_STEPS_ALL" ] && [ "$CHECKS" = "$EXPECTED_CHECKS_ALL" ] \
-        && record ok "a whole run: $STEPS_RUN steps and $CHECKS checks" \
-        || record FAIL "a whole run: $STEPS_RUN steps and $CHECKS checks, want $EXPECTED_STEPS_ALL steps and $EXPECTED_CHECKS_ALL checks"
+    if [ "$STEPS_RUN" = "$EXPECTED_STEPS_ALL" ] && [ "$CHECKS" = "$EXPECTED_CHECKS_ALL" ]; then
+        record ok "a whole run: $STEPS_RUN steps and $CHECKS checks"
+    else
+        record FAIL "a whole run: $STEPS_RUN steps and $CHECKS checks, want $EXPECTED_STEPS_ALL steps and $EXPECTED_CHECKS_ALL checks"
+    fi
 fi
 
 OK=$(grep -c '^  ok' "$RESULT" || true)

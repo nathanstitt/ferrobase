@@ -1266,8 +1266,8 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 #[tokio::test]
 async fn a_hello_with_protocol_1_to_5_gets_unsupported_protocol() {
     let server = serve().await;
-    // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub`. No
-    // server serves two of them.
+    // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub` and
+    // `ready.time`. No server serves two of them.
     for protocol in [1, 2, 3, 4, 5] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;

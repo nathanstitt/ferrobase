@@ -256,6 +256,15 @@ fn each_insert_update_cascade_and_set_null_row_gets_the_commit_number_and_each_d
 }
 
 #[test]
+fn now_ms_is_the_clock_of_the_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, _) = open_clocked(dir.path(), 1_765_065_600_000);
+    assert_eq!(db.now_ms(), 1_765_065_600_000);
+    clock.set(1_765_065_600_000 + 90_000);
+    assert_eq!(db.now_ms(), 1_765_065_690_000);
+}
+
+#[test]
 fn a_failed_batch_leaves_no_seq_change_and_no_tombstone() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _clock, commits) = open_clocked(dir.path(), 1_000);

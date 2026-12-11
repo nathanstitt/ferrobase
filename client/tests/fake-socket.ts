@@ -1,6 +1,8 @@
 // A socket object with only what `connect` uses, for `connect({ webSocketFactory })`. The test
 // fires each event itself, so the order of `open`, `error`, `close` and frames is exact.
 
+import { PROTOCOL_VERSION } from '../src/protocol.ts'
+
 type Listener = (event: Event) => void
 
 /**
@@ -133,7 +135,10 @@ export const LIMITS = {
     rateBurst: 200,
 }
 
-/** A `ready` frame of protocol 6, with the fields that the client reads. */
-export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS): object {
-    return { t: 'ready', protocol: 6, seq, schemaVersion: 'b'.repeat(32), session, resumed, limits }
+/** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */
+export const READY_TIME = 1_800_000_000_000
+
+/** A `ready` frame of the client's protocol, with the fields that the client reads. */
+export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS, time = READY_TIME): object {
+    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, limits }
 }

@@ -1,4 +1,5 @@
-import { type Browser, expect, type Page, test as base } from '@playwright/test'
+import { type BrowserContext, expect, type Page, test as base } from '@playwright/test'
+import { contextList } from './contexts'
 import { testId } from './test-id'
 
 interface Opened {
@@ -7,21 +8,22 @@ interface Opened {
 }
 
 // As in notes.spec.ts: each test collects the page errors and console errors of the pages it opens, and the fixture
-// asserts that the list is empty when the test ends.
+// asserts that the list is empty when the test ends, after it closed their contexts.
 const test = base.extend<{ open: (user: string) => Promise<Page> }>({
-    open: async ({ browser }, use) => {
+    open: async ({ browser }, use, testInfo) => {
+        const contexts = contextList()
         const opened: Opened[] = []
         await use(async (user) => {
-            const result = await openPage(browser, user)
+            const result = await openPage(await contexts.newContext(browser), user)
             opened.push(result)
             return result.page
         })
+        await contexts.closeAll(testInfo)
         for (const { errors } of opened) expect(errors).toEqual([])
     },
 })
 
-const openPage = async (browser: Browser, user: string): Promise<Opened> => {
-    const context = await browser.newContext()
+const openPage = async (context: BrowserContext, user: string): Promise<Opened> => {
     const page = await context.newPage()
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))

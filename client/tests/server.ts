@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -34,6 +34,8 @@ export interface TestServer {
      * for this and each later restart.
      */
     restart(options?: ServerOptions): Promise<void>
+    /** Stops the server, gives its data directory a new database id (`ferrobase data new-id --data <dir>`), and starts it again on the same port. */
+    restartWithNewId(): Promise<void>
 }
 
 interface Started {
@@ -122,6 +124,13 @@ export async function startServer(options: ServerOptions = {}): Promise<TestServ
         async restart(options) {
             currentOptions = options ?? currentOptions
             await terminate(current.child)
+            current = await launch(dataDir, port, currentOptions)
+        },
+        async restartWithNewId() {
+            await terminate(current.child)
+            await new Promise<void>((resolveRun, rejectRun) => {
+                execFile(binary, ['data', 'new-id', '--data', dataDir], (error) => (error === null ? resolveRun() : rejectRun(error)))
+            })
             current = await launch(dataDir, port, currentOptions)
         },
     }

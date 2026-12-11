@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
+import { nodeVersionProblem } from './node-version.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
 const example = join(repo, 'example')
@@ -17,6 +18,8 @@ const LEFT_OUT = new Set(['node_modules', 'dist'])
 // (tests/fixtures/keyprop/schema.ts), with links and a read rule for the property test of key subscriptions. Their
 // migrations are generated here by the binary, as an app developer would make them.
 export default function setup(): () => void {
+    const problem = nodeVersionProblem(process.versions.node)
+    if (problem !== null) throw new Error(problem)
     const copyRoot = mkdtempSync(join(tmpdir(), 'ferrobase-example-'))
     const app = join(copyRoot, 'example')
     cpSync(example, app, { recursive: true, filter: (source) => !LEFT_OUT.has(relative(example, source)) })

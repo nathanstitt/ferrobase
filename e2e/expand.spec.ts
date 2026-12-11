@@ -1,4 +1,5 @@
 import { type Browser, expect, type Page, test, type WebSocket } from '@playwright/test'
+import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
 import { testId } from './test-id'
 
@@ -49,16 +50,17 @@ interface Opened {
 }
 
 const proxies: Proxy[] = []
-const opened: Opened[] = []
+const contexts = contextList()
 
-test.afterEach(async () => {
+// The pages close before the proxies: a proxy that closes first makes each page behind it connect again to a closed port.
+test.afterEach(async ({}, testInfo) => {
+    await contexts.closeAll(testInfo)
     for (const proxy of proxies.splice(0)) await proxy.close()
-    for (const { page } of opened.splice(0)) await page.context().close()
 })
 
 /** Opens a page of `user` at `base` in its own context, and records its errors and the frames of each of its WebSockets. */
 async function open(browser: Browser, base: string, user: string): Promise<Opened> {
-    const page = await (await browser.newContext()).newPage()
+    const page = await (await contexts.newContext(browser)).newPage()
     const errors: string[] = []
     const sockets: Socket[] = []
     page.on('pageerror', (error) => errors.push(error.message))
@@ -77,9 +79,7 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
     })
     await page.goto(`${base}/?user=${user}`)
     await expect(page.getByTestId('notes-count')).toBeVisible()
-    const result = { page, user, errors, sockets }
-    opened.push(result)
-    return result
+    return { page, user, errors, sockets }
 }
 
 /** Opens a page of `user` through a new proxy that the test can cut. */

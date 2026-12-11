@@ -65,6 +65,35 @@ describe('the frame gate', () => {
         expect(gate.held()).toEqual([])
     })
 
+    it('inject gives the client a frame that the server never sent: the answer of a write that waits on the uplink', async () => {
+        const gate = new FrameGate({ pass: () => true, holdWrites: true })
+        const connection = open(gate)
+        const written = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('gateinj', 'alice') }])
+        const sent = await gate.nextSent(isType('write'))
+        expect(gate.uplinkCount()).toBe(1)
+        gate.inject({ t: 'writeResult', id: sent.frame.id, ok: false, error: { code: 'rule_denied', message: 'given by the test' } })
+        await expect(written).rejects.toMatchObject({ code: 'rule_denied' })
+        expect(gate.delivered.at(-1)?.frame).toMatchObject({ t: 'writeResult', ok: false })
+        // The server never got the write: the frame still waits on the uplink.
+        expect(gate.uplinkCount()).toBe(1)
+    })
+
+    it('inject refuses an answer that the server could not send: a seq that it never committed, or an id that is not the first write on the uplink', async () => {
+        const gate = new FrameGate({ pass: () => true, holdWrites: true })
+        const connection = open(gate)
+        const first = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('gateinj2', 'alice') }])
+        connection.write([{ op: 'insert', collection: 'notes/notes', row: note('gateinj3', 'alice') }]).catch(() => undefined)
+        const sent = await gate.nextSent(isType('write'))
+        const second = await gate.nextSent((frame) => frame.t === 'write' && frame.id !== sent.frame.id)
+        const ready = gate.delivered.find((held) => held.frame.t === 'ready')
+        const committed = Number(ready?.frame.seq)
+        expect(() => gate.inject({ t: 'writeResult', id: sent.frame.id, ok: true, seq: committed + 1000 })).toThrow(/never committed/)
+        expect(() => gate.inject({ t: 'writeResult', id: second.frame.id, ok: false, error: { code: 'storage', message: 'x' } })).toThrow(/first write/)
+        // The positive control: the answer of the first write, at a number that the server has.
+        gate.inject({ t: 'writeResult', id: sent.frame.id, ok: false, error: { code: 'rule_denied', message: 'given by the test' } })
+        await expect(first).rejects.toMatchObject({ code: 'rule_denied' })
+    })
+
     it('passes the frames of the client at once: a write reaches the server while its answer waits in the gate', async () => {
         const gate = new FrameGate()
         const connection = open(gate)

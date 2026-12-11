@@ -98,8 +98,8 @@
     "example/app/index.tsx": {
         "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
         "text": {
-            "rust": [2, 12, 21, 5, 2, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 75],
-            "babel": [2, 12, 21, 5, 2, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 75],
+            "rust": [11, 18, 1, 2, 12, 22, 5, 2, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 104],
+            "babel": [11, 18, 1, 2, 12, 22, 5, 2, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 104],
             "lines": [
                 "rust: function useSyncProblem(): string {",
                 "babel: function useSyncProblem() {",
@@ -108,7 +108,7 @@
                 "rust: function useCountProblem(): string {",
                 "babel: function useCountProblem() {"
             ],
-            "rust_hash": "0c1765024d2a47c6"
+            "rust_hash": "dbe06cb820a8790a"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {
@@ -1116,6 +1116,15 @@
                 "babel: return t3;"
             ],
             "rust_hash": "5f0f1c2d215a43bf"
+        }
+    },
+    "e2e-native/fixture/app/queue.tsx": {
+        "reason": "A compound assignment as a statement in a closure (`stored += 1` in the storage callback of the effect): the plugin prints it as `stored = stored + 1;` and then the assignment's value as a statement of its own (`stored;`), which reads the variable and does nothing; the crate leaves that statement out. The memo caches are the same. No effect at run time. Not checked whether a later plugin revision prints it.",
+        "text": {
+            "rust": [6, 15],
+            "babel": [6, 15],
+            "lines": ["babel: stored;"],
+            "rust_hash": "c052973ec5d24cb0"
         }
     }
 }

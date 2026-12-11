@@ -367,7 +367,12 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                     if (asked === pending) {
                         pending = null
                         settle(asked, error)
-                        if (!isReady && !failed) {
+                        if (!isReady && !failed && error.code === 'closed') {
+                            // The app closed the connection (2c spec correction 32): the collection is ready with no rows
+                            // and no error. A failed first load fails its live queries, and TanStack DB logs each one.
+                            failed = true
+                            ready()
+                        } else if (!isReady && !failed) {
                             // The first text was refused: the collection has no rows and never will.
                             failed = true
                             fail(error)

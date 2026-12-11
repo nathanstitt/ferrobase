@@ -8,15 +8,20 @@ use serde::{Deserialize, Serialize};
 /// subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer), and a `sub` must have
 /// exactly one of `where` and `keys`. Version 5 reads a filter with three values: a comparison with a
 /// field that is null is unknown, `_is_null` is the only test for null, and a null literal is refused.
-/// Version 6 adds full-text search (1d spec, sections 8 and 13): the `search` member of `sub`, the key
-/// `_snippets` of a row, the member `ignored` of `snapshot`, the code `invalid_search` and the limit name
-/// `search` of `too_many_rows`.
+/// Version 6 holds the additions of three parts; no release speaks 6 yet, so none of them changes the number:
+/// - 1d, full-text search (1d spec, sections 8 and 13): the `search` member of `sub`, the key `_snippets` of a
+///   row, the member `ignored` of `snapshot`, the code `invalid_search` and the limit name `search` of
+///   `too_many_rows`;
+/// - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
+/// - 3a, the JS runtime (not merged yet): the `field` and the `reason` of the error of a failed write, the write
+///   codes `rejected`, `server_error` and `server_busy`.
 pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
 /// which this server does not read; in version 3 a `sub` could leave out `where`. Version 4 used two
-/// values for null. Version 5 has no search.
+/// values for null. Version 5 has no search, and a client of version 5 cannot read `ready.time`, which its
+/// write queue needs.
 pub const MIN_PROTOCOL_VERSION: u32 = 6;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
@@ -566,6 +571,8 @@ pub enum ServerMessage {
         session: String,
         /// True when the `hello`'s `resume` equals `session`.
         resumed: bool,
+        /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
+        time: i64,
         /// The limits of this server that a client can use.
         limits: WireLimits,
     },

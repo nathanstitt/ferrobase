@@ -19,8 +19,10 @@
 # The native app name is `Fixture` in two places that must agree: native.app.name in vite.config.ts (One's
 # prebuild) and ferrobase.nativeAppName in package.json (build-native); crates/ferrobase-build/tests/native.rs
 # checks it. The scheme is `ferrobasefixture`, the bundle identifier `org.ferrobase.e2e.fixture`.
-# Not in this script: the update URL (no updates are served; part 5c) and the Android network config by build
-# type (open decision): the Android binary has the network config of One's generated project.
+# Not in this script: the update URL (no updates are served; part 5c). The Android binary gets the fixture's network
+# security config (fixture/e2e-network/network_security_config.xml): cleartext only to 10.0.2.2 and localhost, for
+# the local test server of the flow `queue` of run.sh (plain ws:// on the host). FOR THE FIXTURE ONLY: a product
+# binary or template must not copy it; production apps use wss://.
 set -euo pipefail
 
 PLATFORM="${1:-}"
@@ -107,6 +109,12 @@ EMBEDDED="{\"id\":\"$BUNDLE_ID\",\"createdAt\":\"$CREATED_AT\",\"runtimeVersion\
 step "one prebuild --platform $PLATFORM"
 # vite.config.ts reads the runtimeVersion from FIXTURE_RUNTIME_VERSION (the fingerprint hashes vite.config.ts).
 FIXTURE_RUNTIME_VERSION="$RV" pnpm exec one prebuild --platform "$PLATFORM"
+if [ "$PLATFORM" = android ]; then
+    step "the fixture's network security config (test server only; see the header)"
+    mkdir -p "$FIXTURE/android/app/src/main/res/xml"
+    cp "$FIXTURE/e2e-network/network_security_config.xml" "$FIXTURE/android/app/src/main/res/xml/network_security_config.xml"
+    python3 -I "$HERE/lib/android-network-config.py" set "$FIXTURE/android/app/src/main/AndroidManifest.xml"
+fi
 
 START=$(date +%s)
 if [ "$PLATFORM" = ios ]; then
@@ -164,7 +172,9 @@ GRADLE
         mkdir -p "app/src/main/res/$(basename "$dir")"
         cp "$dir"/* "app/src/main/res/$(basename "$dir")/"
     done
-    { ./gradlew generateCodegenArtifactsFromSchema && ./gradlew --init-script "$INIT" assembleRelease; } \
+    # --no-daemon: each build runs in a new JVM; a daemon of an earlier build keeps its heap (the clean rule above
+    # deletes Gradle's state on the disk; this one leaves none in memory).
+    { ./gradlew --no-daemon generateCodegenArtifactsFromSchema && ./gradlew --no-daemon --init-script "$INIT" assembleRelease; } \
         > "$LOGS/android-gradle.log" 2>&1 \
         || { grep -E "error|FAILURE|What went wrong" -A3 "$LOGS/android-gradle.log" | head -40; exit 1; }
     grep -q "Task :app:createBundleReleaseJsAndAssets SKIPPED" "$LOGS/android-gradle.log" \
@@ -189,10 +199,11 @@ GRADLE
             || { echo "error: the APK has no $kind resource for $asset" >&2; exit 1; }
     done
     # The manifest first (an aapt2 failure stops the script), then the test of its text.
-    MANIFEST_TREE=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$DST")
-    case "$MANIFEST_TREE" in
+    "$AAPT2" dump xmltree --file AndroidManifest.xml "$DST" > "$LOGS/android-manifest-tree.txt"
+    case "$(cat "$LOGS/android-manifest-tree.txt")" in
         *dev.onejs.updates.url*) echo "error: the APK has an update URL" >&2; exit 1 ;;
     esac
+    python3 -I "$HERE/lib/android-network-config.py" check "$LOGS/android-manifest-tree.txt"
 fi
 echo "native build: $(( $(date +%s) - START )) s"
 

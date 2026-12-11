@@ -1,0 +1,12 @@
+# Spike S4, part 2 (app/queue.tsx), after queue-write.yaml and with the runner's server: start the app with its data.
+# The queue loads the two stored writes and sends them; the server applies them, and the subscription of notes/notes
+# shows its two rows.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: false
+- tapOn:
+    id: "go-queue"
+- assertVisible: "entries:0 mode:persistent"
+- assertVisible: "rows:2"
+- runFlow: mark.yaml

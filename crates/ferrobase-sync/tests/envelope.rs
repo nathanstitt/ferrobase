@@ -3,9 +3,12 @@ use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Options, PackageNam
 use ferrobase_sync::{
     protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, WireLimits},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, session_fingerprint},
-    test_support::{CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestServer, start, start_with_schema_version, test_id},
+    test_support::{
+        CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestClock, TestServer, start, start_with_clock, start_with_schema_version, test_id,
+    },
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 5,
@@ -90,6 +93,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         schema_version: "4be1c0d9a2f37e6b18d5c4a09e7f2b61".into(),
         session: "9f2c41d07a6be3184c55e0a2d7f1b936".into(),
         resumed: true,
+        time: 1_765_065_600_000,
         limits: WireLimits {
             max_frame_bytes: 1_048_576,
             max_limit: 1000,
@@ -105,7 +109,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
+        r#"{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -179,7 +183,31 @@ async fn protocol_6_gets_ready_with_every_field() {
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t"]);
+    assert_eq!(keys, ["limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t", "time"]);
+}
+
+#[tokio::test]
+async fn ready_carries_the_time_of_the_writers_clock() {
+    let clock = TestClock::at(1_765_065_600_000);
+    let server = start_with_clock(SCHEMA, no_hooks(), clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
+    let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
+    let first = ready_of(&server, hello.clone()).await;
+    assert_eq!((first["t"].as_str(), first["time"].as_i64()), (Some("ready"), Some(1_765_065_600_000)), "{first}");
+    clock.advance(Duration::from_secs(90));
+    let second = ready_of(&server, hello).await;
+    assert_eq!((second["t"].as_str(), second["time"].as_i64()), (Some("ready"), Some(1_765_065_690_000)), "{second}");
+}
+
+#[tokio::test]
+async fn protocol_5_gets_unsupported_protocol() {
+    let server = serve().await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    let error = client.next().await;
+    assert_eq!(error["t"], "error", "{error}");
+    assert_eq!(error["code"], "unsupported_protocol", "{error}");
+    assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
+    assert_eq!(client.close_code().await, Some(CLOSE_UNSUPPORTED_PROTOCOL));
 }
 
 #[tokio::test]

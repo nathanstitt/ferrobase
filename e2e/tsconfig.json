@@ -6,7 +6,8 @@
         "target": "es2022",
         "lib": ["dom", "esnext"],
         "skipLibCheck": true,
-        "noEmit": true
+        "noEmit": true,
+        "allowImportingTsExtensions": true
     },
-    "include": ["*.ts"]
+    "include": ["*.ts", "storage/*.ts"]
 }

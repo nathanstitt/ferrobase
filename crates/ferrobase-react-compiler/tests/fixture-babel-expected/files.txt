@@ -90,7 +90,9 @@ e2e-native/fixture/app/location.tsx
 e2e-native/fixture/app/memo.tsx
 e2e-native/fixture/app/native-views.tsx
 e2e-native/fixture/app/q6.tsx
+e2e-native/fixture/app/queue.tsx
 e2e-native/fixture/app/second.tsx
+e2e-native/fixture/app/sqlite.tsx
 e2e-native/fixture/app/styled.tsx
 e2e-native/fixture/app/worklet.tsx
 e2e-native/fixture/lib/app-log.ts
@@ -105,6 +107,9 @@ example/app/_layout.tsx
 example/app/index.tsx
 example/app/memo.tsx
 example/lib/db.ts
+example/lib/latest-load.ts
+example/lib/queue-storage.native.ts
+example/lib/queue-storage.web.ts
 example/lib/render-log.ts
 example/lib/settle.ts
 example/lib/users.ts

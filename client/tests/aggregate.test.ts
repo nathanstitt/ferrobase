@@ -29,7 +29,7 @@ import {
 import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
-import { note, testId, waitFor } from './helpers.ts'
+import { note, stderrLines, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 /** A row without the virtual properties (`$key`, `$origin`, ...) that TanStack DB adds to each row that it gives out. */
@@ -494,13 +494,17 @@ describe('ferrobaseAggregate on a fake socket', () => {
         expect(collection.status).toBe('error')
     })
 
-    it('close() fails an aggregate that waits for its first aggSnapshot with offline (fix pass 2, F6)', async () => {
+    it('close() ends an aggregate that waits for its first aggSnapshot with no groups and no error (fix pass 2, F6: it does not wait for ever); a live query of it writes nothing to stderr', async () => {
         const { connection, collection, preloaded } = byOwner()
-        const rejected = expect(preloaded).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+        const written = stderrLines()
+        const view = createLiveQueryCollection((q) => q.from({ group: collection }))
+        const viewed = view.preload()
         await flush()
         connection.close()
-        await rejected
-        expect(collection.status).toBe('error')
+        await preloaded
+        await viewed
+        expect({ status: collection.status, size: collection.size, view: view.status }).toEqual({ status: 'ready', size: 0, view: 'ready' })
+        expect(written()).toEqual([])
     })
 
     it('a group that does not fit the aggregate fails the collection before it is ready', async () => {

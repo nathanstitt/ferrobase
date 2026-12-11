@@ -12,7 +12,7 @@ import {
     type WriteOp,
 } from '../src/protocol.ts'
 import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, READY_TIME, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
@@ -115,14 +115,14 @@ describe('parseServerMessage', () => {
         ratePerSecond: 50,
         rateBurst: 200,
     }
-    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, limits }
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
-        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'limits']) {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'limits']) {
             const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
@@ -194,6 +194,28 @@ describe('parseServerMessage', () => {
         for (const wrong of [{ since: '57' }, { seq: null }, { rows: [1] }, { deletes: [3] }, { deletes: testId('n2') }, { sub: 9 }]) {
             expect(parseServerMessage(JSON.stringify({ ...delta, ...wrong })), JSON.stringify(wrong)).toBeNull()
         }
+    })
+})
+
+describe('ready (protocol 6)', () => {
+    it('a ready with no time is not valid', () => {
+        // JSON.stringify leaves out a key whose value is undefined.
+        expect(parseServerMessage(JSON.stringify({ ...ready(), time: undefined }))).toBeNull()
+    })
+
+    it('a ready with a time that is not a number is not valid', () => {
+        expect(parseServerMessage(JSON.stringify({ ...ready(), time: 'x' }))).toBeNull()
+    })
+
+    it('a ready with a time that is not finite is not valid', () => {
+        // JSON.parse reads 1e400 as Infinity: a number, but no time.
+        const text = JSON.stringify(ready()).replace(`"time":${READY_TIME}`, '"time":1e400')
+        expect(text).toContain('"time":1e400')
+        expect(parseServerMessage(text)).toBeNull()
+    })
+
+    it('a ready with a time is valid and keeps it', () => {
+        expect(parseServerMessage(JSON.stringify(ready()))).toMatchObject({ t: 'ready', time: READY_TIME })
     })
 })
 

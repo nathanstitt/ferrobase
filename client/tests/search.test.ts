@@ -257,6 +257,25 @@ describe('ferrobaseSearch on a fake socket', () => {
         expect(collection.status).toBe('error')
     })
 
+    it('a_close_while_the_first_text_waits_ends_the_load_with_no_rows_and_no_error', async () => {
+        // 2c spec correction 32 (1d spec 21.3): `close()` ends a `sub` with no first answer with `closed`; the load ends
+        // quietly, so that a mounted live query logs nothing.
+        const { connection, collection, preloaded } = await searching('fox')
+        connection.close()
+        await preloaded
+        expect({ status: collection.status, size: collection.size }).toEqual({ status: 'ready', size: 0 })
+    })
+
+    it('a_close_while_a_later_text_waits_rejects_its_call_with_closed_and_keeps_the_rows', async () => {
+        const { connection, socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const done = collection.utils.search('dog')
+        connection.close()
+        await expect(done).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'closed')
+        expect({ status: collection.status, rows: shown(collection.toArray) }).toEqual({ status: 'ready', rows: [hit('n1')] })
+    })
+
     it('an_error_after_ready_goes_to_health_and_the_rows_stay', async () => {
         const { socket, collection, preloaded } = await searching('fox')
         answer(socket(0), 0, [hit('n1')])

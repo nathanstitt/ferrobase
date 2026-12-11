@@ -11,8 +11,11 @@ import type { Condition } from './wire.ts'
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
  * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
  * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
- * Version 6 adds full-text search (1d spec sections 8 and 13): the `search` of `sub`, the key `_snippets` of a
- * row, the `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`.
+ * Version 6 holds the additions of three parts (no release spoke 6 before them):
+ * - 1d, full-text search (1d spec sections 8 and 13): the `search` of `sub`, the key `_snippets` of a row, the
+ *   `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`;
+ * - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
+ * - 3a, the JS runtime (when it merges): the `field` and `reason` of the error of a failed write, and its codes.
  */
 export const PROTOCOL_VERSION = 6
 
@@ -207,7 +210,17 @@ export interface WireLimits {
 }
 
 export type ServerMessage =
-    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean; limits: WireLimits }
+    | {
+          t: 'ready'
+          protocol: number
+          seq: number
+          schemaVersion: string
+          session: string
+          resumed: boolean
+          /** The server's clock in ms since the Unix epoch, read after `seq`: the queue measures the age of a write key with it. */
+          time: number
+          limits: WireLimits
+      }
     /** The answer to `ping`. */
     | { t: 'pong' }
     /**
@@ -319,6 +332,16 @@ export class FerrobaseError extends Error {
      * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a
      * path that the registered collections cannot follow), `incomplete_connection` (reported once: a wrapper of a
      * connection has no `onReady` or no `onClose`, so the related rows lose retry and recovery).
+     *
+     * The codes of the offline write queue (`connect({ queue })`): `queue_full` (the queue holds `MAX_QUEUE_ENTRIES`
+     * writes or `MAX_QUEUE_BYTES`), `queue_storage` (the storage refused the write, or the open, the load, a removal or
+     * the close failed; also reported one time), `signed_out` (`signOut()` ended the write before the server answered),
+     * `discarded` (the app called `queue.discard`), `closed` (`close()` ended the connection before the server answered;
+     * the write stays in the store; a subscription that waits for its first answer gets it too, and the adapters then
+     * end its load with no rows and no error), `discard_refused` (`queue.discard` of a write that is on the wire), `not_queued`
+     * (`queue.answered` of an object that the queue does not know), and, reported one time through `onProtocolError`:
+     * `queue_unavailable` (no usable storage: the queue runs in `memory` mode), `queue_format` (a store of another
+     * format was deleted) and `queue_purged` (the stores of other users were deleted).
      */
     readonly code: string
     /**
@@ -501,6 +524,8 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 typeof json.schemaVersion === 'string' &&
                 typeof json.session === 'string' &&
                 typeof json.resumed === 'boolean' &&
+                typeof json.time === 'number' &&
+                Number.isFinite(json.time) &&
                 limits
                 ? {
                       t: 'ready',
@@ -509,6 +534,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       schemaVersion: json.schemaVersion,
                       session: json.session,
                       resumed: json.resumed,
+                      time: json.time,
                       limits,
                   }
                 : null
