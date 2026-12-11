@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -42,6 +42,9 @@ use crate::resolve::Tsconfig;
 use crate::routes::{RouteScan, scan_routes_for};
 use crate::uniwind::{NativeStyles, Uniwind};
 use crate::web::{app_name, is_dependency_missing_export};
+
+/// The reason of the reload of a JavaScript change when the engine has no Fast Refresh.
+const NO_FAST_REFRESH: &str = "no Fast Refresh";
 
 /// The options of the native dev build.
 #[derive(Debug, Clone)]
@@ -158,8 +161,12 @@ struct Core {
     engine: DevEngine,
     app: PathBuf,
     platform: Platform,
-    /// Whether the build prepares React Fast Refresh (the option of the start, when the app has the runtime).
-    fast_refresh: bool,
+    /// Whether the build has the refresh code (the preamble and the footers): the option of the start, when the app has
+    /// the runtime. It decides the text of the entry, so it never changes.
+    refresh_code: bool,
+    /// Whether a JavaScript change is a hot update: `refresh_code`, and after the first build exactly one copy of the
+    /// refresh runtime in the bundle (two copies turn it off, with a warning).
+    fast_refresh: AtomicBool,
     /// The plain entry of `start_plain_for_tests`: its engine has no routes to read again.
     plain: bool,
     /// The source of the native entry, shared with the plugin: `full_build` writes it again from the routes.
@@ -347,10 +354,11 @@ impl DevNative {
         self.core.platform
     }
 
-    /// Whether the build prepares React Fast Refresh (the option of the start, when the app has the runtime).
+    /// Whether a JavaScript change is a hot update: the option of the start, the runtime in the app, and one copy of the
+    /// refresh runtime in the bundle. With `false`, each JavaScript change is a reload.
     #[must_use]
     pub fn fast_refresh(&self) -> bool {
-        self.core.fast_refresh
+        self.core.fast_refresh.load(Ordering::SeqCst)
     }
 
     /// The file of each module that the engine's graph holds or held: each module id that is an absolute path, with no
@@ -542,7 +550,8 @@ impl Core {
             engine,
             app,
             platform: options.platform,
-            fast_refresh,
+            refresh_code: fast_refresh,
+            fast_refresh: AtomicBool::new(fast_refresh),
             plain: plain.is_some(),
             entry: entry_code,
             findings,
@@ -573,7 +582,24 @@ impl Core {
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         task.warnings.extend(name_warning);
         task.warnings.extend(unavailable);
+        task.warnings.extend(core.check_refresh_copies());
         Ok((core, task))
+    }
+
+    /// After the first build: a bundle with more than one copy of the refresh runtime cannot refresh (fact N4), so Fast
+    /// Refresh goes off for this engine, and the warning says which files are the copies. Fewer than two copies (none: the
+    /// first build failed and its graph is empty) change nothing.
+    fn check_refresh_copies(&self) -> Option<Diagnostic> {
+        if !self.refresh_code {
+            return None;
+        }
+        let files: BTreeSet<PathBuf> = self.engine.get_module_ids().iter().map(|id| PathBuf::from(id.as_str())).collect();
+        let copies = dev_stubs::refresh_copy_files(&files);
+        if copies.len() < 2 {
+            return None;
+        }
+        self.fast_refresh.store(false, Ordering::SeqCst);
+        Some(Diagnostic::new("fast_refresh_two_copies", dev_stubs::two_copies_warning(&self.app, &copies)))
     }
 
     /// The body of [`DevNative::change`].
@@ -637,7 +663,7 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         if !self.plain {
-            *lock(&self.entry) = entry_module(&scan.routes, NativeMode::Dev { fast_refresh: self.fast_refresh });
+            *lock(&self.entry) = entry_module(&scan.routes, NativeMode::Dev { fast_refresh: self.refresh_code });
         }
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
@@ -762,6 +788,9 @@ impl Core {
             task.updates.extend(clients.into_iter().map(|client| ClientUpdate::FullReload { client, reason: FULL_BUILD.to_string() }));
         }
         task.page_change = page_change(observer.iter().chain(&task.updates), full_build);
+        if task.page_change == PageChange::Code && !self.fast_refresh.load(Ordering::SeqCst) {
+            task.page_change = PageChange::Reload(NO_FAST_REFRESH.to_string());
+        }
         for update in &observer {
             if let ClientUpdate::Patch { patch, .. } = update {
                 self.engine.notify_payload_delivered(&patch.file).await;

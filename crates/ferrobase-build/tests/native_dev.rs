@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange, PageChange, Patch};
 use ferrobase_build::{
-    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevBundle, NativeDevOutput, NativeOptions, NativeTask, Platform,
-    build_native, head_line,
+    BundleError, Bytecode, Cancel, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeDevOutput, NativeOptions, NativeTask,
+    Platform, build_native, head_line,
 };
 use native_app::{App, fixture, options};
 use rquickjs::CatchResultExt;
@@ -43,7 +43,8 @@ fn update(path: PathBuf) -> FileChange {
 }
 
 async fn start(app: &App) -> (DevNative, NativeTask) {
-    DevNative::start(&app.root, options(Platform::Ios)).await.unwrap()
+    // Fast Refresh on, as the product starts it: a change of JavaScript is `Code` for a client, not a reload.
+    DevNative::start(&app.root, NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) }).await.unwrap()
 }
 
 /// The patch of `client` in `task`.
@@ -535,7 +536,7 @@ async fn the_engine_gives_its_options_and_its_module_files() {
     let app = App::new();
     let (dev, _) = start(&app).await;
     assert_eq!(dev.platform(), Platform::Ios);
-    assert!(!dev.fast_refresh());
+    assert!(dev.fast_refresh());
     let files = dev.module_files();
     assert!(files.contains(&app.root.join("app/index.tsx")), "{files:?}");
     assert!(files.contains(&app.root.join("lib/platform.native.ts")), "{files:?}");
@@ -844,5 +845,108 @@ async fn the_asset_of_an_importer_chain_that_left_the_graph_leaves_the_output() 
     app.write("app/second.tsx", &second);
     let task = dev.change(&[update(changed)]).await;
     assert_eq!(orphans(&task), 0, "the asset of lib/holder.ts, which no module of the entry imports, stays");
+    dev.close().await.unwrap();
+}
+
+/// The options of a dev build of the fixture with Fast Refresh on or off.
+fn refresh_options(fast_refresh: bool) -> NativeDevOptions {
+    NativeDevOptions { fast_refresh, ..options(Platform::Ios) }
+}
+
+/// Spec C2 and fact N4: a second copy of `react-refresh` in the bundle (a package with its own) gives one warning with the
+/// two files, and each JavaScript change is a reload, because the copy that React Native's set-up loads would not be
+/// the copy that the dev runtime refreshes.
+#[tokio::test]
+async fn two_copies_of_react_refresh_turn_fast_refresh_off_with_one_warning() {
+    let app = App::new();
+    let other = "node_modules/other-lib";
+    app.write(&format!("{other}/package.json"), r#"{"name":"other-lib","version":"1.0.0","main":"index.js"}"#);
+    app.write(&format!("{other}/index.js"), "module.exports = require('react-refresh/runtime');\n");
+    app.write(&format!("{other}/node_modules/react-refresh/package.json"), r#"{"name":"react-refresh","version":"0.0.0"}"#);
+    app.write(
+        &format!("{other}/node_modules/react-refresh/runtime.js"),
+        "module.exports = require('./cjs/react-refresh-runtime.development.js');\n",
+    );
+    app.write(&format!("{other}/node_modules/react-refresh/cjs/react-refresh-runtime.development.js"), "exports.other = 1;\n");
+    let index = app.read("app/index.tsx");
+    app.write(
+        "app/index.tsx",
+        format!("import other from 'other-lib'\n{index}\n(globalThis as Record<string, unknown>).otherLib = other\n"),
+    );
+    let (dev, task) = DevNative::start(&app.root, refresh_options(true)).await.unwrap();
+    output(Platform::Ios, &task);
+    assert_eq!(dev.refresh_copies_for_tests(), 2);
+    assert!(!dev.fast_refresh(), "two copies leave Fast Refresh on");
+    let warnings: Vec<&Diagnostic> = task.warnings.iter().filter(|w| w.code.starts_with("fast_refresh")).collect();
+    let [warning] = warnings.as_slice() else { panic!("one fast refresh warning: {:#?}", task.warnings) };
+    assert_eq!(warning.code, "fast_refresh_two_copies");
+    assert!(warning.message.starts_with("the bundle has two copies of react-refresh ("), "{}", warning.message);
+    assert!(warning.message.ends_with("), so each JavaScript change reloads the app"), "{}", warning.message);
+    assert!(
+        warning.message.contains("other-lib/node_modules/react-refresh/cjs/react-refresh-runtime.development.js"),
+        "{}",
+        warning.message
+    );
+    assert!(!warning.message.contains(app.root.to_str().unwrap()), "an absolute path: {}", warning.message);
+    // A change of a component is a reload for a client.
+    dev.register_client("c1").await;
+    let index = app.write("app/index.tsx", home_page(&app, "MARKER_TWO_COPIES"));
+    let task = dev.change(&[update(index)]).await;
+    output(Platform::Ios, &task);
+    assert!(matches!(task.page_change, PageChange::Reload(_)), "{:?}", task.page_change);
+    dev.close().await.unwrap();
+}
+
+/// Spec C2: with the option off the chunk has no refresh registration, no footer and no preamble, no warning comes, and a
+/// patch is a reload.
+#[tokio::test]
+async fn with_no_fast_refresh_option_the_chunk_has_no_refresh_code() {
+    let app = App::new();
+    let (dev, task) = DevNative::start(&app.root, refresh_options(false)).await.unwrap();
+    let chunk = chunk(Platform::Ios, &task);
+    for unwanted in ["$RefreshReg$(", ".ferrobaseEnd()", "ferrobase-native-preamble", "__ferrobase_refresh_hook = "] {
+        assert!(!chunk.contains(unwanted), "the chunk has {unwanted}");
+    }
+    assert!(!dev.fast_refresh());
+    assert!(task.warnings.iter().all(|w| !w.code.starts_with("fast_refresh")), "{:#?}", task.warnings);
+    dev.register_client("c1").await;
+    let index = app.write("app/index.tsx", home_page(&app, "MARKER_NO_REFRESH"));
+    let task = dev.change(&[update(index)]).await;
+    output(Platform::Ios, &task);
+    assert!(matches!(task.page_change, PageChange::Reload(_)), "{:?}", task.page_change);
+    dev.close().await.unwrap();
+}
+
+/// With Fast Refresh on the footer goes after the code of a module, so the maps of the module and of the modules after it
+/// keep their places (fact N6 with the footer).
+#[tokio::test]
+async fn the_footer_does_not_move_a_source_position() {
+    let app = App::new();
+    let mark = |file: &str, after: &str, text: &str| {
+        let source = app.read(file);
+        let mut lines: Vec<&str> = source.lines().collect();
+        let at = lines.iter().position(|line| line.starts_with(after)).unwrap();
+        lines.insert(at + 1, text);
+        app.write(file, format!("{}\n", lines.join("\n")));
+        u32::try_from(at + 2).unwrap()
+    };
+    let home = mark("app/index.tsx", "export default function Home() {", "    if (globalThis.__footer) throw new Error('FOOTER_HOME')");
+    let second = mark("app/memo.tsx", "function Compiled() {", "    if (globalThis.__footer) throw new Error('FOOTER_SECOND')");
+    let options = NativeDevOptions { maps: true, fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, task) = DevNative::start(&app.root, options).await.unwrap();
+    let out = output(Platform::Ios, &task);
+    assert!(out.chunk.contains(".ferrobaseEnd()"), "no footer in the chunk");
+    let (text, map) = ferrobase_build::lower_mapped(&out.chunk, out.map.as_deref()).unwrap();
+    let map_text = map.unwrap();
+    let map = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
+    let table = map.generate_lookup_table();
+    for (needle, file, line) in [("\"FOOTER_HOME\"", "app/index.tsx", home), ("\"FOOTER_SECOND\"", "app/memo.tsx", second)] {
+        let at = text.find(needle).unwrap();
+        // The map counts the head line of the bundle, which `lower_mapped` does not return.
+        let (row, column) = (text[..at].matches('\n').count() + 1, at - text[..at].rfind('\n').map_or(0, |end| end + 1));
+        let token = map.lookup_token(&table, u32::try_from(row).unwrap(), u32::try_from(column).unwrap()).unwrap();
+        let source = token.get_source_id().and_then(|id| map.get_source(id)).unwrap_or_default();
+        assert_eq!((source, token.get_src_line() + 1), (file, line), "{needle}");
+    }
     dev.close().await.unwrap();
 }

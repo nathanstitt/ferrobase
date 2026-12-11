@@ -2,6 +2,11 @@
 //! phase 2 (`dev_shell.js`, the module `virtual:ferrobase-dev-native-shell`), with stand-ins for React Native's parts: a
 //! `FakeSocket` that records what was sent and lets the test call `onopen`, `onmessage` and `onclose`, a `fetch` that
 //! answers from a map, a `setTimeout` that only records, and `DevSettings` and `LogBox` that count calls.
+#[path = "support/native_app.rs"]
+mod native_app;
+
+use ferrobase_build::{DevNative, NativeDevOptions, Platform, lower};
+use native_app::{App, options};
 use rquickjs::{CatchResultExt, Context, Module, Runtime};
 
 const HEAD: &str = include_str!("../src/native/dev_shell_head.js");
@@ -841,4 +846,51 @@ fn a_dismiss_before_the_entry_that_shows_keeps_that_entry_shown() {
     phone.run("flush()");
     assert_eq!(phone.json("box.logs.map((log) => log.message.content)"), serde_json::json!(["of the app"]));
     assert_eq!(phone.json("box.selectedLogIndex"), 0, "the entry that showed is not the one that shows");
+}
+
+/// A plain app (an entry and one JSX file) in a copy of the native fixture, built for dev with Fast Refresh on. The copy
+/// has the real `react`, `react-native` and `react-refresh` of the fixture, so the preamble is the real one.
+async fn refresh_app(files: &[(&str, &str)], entry: &str) -> (App, DevNative, String) {
+    let app = App::new();
+    assert!(app.read("node_modules/react-refresh/package.json").contains("\"react-refresh\""), "no react-refresh in the fixture");
+    for (path, text) in files {
+        app.write(path, text);
+    }
+    let options = NativeDevOptions { fast_refresh: true, ..options(Platform::Ios) };
+    let (dev, task) = DevNative::start_plain_for_tests(&app.root, entry, options).await.unwrap();
+    let chunk = match &task.build {
+        Ok(output) => output.chunk.clone(),
+        Err(errors) => panic!("the build failed: {errors:#?}"),
+    };
+    (app, dev, lower(&chunk).unwrap())
+}
+
+/// Spec C2: the real preamble (React's refresh runtime from the fixture) runs before the app's code, and the footer's
+/// `$RefreshReg$` of a component of app code reaches the dev runtime, which registers it in that runtime.
+#[tokio::test]
+async fn the_real_preamble_reaches_the_runtime() {
+    let (_app, dev, lowered) = refresh_app(
+        &[
+            ("widget.jsx", "export function Widget() { return <view />; }\n"),
+            ("entry.js", "import { Widget } from './widget.jsx';\nglobalThis.widgetType = Widget;\n"),
+        ],
+        "entry.js",
+    )
+    .await;
+    let runtime = Runtime::new().unwrap();
+    let context = Context::full(&runtime).unwrap();
+    let result: String = context.with(|ctx| {
+        ctx.eval::<(), _>(HEAD_LINE).catch(&ctx).unwrap();
+        ctx.eval::<(), _>(lowered.as_str()).catch(&ctx).unwrap();
+        ctx.drain_jobs().unwrap();
+        ctx.eval::<String, _>(
+            "(() => { const r = globalThis.__ferrobase_refresh__; const family = r.getFamilyByType(globalThis.widgetType); \
+             return JSON.stringify({ hasRuntime: typeof r.register === 'function', registered: family !== undefined, \
+             byId: r.getFamilyByID('widget.jsx Widget') === family, hook: globalThis.__ferrobase_refresh_hook === globalThis.__REACT_DEVTOOLS_GLOBAL_HOOK__ }); })()",
+        )
+        .catch(&ctx)
+        .unwrap()
+    });
+    assert_eq!(result, r#"{"hasRuntime":true,"registered":true,"byId":true,"hook":true}"#);
+    dev.close().await.unwrap();
 }

@@ -91,9 +91,30 @@ pub(crate) fn preamble_import() -> &'static str {
     "import \"virtual:ferrobase-native-preamble\";\n"
 }
 
-/// The number of modules of the engine's graph whose file is `react-refresh/cjs/react-refresh-runtime.development.js`.
+/// The modules of the engine's graph whose file is `react-refresh/cjs/react-refresh-runtime.development.js`, in order.
+pub(crate) fn refresh_copy_files(module_files: &BTreeSet<PathBuf>) -> Vec<&PathBuf> {
+    module_files.iter().filter(|file| file.to_string_lossy().replace('\\', "/").ends_with(REFRESH_RUNTIME_FILE)).collect()
+}
+
+/// The number of copies of React's refresh runtime in the graph ([`refresh_copy_files`]).
 pub(crate) fn refresh_copies(module_files: &BTreeSet<PathBuf>) -> usize {
-    module_files.iter().filter(|file| file.to_string_lossy().replace('\\', "/").ends_with(REFRESH_RUNTIME_FILE)).count()
+    refresh_copy_files(module_files).len()
+}
+
+/// The warning of two or more copies of the refresh runtime in the bundle: React Native's set-up loads one, the preamble
+/// keeps that one, and a second copy would have its own components, so no update could refresh them. Each file is named
+/// relative to `app`, or from its `node_modules` when it is outside the app (no absolute path in a message).
+pub(crate) fn two_copies_warning(app: &Path, copies: &[&PathBuf]) -> String {
+    let shown: Vec<String> = copies
+        .iter()
+        .map(|file| {
+            let text = file.to_string_lossy().replace('\\', "/");
+            let relative = file.strip_prefix(app).map(|rest| rest.to_string_lossy().replace('\\', "/")).ok();
+            let from_modules = text.find("node_modules/").map(|at| text[at..].to_string());
+            relative.or(from_modules).unwrap_or(text)
+        })
+        .collect();
+    format!("the bundle has two copies of react-refresh ({}), so each JavaScript change reloads the app", shown.join(", "))
 }
 
 #[cfg(test)]
