@@ -27,19 +27,21 @@
 # A step's start lines name the update: `[fixture] start updateId=<id> embedded=<true for E> runtimeVersion=<the
 # fingerprint> hbc=99 nonce=<the run's nonce> label=<the bundle>`.
 
-EXPECTED_STEPS_OTA=18
-# 4 runner checks before the device, 139 of the 18 steps, 1 that steps ran.
-EXPECTED_CHECKS_OTA=144
+EXPECTED_STEPS_OTA=19
+# 4 runner checks before the device, 150 of the 19 steps, 1 that steps ran.
+EXPECTED_CHECKS_OTA=155
 # The hang guard (seconds) of the wait for the line `[fixture] hang` on the live device log (lib/<platform>.sh
 # log_wait_*): such a reader can lose a line, and then no event would end the wait. It is not a time limit of a
-# check: the wait ends on its event, and a wait that the guard ends is a failed check that names the line.
+# check: the wait ends on its event, and a wait that the guard ends is a failed check that names the line. It is the
+# second named exception of the plan's Global Constraints (review 20), with Maestro's `extendedWaitUntil … timeout`:
+# it only fails a run that hangs; it is not an assertion on time.
 HANG_GUARD=120
 
 # The number of checks of each step: the Maestro flow, the mark line, the app log checks and the server checks.
 ota_expected_checks() {
     case "$1" in
-        ota-first | ota-rollback | ota-damaged | ota-embedded | ota-again | ota-bytecode | ota-404 | ota-disconnect \
-            | ota-reset) echo 8 ;;
+        ota-first | ota-rollback | ota-damaged | ota-embedded | ota-again | ota-bytecode | ota-404) echo 8 ;;
+        ota-disconnect | ota-reset | ota-reconnect) echo 9 ;;
         ota-newer | ota-other-server | ota-back | ota-throws | ota-killed | ota-channel) echo 7 ;;
         ota-same) echo 9 ;;
         ota-down) echo 6 ;;
@@ -213,6 +215,7 @@ print(index["channels"]["production"][sys.argv[1]][sys.argv[2]]["current"])' "$P
     fi
     PAIR="/ota/v1/production/hbc-99/$PLATFORM/$RV"
     MANIFEST="$PAIR/manifest\\.json\$"
+    PROBE="/ota/v1/production/hbc-99/$PLATFORM/$PROBE_FINGERPRINT/manifest\\.json\$"
     local label_hash
     for label_hash in A B C T H V; do
         LAUNCH[$label_hash]="$PAIR/assets/$(ota_launch_hash "${DIR[$label_hash]}")\$"
@@ -456,15 +459,44 @@ ota_steps() {
     ota_begin ota-disconnect
     ota_flow ota-link ota:no-server 'QUERY=?disconnect=1'
     ota_app_checks "count:1:$START" "line:$(start_of B)" 'line:^\[fixture-ota\] disconnected$' "$(state_is no-server)" "$NO_ERROR"
-    ota_server_checks 3 'none:/ota/'
+    ota_probe 3
+    ota_server_checks 3 "count:1:404:$PROBE" "none:/$RV/"
     ota_end
     [ -z "$STOPPED" ] || return 0
 
     ota_begin ota-reset
     ota_flow ota-start ota:no-server
     ota_app_checks "count:1:$START" "line:$(start_of E)" "$(state_is no-server)" 'noline:^\[fixture-ota\] check ' "$NO_ERROR"
-    ota_server_checks 3 'none:/ota/'
+    ota_probe 3
+    ota_server_checks 3 "count:1:404:$PROBE" "none:/$RV/"
     ota_end
+    [ -z "$STOPPED" ] || return 0
+
+    # Review 20, item 2: after the reset the launcher has no selection, so a connect to S1 again starts from E, fetches
+    # A (named again by a publish: S1's current is V since ota-bytecode) and reloads onto it.
+    ota_begin ota-reconnect
+    ota_cmd "ota publish --id A" publish --data "$d1" --id "${ID[A]}"
+    ota_flow ota-link ota:current "QUERY=$(ota_query 1)"
+    ota_app_checks "order:$(start_of E)|$(start_of A)" "count:2:$START" "line:^\\[fixture-ota\\] fetch fetched id=${ID[A]}\$" \
+        "$(state_is "current updateId=${ID[A]}")" "$NO_ERROR"
+    ota_server_checks 1 "some:200:$MANIFEST" "count:1:200:${LAUNCH[A]}"
+    ota_end
+}
+
+# The path of the runner's probe request (ota_probe): the manifest of a fingerprint that no binary has.
+PROBE_FINGERPRINT=00000000000000000000
+
+# ota_probe <n>: one manifest request of the runner to server <n>, for a fingerprint that no binary has: the positive
+# control of a step's `none:` check of the app's paths (the step read the bytes of a live server log). The server
+# writes its request line before it sends the answer, so the line is in the log when the request ends.
+ota_probe() {
+    local url
+    url="http://127.0.0.1:${SERVER_PORTS[$1]}/ota/v1/production/hbc-99/$PLATFORM/$PROBE_FINGERPRINT/manifest.json"
+    python3 -I -c 'import sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1]).read()
+except urllib.error.HTTPError as error:
+    error.read()' "$url" > /dev/null 2>&1 || true
 }
 
 # H hangs before the root layout: the runner starts the app with no link, waits for the line `[fixture] hang` (an
