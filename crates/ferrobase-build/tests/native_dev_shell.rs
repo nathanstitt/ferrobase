@@ -738,3 +738,67 @@ fn a_backend_error_with_no_file_is_a_syntax_entry() {
     assert_eq!(log["level"], "syntax", "{log}");
     assert!(log["message"]["content"].as_str().unwrap().contains("the port is taken"), "{log}");
 }
+
+/// The syntax entry of LogBox for a build error of `file` with `message` at line 3, column 5: its level, file name and
+/// place, and the text of its message.
+fn syntax_entry(file: &str, message: &str) -> (serde_json::Value, serde_json::Value, serde_json::Value, String) {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    let error = serde_json::json!({ "t": "error", "kind": "build", "errors": [
+        { "code": "syntax_error", "message": message, "file": file, "line": 3, "column": 5, "frame": "> 3 | x" },
+    ] });
+    phone.frame(0, &error);
+    phone.run("flush()");
+    let log = phone.json("box.logs[0]");
+    let content = log["message"]["content"].as_str().unwrap_or_default().to_string();
+    (log["level"].clone(), log["codeFrame"]["fileName"].clone(), log["codeFrame"]["location"].clone(), content)
+}
+
+/// Review 16, item 3: each line break of a message (`\r\n`, `\n`, a lone `\r`, U+2028, U+2029) becomes a space, and an
+/// empty message gets a fixed text, so LogBox's pattern of a syntax error always matches.
+#[test]
+fn each_line_break_and_an_empty_message_still_give_a_syntax_entry() {
+    for message in ["one\r\ntwo", "one\ntwo", "one\rtwo", "one\u{2028}two", "one\u{2029}two", "", "   "] {
+        let (level, file, place, content) = syntax_entry("app/index.tsx", message);
+        assert_eq!(level, "syntax", "{message:?}");
+        assert_eq!(file, "app/index.tsx", "{message:?}");
+        assert_eq!(place, serde_json::json!({ "row": 3, "column": 5 }), "{message:?}");
+        if message.trim().is_empty() {
+            assert!(!content.trim().is_empty(), "{message:?}");
+        } else {
+            assert_eq!(content, "one two", "{message:?}");
+        }
+    }
+}
+
+/// Review 16, item 4: the file name of the entry is the file of the error as it is (the no-break space of the message
+/// is not put into it).
+#[test]
+fn the_file_name_of_a_syntax_entry_is_the_file_as_it_is() {
+    let (level, file, _, content) = syntax_entry("app/a: b.tsx", "bad: token");
+    assert_eq!(level, "syntax");
+    assert_eq!(file, "app/a: b.tsx");
+    assert_eq!(content, "bad:\u{a0}token");
+}
+
+/// Review 16, item 5: when the shell dismisses its entry and the entry that shows comes after it, the same entry shows
+/// after the dismiss (its index is one less).
+#[test]
+fn a_dismiss_before_the_entry_that_shows_keeps_that_entry_shown() {
+    let phone = Phone::with_logbox();
+    phone.open(0);
+    phone.frame(
+        0,
+        &serde_json::json!({ "t": "error", "kind": "update", "errors": [{ "code": "update_error", "message": "of the shell" }] }),
+    );
+    phone.run("flush()");
+    phone.run(
+        "LogBoxDataModule.addException({ message: 'of the app', originalMessage: 'of the app', name: 'Error', componentStack: null, stack: [], id: 1, isFatal: false, isComponentError: false }); flush(); LogBoxDataModule.setSelectedLog(1); flush();",
+    );
+    assert_eq!(phone.json("box.logs.map((log) => log.message.content)"), serde_json::json!(["of the shell", "of the app"]));
+    assert_eq!(phone.json("box.selectedLogIndex"), 1);
+    phone.frame(0, &serde_json::json!({ "t": "clear", "kind": "update" }));
+    phone.run("flush()");
+    assert_eq!(phone.json("box.logs.map((log) => log.message.content)"), serde_json::json!(["of the app"]));
+    assert_eq!(phone.json("box.selectedLogIndex"), 0, "the entry that showed is not the one that shows");
+}

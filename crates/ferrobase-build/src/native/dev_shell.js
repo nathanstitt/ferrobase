@@ -79,15 +79,28 @@ function cut(message) {
     return message.slice(0, end);
 }
 
+/** The message of a syntax entry when the error has none: LogBox's pattern needs some text there. */
+const NO_MESSAGE = 'the error has no message';
+
 /**
- * `text` on one line, with no `: `. LogBox's pattern of a syntax error (`parseLogBoxException`) reads
+ * Each line break that ends a line for LogBox's pattern, with the white space around it. Made from a string with the
+ * escapes doubled: the build of the shell writes ` ` in a regular expression literal as the character itself,
+ * which ends the line of the literal.
+ */
+const LINE_BREAK = new RegExp('\\s*(?:\\r\\n|[\\n\\r\\u2028\\u2029])\\s*', 'g');
+
+/**
+ * The message `text` on one line, with no `: `. LogBox's pattern of a syntax error (`parseLogBoxException`) reads
  * `SyntaxError: <file>: <message> (<line>:<column>)` from the first line, and the file is all up to the last `: `: so the
- * message keeps a no-break space after each colon, which looks the same.
+ * message keeps a no-break space after each colon, which looks the same. Each line break that ends a line for the
+ * pattern (`\r\n`, `\n`, `\r`, U+2028, U+2029) becomes a space (Review 16), and an empty message is `NO_MESSAGE`. Only
+ * for the message: the file stays as it is.
  * @param {string} text
  * @returns {string}
  */
 function oneLine(text) {
-    return text.replace(/\s*\r?\n\s*/g, ' ').replace(/: /g, ': ');
+    const line = text.replace(LINE_BREAK, ' ').replace(/: /g, ': ').trim();
+    return line.length > 0 ? line : NO_MESSAGE;
 }
 
 /**
@@ -111,7 +124,7 @@ function syntaxText(errors) {
     const message = oneLine(first.message);
     const frame = first.frame && first.frame.length > 0 ? first.frame : message;
     return (
-        'SyntaxError: ' + oneLine(first.file) + ': ' + message + ' (' + first.line + ':' + (first.column ?? 1) + ')\n\n' + frame + after
+        'SyntaxError: ' + first.file + ': ' + message + ' (' + first.line + ':' + (first.column ?? 1) + ')\n\n' + frame + after
     );
 }
 
@@ -212,17 +225,26 @@ function start(parts) {
      */
     function dismissCleared() {
         const all = Array.from(entries);
+        const shownBefore = selected;
         let shown = false;
+        let before = 0;
         for (const [index, entry] of all.entries()) {
             const tag = shellTag(entry);
             if (tag && tag.clears < (clears.get(tag.kind) ?? 0)) {
                 parts.LogBoxData.dismiss(entry);
-                shown = shown || index === selected;
+                shown = shown || index === shownBefore;
+                if (index < shownBefore) {
+                    before += 1;
+                }
             }
         }
         if (shown) {
             selected = -1;
             parts.LogBoxData.setSelectedLog(-1);
+        } else if (before > 0) {
+            // LogBox's `dismiss` keeps the index: the entry that showed is now `before` places earlier (Review 16).
+            selected = shownBefore - before;
+            parts.LogBoxData.setSelectedLog(selected);
         }
     }
 
