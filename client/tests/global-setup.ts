@@ -59,6 +59,9 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
         cpSync(join(import.meta.dirname, 'fixtures', name, 'schema.ts'), join(target, 'schema.ts'))
         execFileSync(ferrobase, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
+    // The new packages change the generated types that the example's server code imports: `build` writes nothing in
+    // the app and refuses a stale `server/ferrobase-fields.ts`, so the copy gets them first, as an app developer would.
+    execFileSync(ferrobase, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     // The web app is built once for the run: each test server serves this directory (`serve --prebuilt`) and builds
     // only its schemas and server code at a start.
     const web = join(copyRoot, 'web')

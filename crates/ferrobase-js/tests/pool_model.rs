@@ -71,9 +71,9 @@ hooks.before('notes/notes', 'create', async ({ record, db }) => {
     const title = record.title
     if (title.startsWith('gate:')) await __test.wait(title.slice(5))
     if (title === 'loop') { __test.mark('hook-loop'); for (;;) {} }
-    if (title === 'fill') { __test.mark('hook-fill'); fill() }
-    if (title === 'never') { __test.mark('hook-never'); await new Promise(() => {}) }
-    if (title === 'panic') { __test.mark('hook-panic'); __test.panic() }
+    if (title === 'fill') { __test.mark('hook-fill'); await __test.wait('hook-cut'); fill() }
+    if (title === 'never') { __test.mark('hook-never'); await __test.wait('hook-cut'); await new Promise(() => {}) }
+    if (title === 'panic') { __test.mark('hook-panic'); await __test.wait('hook-cut'); __test.panic() }
     if (title === 'left') { __test.wait('left').then(() => { __test.mark('left-behind'); log.info('left', 'left-behind') }) }
     if (title === 'writer-scope') { for (let i = 0; ; i++) { __test.mark(`ws:${i}`); await db.create('notes/results', { name: `ws${i}` }) } }
 })
@@ -647,6 +647,10 @@ async fn a_panic_in_a_job_ends_each_call_of_its_thread_and_no_write_session() {
 async fn cut_a_hook_with_eight_others_in_flight(cut: Cut, expected: fn(&Result<Written, WriteError>) -> bool, recreations: u64) {
     let server = server_with(settings(), HookLimits { record: HOOK_LIMIT, ..HookLimits::default() });
     let jobs = server.start_jobs_and_after_runs().await;
+    // A cut that ends by itself (a fill, a promise that nothing settles, a panic) waits at the gate `hook-cut` in its
+    // hook, so that it holds its write runtime and the writer until the 4 gated writes are in flight. With no gate it
+    // could end while they start, and their count of free write runtimes would never come.
+    server.pool.gate_hooks_for_tests("hook-cut");
     let cutting = server.send_write("cut", cut.label());
     seen(&server.pool, &format!("mark:hook-{}", cut.label()));
     let writes = server.start_gated_writes(1);
@@ -657,7 +661,7 @@ async fn cut_a_hook_with_eight_others_in_flight(cut: Cut, expected: fn(&Result<W
             server.timer.advance(Duration::from_millis(1200));
             server.pool.wake_limits_for_tests();
         }
-        Cut::Memory | Cut::Never | Cut::Panic => {}
+        Cut::Memory | Cut::Never | Cut::Panic => server.pool.open_for_tests("hook-cut"),
         Cut::Wait => unreachable!("a hook gate is in Rust and has no timed wait"),
     }
     let result = within_guard(&cutting, "the cut write");
