@@ -663,6 +663,67 @@ throw new Error('A_THROWS');
     assert_eq!(page.refreshes(), 1);
 }
 
+/// `a.js` with a run that throws.
+const A_THROWS: &str = "import { leaf } from './leaf.js';
+import { connects } from './connects.js';
+
+(globalThis.__runs ??= []).push('a.js');
+
+throw new Error('A_THROWS');
+";
+
+/// Ruling after Task 28 (rule 9): one update with two boundaries, `a.js` and `Comp.jsx`, where `a.js` runs first and
+/// throws. `Comp.jsx` did not run, and it is out of the module cache: it is stale. The page shows the error and stays.
+async fn a_boundary_left_stale() -> (App, DevWeb, Page) {
+    let (app, dev, page) = fast().await;
+    std::fs::write(app.root.join("a.js"), A_THROWS).unwrap();
+    std::fs::write(app.root.join("Comp.jsx"), COMP_TWO).unwrap();
+    let changes: Vec<FileChange> =
+        ["a.js", "Comp.jsx"].iter().map(|name| FileChange { path: app.root.join(name), kind: ChangeKind::Update }).collect();
+    let task = dev.change(&changes).await;
+    let patch = match task.updates.as_slice() {
+        [ClientUpdate::Patch { client, patch }] if client == CLIENT => patch.clone(),
+        other => panic!("the page must get one patch: {other:#?}"),
+    };
+    let code = serde_json::Value::String(patch.code.clone());
+    let at = serde_json::Value::String(url(&patch));
+    page.run_script(&format!("__ferrobase_dev__.patches[{at}] = {code};"));
+    // The walk takes the changed ids from the last one, so `a.js` is the first boundary that runs.
+    let ids = ["Comp.jsx".to_string(), "a.js".to_string()];
+    assert!(ids.iter().all(|id| patch.changed_ids.contains(id)), "{:?}", patch.changed_ids);
+    assert_eq!(page.apply_js(&url(&patch), patch.seq, &ids), "none");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["a.js"]));
+    assert_eq!(page.json("__rolldown_runtime__.isExecuted('Comp.jsx')"), false);
+    assert_eq!(page.json("__ferrobase_dev__.reloads"), serde_json::json!([]));
+    assert_eq!(page_len(&page, "__ferrobase_dev__.errors"), 1);
+    // The test of the reload asserts that no other error came.
+    page.run_script("__ferrobase_dev__.errors = [];");
+    (app, dev, page)
+}
+
+#[tokio::test]
+async fn a_change_of_a_stale_boundary_asks_for_a_reload() {
+    let (app, dev, page) = a_boundary_left_stale().await;
+    let text = COMP_TWO.replace("' 2'", "' 3'");
+    let result = page.apply(&patch(&app, &dev, "Comp.jsx", &text).await);
+    page.assert_reload(&result, "Comp.jsx did not run again after an update that threw");
+    assert_eq!(page.runs_after(FIRST_RUNS.len() + 1), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_walk_that_reaches_a_stale_module_asks_for_a_reload() {
+    let (app, dev, page) = a_boundary_left_stale().await;
+    let hook = "(globalThis.__runs ??= []).push('hook.js');
+
+export function useLabel() {
+    return 'label 2';
+}
+";
+    let result = page.apply(&patch(&app, &dev, "hook.js", hook).await);
+    page.assert_reload(&result, "Comp.jsx did not run again after an update that threw");
+    assert_eq!(page.runs_after(FIRST_RUNS.len() + 1), serde_json::json!([]));
+}
+
 #[tokio::test]
 async fn a_sync_connection_opened_during_an_update_asks_for_a_reload() {
     let (app, dev, page) = fast().await;

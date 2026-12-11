@@ -102,6 +102,15 @@ function thrownMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * The reason of the reload for an update that reaches a stale module.
+ * @param {string} id
+ * @returns {string}
+ */
+function staleReason(id) {
+    return id + ' did not run again after an update that threw';
+}
+
 class FerrobaseDevRuntime extends DevRuntime {
     /**
      * The hot context of each module id.
@@ -134,6 +143,14 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @type {Set<string>}
      */
     ended = new Set();
+
+    /**
+     * The modules that an update removed from the module cache and did not run again, because a boundary before them
+     * threw (rule 9). The page has no current code for them: an update that reaches one reloads the page, so that no
+     * change of it is skipped in silence (ruling after Task 28). A new run of the module takes it out.
+     * @type {Set<string>}
+     */
+    stale = new Set();
 
     /** The `seq` of the last update of this page (rule 1). */
     lastSeq = 0;
@@ -180,6 +197,7 @@ class FerrobaseDevRuntime extends DevRuntime {
     registerModule(id, exportsHolder, isCommonJs) {
         this.currentModule = null;
         this.componentModules.delete(id);
+        this.stale.delete(id);
         const context = this.contexts.get(id);
         if (context !== undefined) {
             context.accepts = [];
@@ -244,6 +262,10 @@ class FerrobaseDevRuntime extends DevRuntime {
             await this.shell.load(url);
         } catch (error) {
             return this.reloadFor('the patch ' + url + ' did not load: ' + thrownMessage(error));
+        }
+        const stale = changedIds.find((id) => this.stale.has(id));
+        if (stale !== undefined) {
+            return this.reloadFor(staleReason(stale));
         }
         let starts = changedIds.filter((id) => this.isExecuted(id));
         if (starts.length === 0) {
@@ -324,7 +346,12 @@ class FerrobaseDevRuntime extends DevRuntime {
             if (this.isEntry(id)) {
                 return { reload: 'the update of ' + id + ' reaches the entry, and no module took it' };
             }
-            const importers = this.getImporters(id).filter((importer) => this.isExecuted(importer));
+            const all = this.getImporters(id);
+            const stale = all.find((importer) => this.stale.has(importer));
+            if (stale !== undefined) {
+                return { reload: staleReason(stale) };
+            }
+            const importers = all.filter((importer) => this.isExecuted(importer));
             if (importers.length === 0) {
                 return { reload: 'no module that the page ran took the update of ' + id };
             }
@@ -429,6 +456,11 @@ class FerrobaseDevRuntime extends DevRuntime {
             }
         } catch (error) {
             this.putBack(before);
+            for (const id of plan.updates) {
+                if (!this.isExecuted(id)) {
+                    this.stale.add(id);
+                }
+            }
             return { error };
         }
         const walkOn = plan.boundaries.filter((id) => {
