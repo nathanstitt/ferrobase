@@ -596,3 +596,31 @@ hooks.after('notes/notes', 'create', async () => { await db.create('notes/result
     server.settled().await;
     assert_eq!(server.texts("notes/results", "name"), ["after-two-a", "after-two-b"]);
 }
+
+/// Review 8 of 3a, item 5: the runs of the current generation never wait behind a run of an old generation that has no
+/// free place. The old thread's one place is held by a job; its `after` run waits; after the swap a new commit's runs
+/// end on the new thread while the old run still waits, which then ends on its own thread when the job ends. Red before
+/// the fix (one queue for all generations): the new runs stay queued behind it (`wait_for_counts` fails, queued 3).
+/// Mutation: the dispatcher serves the generations one after the other, in the order of their first run → queued 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn current_after_runs_never_wait_behind_an_old_run_with_no_place() {
+    let server = Server::with_places(
+        "jobs.define('hold', async () => { await __test.wait('held') })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one' }) })
+",
+        1,
+    );
+    server.enqueue("hold");
+    seen(&server.pool, "wait:held");
+    server.insert_note("n1");
+    server.pool.wait_for_counts(|counts| counts.after_queued == 1);
+    server.swap(AFTER_TWO, "b2");
+    server.insert_note("n2");
+    server.pool.wait_for_counts(|counts| counts.after_queued == 1 && counts.after_running == 0);
+    assert_eq!(server.texts("notes/results", "name"), ["after-two-a", "after-two-b"]);
+    server.pool.open_for_tests("held");
+    server.settled().await;
+    server.idle().await;
+    assert_eq!(server.texts("notes/results", "name"), ["after-one", "after-two-a", "after-two-b"]);
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+}

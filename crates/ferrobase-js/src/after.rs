@@ -12,7 +12,7 @@
 //!
 //! An `after` hook starts a new hook chain (plan 2, E7): its writes are at the depth of the commit that fired it plus
 //! 1, and a commit at or above the hook depth limit fires no run and logs `after_hook_depth` with the chain.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -53,12 +53,24 @@ pub(crate) struct AfterRun {
 
 /// The state of the backlog, behind its lock.
 struct State {
-    /// The runs that wait for a place, in commit order.
-    queue: VecDeque<AfterRun>,
+    /// The runs that wait for a place, one queue for each generation, each in commit order (review 8 of 3a, item 5): a
+    /// run of one generation never waits behind a run of another one that has no free place.
+    queues: BTreeMap<u64, VecDeque<AfterRun>>,
+    /// The runs of all the queues.
+    queued: usize,
+    /// The generations whose queue has its dispatcher task now.
+    dispatching: HashSet<u64>,
     /// The runs that hold a place.
     running: usize,
     /// True after the drop of the pool.
     closed: bool,
+}
+
+impl State {
+    fn push(&mut self, run: AfterRun) {
+        self.queues.entry(run.generation.number).or_default().push_back(run);
+        self.queued += 1;
+    }
 }
 
 /// The `after` runs of a pool: the bounded backlog and the runs that hold a place.
@@ -77,7 +89,7 @@ pub(crate) struct Backlog {
 impl Backlog {
     pub(crate) fn new(limit: usize, call_limit: Duration) -> Backlog {
         Backlog {
-            state: Mutex::new(State { queue: VecDeque::new(), running: 0, closed: false }),
+            state: Mutex::new(State { queues: BTreeMap::new(), queued: 0, dispatching: HashSet::new(), running: 0, closed: false }),
             ready: tokio::sync::Notify::new(),
             open: tokio::sync::watch::Sender::new(0),
             limit,
@@ -91,13 +103,13 @@ impl Backlog {
 
     /// Sends the number of runs that wait or run to the waiters of `settled`.
     fn publish(&self, state: &State) {
-        self.open.send_replace(state.queue.len() + state.running);
+        self.open.send_replace(state.queued + state.running);
     }
 
     /// The runs that run and the runs that wait.
     pub(crate) fn counts(&self) -> (usize, usize) {
         let state = self.state();
-        (state.running, state.queue.len())
+        (state.running, state.queued)
     }
 
     /// Resolves when no run waits or runs (also when the pool has gone).
@@ -114,7 +126,8 @@ impl Backlog {
         let lost = {
             let mut state = self.state();
             state.closed = true;
-            let lost: Vec<AfterRun> = state.queue.drain(..).collect();
+            let lost: Vec<AfterRun> = std::mem::take(&mut state.queues).into_values().flatten().collect();
+            state.queued = 0;
             self.publish(&state);
             lost
         };
@@ -122,20 +135,24 @@ impl Backlog {
         lost
     }
 
-    /// The generation of the first run of the backlog; `None` when the backlog is empty or closed.
-    fn first_generation(&self) -> Option<Arc<Generation>> {
-        let state = self.state();
-        if state.closed {
-            return None;
+    /// True when the queue of the generation `number` has a run and the backlog is open. Else the dispatcher of that
+    /// generation ends: its mark and its empty queue go under the same lock, so a run that comes later starts a new one.
+    fn has_run_of(&self, number: u64) -> bool {
+        let mut state = self.state();
+        if !state.closed && state.queues.get(&number).is_some_and(|queue| !queue.is_empty()) {
+            return true;
         }
-        state.queue.front().map(|run| run.generation.clone())
+        state.dispatching.remove(&number);
+        state.queues.remove(&number);
+        false
     }
 
-    /// The first run of the backlog, now counted as running when `running`; else it leaves the backlog (it is lost).
-    /// Its hold on its generation is still counted: the caller ends it (`Shared::release`), outside this lock.
-    fn take(&self, running: bool) -> Option<AfterRun> {
+    /// The first run of the generation `number`, now counted as running when `running`; else it leaves the backlog (it
+    /// is lost). Its hold on its generation is still counted: the caller ends it (`Shared::release`), outside this lock.
+    fn take(&self, number: u64, running: bool) -> Option<AfterRun> {
         let mut state = self.state();
-        let run = state.queue.pop_front()?;
+        let run = state.queues.get_mut(&number)?.pop_front()?;
+        state.queued = state.queued.saturating_sub(1);
         if running {
             state.running += 1;
         }
@@ -229,13 +246,13 @@ pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit:
             return;
         }
         for run in runs {
-            if state.queue.len() >= backlog.limit {
+            if state.queued >= backlog.limit {
                 dropped.push(run);
             } else {
                 // A run that waits holds its generation; the caller holds the lock of the current generation, so no
                 // swap ends the threads of this generation before the hold counts.
                 Shared::hold(generation);
-                state.queue.push_back(run);
+                state.push(run);
             }
         }
         backlog.publish(&state);
@@ -274,35 +291,50 @@ fn lost(collection: &CollectionName, operation: Operation, seq: u64, reason: &st
     );
 }
 
-/// The dispatcher of the pool: it waits for a run in the backlog, then for a place of the class `After` (the cap of the
-/// class bounds the runs at one time), and spawns the first run on that place. It ends at the drop of the pool.
+/// The dispatcher of the pool: for each generation whose queue has runs, it starts one dispatcher task of that
+/// generation (`dispatch_generation`), so that the queues wait for their places side by side (review 8 of 3a, item 5).
+/// It ends at the drop of the pool.
 pub(crate) async fn dispatch(shared: Arc<Shared>) {
     let backlog = &shared.after;
     loop {
-        loop {
-            let notified = backlog.ready.notified();
-            let mut notified = std::pin::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let state = backlog.state();
-                if state.closed {
-                    return;
-                }
-                if !state.queue.is_empty() {
-                    break;
-                }
+        let notified = backlog.ready.notified();
+        let mut notified = std::pin::pin!(notified);
+        notified.as_mut().enable();
+        let start: Vec<u64> = {
+            let mut state = backlog.state();
+            if state.closed {
+                return;
             }
-            notified.await;
+            let waiting: Vec<u64> = state
+                .queues
+                .iter()
+                .filter(|(number, queue)| !queue.is_empty() && !state.dispatching.contains(number))
+                .map(|(number, _)| *number)
+                .collect();
+            state.dispatching.extend(waiting.iter().copied());
+            waiting
+        };
+        for number in start {
+            tokio::spawn(dispatch_generation(shared.clone(), number));
         }
-        // Only this task takes runs out of the backlog (and the close, which ends it): the first run stays the first.
-        let Some(generation) = backlog.first_generation() else { continue };
-        let place = match shared::place_of(&shared, Class::After, generation.number).await {
+        notified.await;
+    }
+}
+
+/// The dispatcher of the queue of the generation `number`: it waits for a place of the class `After` on a thread of
+/// that generation (the cap of the class bounds the runs at one time), and spawns the first run of the queue on it. It
+/// ends when the queue is empty (the next run starts a new one) or the pool ends.
+async fn dispatch_generation(shared: Arc<Shared>, number: u64) {
+    let backlog = &shared.after;
+    // Only this task takes runs out of this queue (and the close, which ends it): the first run stays the first.
+    while backlog.has_run_of(number) {
+        let place = match shared::place_of(&shared, Class::After, number).await {
             PlaceWait::Place(place) => place,
             PlaceWait::Closed => return,
             PlaceWait::Gone => {
                 // Each thread of the generation of the run ended (an old generation is not started again): the run is
                 // lost, as a run whose thread ended.
-                if let Some(run) = backlog.take(false) {
+                if let Some(run) = backlog.take(number, false) {
                     shared.release(&run.generation);
                     let _dispatch = tracing::dispatcher::set_default(&shared.dispatch);
                     lost(&run.collection, run.operation, run.seq, "thread_ended");
@@ -311,7 +343,7 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
                 continue;
             }
         };
-        let Some(run) = backlog.take(true) else {
+        let Some(run) = backlog.take(number, true) else {
             drop(place);
             continue;
         };
@@ -342,13 +374,14 @@ pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: C
         user: None,
         origin,
     };
+    let number = run.generation.number;
     {
         let mut state = shared.after.state();
         Shared::hold(&run.generation);
-        state.queue.push_back(run);
+        state.push(run);
         shared.after.publish(&state);
     }
-    let Some(run) = shared.after.take(true) else { return false };
+    let Some(run) = shared.after.take(number, true) else { return false };
     shared.release(&run.generation);
     let running = Running::of(shared, &run);
     let task = run_one(place, run, running);
