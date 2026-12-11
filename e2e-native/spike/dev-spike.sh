@@ -27,7 +27,8 @@
 #     `spike-apply-failed` (the patch was fetched, run and applied by the runtime);
 #  2. the result is `refresh`;
 #  3. the flow saw the new text and the kept count;
-#  4. the log has `dev-lab mounted 1`, and no `dev-lab mounted` line after the spike-apply line (the update did not
+#  4. the log has `dev-lab mounted 1`, and no `dev-lab mounted` line after the `spike-apply-start` line, which the lab
+#     logs before it calls applyJs (the update did not
 #     mount the component again; React's StrictMode of a dev build runs the mount effect two times at the mount);
 #  5. the start line of the app is in the log one time (no reload);
 #  6. the log has `refresh-hook same=true` (the hook that the preamble made is React's global hook) and
@@ -224,7 +225,8 @@ if [ "$MODE" = refresh ]; then
                 runner_log "end-spike $$" > /dev/null
                 if log_dump "$RUN/dump.txt" "$BEGIN_TIME" "$END" \
                     && "${ASSERT[@]}" window "$RUN/dump.txt" "$BEGIN" "$END" "$RUN/refresh.log" > "$RUN/window.out" 2>&1; then
-                    apply=$(grep -E '^\[fixture\] spike-apply' "$RUN/refresh.log" || true)
+                    # The result line of applyJs (not the `spike-apply-start` line before the call).
+                    apply=$(grep -E '^\[fixture\] spike-apply( |-failed)' "$RUN/refresh.log" || true)
                     if [ "$patch_read" = 0 ] && [[ "$apply" == "[fixture] spike-apply "* ]] && ! grep -q 'spike-apply-failed' <<< "$apply"; then
                         record ok "1. the device fetched the patch, and the runtime applied it: $apply"
                     else
@@ -248,8 +250,10 @@ if [ "$MODE" = refresh ]; then
                     record_checks "$RUN/check.out"
                     [ "$status" = 0 ] || [ "$status" = 3 ] || record FAIL "the log checker exited $status: $(tail -1 "$RUN/check.out")"
                     # React's StrictMode of a dev build runs the lab's effect two times at its mount (mounted 1 and 2,
-                    # with the state kept); a mount that the update made is a mount line after the spike-apply line.
-                    remounts=$(sed -n '/^\[fixture\] spike-apply/,$p' "$RUN/refresh.log" | grep -c '^\[fixture\] dev-lab mounted' || true)
+                    # with the state kept); a mount that the update made is a mount line after the `spike-apply-start`
+                    # line, which the lab logs before it calls applyJs (Review 7, item 5: a mount during the update counts).
+                    remounts=$(sed -n '/^\[fixture\] spike-apply-start$/,$p' "$RUN/refresh.log" | grep -c '^\[fixture\] dev-lab mounted' || true)
+                    grep -q '^\[fixture\] spike-apply-start$' "$RUN/refresh.log" || remounts="no spike-apply-start line, so"
                     if [ "$remounts" = 0 ]; then
                         record ok "4. no mount of the lab after the update"
                     else

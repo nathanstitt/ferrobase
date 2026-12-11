@@ -4,7 +4,7 @@
 //! N2 (ESM form, ruling R18): a Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, ESM, dead
 //! code removed) of the native entry, with the native plugin of the product, gives one chunk with each route and the
 //! development values; its lowered text (the text for Hermes) compiles with Hermes and runs in the Hermes VM of the host,
-//! in strict mode; a change gives a lowered patch; `import()` and `React.lazy` of app code are in the one chunk, and
+//! with no strict mode that the production IIFE does not have; a change gives a lowered patch; `import()` and `React.lazy` of app code are in the one chunk, and
 //! they work at run time.
 //!
 //! N4 (the build half): the native preamble runs before React Native, with one copy of react-refresh.
@@ -303,7 +303,8 @@ async fn n2_the_plain_fixture_runs_in_the_hermes_vm() {
         let lowered = lower(&output(platform, &task).chunk).unwrap();
         // The script line after the bundle runs before the jobs of `main`: a module's function is not a global.
         let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\nprint('global ' + typeof loopValues);\n"));
-        assert_eq!(printed.trim_end(), "global undefined\n0,1,2 lazy Klass lazy-default strict", "{platform}");
+        // Review 7, item 1: no added strict mode, as in the production IIFE, so a plain call gives the global `this`.
+        assert_eq!(printed.trim_end(), "global undefined\n0,1,2 lazy Klass lazy-default sloppy", "{platform}");
         dev.close().await.unwrap();
     }
 }
@@ -364,16 +365,84 @@ async fn n2_a_lowered_patch_runs_through_apply_js_in_the_hermes_vm() {
     );
     let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{apply}"));
     // The chunk's own line, then the patch: `loop.js` accepts itself, so it runs again with the new loop.
-    assert_eq!(printed.trim_end(), "0,1,2 lazy Klass lazy-default strict\napplied refresh 0,1,2,3", "{printed}");
+    assert_eq!(printed.trim_end(), "0,1,2 lazy Klass lazy-default sloppy\napplied refresh 0,1,2,3", "{printed}");
     dev.close().await.unwrap();
 }
 
-/// Review 3, item 2: a lowered patch is strict code in the Hermes VM too (the chunk's modules are in the test above).
+/// Review 7, item 1 (it replaces the strict patch of Review 3, item 2): the lowering step adds no strict mode to a patch,
+/// as to the chunk; the production IIFE has none either.
 #[test]
-fn n2_a_lowered_patch_is_strict_in_the_hermes_vm() {
+fn n2_a_lowered_patch_adds_no_strict_mode_in_the_hermes_vm() {
     let patch = lower_patch("export const a = 1;\nglobalThis.patchStrict = (function () { return this === undefined; })();\n").unwrap();
     let printed = run_in_vm(&format!("(0, eval)({});\nprint('patch strict ' + globalThis.patchStrict);\n", serde_json::Value::from(patch)));
-    assert_eq!(printed.trim_end(), "patch strict true");
+    assert_eq!(printed.trim_end(), "patch strict false");
+}
+
+/// A copy of the plain fixture with a `node_modules` of its own: a link to each package of the fixture's, and the
+/// packages `packages` (`(path below node_modules, text)`).
+fn plain_app_with_packages(packages: &[(&str, &str)], index: &str) -> (tempfile::TempDir, PathBuf) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-native-dev-plain");
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+    }
+    std::fs::write(dir.path().join("index.js"), index).unwrap();
+    let modules = dir.path().join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(fixture().join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    for (path, text) in packages {
+        let path = modules.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let root = dir.path().canonicalize().unwrap();
+    (dir, root)
+}
+
+/// Review 7, item 1: a CommonJS package in sloppy mode runs as in production (and as Metro runs it): an assignment to an
+/// undeclared name makes a global, `arguments.callee` works, and a plain call gives the global `this`. An ESM module of the app has the same `this` as in the production IIFE, which adds no strict mode.
+#[tokio::test]
+async fn n2_a_sloppy_commonjs_package_runs_sloppy_in_the_hermes_vm() {
+    let package = |name: &str| format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\",\"main\":\"index.js\"}}");
+    let packages = [
+        ("sloppy-this/package.json", package("sloppy-this")),
+        ("sloppy-this/index.js", "leakedGlobal = 5;\nmodule.exports = function () { return typeof this; };\n".to_string()),
+        // A legacy octal number is not here: Rolldown's own parse refuses it (`'0'-prefixed octal literals … are
+        // deprecated`) in the dev build and in the production build alike; the text step keeps one (the unit test
+        // `the_text_for_hermes_keeps_the_sloppy_code_of_a_commonjs_body`).
+        ("sloppy-callee/package.json", package("sloppy-callee")),
+        ("sloppy-callee/index.js", "module.exports = function f() { return typeof arguments.callee; };\n".to_string()),
+    ];
+    let packages: Vec<(&str, &str)> = packages.iter().map(|(path, text)| (*path, text.as_str())).collect();
+    let index = "import sloppy from 'sloppy-this';\nimport callee from 'sloppy-callee';\nimport { strictThis } from './loop.js';\n\
+                 print('this=' + sloppy() + ' leaked=' + typeof globalThis.leakedGlobal + ' callee=' + callee() + ' esm=' + (strictThis() ? 'strict' : 'sloppy'));\n";
+    let (_dir, root) = plain_app_with_packages(&packages, index);
+    let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n"));
+    assert_eq!(printed.trim_end(), "this=object leaked=number callee=function esm=sloppy");
+    dev.close().await.unwrap();
+}
+
+/// Review 7, item 2: a change that adds a top-level await to a module is refused when its patch is lowered, so no
+/// client gets a patch that `applyJs` would report as applied.
+#[tokio::test]
+async fn n2_a_patch_with_a_top_level_await_is_refused() {
+    let (_dir, root) = plain_app();
+    let (dev, _) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    dev.register_client(CLIENT).await;
+    let loop_file = root.join("loop.js");
+    std::fs::write(&loop_file, format!("{}\nexport const tla = await Promise.resolve(1);\n", std::fs::read_to_string(&loop_file).unwrap()))
+        .unwrap();
+    let task = dev.change(&[update(loop_file)]).await;
+    let Err(errors) = &task.build else { panic!("the task built: {:#?}", task.updates) };
+    assert!(errors.iter().any(|e| e.message.contains("top-level await") && e.message.contains("loop.js")), "{errors:#?}");
+    assert!(!task.updates.iter().any(|u| matches!(u, ClientUpdate::Patch { .. })), "{:#?}", task.updates);
+    dev.close().await.unwrap();
 }
 
 /// Review 3, item 9: the one `import()` of the chunk, in Rolldown's `DevRuntime.loadLazyChunk` (which the runtime of the
@@ -534,13 +603,20 @@ fn position_at(text: &str, at: usize) -> (u32, u32) {
     (u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
 }
 
-/// The source name and the 1-based source line of the generated place (0-based `line`, `column`) in `map`.
-fn source_position(map: &str, line: u32, column: u32) -> (String, u32) {
+/// The source name, the 1-based source line and the 0-based source column of the generated place (0-based `line`,
+/// `column`) in `map`.
+fn source_place(map: &str, line: u32, column: u32) -> (String, u32, u32) {
     let map = oxc_sourcemap::SourceMap::from_json_string(map).unwrap();
     let table = map.generate_lookup_table();
     let token = map.lookup_token(&table, line, column).unwrap_or_else(|| panic!("no token at {line}:{column}"));
     let source = token.get_source_id().and_then(|id| map.get_source(id)).unwrap_or_default().to_string();
-    (source, token.get_src_line() + 1)
+    (source, token.get_src_line() + 1, token.get_src_col())
+}
+
+/// The source name and the 1-based source line of the generated place (0-based `line`, `column`) in `map`.
+fn source_position(map: &str, line: u32, column: u32) -> (String, u32) {
+    let (source, line, _) = source_place(map, line, column);
+    (source, line)
 }
 
 /// The source of the generated place of `needle` (its first place) in `text`.
@@ -620,8 +696,12 @@ async fn n6_a_codegen_spec_file_still_maps() {
         .expect("the spec module is in the bundle");
     let at = module + bundle[module..].find("\"RNSScreen\"").expect("the view config's name in the spec module");
     let (line, column) = position_at(&bundle, at);
-    let (source, _) = source_position(&map, line, column);
+    let (source, source_line, source_column) = source_place(&map, line, column);
     assert!(source.contains("react-native-screens") && source.ends_with("src/fabric/ScreenNativeComponent.ts"), "{source}");
+    // Review 7, item 7: the place of the default export that the view config replaces, line and column.
+    let spec = std::fs::read_to_string(fixture().join("node_modules/react-native-screens/src/fabric/ScreenNativeComponent.ts")).unwrap();
+    let (export_line, export_column) = position_of(&spec, "export default codegenNativeComponent");
+    assert_eq!((source_line, source_column), (export_line + 1, export_column), "{source}");
     dev.close().await.unwrap();
 }
 

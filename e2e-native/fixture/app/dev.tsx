@@ -28,6 +28,8 @@ function apply() {
         .then((js) => {
             const applyJs = dev.__ferrobase_dev__?.applyJs
             if (applyJs === undefined) throw new Error('applyJs is not a function')
+            // The runner's "no remount" window starts at this line, before the update runs (Review 7, item 5).
+            log('spike-apply-start')
             return applyJs({ url: js.url, seq: js.seq, changedIds: js.changedIds })
         })
         .then(

@@ -175,8 +175,8 @@ pub fn lower_mapped(chunk: &str, chunk_map: Option<&str>) -> Result<(String, Opt
     Ok((text, map))
 }
 
-/// The lowering step for a patch: as [`lower`], with no module scope function (a patch has no prelude) and with
-/// `"use strict";` as its first line.
+/// The lowering step for a patch: as [`lower`], with no module scope function (a patch has no prelude). An `async`
+/// factory (a module with top-level `await`) is an error.
 ///
 /// # Errors
 ///

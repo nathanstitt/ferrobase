@@ -38,7 +38,10 @@ platform_tools() {
     [ -f "$KEYSTORE" ] || fail_setup "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android"
 }
 
-adb_device() { "$ADB" -s "$DEVICE" "$@"; }
+# Each adb call runs without descriptor 8: a call can start the adb server again (after the server ended), and that
+# daemon outlives the run, so it must not keep the device lock (lib/lock.sh; Review 7, item 8).
+adb_any() { "$ADB" "$@" 8>&-; }
+adb_device() { adb_any -s "$DEVICE" "$@"; }
 
 # The binary's runtime version (the string resource one_updates_runtime_version), or nothing when it is missing.
 binary_runtime_version() {
@@ -80,16 +83,16 @@ PY
 device_start() {
     # The adb server is a daemon that outlives the run: it starts here, without descriptor 8, so that it does not
     # keep the device lock (lib/lock.sh). A later adb or Maestro uses that server.
-    "$ADB" start-server 8>&- > /dev/null 2>&1 || fail_setup "adb start-server failed"
+    adb_any start-server > /dev/null 2>&1 || fail_setup "adb start-server failed"
     local serial="${FERROBASE_E2E_ANDROID_SERIAL:-}"
     if [ -z "$serial" ]; then
-        serial=$("$ADB" devices | awk '$1 ~ /^emulator-/ && $2 == "device" { print $1; exit }')
+        serial=$(adb_any devices | awk '$1 ~ /^emulator-/ && $2 == "device" { print $1; exit }')
     fi
     if [ -n "$serial" ]; then
         DEVICE="$serial"
         STARTED_DEVICE=0
-        "$ADB" -s "$DEVICE" wait-for-device
-        [ "$("$ADB" -s "$DEVICE" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
+        adb_device wait-for-device
+        [ "$(adb_device shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
             || fail_setup "$DEVICE has not completed its boot (sys.boot_completed is not 1)"
         return 0
     fi
@@ -108,14 +111,14 @@ device_start() {
     # emulator ends first). Then adb must reach the device and the property must be 1.
     python3 -I "$HERE/lib/assert-log.py" wait "$RUN/emulator.log" 0 '\| Boot completed in ' "$EMULATOR_PID" > /dev/null \
         || fail_setup "the emulator ended before its boot completed (see $RUN/emulator.log)"
-    "$ADB" -s "$DEVICE" wait-for-device
-    [ "$("$ADB" -s "$DEVICE" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
+    adb_device wait-for-device
+    [ "$(adb_device shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
         || fail_setup "the emulator logged the end of its boot, but sys.boot_completed is not 1"
 }
 
 device_stop() {
     [ "${STARTED_DEVICE:-0}" = 1 ] || return 0
-    "$ADB" -s "$DEVICE" emu kill > /dev/null 2>&1 || true
+    adb_device emu kill > /dev/null 2>&1 || true
     wait "$EMULATOR_PID" 2> /dev/null || true
 }
 

@@ -244,6 +244,13 @@ echo "bad dir: exit $RUN_CODE, '$(cat "$WORK/bad.err")'"
 [ "$RUN_CODE" = 1 ] && [ -z "$RUN_OUT" ] && ! grep -q "another device run" "$WORK/bad.err"
 check "a lock directory that cannot be made is a setup error, not a held lock" $?
 
+# 9. ^C on a terminal reaches a locked runner that a wrapper started (Review 7, item 3): the runner gets INT, the
+# wrapper sees its status 130, and the lock is free after it.
+CTRLC_OUT=$(python3 -I "$HERE/ctrlc-test.py" "$LOCK_SH" "$WORK" 2>&1)
+echo "ctrl-c: $(tr '\n' ';' <<< "$CTRLC_OUT")"
+[ "$CTRLC_OUT" = $'runner got INT\nwrapper status 130\nlock free' ]
+check "^C on a terminal reaches a locked runner and frees the lock" $?
+
 if [ "$FAILED" != 0 ]; then
     echo "lock-test: $PASSED checks ok, $FAILED failed"
     exit 1

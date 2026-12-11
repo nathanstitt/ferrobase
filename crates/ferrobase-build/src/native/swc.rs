@@ -16,11 +16,12 @@ use swc_common::{
 };
 use swc_ecma_ast::{
     ArrowExpr, AssignExpr, AssignOp, AssignTarget, Bool, CallExpr, Callee, ClassDecl, ClassExpr, Decl, DefaultDecl, EsVersion, Expr,
-    ExprStmt, FnDecl, FnExpr, ForOfStmt, Function, FunctionBody, Ident, IdentName, Lit, MemberExpr, MemberProp, MetaPropExpr, MetaPropKind,
-    ModuleDecl, ModuleItem, NamedExport, ObjectLit, ParenExpr, Pass, Program, Script, SimpleAssignTarget, Stmt, Str,
+    ExprOrSpread, ExprStmt, FnDecl, FnExpr, ForOfStmt, Function, FunctionBody, Ident, IdentName, Lit, MemberExpr, MemberProp, MetaPropExpr,
+    MetaPropKind, ModuleDecl, ModuleItem, NamedExport, NewExpr, ObjectLit, ParenExpr, Pass, Program, Script, SeqExpr, SimpleAssignTarget,
+    Stmt, Str,
 };
 use swc_ecma_codegen::{Emitter, text_writer::JsWriter};
-use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, parse_file_as_module, parse_file_as_program};
+use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, error::SyntaxError, parse_file_as_module, parse_file_as_program};
 use swc_ecma_transforms_base::{
     fixer::fixer,
     helpers::{HELPERS, Helpers, inject_helpers},
@@ -71,6 +72,25 @@ impl swc_common::errors::Emitter for Collected {
 enum Read {
     Program,
     Module,
+    /// As `Program`, with no error that only strict mode gives: the ESM text of a dev chunk holds the `__commonJS`
+    /// bodies of packages, which are sloppy code ([`hermes_dev_text`]).
+    SloppyProgram,
+}
+
+/// Whether `kind` is an error only in strict mode code. A module is strict, so the parser gives these for sloppy code
+/// inside the ESM text of a dev chunk; the text for Hermes is a script with no added strict mode.
+fn is_strict_mode_only(kind: &SyntaxError) -> bool {
+    matches!(
+        kind,
+        SyntaxError::LegacyOctal
+            | SyntaxError::LegacyDecimal
+            | SyntaxError::InvalidIdentInStrict(_)
+            | SyntaxError::EvalAndArgumentsInStrict
+            | SyntaxError::WithInStrict
+            | SyntaxError::LabelledFunctionInStrict
+            | SyntaxError::TS1100
+            | SyntaxError::TS1102
+    )
 }
 
 /// Parses `code`, runs `pass` between SWC's resolver and its hygiene and fixer passes, and prints the program.
@@ -148,10 +168,15 @@ fn transform_mapped(
                 let source = cm.new_source_file(FileName::Custom(file.to_string()).into(), code.to_string());
                 let mut recovered = Vec::new();
                 let parsed = match read {
-                    Read::Program => parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered),
+                    Read::Program | Read::SloppyProgram => {
+                        parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered)
+                    }
                     Read::Module => parse_file_as_module(&source, syntax, EsVersion::latest(), None, &mut recovered).map(Program::Module),
                 };
                 let mut program = parsed.map_err(|e| failed(format!("{}{}", place(&cm, swc_common::Spanned::span(&e)), e.kind().msg())))?;
+                if matches!(read, Read::SloppyProgram) {
+                    recovered.retain(|e| !is_strict_mode_only(e.kind()));
+                }
                 if let Some(e) = recovered.first() {
                     return Err(failed(format!("{}{}", place(&cm, swc_common::Spanned::span(e)), e.kind().msg())));
                 }
@@ -644,14 +669,18 @@ const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
 /// - `import.meta` becomes `({})` (so `import.meta.hot` is `undefined`);
 /// - the `import()` of Rolldown's dev runtime (its specifier is a template that starts with
 ///   [`RUNTIME_IMPORT_PREFIX`]) becomes `globalThis.__ferrobase_dev__.load(x)`, the loader of the shell. Any other
-///   `import()` is an error: the build resolves each `import()` of app code with a plain string into the chunk, so one
-///   that stays has a specifier that the build could not resolve;
-/// - a chunk: each statement after [`MODULE_SCOPE_MARKER`] (the exact statement) runs in a strict function, so that a
+///   `import()` of app source is an error: the build resolves each `import()` of app code with a plain string into the
+///   chunk, so one that stays has a specifier that the build could not resolve. In a module of a package (`node_modules`)
+///   it becomes a promise that is rejected with an error that names the module, as Metro gives at run time;
+/// - a chunk: each statement after [`MODULE_SCOPE_MARKER`] (the exact statement) runs in a function, so that a
 ///   declaration of a module is not a property of the global object (a script-level one can hide a lazy global of React
-///   Native), and so that the code runs in strict mode, as ESM does. The prelude before the marker stays at script scope
-///   and not strict: it sets globals on purpose. A chunk with no marker is an error;
-/// - a patch: no function; the text starts with `"use strict";`. A patch with the marker is an error;
-/// - top-level `await` is an error: the function of the module scope is not `async`;
+///   Native). The prelude before the marker stays at script scope: it sets globals on purpose. A chunk with no marker is
+///   an error;
+/// - a patch: no function. A patch with the marker is an error;
+/// - no strict mode is added, to the chunk or to a patch: the production IIFE adds none, and the `__commonJS` body of a
+///   package is sloppy code (Review 7). The text is read with no error that only strict mode gives;
+/// - top-level `await` is an error: the function of the module scope is not `async`. In a patch, Rolldown gives the
+///   factory of a module with a top-level `await` as an `async` function, and that factory is the error;
 /// - block scoping is lowered, as [`lower_block_scoping`] does.
 ///
 /// # Errors
@@ -675,7 +704,7 @@ pub(crate) fn hermes_dev_text_mapped(code: &str, kind: HermesText) -> Result<Ste
 }
 
 fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Stepped, BuildError> {
-    transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::Program, false, maps, |_, program| {
+    transform_mapped(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::SloppyProgram, false, maps, |_, program| {
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, false).process(program);
@@ -691,7 +720,6 @@ fn hermes_dev_text_with(code: &str, kind: HermesText, maps: bool) -> Result<Step
                 if body.iter().any(is_marker) {
                     return Err(format!("a patch has the statement {MODULE_SCOPE_MARKER} of the end of the prelude"));
                 }
-                body.insert(0, use_strict());
                 body
             }
         };
@@ -754,13 +782,8 @@ fn is_marker(stmt: &Stmt) -> bool {
         && matches!(&**right, Expr::Lit(Lit::Bool(Bool { value: true, .. })))
 }
 
-/// The directive `"use strict";`.
-fn use_strict() -> Stmt {
-    let directive = Str { span: DUMMY_SP, value: "use strict".into(), raw: None };
-    Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(Expr::Lit(Lit::Str(directive))) })
-}
-
-/// `body` with each statement after the marker in `(function() { "use strict"; … })();`, and the marker gone.
+/// `body` with each statement after the marker in `(function() { … })();`, and the marker gone. The function adds no
+/// strict mode, as the production IIFE adds none: the `__commonJS` body of a package stays sloppy code (Review 7).
 ///
 /// # Errors
 ///
@@ -769,12 +792,11 @@ fn in_module_scope(mut body: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
     let Some(at) = body.iter().position(is_marker) else {
         return Err(format!("the dev chunk has no statement {MODULE_SCOPE_MARKER} at the end of its prelude"));
     };
-    let mut modules = body.split_off(at + 1);
+    let modules = body.split_off(at + 1);
     if modules.iter().any(is_marker) {
         return Err(format!("the dev chunk has the statement {MODULE_SCOPE_MARKER} more than one time"));
     }
     body.pop();
-    modules.insert(0, use_strict());
     let function = Function { body: Some(FunctionBody { span: DUMMY_SP, stmts: modules }), ..Function::default() };
     let callee = Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(Expr::Fn(FnExpr { ident: None, function: Box::new(function) })) });
     let call = CallExpr { callee: Callee::Expr(Box::new(callee)), ..CallExpr::default() };
@@ -832,17 +854,52 @@ fn is_runtime_import(call: &CallExpr) -> bool {
         && matches!(&*argument.expr, Expr::Tpl(template) if template.quasis.first().is_some_and(|first| first.raw.starts_with(RUNTIME_IMPORT_PREFIX)))
 }
 
-impl VisitMut for HermesSyntax {
-    fn visit_mut_expr(&mut self, expr: &mut Expr) {
-        if matches!(expr, Expr::Await(_)) && self.depth == 0 {
-            self.top_level_await();
-        }
-        expr.visit_mut_children_with(self);
-        if matches!(expr, Expr::MetaProp(MetaPropExpr { kind: MetaPropKind::ImportMeta, .. })) {
-            *expr = Expr::Object(ObjectLit { span: DUMMY_SP, props: Vec::new() });
-        }
-    }
+/// Whether `module` (a module id of the dev chunk, relative to the app) is a file of a package.
+fn is_package_module(module: &str) -> bool {
+    module.split('/').any(|part| part == "node_modules")
+}
 
+/// Whether `call` (a `registerFactory` call) gives an `async` factory: Rolldown makes one for a module with top-level
+/// `await`.
+fn is_async_factory(call: &CallExpr) -> bool {
+    call.args.get(1).is_some_and(|factory| match &*factory.expr {
+        Expr::Fn(FnExpr { function, .. }) => function.is_async,
+        Expr::Arrow(arrow) => arrow.is_async,
+        _ => false,
+    })
+}
+
+/// `(<the specifier>, Promise.reject(new Error("<module>: …")))`: the `import()` with a computed specifier of a package,
+/// which fails when it runs, as Metro's does. The specifier is still evaluated, as `import()` does.
+fn rejected_import(call: &CallExpr, module: &str, unresolved: Mark) -> Expr {
+    let global = |name: &str| Expr::Ident(Ident::new(name.into(), DUMMY_SP, SyntaxContext::empty().apply_mark(unresolved)));
+    let message = format!(
+        "{module}: a dynamic import() with a specifier that is not a plain string; the native dev build cannot load it (as Metro, it fails when it runs)"
+    );
+    let error = Expr::New(NewExpr {
+        span: DUMMY_SP,
+        callee: Box::new(global("Error")),
+        args: Some(vec![ExprOrSpread {
+            spread: None,
+            expr: Box::new(Expr::Lit(Lit::Str(Str { span: DUMMY_SP, value: message.into(), raw: None }))),
+        }]),
+        ..NewExpr::default()
+    });
+    let reject = Expr::Call(CallExpr {
+        callee: Callee::Expr(Box::new(Expr::Member(MemberExpr {
+            span: DUMMY_SP,
+            obj: Box::new(global("Promise")),
+            prop: MemberProp::Ident(IdentName::new("reject".into(), DUMMY_SP)),
+        }))),
+        args: vec![ExprOrSpread { spread: None, expr: Box::new(error) }],
+        ..CallExpr::default()
+    });
+    let mut exprs: Vec<Box<Expr>> = call.args.iter().map(|argument| argument.expr.clone()).collect();
+    exprs.push(Box::new(reject));
+    Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(Expr::Seq(SeqExpr { span: DUMMY_SP, exprs })) })
+}
+
+impl VisitMut for HermesSyntax {
     fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
         if stmt.is_await && self.depth == 0 {
             self.top_level_await();
@@ -850,39 +907,67 @@ impl VisitMut for HermesSyntax {
         stmt.visit_mut_children_with(self);
     }
 
+    // A module whose call is inside a function (the `__commonJS` body of a package) ends with that function: the code
+    // after it is of the module before it.
     fn visit_mut_function(&mut self, function: &mut Function) {
+        let module = self.module.clone();
         self.depth += 1;
         function.visit_mut_children_with(self);
         self.depth -= 1;
+        self.module = module;
     }
 
     fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+        let module = self.module.clone();
         self.depth += 1;
         arrow.visit_mut_children_with(self);
         self.depth -= 1;
+        self.module = module;
+    }
+
+    fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Await(_)) && self.depth == 0 {
+            self.top_level_await();
+        }
+        expr.visit_mut_children_with(self);
+        match expr {
+            Expr::MetaProp(MetaPropExpr { kind: MetaPropKind::ImportMeta, .. }) => {
+                *expr = Expr::Object(ObjectLit { span: DUMMY_SP, props: Vec::new() });
+            }
+            Expr::Call(call) if matches!(call.callee, Callee::Import(_)) && !is_runtime_import(call) => {
+                let module = self.module();
+                if is_package_module(&module) {
+                    // As Metro: the build goes on, and the call fails when it runs.
+                    *expr = rejected_import(call, &module, self.unresolved);
+                } else {
+                    self.errors.push(format!(
+                        "{module}: a dynamic import() that the build did not resolve into the chunk (its specifier is not a plain string, or names no module); the native dev text has no loader for it: write import('<path>') with a plain string"
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
         if let Some(module) = module_of_call(call) {
+            if is_async_factory(call) {
+                self.module = Some(module.clone());
+                self.top_level_await();
+            }
             self.module = Some(module);
         }
-        if matches!(call.callee, Callee::Import(_)) {
-            if is_runtime_import(call) {
-                let global = Ident::new("globalThis".into(), DUMMY_SP, SyntaxContext::empty().apply_mark(self.unresolved));
-                let member = |obj: Expr, prop: &str| {
-                    Expr::Member(MemberExpr {
-                        span: DUMMY_SP,
-                        obj: Box::new(obj),
-                        prop: MemberProp::Ident(IdentName::new(prop.into(), DUMMY_SP)),
-                    })
-                };
-                call.callee = Callee::Expr(Box::new(member(member(Expr::Ident(global), "__ferrobase_dev__"), "load")));
-            } else {
-                let module = self.module();
-                self.errors.push(format!(
-                    "{module}: a dynamic import() that the build did not resolve into the chunk (its specifier is not a plain string, or names no module); the native dev text has no loader for it: write import('<path>') with a plain string"
-                ));
-            }
+        // Any other `import()`: `visit_mut_expr` replaces it or records the error.
+        if matches!(call.callee, Callee::Import(_)) && is_runtime_import(call) {
+            let global = Ident::new("globalThis".into(), DUMMY_SP, SyntaxContext::empty().apply_mark(self.unresolved));
+            let member = |obj: Expr, prop: &str| {
+                Expr::Member(MemberExpr {
+                    span: DUMMY_SP,
+                    obj: Box::new(obj),
+                    prop: MemberProp::Ident(IdentName::new(prop.into(), DUMMY_SP)),
+                })
+            };
+            call.callee = Callee::Expr(Box::new(member(member(Expr::Ident(global), "__ferrobase_dev__"), "load")));
         }
         call.visit_mut_children_with(self);
     }
@@ -948,7 +1033,9 @@ mod tests {
             "var kept = 1;\n{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}export const hot = import.meta.hot;\nexport default function load() {{ return 1; }}\nfor (let i = 0; i < 2; i++) f(() => i);\nexport {{ hot as other }};\n"
         );
         let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
-        assert!(out.starts_with("var kept = 1;\n(function() {\n    \"use strict\";\n"), "{out}");
+        // Review 7, item 1: no added strict mode, as the production IIFE (a `__commonJS` body stays sloppy).
+        assert!(out.starts_with("var kept = 1;\n(function() {\n"), "{out}");
+        assert!(!out.contains("use strict"), "{out}");
         assert!(out.trim_end().ends_with("})();"), "{out}");
         for gone in ["export", "import.meta", "import(", MODULE_SCOPE_MARKER, "let i"] {
             assert!(!out.contains(gone), "{gone}: {out}");
@@ -956,9 +1043,9 @@ mod tests {
         assert!(out.contains("var hot = {}.hot;"), "{out}");
         assert!(out.contains("function load()"), "{out}");
         assert!(out.contains("globalThis.__ferrobase_dev__.load(`/@vite/lazy?id="), "{out}");
-        // A patch has no marker: no function scope, strict mode from its first line, the rest is the same.
+        // A patch has no marker: no function scope and no added strict mode; the rest is the same.
         let patch = hermes_dev_text("export const a = import.meta.hot;\n", HermesText::Patch).unwrap();
-        assert!(patch.starts_with("\"use strict\";\n"), "{patch}");
+        assert!(!patch.contains("use strict"), "{patch}");
         assert!(!patch.contains("(function()") && !patch.contains("export"), "{patch}");
         // One chunk imports no module: an import or a re-export with a source is an error.
         for refused in ["import a from \"a\";\n", "export * from \"a\";\n", "export { a } from \"a\";\n"] {
@@ -1000,6 +1087,54 @@ mod tests {
         hermes_dev_text(&code, HermesText::Chunk).unwrap();
     }
 
+    /// Review 7, item 2: Rolldown gives the factory of a module with top-level await in a patch as an `async` function.
+    /// So the test is of the module (its factory), not of the depth of the `await` in the text.
+    #[test]
+    fn an_async_factory_of_a_patch_is_a_top_level_await() {
+        let code = "__rolldown_runtime__.registerFactory(\"app/p.tsx\", async function(__rolldown_module_id__) { try { var y = await 1; } finally {} }, 1);\n";
+        let error = hermes_dev_text(code, HermesText::Patch).unwrap_err().to_string();
+        assert!(error.contains("top-level await") && error.contains("app/p.tsx"), "{error}");
+        // An async function inside a plain factory is no top-level await.
+        let code = "__rolldown_runtime__.registerFactory(\"app/q.tsx\", function() { async function g() { await 1; } return g; });\n";
+        hermes_dev_text(code, HermesText::Patch).unwrap();
+    }
+
+    /// Review 7, item 1: a `__commonJS` body of a package keeps sloppy code (a leaked global, a legacy octal,
+    /// `arguments.callee`, `with`), which the production IIFE runs.
+    #[test]
+    fn the_text_for_hermes_keeps_the_sloppy_code_of_a_commonjs_body() {
+        let body = "leaked = 5; var n = 010; function f() { return arguments.callee; } with (o) { p(); }";
+        let code = format!(
+            "{MODULE_SCOPE_MARKER}\nvar require_lib = __commonJSMin(((exports, module) => {{ __rolldown_runtime__.createModuleHotContext(\"node_modules/lib/index.js\"); {body} }}));\nexport {{}};\n"
+        );
+        let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
+        for kept in ["leaked = 5", "010", "arguments.callee", "with(o)"] {
+            assert!(out.replace("with (o)", "with(o)").contains(kept), "{kept}: {out}");
+        }
+        assert!(!out.contains("use strict"), "{out}");
+        let patch = format!("__rolldown_runtime__.registerFactory(\"node_modules/lib/index.js\", function(module) {{ {body} }});\n");
+        hermes_dev_text(&patch, HermesText::Patch).unwrap();
+    }
+
+    /// Review 7, item 4: a computed `import()` in a package is not refused at the build: as Metro, it throws at run time
+    /// with a message that names the module. App source keeps the refusal, also after the body of a package.
+    #[test]
+    fn a_computed_import_in_a_package_throws_at_run_time() {
+        let package = "var require_lib = __commonJSMin(((exports, module) => { __rolldown_runtime__.createModuleHotContext(\"node_modules/lib/index.js\"); module.exports = function(n) { return import(n); }; }));\n";
+        let code = format!("{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}{package}export {{}};\n");
+        let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
+        assert!(!out.contains("import(n)"), "{out}");
+        assert!(out.contains("Promise.reject(new Error(") && out.contains("node_modules/lib/index.js"), "{out}");
+        let patch = "__rolldown_runtime__.registerFactory(\"node_modules/lib/index.js\", function() { return import(n); });\n";
+        assert!(hermes_dev_text(patch, HermesText::Patch).unwrap().contains("Promise.reject(new Error("));
+        // The module of the package ends with its function: the code of `app/a.tsx` after it keeps the refusal.
+        let code = format!(
+            "{MODULE_SCOPE_MARKER}\n__rolldown_runtime__.createModuleHotContext(\"app/a.tsx\");\n{package}function load(name) {{ return import(name); }}\nexport {{}};\n"
+        );
+        let error = hermes_dev_text(&code, HermesText::Chunk).unwrap_err().to_string();
+        assert!(error.contains("app/a.tsx: a dynamic import()"), "{error}");
+    }
+
     /// Review 3, item 7: a chunk must have the marker, as its exact statement; a patch must not have it.
     #[test]
     fn the_marker_is_the_exact_statement_and_a_chunk_needs_it() {
@@ -1015,9 +1150,9 @@ mod tests {
         assert!(error.contains("__ferrobase_module_scope__"), "{error}");
     }
 
-    /// Review 3, item 2: the module scope and a patch run in strict mode, as ESM does.
+    /// Review 7, item 1 (it replaces Review 3, item 2): the step adds no strict mode to the module scope or a patch.
     #[test]
-    fn the_module_scope_and_a_patch_are_strict() {
+    fn the_module_scope_and_a_patch_add_no_strict_mode() {
         let runtime = rquickjs::Runtime::new().unwrap();
         let context = rquickjs::Context::full(&runtime).unwrap();
         let chunk = hermes_dev_text(
@@ -1028,8 +1163,16 @@ mod tests {
         let patch =
             hermes_dev_text("globalThis.patchStrict = (function () { return this === undefined; })();\n", HermesText::Patch).unwrap();
         let result: String = context
-            .with(|ctx| ctx.eval(format!("{chunk}\n(0, eval)({});\n'' + chunkStrict + ' ' + patchStrict", serde_json::Value::from(patch))))
+            // An indirect eval for both texts: `Context::eval` of rquickjs runs its text in strict mode.
+            .with(|ctx| {
+                ctx.eval(format!(
+                    "(0, eval)({});\n(0, eval)({});\n'' + chunkStrict + ' ' + patchStrict",
+                    serde_json::Value::from(chunk),
+                    serde_json::Value::from(patch)
+                ))
+            })
             .unwrap();
-        assert_eq!(result, "true true");
+        // Review 7, item 1: as the production IIFE, which adds no strict mode.
+        assert_eq!(result, "false false");
     }
 }
