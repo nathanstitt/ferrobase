@@ -70,6 +70,26 @@ describe('pacing and rate_limited', () => {
 
     const NOOP = { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {} }
 
+    it('the token frame takes a token of the bucket, as the other frames do', async () => {
+        const { connection, socket } = openFake()
+        const openedAt = Date.now()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, 'a'.repeat(32), false, { ...LIMITS, ratePerSecond: 1, rateBurst: 5 }))
+        // The client's copy of the bucket holds 4 (the margin); `hello` took one, and these 3 subscriptions take the rest.
+        for (let index = 0; index < 3; index += 1) {
+            connection.subscribe('notes/notes', { where: { eq: [{ field: 'title' }, { value: `t${index}` }] } }, NOOP)
+        }
+        const asked = connection.requestToken?.()
+        if (asked === undefined) throw new Error('a connection has requestToken')
+        const isToken = (frame: { t: string }) => frame.t === 'token'
+        expect(socket(0).frames().filter(isToken)).toHaveLength(0)
+        vi.advanceTimersByTime(10_000)
+        const frame = await socket(0).sentFrame(isToken)
+        expect(firstRefused(socket(0), openedAt, 1, 5)).toBeNull()
+        socket(0).receive({ t: 'token', id: frame.id, token: 'next', expiresAt: 1 })
+        await expect(asked).resolves.toEqual({ token: 'next', expiresAt: 1 })
+    })
+
     it('a phone back online with 60 subscriptions and 150 writes: the server refuses none, the order is kept, and every write resolves', async () => {
         const { connection, socket } = openFake()
         const openedAt = Date.now()

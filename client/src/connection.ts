@@ -2734,7 +2734,9 @@ export function connect(options: ConnectOptions): Connection {
             const id = newId('tok')
             return new Promise((resolve, reject) => {
                 tokenRequests.set(id, { resolve, reject })
-                send({ t: 'token', id })
+                // The frame takes a token of the server's bucket, as the other frames do. A close before it goes out
+                // rejects the request (`rejectTokenRequests`), and the frame leaves the queue with the socket.
+                sendPaced({ prepare: () => (tokenRequests.has(id) ? JSON.stringify({ t: 'token', id }) : null) })
             })
         },
         reportError(error) {
