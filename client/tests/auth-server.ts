@@ -3,6 +3,7 @@
 // event (the ready line, the exit of a command), never on a time.
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
+import { createHmac } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -102,6 +103,11 @@ export interface AuthServer {
     cli(args: readonly string[], stdin?: string): Promise<CliAnswer>
     /** Moves the server's clock by `ms` (`POST /api/auth/_test/clock`) and gives the new time. */
     advanceClock(ms: number): Promise<number>
+    /**
+     * The TOTP code of the base32 `secret` at the server's time now (RFC 6238: HMAC-SHA-1, 6 digits, a step of 30 s),
+     * read with `advanceClock(0)`.
+     */
+    totpCode(secret: string): Promise<string>
     /** What the server wrote to stderr so far (it also goes to the stderr of the test run). */
     stderr(): string
     /** Resolves when the stderr of the server holds `text`: at once, or when the server writes it. */
@@ -173,6 +179,16 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
     const data = mkdtempSync(join(tmpdir(), 'ferrobase-auth-test-'))
     const { child, url, log } = await launch(data, options.release === true, options.set ?? [])
     const port = new URL(url).port
+    const advanceClock = async (ms: number): Promise<number> => {
+        const response = await fetch(`http://127.0.0.1:${port}/api/auth/_test/clock`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ advanceMs: ms }),
+        })
+        const body = (await response.json()) as { now?: unknown }
+        if (response.status !== 200 || typeof body.now !== 'number') throw new Error(`the clock route answered ${response.status}`)
+        return body.now
+    }
     const cli = async (args: readonly string[], stdin?: string): Promise<CliAnswer> => {
         const { stdout } = await run(BINARY, ['auth', ...args, '--data', data, '--json'], stdin)
         return JSON.parse(stdout) as CliAnswer
@@ -210,15 +226,9 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
         cli,
         stderr: () => log.text(),
         untilStderr: (text) => log.until(text),
-        async advanceClock(ms) {
-            const response = await fetch(`http://127.0.0.1:${port}/api/auth/_test/clock`, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ advanceMs: ms }),
-            })
-            const body = (await response.json()) as { now?: unknown }
-            if (response.status !== 200 || typeof body.now !== 'number') throw new Error(`the clock route answered ${response.status}`)
-            return body.now
+        advanceClock,
+        async totpCode(secret) {
+            return totpAt(secret, await advanceClock(0))
         },
         async stop() {
             if (child.exitCode === null && child.signalCode === null) {
@@ -230,6 +240,35 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
             rmSync(data, { recursive: true, force: true })
         },
     }
+}
+
+/** The bytes of the base32 text `text` (RFC 4648, no padding; case and `=` are ignored). */
+function base32Bytes(text: string): Buffer {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+    let bits = 0
+    let value = 0
+    const bytes: number[] = []
+    for (const char of text.toUpperCase().replace(/=+$/, '')) {
+        const index = alphabet.indexOf(char)
+        if (index < 0) throw new Error(`${char} is not a base32 character`)
+        value = (value << 5) | index
+        bits += 5
+        if (bits >= 8) {
+            bits -= 8
+            bytes.push((value >>> bits) & 0xff)
+        }
+    }
+    return Buffer.from(bytes)
+}
+
+/** The TOTP code of the base32 `secret` at `nowMs` (RFC 6238 with HMAC-SHA-1, 6 digits and a step of 30 s). */
+export function totpAt(secret: string, nowMs: number): string {
+    const counter = Buffer.alloc(8)
+    counter.writeBigUInt64BE(BigInt(Math.floor(nowMs / 30_000)))
+    const mac = createHmac('sha1', base32Bytes(secret)).update(counter).digest()
+    const offset = (mac.at(-1) ?? 0) & 0x0f
+    const number = mac.readUInt32BE(offset) & 0x7fffffff
+    return String(number % 1_000_000).padStart(6, '0')
 }
 
 /** A socket factory for `connect({ webSocketFactory })` that counts the sockets it opens and keeps each close code. */

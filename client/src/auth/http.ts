@@ -106,6 +106,8 @@ export interface EventRow {
     id: number
     at: number
     event: string
+    /** The user that the event is about. */
+    user: string | null
     actor: string | null
     session: string | null
     apiToken: string | null
@@ -114,10 +116,121 @@ export interface EventRow {
     detail: unknown
 }
 
-/** A page of R11: `next` is the `before` of the next page, null at the end. */
+/** A page of R11 and R48: `next` is the `before` of the next page, null at the end. */
 export interface EventPage {
     events: EventRow[]
     next: number | null
+}
+
+/** The second factor of R24: a TOTP code, or one recovery code. */
+export type SecondFactor = { code: string } | { recoveryCode: string }
+
+/** The answer of R25: the new secret, as base32 and as an `otpauth://` URL. Show it one time. */
+export interface MfaEnrolment {
+    secret: string
+    otpauthUrl: string
+}
+
+/** The answer of R26: the recovery codes (show them one time), and with a pending step the session. */
+export interface MfaConfirmed {
+    recoveryCodes: string[]
+    session?: SessionAnswer
+}
+
+/** The answer of R22: the id of the code and its end. It is the same for each address. */
+export interface OtpIssued {
+    otpId: string
+    expiresAt: number
+}
+
+/** A scope of an API token (1c spec section 22). */
+export type Scope = 'read' | 'write' | 'admin'
+
+/** One live API token of R29. It never holds the secret. */
+export interface ApiTokenRow {
+    id: string
+    name: string
+    scopes: Scope[]
+    createdAt: number
+    /** Null for "never". */
+    expiresAt: number | null
+    lastUsedAt: number | null
+}
+
+/** The answer of R30. `token` is shown this one time. */
+export interface CreatedApiToken {
+    token: string
+    id: string
+    name: string
+    scopes: Scope[]
+    /** Null for "never". */
+    expiresAt: number | null
+}
+
+/** One user of R39. */
+export interface AdminUserRow {
+    id: string
+    name: string
+    email: string | null
+    username: string | null
+    role: string
+    superuser: boolean
+    disabled: boolean
+    emailVerified: boolean
+    state: 'invited' | 'active' | 'disabled'
+    mfaEnrolled: boolean
+    lastSignInAt: number | null
+}
+
+/** A page of R39: `next` is the `after` of the next page, null at the end. */
+export interface AdminUserPage {
+    users: AdminUserRow[]
+    next: string | null
+}
+
+/** The body of R40. `id` is a ULID that the client makes (`newId()`). */
+export interface InviteArgs {
+    id: string
+    email: string
+    name?: string
+    username?: string
+    role: string
+    sendMail?: boolean
+}
+
+/** Whether R41 or R45 sends its mail, and to which address (the user's address does not change). */
+export interface SendMail {
+    sendMail?: boolean
+    sendTo?: string
+}
+
+/** An invite token of R40 and R41. `link` is null when the app set no URL template. */
+export interface IssuedInvite {
+    token: string
+    link: string | null
+    expiresAt: number
+}
+
+/** A reset token of R45. */
+export type IssuedReset = IssuedInvite
+
+/** The answer of R40. */
+export interface Invited {
+    user: UserView
+    invite: IssuedInvite
+}
+
+/** The filters of R48. */
+export interface EventFilter {
+    user?: string
+    event?: string
+    before?: number
+    limit?: number
+}
+
+/** The org settings of R49 and R50. */
+export interface OrgSettings {
+    requireMfa: boolean
 }
 
 /** One request to a route. */
@@ -142,7 +255,8 @@ function isObject(value: unknown): value is Record<string, unknown> {
  */
 export async function callRoute(fetcher: typeof fetch, base: string, request: RouteRequest, timeoutMs: number): Promise<unknown> {
     const headers: Record<string, string> = {}
-    if (request.body !== undefined) headers['content-type'] = 'application/json'
+    // Each request but a GET needs the JSON type, also with no body (1c spec section 11.1, check 1: the CSRF guard).
+    if (request.body !== undefined || request.method !== 'GET') headers['content-type'] = 'application/json'
     if (request.bearer !== undefined) headers.authorization = `Bearer ${request.bearer}`
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)

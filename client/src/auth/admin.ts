@@ -1,0 +1,123 @@
+// The helpers `auth.admin.*` of the admin routes (1c spec section 12.7; plan Task 29). Each calls its route with the
+// bearer of the session, and gives the route's answer or throws a FerrobaseError with the route's code (`forbidden` for
+// a caller who is not a manager or, where the route says so, not a superuser).
+
+import { FerrobaseError } from '../protocol.ts'
+import type {
+    AdminUserPage,
+    EventFilter,
+    EventPage,
+    InviteArgs,
+    Invited,
+    IssuedInvite,
+    IssuedReset,
+    OrgSettings,
+    RouteRequest,
+    SendMail,
+    UserView,
+} from './http.ts'
+
+function isObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function malformed(what: string): FerrobaseError {
+    return new FerrobaseError('invalid_message', `The server's answer has no valid ${what}`)
+}
+
+/** The field `name` of `body`, which must be an object. */
+function fieldOf(body: unknown, name: string): Record<string, unknown> {
+    const field = isObject(body) ? body[name] : undefined
+    if (!isObject(field)) throw malformed(name)
+    return field
+}
+
+/** The admin helpers. */
+export interface AdminHelpers {
+    /** R39: a page of the users, in id order. */
+    users(page?: { after?: string; limit?: number }): Promise<AdminUserPage>
+    /** R40: a new user with an invite. */
+    invite(args: InviteArgs): Promise<Invited>
+    /** R41: a new invite token of an invited user; the older one ends. */
+    inviteAgain(id: string, options?: SendMail): Promise<IssuedInvite>
+    /** R42: the invite token of a user ends; the user row stays. */
+    revokeInvite(id: string): Promise<void>
+    /** R43: a change of a user. `superuser` needs a superuser and a fresh proof. */
+    update(id: string, patch: { name?: string; role?: string; disabled?: boolean; superuser?: boolean }): Promise<UserView>
+    /** R44: deletes a user, with a fresh proof. */
+    remove(id: string): Promise<void>
+    /** R45: a password reset token of a user, with a fresh proof. */
+    passwordResetLink(id: string, options?: SendMail): Promise<IssuedReset>
+    /** R46: the MFA reset of a user, with a fresh proof; each session of the user ends. */
+    resetMfa(id: string): Promise<void>
+    /** R47: each session of a user ends. */
+    signOut(id: string): Promise<void>
+    /** R48: a page of the events of each user, newest first (a superuser only). */
+    events(filter?: EventFilter): Promise<EventPage>
+    /** R49: the org settings (a superuser only). */
+    settings(): Promise<OrgSettings>
+    /** R50: a change of the org settings, with a fresh proof (a superuser only). */
+    updateSettings(patch: Partial<OrgSettings>): Promise<OrgSettings>
+}
+
+/** The helpers over `authed`, the bearer call of the auth object. */
+export function adminHelpers(authed: (request: RouteRequest) => Promise<unknown>): AdminHelpers {
+    const user = (id: string) => `/admin/users/${encodeURIComponent(id)}`
+    const withQuery = (path: string, query: Record<string, string | number | undefined>) => {
+        const params = new URLSearchParams()
+        for (const [name, value] of Object.entries(query)) {
+            if (value !== undefined) params.set(name, String(value))
+        }
+        const text = params.toString()
+        return text === '' ? path : `${path}?${text}`
+    }
+    const settingsOf = (body: unknown): OrgSettings => {
+        if (!isObject(body) || typeof body.requireMfa !== 'boolean') throw malformed('settings')
+        return { requireMfa: body.requireMfa }
+    }
+    return {
+        async users(page = {}) {
+            const answer = await authed({ method: 'GET', path: withQuery('/admin/users', { after: page.after, limit: page.limit }) })
+            if (!isObject(answer) || !Array.isArray(answer.users)) throw malformed('user list')
+            return answer as unknown as AdminUserPage
+        },
+        async invite(args) {
+            const answer = await authed({ method: 'POST', path: '/admin/users', body: args })
+            fieldOf(answer, 'user')
+            fieldOf(answer, 'invite')
+            return answer as Invited
+        },
+        async inviteAgain(id, options = {}) {
+            return fieldOf(await authed({ method: 'POST', path: `${user(id)}/invite`, body: options }), 'invite') as unknown as IssuedInvite
+        },
+        async revokeInvite(id) {
+            await authed({ method: 'DELETE', path: `${user(id)}/invite` })
+        },
+        async update(id, patch) {
+            return fieldOf(await authed({ method: 'PATCH', path: user(id), body: patch }), 'user') as unknown as UserView
+        },
+        async remove(id) {
+            await authed({ method: 'DELETE', path: user(id) })
+        },
+        async passwordResetLink(id, options = {}) {
+            return fieldOf(await authed({ method: 'POST', path: `${user(id)}/password-reset`, body: options }), 'reset') as unknown as IssuedReset
+        },
+        async resetMfa(id) {
+            await authed({ method: 'POST', path: `${user(id)}/mfa-reset` })
+        },
+        async signOut(id) {
+            await authed({ method: 'POST', path: `${user(id)}/sign-out` })
+        },
+        async events(filter = {}) {
+            const answer = await authed({ method: 'GET', path: withQuery('/admin/events', { ...filter }) })
+            if (!isObject(answer) || !Array.isArray(answer.events)) throw malformed('event list')
+            return answer as unknown as EventPage
+        },
+        async settings() {
+            return settingsOf(await authed({ method: 'GET', path: '/admin/settings' }))
+        },
+        async updateSettings(patch) {
+            return settingsOf(await authed({ method: 'PATCH', path: '/admin/settings', body: patch }))
+        },
+    }
+}

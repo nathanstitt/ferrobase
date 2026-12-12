@@ -1,5 +1,5 @@
 // `@ferrobase/client/auth` (1c spec section 25): the state of the user's session, its refresh, the token source of a
-// connection, and one helper for each route of `/api/auth` that Tasks 9 and 10 made. No UI.
+// connection, and one helper for each route of `/api/auth` (MFA, OTP, API tokens and `admin` from plan Task 29). No UI.
 //
 // Where the tokens go (1c spec section 7.2): the server decides by the request. A browser sends `Origin`, so the refresh
 // token is in the HttpOnly cookie and the answer has none; a native app or a script gets `refreshToken` in the body and
@@ -9,6 +9,7 @@
 import type { Connection } from '../connection.ts'
 import { FerrobaseError } from '../protocol.ts'
 import { type AccountHelpers, accountHelpers } from './account.ts'
+import { type AdminHelpers, adminHelpers } from './admin.ts'
 import {
     type AuthConfig,
     callRoute,
@@ -27,18 +28,35 @@ import {
     type UserView,
 } from './http.ts'
 import { setAuthLink, type TokenReason } from './link.ts'
+import { type MfaHelpers, mfaHelpers } from './mfa.ts'
 import { shared, underRefreshLock } from './refresh.ts'
 import { type AuthState, createAuthStore } from './state.ts'
 import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
 
 export type {
+    AdminUserPage,
+    AdminUserRow,
+    ApiTokenRow,
     AuthConfig,
+    CreatedApiToken,
+    EventFilter,
     EventPage,
     EventRow,
+    InviteArgs,
+    Invited,
     InviteView,
+    IssuedInvite,
+    IssuedReset,
+    MfaConfirmed,
+    MfaEnrolment,
+    OrgSettings,
+    OtpIssued,
     PendingAnswer,
     Proof,
     ReauthProof,
+    Scope,
+    SecondFactor,
+    SendMail,
     SessionAnswer,
     SessionKind,
     SessionRow,
@@ -48,6 +66,8 @@ export type {
     UserView,
 } from './http.ts'
 export { tokenFromLocation } from './account.ts'
+export type { AdminHelpers } from './admin.ts'
+export type { MfaHelpers } from './mfa.ts'
 export type { TokenReason } from './link.ts'
 export { REFRESH_LOCK } from './refresh.ts'
 export type { AuthState } from './state.ts'
@@ -155,7 +175,9 @@ export interface CreateAuthOptions {
     storageTimeoutMs?: number
 }
 
-export interface Auth extends AccountHelpers {
+export interface Auth extends AccountHelpers, MfaHelpers {
+    /** The helpers of the admin routes (1c spec section 12.7). */
+    readonly admin: AdminHelpers
     /** `unknown` until the first refresh answers, then `signedOut`, `pending` (a pending step) or `signedIn`. */
     readonly state: AuthState
     /** The user of the last session answer. */
@@ -572,7 +594,17 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return { session }
     }
 
-    const helpers = accountHelpers({ route, authed, signedInWith, generation: () => generation })
+    const context = { route, authed, signedInWith, generation: () => generation }
+    const helpers = accountHelpers(context)
+    const mfa = mfaHelpers({
+        ...context,
+        pending: () => (store.fields.state === 'pending' ? store.fields.pending : null),
+        // The step ended on the server: the user starts again at the first factor (1c spec section 19.1). A newer
+        // sign-in that came while the request ran keeps its own state.
+        pendingEnded(step) {
+            if (store.fields.pending === step) store.update({ state: 'signedOut', pending: null })
+        },
+    })
 
     const made: Auth = {
         get state() {
@@ -663,6 +695,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
         },
         ...helpers,
+        ...mfa,
+        admin: adminHelpers(authed),
         async signOut() {
             const bearer = access?.token
             // The stored token is read with the server call, in the background: the local sign-out waits for no store
