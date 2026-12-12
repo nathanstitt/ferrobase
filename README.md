@@ -1908,7 +1908,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 ### Authority and raw SQL
 
 - `db` has full authority: no row rule and no field rule applies. `db.as(user)` has the authority of that user.
-- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_auth`, and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
+- Raw SQL (`db.sql`) has no rule and no validation, and a raw write runs no hook. It still feeds subscriptions. The authorizer of SQLite refuses `CREATE`, `DROP`, `ALTER`, `PRAGMA`, `ATTACH`, `VACUUM`, a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the tables of the server and of SQLite; server code reaches them only through the primitives), and an update of `id`, `_seq` and `_version` in any table (`forbidden_sql`). A new id is a delete and a create. Raw SQL needs full authority: `db.as(user)` has no `sql`.
 - Server code is trusted. It is not a sandbox against the author of the app.
 
 ### What part 3a does not have

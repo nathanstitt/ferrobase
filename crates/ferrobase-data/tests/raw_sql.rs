@@ -872,22 +872,27 @@ fn vacuum_into_a_file_is_refused_and_writes_no_file() {
     }
 }
 
-/// Final review of 3a, item 8: raw SQL reads no table of the auth crate (a name that starts with `_auth`, in each
-/// spelling); the other server tables stay readable (spec 15.2).
+/// Final review of 3a, item 8, and the ruling after it: raw SQL reads no table whose name starts with `_` (the server's
+/// tables, the private tables of the auth crate such as `_credentials`) or `sqlite_` (SQLite's own), in each spelling.
+/// Server code reaches an internal table only through a primitive.
 #[test]
-fn a_read_of_a_table_of_the_auth_crate_is_refused() {
+fn a_read_of_a_server_or_sqlite_table_is_refused() {
     let fx = open();
-    fx.db.with_writer(|conn| conn.execute_batch("CREATE TABLE _auth_tokens (hash TEXT PRIMARY KEY, user TEXT)")).unwrap().unwrap();
-    for text in [
-        "SELECT hash FROM _auth_tokens",
-        "SELECT count(*) AS n FROM \"_AUTH_TOKENS\"",
-        "SELECT id FROM app_notes WHERE id IN (SELECT user FROM _auth_tokens)",
+    fx.db.with_writer(|conn| conn.execute_batch("CREATE TABLE _credentials (user TEXT PRIMARY KEY, password TEXT)")).unwrap().unwrap();
+    for (text, table) in [
+        ("SELECT password FROM _credentials", "_credentials"),
+        ("SELECT count(*) AS n FROM \"_CREDENTIALS\"", "_credentials"),
+        ("SELECT id FROM app_notes WHERE id IN (SELECT user FROM _credentials)", "_credentials"),
+        ("SELECT name FROM sqlite_master", "sqlite_master"),
+        ("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'app_notes'", "sqlite_"),
+        ("SELECT count(*) AS n FROM _writes", "_writes"),
+        ("SELECT value FROM _meta WHERE key = 'seq'", "_meta"),
     ] {
         let error = fx.refused(text, &[]);
         assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
-        assert!(error.message.to_ascii_lowercase().contains("_auth_tokens"), "{text}: {}", error.message);
+        assert!(error.message.to_ascii_lowercase().contains(table), "{text}: {}", error.message);
     }
-    assert_eq!(fx.rows("SELECT count(*) AS n FROM _writes", &[]).len(), 1);
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM app_notes", &[]).len(), 1);
 }
 
 /// Final review of 3a, item 2: the layers of the connection (the guard of the auth tables of part 1c is one) stay
@@ -1046,10 +1051,6 @@ fn recursive_statements_and_ordinary_functions_are_allowed() {
         rows,
         vec![row_of(&[("s", 6.into()), ("j", 2.into()), ("u", "A".into()), ("k", 4.into()), ("b", 2.into()), ("arrow", 1.into())])]
     );
-    let schema = fx.rows("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'app_notes'", &[]);
-    assert_eq!(schema, vec![row_of(&[("n", 1.into())])], "a read of sqlite_schema is permitted");
-    let server = fx.rows("SELECT count(*) AS n FROM _meta WHERE key = 'seq'", &[]);
-    assert_eq!(server, vec![row_of(&[("n", 1.into())])], "a read of a server table is permitted (spec 15.2 forbids only a raw write)");
 }
 
 /// The allow-list of functions covers each function of this SQLite build, so that a new SQLite with a new function

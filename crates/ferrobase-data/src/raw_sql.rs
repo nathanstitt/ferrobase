@@ -6,11 +6,11 @@
 //! `ALTER`, `REINDEX`, `ANALYZE`), each `PRAGMA` (also the table-valued `pragma_*` functions), `ATTACH`, `DETACH`, the
 //! statements of a transaction and of a savepoint, a write to a table whose name starts with `_` or `sqlite_` or that
 //! is not in `main`, an update of `id`, `_seq` or `_version` in any table, a read of a table whose name starts with
-//! `_auth` (the tables of the auth crate, part 1c), and each function that is not on [`ALLOWED_SQL_FUNCTIONS`]. A
+//! `_` or `sqlite_` (the server's tables, the private tables of the auth crate of part 1c, SQLite's own; server code
+//! reaches an internal table only through a primitive), and each function that is not on [`ALLOWED_SQL_FUNCTIONS`]. A
 //! statement that the authorizer does not see at all (an empty text, a comment) is refused too, and `VACUUM` is refused
-//! by its keyword: SQLite asks the authorizer nothing about it (`VACUUM INTO f(x)` shows only the call of `f`). The
-//! other reads are permitted, also of the server's tables and of `sqlite_schema`: spec section 15.2 forbids only a raw
-//! write to them. Raw SQL cannot set `_seq` or `_version`: an `INSERT` can name them (SQLite's insert action has no
+//! by its keyword: SQLite asks the authorizer nothing about it (`VACUUM INTO f(x)` shows only the call of `f`). Raw SQL
+//! cannot set `_seq` or `_version`: an `INSERT` can name them (SQLite's insert action has no
 //! columns), so the commit writes both for each row that a raw statement made or changed (`crate::stamp`).
 //!
 //! The raw layer, the progress handler and the limits of `raw_limits` are on from before the statement is prepared
@@ -221,9 +221,15 @@ pub const DENIED_SQL_FUNCTIONS: &[&str] = &["fts3_tokenizer", "fts5", "load_exte
 /// The name of the savepoint of a raw statement on the writer.
 const SAVEPOINT: &str = "raw_sql";
 
-/// The start of the name of each table of the auth crate (part 1c), in lower case: raw SQL reads none of them. The
-/// guard of the auth tables, a layer of the connection, also refuses each private table of 1c by its name.
-const AUTH_TABLE_PREFIX: &str = "_auth";
+/// True when a read of the internal table `table` is allowed: a statement that SQLite or FTS5 prepares while the
+/// statement runs (`prepared`, see `Seen::prepared`), a trigger of a search index that reads its index
+/// (`index_trigger_write`), or a shadow table of a search index, which FTS5 reads while a raw write of its collection is
+/// prepared (it holds the text of rows that raw SQL reads in the collection). Each other read of a table whose name
+/// starts with `_` or `sqlite_` is refused: the server's tables and the private tables of the auth crate (part 1c) are
+/// never readable from raw SQL, whatever a layer of the connection does (the ruling after the final review of 3a).
+fn internal_read(table: &str, accessor: Option<&str>, prepared: bool) -> bool {
+    prepared || index_trigger_write(table, accessor) || index_shadow_write(table)
+}
 
 /// The first keyword of `text`, after white space, comments and empty statements: the keyword of the statement that
 /// `Batch` prepares first. `None` when the text has no keyword there.
@@ -334,8 +340,10 @@ fn judge(context: &AuthContext<'_>, prepared: bool) -> Result<(), String> {
             let lower = table_name.to_ascii_lowercase();
             if lower.starts_with("pragma_") || lower == "dbstat" {
                 Err(format!("raw SQL cannot read \"{table_name}\": it is a PRAGMA or a view of the file"))
-            } else if lower.starts_with(AUTH_TABLE_PREFIX) {
-                Err(format!("raw SQL cannot read \"{table_name}\": it is a table of the auth crate"))
+            } else if (lower.starts_with('_') || lower.starts_with("sqlite_")) && !internal_read(table_name, context.accessor, prepared) {
+                Err(format!(
+                    "raw SQL cannot read \"{table_name}\": it is a table of the server or of SQLite; server code reaches it only through a primitive"
+                ))
             } else {
                 Ok(())
             }
