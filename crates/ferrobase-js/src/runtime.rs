@@ -1171,15 +1171,25 @@ impl State {
         crate::js_bytes_to_vec(view, &views).map(Some).ok_or_else(not_bytes)
     }
 
-    /// The native `subtle(op, json, view)`: one operation of `crypto.subtle` (`web_crypto.rs`). It gives
+    /// The native `subtle(op, json, view, slot, generation)`: one operation of `crypto.subtle` (`web_crypto.rs`). It gives
     /// `[text, buffer]`: the JSON text of the outcome (`"ok": false` with `error` and `message` for a failure) and an
     /// `ArrayBuffer` of the result bytes, or `null`. It is synchronous: each operation is bounded by its input.
-    fn subtle<'js>(&self, ctx: &Ctx<'js>, op: &str, json: &str, view: &Value<'js>) -> rquickjs::Result<rquickjs::Array<'js>> {
-        // The buffer can be a key: it is overwritten when this call of the native ends.
+    fn subtle<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        op: &str,
+        json: String,
+        view: &Value<'js>,
+        id: (Option<u32>, Option<u32>),
+    ) -> rquickjs::Result<rquickjs::Array<'js>> {
+        // The buffer and the request text can hold a key: they are overwritten when this call of the native ends.
         let data = zeroize::Zeroizing::new(self.bytes_of("subtle", ctx, view)?.unwrap_or_default());
-        let request: serde_json::Value =
-            serde_json::from_str(json).map_err(|error| native_error("subtle", &format!("the request is not JSON: {error}")))?;
-        let outcome = crate::web_crypto::run(&mut self.keys.borrow_mut(), op, &request, &data);
+        let json = zeroize::Zeroizing::new(json);
+        let request = crate::web_crypto::Request::parse(&json)
+            .map_err(|error| native_error("subtle", &format!("the request is not JSON: {error}")))?;
+        // The id of the key is two numbers, outside the JSON that a `toJSON` of the app could rewrite.
+        let id = id.0.zip(id.1).and_then(|(slot, generation)| Some((usize::try_from(slot).ok()?, generation)));
+        let outcome = crate::web_crypto::run(&mut self.keys.borrow_mut(), op, &request, id, &data);
         let (text, bytes) = match outcome {
             Ok(reply) => (reply.json.to_string(), reply.bytes),
             Err(failure) => (crate::web_crypto::failure_json(&failure).to_string(), None),
@@ -1355,9 +1365,12 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let subtle = state.clone();
     natives.set(
         "subtle",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, json: String, view: Value<'js>| {
-            subtle.subtle(&ctx, &op, &json, &view)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, op: String, json: String, view: Value<'js>, slot: Option<u32>, generation: Option<u32>| {
+                subtle.subtle(&ctx, &op, json, &view, (slot, generation))
+            },
+        )?,
     )?;
     let entry = state.clone();
     natives.set(

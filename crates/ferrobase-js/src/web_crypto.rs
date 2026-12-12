@@ -22,7 +22,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Digest;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The most live keys that one runtime holds (a key that its `CryptoKey` no longer holds is freed, so it does not count).
 const MAX_KEYS: usize = 1024;
@@ -233,11 +233,9 @@ impl Drop for Material {
     }
 }
 
-/// The id `[slot, generation]` in `request.key`.
-fn key_id(request: &Value) -> Option<(usize, u32)> {
-    let id = request.get("key")?.as_array().filter(|id| id.len() == 2)?;
-    Some((usize::try_from(id[0].as_u64()?).ok()?, u32::try_from(id[1].as_u64()?).ok()?))
-}
+/// The id of a key: its slot and its generation. They come as two number arguments of the native, never inside the JSON of
+/// a request, which a `toJSON` of the app could rewrite.
+pub(crate) type KeyId = (usize, u32);
 
 /// One entry of the table. `generation` goes up each time that the entry is freed.
 #[derive(Default)]
@@ -274,7 +272,8 @@ impl KeyTable {
         });
         let entry = &mut self.slots[slot];
         let descriptor = json!({
-            "id": [slot, entry.generation],
+            "slot": slot,
+            "generation": entry.generation,
             "type": material.type_name(),
             "extractable": extractable,
             "algorithm": material.algorithm_json(),
@@ -287,7 +286,7 @@ impl KeyTable {
     }
 
     /// Frees the key of the id `[slot, generation]` and zeroizes it. An id that is stale or was never given does nothing.
-    fn release(&mut self, id: (usize, u32)) {
+    fn release(&mut self, id: KeyId) {
         let Some(slot) = self.slots.get_mut(id.0).filter(|slot| slot.generation == id.1) else {
             return;
         };
@@ -303,18 +302,17 @@ impl KeyTable {
         }
     }
 
-    /// The key of the id in `request.key`, a pair `[slot, generation]`. A stale or forged id is a `TypeError`.
-    fn lookup(&self, request: &Value) -> Outcome<&Key> {
-        key_id(request)
-            .and_then(|(slot, generation)| self.slots.get(slot).filter(|slot| slot.generation == generation))
+    /// The key of `id`. A missing, stale or forged id is a `TypeError`.
+    fn lookup(&self, id: Option<KeyId>) -> Outcome<&Key> {
+        id.and_then(|(slot, generation)| self.slots.get(slot).filter(|slot| slot.generation == generation))
             .and_then(|slot| slot.key.as_ref())
             .ok_or_else(|| Fail { name: "TypeError", message: "the key is not a CryptoKey of this runtime".to_string() })
     }
 
     /// The key that the request names, when it is of `algorithm` and has `usage`. A key of another algorithm, or without
     /// the usage, is an `InvalidAccessError`.
-    fn key_for(&self, request: &Value, algorithm: Algorithm, usage: &str) -> Outcome<&Key> {
-        let key = self.lookup(request)?;
+    fn key_for(&self, id: Option<KeyId>, algorithm: Algorithm, usage: &str) -> Outcome<&Key> {
+        let key = self.lookup(id)?;
         if key.material.algorithm() != algorithm {
             return fail("InvalidAccessError", format!("the key is not a {} key", algorithm.name()));
         }
@@ -350,18 +348,53 @@ pub(crate) fn failure_json(failure: &Fail) -> Value {
     json!({ "ok": false, "error": failure.name, "message": failure.message })
 }
 
-/// Runs the operation `op` of `crypto.subtle`. `request` is the JSON of the JS side and `data` its one byte buffer.
-pub(crate) fn run(table: &mut KeyTable, op: &str, request: &Value, data: &[u8]) -> Result<Reply, Fail> {
+/// A parsed request whose strings are overwritten when it is dropped: a JWK request holds the key text `k`.
+pub(crate) struct Request(Value);
+
+impl Request {
+    /// Parses the JSON text of a request. The text is overwritten when `json` is dropped.
+    pub(crate) fn parse(json: &zeroize::Zeroizing<String>) -> Result<Request, serde_json::Error> {
+        serde_json::from_str(json).map(Request)
+    }
+}
+
+impl std::ops::Deref for Request {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Overwrites each string of `value`.
+fn wipe(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(members) => members.values_mut().for_each(wipe),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Runs the operation `op` of `crypto.subtle`. `request` is the JSON of the JS side, `id` the key that it names (two
+/// number arguments, outside the JSON) and `data` its one byte buffer.
+pub(crate) fn run(table: &mut KeyTable, op: &str, request: &Value, id: Option<KeyId>, data: &[u8]) -> Result<Reply, Fail> {
     match op {
         "digest" => digest(request, data),
         "importKey" => import_key(table, request, data),
-        "exportKey" => export_key(table, request),
+        "exportKey" => export_key(table, request, id),
         "generateKey" => generate_key(table, request),
-        "sign" => sign(table, request, data),
-        "verify" => verify(table, request, data),
-        "encrypt" => encrypt(table, request, data, true),
-        "decrypt" => encrypt(table, request, data, false),
-        "release" => release(table, request),
+        "sign" => sign(table, request, id, data),
+        "verify" => verify(table, request, id, data),
+        "encrypt" => encrypt(table, request, id, data, true),
+        "decrypt" => encrypt(table, request, id, data, false),
+        "release" => release(table, id),
         _ => fail("NotSupportedError", format!("the operation {op} is not supported")),
     }
 }
@@ -382,11 +415,15 @@ fn requested_hash(alg: &Value) -> Outcome<Hash> {
     Hash::parse(text(alg, "hash")?)
 }
 
+/// The names in a comma-separated text member (`usages`, `key_ops`): the JS side sends no array.
+fn names(member: Option<&Value>) -> impl Iterator<Item = &str> {
+    member.and_then(Value::as_str).into_iter().flat_map(|text| text.split(',')).filter(|name| !name.is_empty())
+}
+
 /// The usages of the request, checked against `allowed`: an unknown one is a `SyntaxError`. Each appears once.
 fn requested_usages(request: &Value, allowed: &[&str]) -> Outcome<Vec<String>> {
     let mut usages: Vec<String> = Vec::new();
-    for usage in request.get("usages").and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
-        let usage = usage.as_str().unwrap_or_default();
+    for usage in names(request.get("usages")) {
         if !allowed.contains(&usage) {
             return fail("SyntaxError", format!("the usage {usage} is not allowed for this key"));
         }
@@ -402,8 +439,8 @@ fn digest(request: &Value, data: &[u8]) -> Outcome<Reply> {
     Ok(Reply::bytes(hash.digest(data)))
 }
 
-fn random(count: usize) -> Outcome<Vec<u8>> {
-    let mut bytes = vec![0_u8; count];
+fn random(count: usize) -> Outcome<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(vec![0_u8; count]);
     getrandom::fill(&mut bytes).map_err(|error| Fail { name: "OperationError", message: error.to_string() })?;
     Ok(bytes)
 }
@@ -418,7 +455,7 @@ fn point_of(seed: &[u8; 32]) -> [u8; 32] {
 }
 
 /// The material of an HMAC or AES key from its bytes; `length` is the `length` member of the algorithm, if it has one.
-fn secret_material(algorithm: Algorithm, alg: &Value, secret: Vec<u8>) -> Outcome<Material> {
+fn secret_material(algorithm: Algorithm, alg: &Value, mut secret: Zeroizing<Vec<u8>>) -> Outcome<Material> {
     if secret.is_empty() {
         return fail("DataError", "a key has at least one byte");
     }
@@ -428,13 +465,13 @@ fn secret_material(algorithm: Algorithm, alg: &Value, secret: Vec<u8>) -> Outcom
             if declared.is_some_and(|length| length.as_u64().and_then(|bits| usize::try_from(bits).ok()) != Some(secret.len() * 8)) {
                 return fail("DataError", "the length of the HMAC key does not match its data");
             }
-            Ok(Material::Hmac { hash: requested_hash(alg)?, secret })
+            Ok(Material::Hmac { hash: requested_hash(alg)?, secret: std::mem::take(&mut *secret) })
         }
         Algorithm::AesGcm => {
             if ![16, 24, 32].contains(&secret.len()) {
                 return fail("DataError", "an AES key has 128, 192 or 256 bits");
             }
-            Ok(Material::Aes { secret })
+            Ok(Material::Aes { secret: std::mem::take(&mut *secret) })
         }
         Algorithm::Ed25519 => not_supported("Ed25519 with a secret key"),
     }
@@ -445,7 +482,7 @@ fn import_key(table: &mut KeyTable, request: &Value, data: &[u8]) -> Outcome<Rep
     let format = text(request, "format")?;
     let extractable = request.get("extractable").and_then(Value::as_bool).unwrap_or(false);
     let material = match (algorithm, format) {
-        (Algorithm::Hmac | Algorithm::AesGcm, "raw") => secret_material(algorithm, alg, data.to_vec())?,
+        (Algorithm::Hmac | Algorithm::AesGcm, "raw") => secret_material(algorithm, alg, Zeroizing::new(data.to_vec()))?,
         (Algorithm::Hmac | Algorithm::AesGcm, "jwk") => {
             let (secret, ops) = jwk_secret(request, algorithm, alg, extractable)?;
             let material = secret_material(algorithm, alg, secret)?;
@@ -480,8 +517,11 @@ fn finish_import(table: &mut KeyTable, material: Material, extractable: bool, us
     Ok(Reply::json(json!({ "key": table.insert(material, extractable, usages)? })))
 }
 
+/// The key bytes and the `key_ops` (if the JWK has them) of a JWK.
+type JwkSecret = (Zeroizing<Vec<u8>>, Option<Vec<String>>);
+
 /// The key bytes and the `key_ops` of a JWK, after the checks of the standard.
-fn jwk_secret(request: &Value, algorithm: Algorithm, alg: &Value, extractable: bool) -> Outcome<(Vec<u8>, Option<Vec<String>>)> {
+fn jwk_secret(request: &Value, algorithm: Algorithm, alg: &Value, extractable: bool) -> Outcome<JwkSecret> {
     let data_error = |message: &str| Fail { name: "DataError", message: message.to_string() };
     let jwk = request.get("jwk").filter(|jwk| jwk.is_object()).ok_or_else(|| data_error("the JWK is not an object"))?;
     if jwk.get("kty").and_then(Value::as_str) != Some("oct") {
@@ -505,13 +545,13 @@ fn jwk_secret(request: &Value, algorithm: Algorithm, alg: &Value, extractable: b
     if extractable && jwk.get("ext").is_some_and(|ext| ext.as_bool() == Some(false)) {
         return Err(data_error("the JWK says ext false but the key is to be extractable"));
     }
-    let ops = jwk.get("key_ops").and_then(Value::as_array).map(|ops| ops.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    let ops = jwk.get("key_ops").filter(|ops| ops.is_string()).map(|ops| names(Some(ops)).map(str::to_string).collect());
     Ok((secret, ops))
 }
 
-fn export_key(table: &KeyTable, request: &Value) -> Outcome<Reply> {
+fn export_key(table: &KeyTable, request: &Value, id: Option<KeyId>) -> Outcome<Reply> {
     let format = text(request, "format")?;
-    let key = table.lookup(request)?;
+    let key = table.lookup(id)?;
     if !key.extractable {
         return fail("InvalidAccessError", "the key is not extractable");
     }
@@ -528,8 +568,8 @@ fn export_key(table: &KeyTable, request: &Value) -> Outcome<Reply> {
 }
 
 /// Frees the key of a `CryptoKey` that JS collected. It never fails: a stale id does nothing.
-fn release(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
-    if let Some(id) = key_id(request) {
+fn release(table: &mut KeyTable, id: Option<KeyId>) -> Outcome<Reply> {
+    if let Some(id) = id {
         table.release(id);
     }
     Ok(Reply::json(json!({})))
@@ -554,7 +594,7 @@ fn generate_key(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
             if bits % 8 != 0 || bits / 8 > MAX_GENERATED_BYTES {
                 return fail("OperationError", "the length of an HMAC key is a whole number of bytes, at most 64 KiB");
             }
-            let material = Material::Hmac { hash, secret: random(bits / 8)? };
+            let material = Material::Hmac { hash, secret: std::mem::take(&mut *random(bits / 8)?) };
             let usages = requested_usages(request, material.allowed_usages())?;
             finish_import(table, material, extractable, usages)
         }
@@ -563,13 +603,13 @@ fn generate_key(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
             let Some(bits) = bits else {
                 return fail("OperationError", "the length of an AES key is 128, 192 or 256 bits");
             };
-            let material = Material::Aes { secret: random(usize::try_from(bits / 8).unwrap_or(32))? };
+            let material = Material::Aes { secret: std::mem::take(&mut *random(usize::try_from(bits / 8).unwrap_or(32))?) };
             let usages = requested_usages(request, material.allowed_usages())?;
             finish_import(table, material, extractable, usages)
         }
         Algorithm::Ed25519 => {
             let usages = requested_usages(request, &["sign", "verify"])?;
-            let seed = seed_of(&random(32)?)?;
+            let seed = Zeroizing::new(seed_of(&random(32)?)?);
             let private_usages: Vec<String> = usages.iter().filter(|usage| *usage == "sign").cloned().collect();
             let public_usages: Vec<String> = usages.iter().filter(|usage| *usage == "verify").cloned().collect();
             if private_usages.is_empty() {
@@ -579,16 +619,16 @@ fn generate_key(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
             if !table.has_room(2, 64) {
                 return fail("OperationError", "this runtime holds too many live keys");
             }
-            let private = table.insert(Material::Ed25519Private { seed }, extractable, private_usages)?;
+            let private = table.insert(Material::Ed25519Private { seed: *seed }, extractable, private_usages)?;
             let public = table.insert(Material::Ed25519Public { point: point_of(&seed) }, true, public_usages)?;
             Ok(Reply::json(json!({ "keyPair": { "publicKey": public, "privateKey": private } })))
         }
     }
 }
 
-fn sign(table: &KeyTable, request: &Value, data: &[u8]) -> Outcome<Reply> {
+fn sign(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8]) -> Outcome<Reply> {
     let (algorithm, _) = requested_algorithm(request)?;
-    let key = table.key_for(request, algorithm, "sign")?;
+    let key = table.key_for(id, algorithm, "sign")?;
     match &key.material {
         Material::Hmac { hash, secret } => Ok(Reply::bytes(hash.hmac(secret, data, None)?)),
         Material::Ed25519Private { seed } => Ok(Reply::bytes(SigningKey::from_bytes(seed).sign(data).to_bytes().to_vec())),
@@ -597,9 +637,9 @@ fn sign(table: &KeyTable, request: &Value, data: &[u8]) -> Outcome<Reply> {
 }
 
 /// `data` is the signature (`siglen` bytes) and then the message.
-fn verify(table: &KeyTable, request: &Value, data: &[u8]) -> Outcome<Reply> {
+fn verify(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8]) -> Outcome<Reply> {
     let (algorithm, _) = requested_algorithm(request)?;
-    let key = table.key_for(request, algorithm, "verify")?;
+    let key = table.key_for(id, algorithm, "verify")?;
     let split = request.get("siglen").and_then(Value::as_u64).and_then(|len| usize::try_from(len).ok()).filter(|len| *len <= data.len());
     let Some(split) = split else {
         return fail("TypeError", "siglen is not the length of a part of the data");
@@ -617,9 +657,9 @@ fn verify(table: &KeyTable, request: &Value, data: &[u8]) -> Outcome<Reply> {
 }
 
 /// AES-GCM `encrypt` and `decrypt`. `data` is the IV (`ivlen` bytes), the additional data (`aadlen` bytes) and the text.
-fn encrypt(table: &KeyTable, request: &Value, data: &[u8], sealing: bool) -> Outcome<Reply> {
+fn encrypt(table: &KeyTable, request: &Value, id: Option<KeyId>, data: &[u8], sealing: bool) -> Outcome<Reply> {
     let (algorithm, alg) = requested_algorithm(request)?;
-    let key = table.key_for(request, algorithm, if sealing { "encrypt" } else { "decrypt" })?;
+    let key = table.key_for(id, algorithm, if sealing { "encrypt" } else { "decrypt" })?;
     let Material::Aes { secret } = &key.material else {
         return not_supported(algorithm.name());
     };
@@ -676,11 +716,12 @@ fn base64url_encode(bytes: &[u8]) -> String {
 }
 
 /// The bytes of base64url text without padding; `None` for any other text.
-fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+fn base64url_decode(text: &str) -> Option<Zeroizing<Vec<u8>>> {
     if text.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 2);
+    // The text is a key, so the bytes are overwritten also when the text is refused halfway.
+    let mut out = Zeroizing::new(Vec::with_capacity(text.len() / 4 * 3 + 2));
     let (mut bits, mut count) = (0_u32, 0_u32);
     for byte in text.bytes() {
         let value = BASE64URL.iter().position(|symbol| *symbol == byte)?;
@@ -697,12 +738,14 @@ fn base64url_decode(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{KeyTable, MAX_KEYS, Material, base64url_decode, base64url_encode};
+    use super::{KeyId, KeyTable, MAX_KEYS, Material, Request, base64url_decode, base64url_encode, wipe};
     use serde_json::{Value, json};
+    use zeroize::Zeroizing;
 
-    fn aes(table: &mut KeyTable) -> Value {
+    fn aes(table: &mut KeyTable) -> KeyId {
         let usages = vec!["encrypt".to_string()];
-        table.insert(Material::Aes { secret: vec![7; 16] }, false, usages).unwrap()["id"].clone()
+        let descriptor = table.insert(Material::Aes { secret: vec![7; 16] }, false, usages).unwrap();
+        (usize::try_from(descriptor["slot"].as_u64().unwrap()).unwrap(), u32::try_from(descriptor["generation"].as_u64().unwrap()).unwrap())
     }
 
     /// A freed slot is used again with a new generation: the old id reaches nothing, also not the new key.
@@ -710,18 +753,29 @@ mod tests {
     fn a_stale_id_never_reaches_the_key_that_reuses_its_slot() {
         let mut table = KeyTable::default();
         let old = aes(&mut table);
-        assert!(table.lookup(&json!({ "key": old })).is_ok());
-        table.release((0, 0));
-        assert!(table.lookup(&json!({ "key": old })).is_err());
+        assert!(table.lookup(Some(old)).is_ok());
+        table.release(old);
+        assert!(table.lookup(Some(old)).is_err());
         let new = aes(&mut table);
-        assert_eq!(new, json!([0, 1]));
-        assert!(table.lookup(&json!({ "key": old })).is_err());
-        assert!(table.lookup(&json!({ "key": new })).is_ok());
-        table.release((0, 0));
-        assert!(table.lookup(&json!({ "key": new })).is_ok(), "a release with a stale id freed a live key");
-        for forged in [json!([0]), json!([0, 0, 0]), json!(0), json!([-1, 1]), json!([5, 0]), json!("0,1")] {
-            assert!(table.lookup(&json!({ "key": forged })).is_err(), "{forged}");
+        assert_eq!(new, (0, 1));
+        assert!(table.lookup(Some(old)).is_err());
+        assert!(table.lookup(Some(new)).is_ok());
+        table.release(old);
+        assert!(table.lookup(Some(new)).is_ok(), "a release with a stale id freed a live key");
+        for forged in [None, Some((5, 0)), Some((0, 7)), Some((usize::MAX, 0))] {
+            assert!(table.lookup(forged).is_err(), "{forged:?}");
         }
+    }
+
+    /// N3: the strings of a request (a JWK has the key text `k`) are overwritten, nested ones too.
+    #[test]
+    fn wipe_overwrites_each_string_of_a_request() {
+        let mut value = json!({ "jwk": { "k": "c2VjcmV0", "ops": "sign" }, "list": ["a", { "b": "c" }], "n": 1 });
+        wipe(&mut value);
+        assert_eq!(value, json!({ "jwk": { "k": "", "ops": "" }, "list": ["", { "b": "" }], "n": 1 }));
+        let json = Zeroizing::new(r#"{"k":"abc"}"#.to_string());
+        let request = Request::parse(&json).unwrap();
+        assert_eq!(request["k"], Value::String("abc".into()));
     }
 
     /// The cap counts live keys: freed keys make room.
@@ -733,13 +787,13 @@ mod tests {
         }
         assert!(table.insert(Material::Aes { secret: vec![7; 16] }, false, vec![]).is_err());
         table.release((3, 0));
-        assert_eq!(aes(&mut table), json!([3, 1]));
+        assert_eq!(aes(&mut table), (3, 1));
     }
 
     #[test]
     fn base64url_round_trips_and_refuses_bad_text() {
         for bytes in [&b""[..], b"f", b"fo", b"foo", b"foob", &[0xfb, 0xff, 0xfe]] {
-            assert_eq!(base64url_decode(&base64url_encode(bytes)).as_deref(), Some(bytes));
+            assert_eq!(base64url_decode(&base64url_encode(bytes)).as_ref().map(|decoded| decoded.as_slice()), Some(bytes));
         }
         assert_eq!(base64url_encode(&[0xfb, 0xff, 0xfe]), "-__-");
         assert_eq!(base64url_decode("Zg=="), None);

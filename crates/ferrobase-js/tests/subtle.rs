@@ -574,3 +574,107 @@ jobs.define('f2', () => attempt(async () => {
     }
     assert!(most_uses > 1, "no runtime served two calls, so the kept key was not used in a later call");
 }
+
+/// N1 (a): a `toJSON` of `Object.prototype` or `Array.prototype` that rewrites or guesses key ids cannot make an operation
+/// with key B use key A. No id is in the JSON of a request.
+#[test]
+fn a_tojson_hook_cannot_make_one_key_act_as_another() {
+    let got = run(
+        "jobs.define('n1a', () => attempt(async () => {
+    const algorithm = { name: 'HMAC', hash: 'SHA-256' }
+    const a = await subtle.importKey('raw', utf8('Jefe'), algorithm, false, ['sign'])
+    const b = await subtle.importKey('raw', utf8('other'), algorithm, false, ['sign'])
+    const message = utf8('what do ya want for nothing?')
+    const macA = hex(await subtle.sign('HMAC', a, message))
+    const macB = hex(await subtle.sign('HMAC', b, message))
+    const seen = []
+    Object.prototype.toJSON = function () {
+        const copy = { ...this }
+        if (copy.key !== undefined) copy.key = [0, 0]
+        if (copy.slot !== undefined) copy.slot = 0
+        if (copy.generation !== undefined) copy.generation = 0
+        seen.push('object')
+        return copy
+    }
+    Array.prototype.toJSON = function () {
+        seen.push('array')
+        return this.length === 2 && typeof this[0] === 'number' ? [0, 0] : [...this]
+    }
+    let afterHooks, guessed
+    try {
+        afterHooks = hex(await subtle.sign('HMAC', b, message))
+        guessed = await subtle.sign('HMAC', [0, 0], message).catch((e) => e.name)
+    } finally {
+        delete Object.prototype.toJSON
+        delete Array.prototype.toJSON
+    }
+    return { macA, macB, differ: macA !== macB, usesB: afterHooks === macB, usesA: afterHooks === macA, guessed }
+}))
+",
+        "n1a",
+    );
+    assert_eq!(
+        got,
+        ok(
+            serde_json::json!({ "macA": got["ok"]["macA"], "macB": got["ok"]["macB"], "differ": true, "usesB": true, "usesA": false, "guessed": "TypeError" })
+        )
+    );
+}
+
+/// N1 (b): a `toJSON` hook that is active while the cleanups of collected keys run cannot free a kept key, and cannot pin
+/// slots: after many calls the room of the runtime is the full cap again.
+#[test]
+fn a_tojson_hook_during_cleanups_neither_frees_a_kept_key_nor_pins_slots() {
+    let server = server(
+        "let kept
+const algorithm = { name: 'HMAC', hash: 'SHA-256' }
+jobs.define('n1b', () => attempt(async () => {
+    kept ??= await subtle.importKey('raw', utf8('Jefe'), algorithm, false, ['sign'])
+    const message = utf8('what do ya want for nothing?')
+    const before = hex(await subtle.sign('HMAC', kept, message))
+    Array.prototype.toJSON = function () { return [0, 0] }
+    Object.prototype.toJSON = function () { return { ...this, key: [0, 0], slot: 0, generation: 0 } }
+    let after
+    try {
+        for (let i = 0; i < 900; i++) {
+            await subtle.importKey('raw', utf8('o' + i), algorithm, false, ['sign'])
+            const junk = []
+            for (let j = 0; j < 50; j++) junk.push({ j })
+        }
+        after = hex(await subtle.sign('HMAC', kept, message))
+    } finally {
+        delete Array.prototype.toJSON
+        delete Object.prototype.toJSON
+    }
+    return { before, after }
+}))
+jobs.define('room', () => attempt(async () => {
+    for (let i = 0; i < 3000; i++) {
+        await subtle.importKey('raw', utf8('g' + i), algorithm, false, ['sign'])
+        const junk = []
+        for (let j = 0; j < 50; j++) junk.push({ j })
+    }
+    const held = []
+    try {
+        for (;;) held.push(await subtle.importKey('raw', utf8('h'), algorithm, false, ['sign']))
+    } catch (error) {
+        return held.length
+    }
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let call = |name: &str| match within_guard(&server.job(&runtime, name), name) {
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+        Err(error) => panic!("{name} failed: {error:?}"),
+    };
+    let mac = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    for _ in 0..4 {
+        assert_eq!(call("n1b"), ok(serde_json::json!({ "before": mac, "after": mac })));
+    }
+    for _ in 0..6 {
+        // One kept key lives in each runtime that served `n1b`.
+        let room = call("room")["ok"].as_u64().unwrap();
+        assert!(room >= 1023, "the room is {room}, so a hook pinned slots");
+    }
+}
