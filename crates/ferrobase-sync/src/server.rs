@@ -48,9 +48,9 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CheckedSearch, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent,
-    Json, KeyField, MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, SearchError, SearchSpec,
-    Snapshot, User, UserId, Window, WindowEnd, WriteKey, effective_filter, read_condition,
+    AggregateQuery, AggregateSnapshot, CheckedSearch, CollectionName, Commit, CommitMark, Database, Delta, ExpandLimits, ExpandPlan, Expr,
+    Extent, Json, KeyField, MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, SearchError,
+    SearchSpec, Snapshot, User, UserId, Window, WindowEnd, WriteKey, effective_filter, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -1443,17 +1443,17 @@ pub(crate) struct Ended {
 }
 
 /// The parts of an identity that a connection keeps.
-type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i64>);
+type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i64>, Option<CommitMark>);
 
 /// The session values of the rules come from the kind and the MFA state of the identity (1c spec section 22a), whatever
 /// the authenticator put in `user.session`: the rules, `ready.auth` and the fingerprint read one source. So `mfa` is
 /// false for an impersonation session also when its row says that a second factor was proved (the ruling after Task
 /// 30).
 fn identity_parts(identity: Identity) -> IdentityParts {
-    let Identity { user, kind, mfa, scopes, binding, expires_at } = identity;
+    let Identity { user, kind, mfa, scopes, binding, expires_at, mark } = identity;
     let user = crate::auth::session_user(user.id, user.role, kind, mfa);
     let mfa = user.session.mfa;
-    (user, kind, mfa, scopes, binding, expires_at)
+    (user, kind, mfa, scopes, binding, expires_at, mark)
 }
 
 /// A wait that ends at the expiry of the connection's identity (an impersonation session).
@@ -1479,6 +1479,8 @@ pub(crate) struct Session {
     pub(crate) binding: Binding,
     /// The scopes of an API token; `None` for a session (1c spec section 9.2).
     pub(crate) scopes: Option<Scopes>,
+    /// The mark of each write of an impersonation session (1c spec section 21); `None` else.
+    pub(crate) mark: Option<CommitMark>,
     /// The highest commit number that this connection has seen or that `ready` covered.
     pub(crate) last_commit: u64,
     /// The sequence number of `ready`. A `since` at or above it came from a frame of this connection, so it
@@ -2182,7 +2184,7 @@ impl Connection {
         // A revoke between the read of the session and the join of the index finds no connection: the count of revokes,
         // read before the session and again at the join, shows it (1c spec section 9.4).
         let revokes = self.hub.revokes();
-        let (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at) = match self.identity_of(token.clone()).await {
+        let (mut user, mut kind, mut mfa, mut scopes, binding, mut expires_at, mut mark) = match self.identity_of(token.clone()).await {
             Ok(identity) => identity_parts(identity),
             Err(refusal) => return refusal,
         };
@@ -2199,7 +2201,7 @@ impl Connection {
         if joined_at != revokes {
             match self.identity_of(token).await {
                 Ok(identity) if identity.user.id == user.id && identity.binding == binding => {
-                    (user, kind, mfa, scopes, _, expires_at) = identity_parts(identity);
+                    (user, kind, mfa, scopes, _, expires_at, mark) = identity_parts(identity);
                 }
                 Ok(_) => {
                     tracing::error!("the token of a hello names another session at its second read");
@@ -2242,6 +2244,7 @@ impl Connection {
             kind,
             binding,
             scopes,
+            mark,
             last_commit: seq,
             ready_seq: seq,
             resumed,
@@ -3004,7 +3007,7 @@ impl Connection {
             Err(message) => return vec![*message],
         };
         let Some(session) = self.session.as_ref() else { return Vec::new() };
-        let user = session.user.clone();
+        let (user, mark) = (session.user.clone(), session.mark.clone());
         let ops = match ops.into_iter().map(Op::try_from).collect::<Result<Vec<Op>, _>>() {
             Ok(ops) => ops,
             Err(failure) => {
@@ -3018,7 +3021,8 @@ impl Connection {
                 }];
             }
         };
-        let result = blocking(move || database.write_keyed(&user, &key, ops)).await;
+        // A write of an impersonation session writes its mark in the commit's transaction (1c spec section 21).
+        let result = blocking(move || database.write_keyed_marked(&user, &key, ops, mark)).await;
         let (code, message) = match result {
             Ok(Ok(seq)) => {
                 Span::current().record("seq", seq);

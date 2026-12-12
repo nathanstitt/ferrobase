@@ -2102,6 +2102,45 @@ export function connect(options: ConnectOptions): Connection {
     // stops and signs out with no reconnect, and keeps the queue (ruling R-d). 4004, the role or the MFA state changed,
     // connects again after 0 to 1 s. 1009 and the frame that caused it: see `failRefusedFrame`. Every other code, 1013
     // and 4000 too, is a reconnect with the back-off.
+    // The token of the connection changes its user: an impersonation starts or ends (1c spec section 25). The socket
+    // closes and the connection connects again at once with the new token; each subscription takes a snapshot of the
+    // new user. A write with no answer ends with `closed`: it may be applied as the user before, and it must not go out
+    // again as the new user. A connection with an offline queue stops: the queue is of its own user.
+    function switchIdentity() {
+        if (stopped || permanentFailure !== null) {
+            return
+        }
+        if (core !== null) {
+            stopEnded(
+                new FerrobaseError('other_user', 'An impersonation started or ended; the connection of the offline queue of its user stopped'),
+                'An impersonation started or ended; the write stays in the queue of its own user'
+            )
+            return
+        }
+        for (const [wireId, write] of [...writes]) {
+            writes.delete(wireId)
+            unanswered.delete(wireId)
+            endWait(write)
+            if (write.seq !== null) {
+                write.resolve()
+            } else {
+                write.reject(new FerrobaseError('closed', 'The user of the connection changed (an impersonation started or ended); the write was not sent again'))
+            }
+        }
+        const ws = socket
+        if (ws !== null) {
+            handleClose()
+            ws.close(1000, 'the user of the connection changed')
+        }
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        stopWaiting?.()
+        stopWaiting = null
+        open()
+    }
+
     function handleClose(code?: number) {
         stopKeepalive()
         clearOutbox()
@@ -2115,7 +2154,11 @@ export function connect(options: ConnectOptions): Connection {
             stopSignedOut(new FerrobaseError('signed_out', `The server refused the token of the connection two times in sequence${why}`))
             return
         }
-        if (code === 4003) {
+        // 4003 of an impersonation session ends the impersonation only: the connection connects again with the own
+        // session (1c spec section 21), through the identity change that the end reports.
+        if (code === 4003 && core === null && link !== null && link.impersonationEnded()) {
+            refusal = null
+        } else if (code === 4003) {
             stopSignedOut(refusal ?? new FerrobaseError('session_ended', 'The server ended the session of the connection'))
             return
         }
@@ -3026,7 +3069,7 @@ export function connect(options: ConnectOptions): Connection {
         // A sign-in of another user stops the connection before any frame of the new token: the socket and the queue are
         // of the user before (review of Task 16).
         const signedIn = auth
-        stopUserWatch = signedIn.subscribe(() => {
+        const stopSubscription = signedIn.subscribe(() => {
             const now = signedIn.user?.id
             const mine = scopeUser ?? boundUser
             if (!stopped && now !== undefined && mine !== null && now !== mine) {
@@ -3036,6 +3079,12 @@ export function connect(options: ConnectOptions): Connection {
                 )
             }
         })
+        // An impersonation starts or ends (1c spec section 25): the connection connects again with the new token.
+        const stopIdentity = link?.onIdentityChange(switchIdentity)
+        stopUserWatch = () => {
+            stopSubscription()
+            stopIdentity?.()
+        }
     }
     return made
 }

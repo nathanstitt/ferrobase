@@ -29,9 +29,9 @@ pub use aggregate::{
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use database::{
-    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, HookError, Hooks,
-    HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
-    Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, UserChange, WriteError, WriterError, replace_database_id,
+    Change, Clock, Commit, CommitMark, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta,
+    HookError, Hooks, HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume,
+    ResumeRefusal, Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, UserChange, WriteError, WriterError, replace_database_id,
 };
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,

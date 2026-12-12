@@ -495,6 +495,7 @@ async fn odd_inputs_get_a_code() {
         ("R30", "POST".to_string(), "/tokens", RouteAuth::Step, LimitClass::G),
         ("R31", "DELETE".to_string(), "/tokens/{id}", RouteAuth::Bearer, LimitClass::G),
         ("R32", "POST".to_string(), "/tokens/revoke-all", RouteAuth::Bearer, LimitClass::G),
+        ("R33", "POST".to_string(), "/impersonate", RouteAuth::Superuser, LimitClass::G),
     ] {
         assert!(routes.contains(&expected), "{expected:?} in {routes:?}");
     }
@@ -835,6 +836,7 @@ async fn odd_inputs_get_a_code() {
     mfa_odd_inputs(&auth).await;
     otp_odd_inputs().await;
     token_odd_inputs(&auth).await;
+    impersonate_odd_inputs(&auth).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -843,6 +845,42 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for the route of Task 31 (R33), with a superuser's new session, and the positive
+/// control.
+async fn impersonate_odd_inputs(auth: &TestAuth) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let root = auth.make_superuser().await;
+    let signed = auth.sign_in(&root).await;
+    let long = "u".repeat(10_000);
+    /// What, the body, with the token, the status and the code.
+    type ImpersonateRow = (&'static str, Vec<u8>, bool, (u16, &'static str));
+    let rows: Vec<ImpersonateRow> = vec![
+        ("R33: no bearer", json_body(json!({"user": ferrobase_data::test_id("x")})), false, (401, "invalid_token")),
+        ("R33: a JSON array", json_body(json!(["a"])), true, (400, "invalid_request")),
+        ("R33: no user", json_body(json!({})), true, (400, "invalid_request")),
+        ("R33: a user that is a number", json_body(json!({"user": 5})), true, (400, "invalid_request")),
+        ("R33: a user that is no ULID", json_body(json!({"user": "hunter2"})), true, (400, "invalid_request")),
+        ("R33: a user of 10 000 characters", json_body(json!({"user": long})), true, (400, "invalid_request")),
+        ("R33: an unknown field", json_body(json!({"user": ferrobase_data::test_id("x"), "hunter2": 1})), true, (400, "invalid_request")),
+        ("R33: an unknown user", json_body(json!({"user": ferrobase_data::test_id("nobody")})), true, (422, "invalid_target")),
+    ];
+    for (what, body, with_token, (status, expected)) in rows {
+        let mut client = auth.http();
+        if with_token {
+            client = client.with_bearer(&signed.access_token);
+        }
+        let reply = client.send("POST", "/api/auth/impersonate", Some("application/json"), body).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    let member = auth.make_user("member").await;
+    let started = auth.http().with_bearer(&signed.access_token).post("/api/auth/impersonate", &json!({"user": member.id})).await;
+    assert_eq!(started.status, 200, "the positive control: {started:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the routes of Task 28 (R29 to R32), with a user's new session, and the

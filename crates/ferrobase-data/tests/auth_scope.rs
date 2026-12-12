@@ -202,3 +202,57 @@ fn rows_left_in_the_changes_table_are_given_when_the_guard_is_set() {
     db.guard_auth(GUARD).unwrap();
     assert_eq!(seen.user_changes(), [UserChange { n: 1, user: "u1".into(), kind: "deleted".into() }]);
 }
+
+/// The marks of the fixture's marks table: (seq, session, actor, user).
+fn marks(db: &Database) -> Vec<(i64, String, String, String)> {
+    db.auth_read(|conn| {
+        conn.prepare("SELECT seq, session, actor, user FROM _marks ORDER BY seq")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect()
+    })
+    .unwrap()
+}
+
+/// Part 1c spec 21: a marked batch writes its mark in its own transaction (the commit's number, the session, the actor
+/// and the target); an unmarked batch and a replay of a key write none; a batch that fails leaves no mark; a mark of
+/// another user, or with no guard, is refused and nothing is stored.
+#[test]
+fn a_marked_batch_writes_its_mark_in_its_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    let alice = ferrobase_data::test_user(id("alice").as_str(), "member");
+    let mark = ferrobase_data::CommitMark { session: "s1".into(), actor: id("root").into(), user: id("alice").into() };
+    let note = |n: &str| {
+        let row = auth_fixture::row(&[
+            ("id", auth_fixture::text(&id(n))),
+            ("title", auth_fixture::text("t")),
+            ("owner", auth_fixture::text(&id("alice"))),
+        ]);
+        vec![ferrobase_data::Op::Insert { collection: auth_fixture::notes(), row }]
+    };
+    let key = |text: &str| ferrobase_data::WriteKey::parse(text).unwrap();
+    let marked = db.write_keyed_marked(&alice, &key("0123456789abcde1"), note("n1"), Some(mark.clone())).unwrap();
+    let plain = db.write_keyed(&alice, &key("0123456789abcde2"), note("n2")).unwrap();
+    let again = db.write_keyed_marked(&alice, &key("0123456789abcde1"), note("n1"), Some(mark.clone())).unwrap();
+    assert_eq!(again, marked, "a replay of the key");
+    assert!(plain > marked);
+    let expected = vec![(i64::try_from(marked).unwrap(), "s1".to_string(), id("root"), id("alice"))];
+    assert_eq!(marks(&db), expected, "one mark, of the marked commit");
+    let failed = db.write_keyed_marked(&alice, &key("0123456789abcde3"), note("n1"), Some(mark.clone()));
+    assert!(failed.is_err(), "the same id again: {failed:?}");
+    let other = ferrobase_data::CommitMark { user: id("bob").into(), ..mark.clone() };
+    let refused = db.write_keyed_marked(&alice, &key("0123456789abcde4"), note("n4"), Some(other));
+    assert!(matches!(refused, Err(ferrobase_data::WriteError::Storage(_))), "{refused:?}");
+    assert_eq!(marks(&db), expected, "no mark of a failed or refused batch");
+    let count =
+        |db: &Database| db.reader_read(|conn| conn.query_row("SELECT count(*) FROM app_notes", [], |r| r.get::<_, i64>(0))).unwrap();
+    assert_eq!(count(&db), 2, "the refused batch stored nothing");
+
+    let bare_dir = tempfile::tempdir().unwrap();
+    let (bare, _) = open(bare_dir.path(), false);
+    with_alice(&bare);
+    let unguarded = bare.write_keyed_marked(&alice, &key("0123456789abcde5"), note("n5"), Some(mark));
+    assert!(matches!(unguarded, Err(ferrobase_data::WriteError::Storage(_))), "a mark needs the guard: {unguarded:?}");
+    assert_eq!(count(&bare), 0);
+}

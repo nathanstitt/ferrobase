@@ -2,7 +2,7 @@
 //! revoke reaches the sockets ([`Sockets`]). The sync crate has no dependency on the auth tables; the auth crate
 //! implements [`Authenticator`], and the hub implements [`Sockets`] (part 1c, Task 15). [`NoSockets`] stands in where
 //! no hub runs (the CLI with no server).
-use ferrobase_data::{SessionKindValue, SessionValues, User, UserId};
+use ferrobase_data::{CommitMark, SessionKindValue, SessionValues, User, UserId};
 
 /// The kind of a session (spec 22a, `session.kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,6 +93,9 @@ pub struct Identity {
     pub binding: Binding,
     /// When the token stops working, in milliseconds; `None` for no end.
     pub expires_at: Option<i64>,
+    /// The mark of each write of the connection: `Some` for an impersonation session (spec 21), whose commits each
+    /// write a row of `_impersonation_commits`; `None` else.
+    pub mark: Option<CommitMark>,
 }
 
 /// Why a token is refused. Each maps to a code of spec 11.3.

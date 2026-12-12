@@ -36,6 +36,9 @@ pub struct AuthGuard {
     /// The private table that the triggers of [`AuthGuard::triggers`] fill, and that the writer empties after each
     /// write path (ruling R-f).
     pub changes_table: &'static str,
+    /// The private table of the commit marks of impersonation (part 1c, spec 21): a marked write batch writes one row
+    /// (`seq`, `session`, `actor`, `user`, `at`) in its transaction, in the auth scope.
+    pub marks_table: &'static str,
     /// The triggers of the auth crate. A statement of one of them may insert into `changes_table`, and read, update and
     /// delete rows of a private table, also outside the scope. No statement outside the scope makes a trigger of this name.
     pub triggers: &'static [&'static str],

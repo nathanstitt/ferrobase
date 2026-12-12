@@ -15,6 +15,7 @@ pub mod envfile;
 pub mod error;
 pub mod events;
 pub mod http;
+pub mod impersonation;
 pub mod invite;
 pub mod json;
 pub mod keys;

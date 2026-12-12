@@ -150,7 +150,8 @@ impl Authenticator for TestAuthenticator {
             SessionKind::ApiToken => (Some(Scopes { read: true, write: true, admin: false }), Binding::ApiToken(token.to_string())),
             SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
         };
-        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None })
+        // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard).
+        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark: None })
     }
 
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {

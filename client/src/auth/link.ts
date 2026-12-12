@@ -18,6 +18,18 @@ export interface AuthLink {
      * storage has not ended, a promise of the value after it (an offline cold start: the app may call `connect` at once).
      */
     queueUser(): string | null | Promise<string | null>
+    /**
+     * Calls `listener` (in a later microtask) when the token of a connection changes its user: at `impersonate` and
+     * `stopImpersonation` (1c spec section 25). The connection then connects again with the new token. The result ends
+     * the listening.
+     */
+    onIdentityChange(listener: () => void): () => void
+    /**
+     * The server ended the session of the connection (close 4003) while an impersonation was live: the impersonation
+     * ends here and true comes back, so that the connection connects again with the own session. False with no
+     * impersonation: the own session ended.
+     */
+    impersonationEnded(): boolean
 }
 
 const links = new WeakMap<object, AuthLink>()

@@ -62,6 +62,7 @@ async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Re
         "R45" => send("POST", format!("{user}/password-reset"), json!({})).await,
         "R46" => send("POST", format!("{user}/mfa-reset"), json!({})).await,
         "R50" => send("PATCH", "/api/auth/admin/settings".into(), json!({"requireMfa": false})).await,
+        "R33" => send("POST", "/api/auth/impersonate".into(), json!({"user": target})).await,
         other => panic!("the test has no request for the step route {other}"),
     }
 }
@@ -94,7 +95,7 @@ async fn step_up_each_route() {
             "a new long password of the root".clone_into(&mut password);
         }
     }
-    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R43", "R44", "R45", "R46", "R50"] {
+    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R30", "R33", "R43", "R44", "R45", "R46", "R50"] {
         assert!(found.contains(&id), "{id} is a step route: {found:?}");
     }
 }

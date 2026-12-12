@@ -27,6 +27,7 @@ import {
     type SignedIn,
     type UserView,
 } from './http.ts'
+import { impersonation } from './impersonate.ts'
 import { setAuthLink, type TokenReason } from './link.ts'
 import { type MfaHelpers, mfaHelpers } from './mfa.ts'
 import { shared, underRefreshLock } from './refresh.ts'
@@ -235,6 +236,16 @@ export interface Auth extends AccountHelpers, MfaHelpers {
     endSession(id: string): Promise<void>
     /** R11: a page of the user's own events, newest first. */
     events(page?: { before?: number; limit?: number }): Promise<EventPage>
+    /** The target of a live impersonation, or null (1c spec section 21). `user` stays the superuser. */
+    readonly impersonating: UserView | null
+    /**
+     * R33 (a superuser, signed in or proved again in the last minutes): the impersonation token goes in memory in front
+     * of the own session, and each connection of this auth object connects again as `user`. A connection with an
+     * offline queue stops: its queue is of the superuser. The routes of this object keep the own session.
+     */
+    impersonate(user: string): Promise<void>
+    /** R4 with the impersonation token; the connections go back to the own session, with no new sign-in. */
+    stopImpersonation(): Promise<void>
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -373,6 +384,7 @@ export function createAuth(options: CreateAuthOptions): Auth {
     // changes first; a store that cannot remove the token is reported.
     async function ended(): Promise<void> {
         access = null
+        acting.drop()
         store.update({ state: 'signedOut', user: null, session: null, pending: null })
         await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
     }
@@ -479,6 +491,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
         }
     }
 
+    // The impersonation in front of the own session (1c spec section 25): its token is for the connections only.
+    const acting = impersonation({ authed, route, generation: () => generation, store })
+
     // Each `onSignOut` listener, in order. A listener that is added while the others run runs too: every listener sees
     // the end (review of Task 17).
     async function runSignOutListeners(): Promise<void> {
@@ -510,6 +525,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
     async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
         generation += 1
         access = null
+        // The server ends the impersonation with the own session (R4, R5): here it ends at once.
+        acting.drop()
         markedSignedOut = true
         lastUserSet = true
         store.update({ state: 'signingOut' })
@@ -622,6 +639,11 @@ export function createAuth(options: CreateAuthOptions): Auth {
         get lastUserId() {
             return store.fields.lastUserId
         },
+        get impersonating() {
+            return store.fields.impersonating
+        },
+        impersonate: (user) => acting.impersonate(user),
+        stopImpersonation: () => acting.stopImpersonation(),
         subscribe: (listener) => store.subscribe(listener),
         onSignOut(listener) {
             signOutListeners.add(listener)
@@ -749,6 +771,14 @@ export function createAuth(options: CreateAuthOptions): Auth {
             if (givesNoToken(store.fields.state)) {
                 return null
             }
+            // A live impersonation goes in front of the own session. A refused impersonation token ends it here: the
+            // own session takes the next `hello`.
+            if (reason === 'refused') {
+                acting.drop()
+            } else {
+                const impersonating = acting.token()
+                if (impersonating !== null) return impersonating
+            }
             // After a refused `hello` the token in memory is no good: a refresh makes a new one.
             if (reason === 'refused') {
                 return refresh()
@@ -757,6 +787,8 @@ export function createAuth(options: CreateAuthOptions): Auth {
             return liveToken() ?? accessToken()
         },
         sessionEnded: ended,
+        onIdentityChange: (listener) => acting.onIdentityChange(listener),
+        impersonationEnded: () => acting.drop(),
         queueUser() {
             if (lastUserReadDone) {
                 return queueUserNow()

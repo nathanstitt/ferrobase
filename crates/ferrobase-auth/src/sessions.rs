@@ -116,6 +116,9 @@ pub(crate) enum Grant {
     SecondFactorDone,
     /// `ferrobase auth token` (spec 26.3): the CLI, whose authority is the data directory. Only `ops.rs` builds it.
     Cli,
+    /// R33 (spec 21): a superuser with step-up acts as another user. Only `impersonation.rs` builds it. The session has
+    /// no refresh token; its one access token lives to the session's end.
+    Impersonation,
 }
 
 impl Grant {
@@ -123,16 +126,26 @@ impl Grant {
     fn event(self) -> &'static str {
         match self {
             Self::Cli => "token.cli",
+            Self::Impersonation => "impersonation.start",
             Self::FirstFactorDone | Self::SecondFactorDone => "sign_in",
         }
     }
 
-    /// The detail of the event of [`Grant::event`] for the session `id`.
-    fn detail(self, method: &str, mfa: bool, id: &str) -> Value {
+    /// The detail of the event of [`Grant::event`] for the session `id` of `user`, started by `actor`.
+    fn detail(self, method: &str, mfa: bool, id: &str, user: &str, actor: Option<&Actor>) -> Value {
         match self {
             Self::Cli => json!({"session": id}),
+            Self::Impersonation => json!({"actor": actor_id(actor), "target": user}),
             Self::FirstFactorDone | Self::SecondFactorDone => json!({"method": method, "mfa": mfa}),
         }
+    }
+}
+
+/// The user id of an actor, or null for another actor.
+fn actor_id(actor: Option<&Actor>) -> Value {
+    match actor {
+        Some(Actor::User { id, .. }) => Value::from(id.as_str()),
+        _ => Value::Null,
     }
 }
 
@@ -157,6 +170,9 @@ pub(crate) struct Prepared {
     event: &'static str,
     detail: Value,
     actor: Option<Actor>,
+    /// True for an impersonation session (spec 21): no refresh token and no family key; the row has the actor and the
+    /// actor's session.
+    impersonation: bool,
 }
 
 /// What [`Prepared::insert`] found.
@@ -187,17 +203,27 @@ impl Prepared {
         if disabled {
             return Ok(Started::Disabled);
         }
-        let sealed_family = self
-            .service
-            .master()
-            .wrap_key(WrapLabel::RefreshFamily)
-            .seal(SESSIONS, self.id.as_bytes(), self.family.as_slice())
-            .map_err(|error| WriteError::Storage(error.message))?;
+        // An impersonation session has no refresh token, so no hash and no family key (spec 21).
+        let (sealed_family, hash) = if self.impersonation {
+            (None, None)
+        } else {
+            let sealed = self
+                .service
+                .master()
+                .wrap_key(WrapLabel::RefreshFamily)
+                .seal(SESSIONS, self.id.as_bytes(), self.family.as_slice())
+                .map_err(|error| WriteError::Storage(error.message))?;
+            (Some(sealed), Some(self.hash.as_slice()))
+        };
+        let (actor, actor_session) = match (&self.actor, self.impersonation) {
+            (Some(Actor::User { id, session, .. }), true) => (Some(id.as_str()), Some(session.as_str())),
+            _ => (None, None),
+        };
         let seq = next_session_seq(tx)?;
         tx.execute(
             "INSERT INTO _sessions (id, user, kind, method, created_at, last_used_at, proved_at, mfa_at, refresh_hash, \
-             expires_at, user_agent, ip, tokens_until, family_key, seq) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             expires_at, user_agent, ip, tokens_until, family_key, seq, actor, actor_session) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 self.id,
                 self.user,
@@ -205,13 +231,15 @@ impl Prepared {
                 self.method,
                 self.now,
                 self.mfa.then_some(self.now),
-                self.hash.as_slice(),
+                hash,
                 self.max,
                 self.source.user_agent,
                 self.source.ip,
                 self.expires_at,
                 sealed_family,
-                seq
+                seq,
+                actor,
+                actor_session
             ],
         )?;
         let fields = EventFields {
@@ -232,7 +260,7 @@ impl Prepared {
         SessionAnswer {
             access_token: self.access_token,
             expires_at: self.expires_at,
-            refresh_token: Some(self.refresh.to_string()),
+            refresh_token: (!self.impersonation).then(|| self.refresh.to_string()),
             user,
             session: SessionView { id: self.id, kind: self.kind.as_str(), mfa: self.mfa, proved_at: self.now },
         }
@@ -485,14 +513,58 @@ impl Auth {
         let live = select_live(tx, which)?;
         let mut ended = Vec::with_capacity(live.len());
         for (id, user, tokens_until) in live {
-            tx.execute(
-                "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2, grace_pair = NULL, family_key = NULL \
-                 WHERE id = ?3 AND ended_at IS NULL",
-                params![now, reason, id],
-            )?;
-            ended.push(EndedSession { forget_after: self.forget_after(now, tokens_until), id, user });
+            if !self.end_one_in(tx, &id, &user, reason, now)? {
+                continue;
+            }
+            ended.push(EndedSession { forget_after: self.forget_after(now, tokens_until), id: id.clone(), user });
+            // The end of a session ends each impersonation session that it started, for each reason (spec 21, 29a).
+            for (started, target, until) in select_live(tx, Which::StartedBy(&id))? {
+                if self.end_one_in(tx, &started, &target, reason, now)? {
+                    ended.push(EndedSession { forget_after: self.forget_after(now, until), id: started, user: target });
+                }
+            }
         }
         Ok(ended)
+    }
+
+    /// Ends the session `id` of `user` in `tx`, when it did not end yet; for an impersonation session it writes the
+    /// event `impersonation.stop` with the actor, the target and the reason (spec 21, 23). True when it ended now.
+    fn end_one_in(&self, tx: &Transaction<'_>, id: &str, user: &str, reason: &str, now: i64) -> rusqlite::Result<bool> {
+        let changed = tx.execute(
+            "UPDATE _sessions SET ended_at = ?1, ended_reason = ?2, grace_pair = NULL, family_key = NULL \
+             WHERE id = ?3 AND ended_at IS NULL",
+            params![now, reason, id],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let actor: Option<(Option<String>, Option<String>)> = tx
+            .query_row("SELECT actor, actor_session FROM _sessions WHERE id = ?1 AND kind = 'impersonation'", [id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        if let Some((Some(actor), actor_session)) = actor {
+            let by = Actor::User {
+                id: UserId::from(actor.clone()),
+                session: actor_session.unwrap_or_default(),
+                superuser: false,
+                role: String::new(),
+                api_token: false,
+            };
+            let source = Source::default();
+            let fields = EventFields {
+                at: now,
+                user: Some(user),
+                actor: Some(&by),
+                session: Some(id),
+                api_token: None,
+                source: &source,
+                detail: json!({"actor": actor, "target": user, "reason": reason}),
+            };
+            crate::events::record(tx, "impersonation.stop", fields)
+                .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other(error.message))))?;
+        }
+        Ok(true)
     }
 
     /// After the commit of an end: the ids go into the ended-session set, then to the sockets (spec 9.4).
@@ -606,6 +678,21 @@ impl Auth {
         Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind, scopes: None })
     }
 
+    /// The kind of the session of the access token `token` when it verifies (spec 7.1; one load of the keys for an
+    /// unknown `kid`), else `None`. No row is read, and the use does not count: the guard of each route reads it to
+    /// refuse an impersonation session on a route that `ROUTES` does not open to it (spec 21). The route checks the
+    /// token again.
+    pub(crate) async fn bearer_kind(&self, token: &str) -> Option<SessionKind> {
+        let now = self.timer.now_ms();
+        let verify = || verify_access(&self.keys, token, &self.issuer, &self.audience, self.longest_life_s(), now);
+        let claims = match verify() {
+            Err(AuthRefusal::InvalidToken) if self.reload_for_kid(token, now).await => verify(),
+            other => other,
+        }
+        .ok()?;
+        Some(if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User })
+    }
+
     /// Loads the signing keys again, on a blocking thread, when `token` names a `kid` that this server does not hold:
     /// at most one time in [`KID_RELOAD_MS`] for a `kid`, and at most one time in [`ANY_KID_RELOAD_MS`] in all (review
     /// 10, item 8), by the clock. A clock that went back starts the waits again. Returns true when the keys now hold
@@ -638,8 +725,15 @@ impl Auth {
 
     /// A signed access token for `user` and `session` of `kind`, and its expiry in milliseconds.
     pub(crate) fn access_token_of(&self, user: &str, session: &str, kind: SessionKind, now: i64) -> (String, i64) {
+        let end = now.saturating_add(i64::from(self.settings.access_token_seconds) * 1000);
+        self.access_token_until(user, session, kind, now, end)
+    }
+
+    /// A signed access token for `user` and `session` of `kind` that expires at `end` (milliseconds; cut to whole
+    /// seconds from the second of `now`), and that expiry in milliseconds.
+    pub(crate) fn access_token_until(&self, user: &str, session: &str, kind: SessionKind, now: i64, end: i64) -> (String, i64) {
         let iat = now.div_euclid(1000);
-        let exp = iat.saturating_add(i64::from(self.settings.access_token_seconds));
+        let exp = iat.saturating_add(end.saturating_sub(now).div_euclid(1000));
         let claims = AccessClaims {
             iss: self.issuer.clone(),
             aud: self.audience.clone(),
@@ -681,12 +775,22 @@ impl Auth {
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
         let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
         let (refresh, hash) = new_refresh(family.as_slice(), &id, 0)?;
-        let (access_token, expires_at) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
-        let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
+        let impersonation = grant == Grant::Impersonation;
+        let (access_token, expires_at, max) = if impersonation {
+            // One access token that lives to the session's end: `auth.impersonation.minutes` (spec 7, 21).
+            let end = now.saturating_add(i64::from(self.settings.impersonation_minutes) * 60 * 1000);
+            let (token, exp) = self.access_token_until(new.user.as_str(), &id, new.kind, now, end);
+            (token, exp, exp)
+        } else {
+            let (token, exp) = self.access_token_of(new.user.as_str(), &id, new.kind, now);
+            let max_ms = i64::from(self.settings.session_max_days) * 24 * 60 * 60 * 1000;
+            (token, exp, now.saturating_add(max_ms))
+        };
         Ok(Prepared {
             service: self.arc()?,
-            detail: grant.detail(new.method, new.mfa, &id),
+            detail: grant.detail(new.method, new.mfa, &id, new.user.as_str(), new.actor),
             event: grant.event(),
+            impersonation,
             user: new.user.to_string(),
             kind: new.kind,
             method: new.method.to_string(),
@@ -697,7 +801,7 @@ impl Auth {
             hash,
             access_token,
             expires_at,
-            max: now.saturating_add(max_ms),
+            max,
             source: source_of(new.request),
             actor: new.actor.cloned(),
             id,

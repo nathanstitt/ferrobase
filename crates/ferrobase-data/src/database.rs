@@ -24,7 +24,7 @@ use crate::{
     expr::{Expr, ExprError, MAX_NODES},
     guard::{AuthGuard, Denied, ScopeFlag},
     keys::{KeyError, KeyField},
-    names::{CollectionName, RowId},
+    names::{CollectionName, RowId, UserId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
@@ -226,6 +226,19 @@ pub struct UserChange {
     pub user: String,
     /// The kind of the change, as the trigger wrote it.
     pub kind: String,
+}
+
+/// The mark of a write batch of an impersonation session (part 1c, spec 21): a marked batch writes one row of the
+/// guard's marks table (`seq`, `session`, `actor`, `user`, `at`) in its own transaction. Other users see the write as the
+/// target's; only these rows tell who wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMark {
+    /// The impersonation session.
+    pub session: String,
+    /// The superuser who acts.
+    pub actor: UserId,
+    /// The target: the user of the batch.
+    pub user: UserId,
 }
 
 impl Default for Options {
@@ -1298,6 +1311,8 @@ struct Run<'a> {
     at: i64,
     /// The write key and the hash of the payload, for a keyed write.
     key: Option<(&'a WriteKey, &'a PayloadHash)>,
+    /// The mark of an impersonation session's batch: one row of the marks table in the transaction.
+    mark: Option<&'a CommitMark>,
 }
 
 /// How a batch ended.
@@ -1359,7 +1374,16 @@ fn write_batch(
     run: Run<'_>,
     auth: Auth<'_>,
 ) -> Result<(Applied, Vec<UserChange>), WriteError> {
-    let Run { user, ops, at, key } = run;
+    let Run { user, ops, at, key, mark } = run;
+    // A mark is checked before the batch runs: it needs the guard (the marks table), and it is of the batch's user.
+    let marks_table = match (mark, auth.guard) {
+        (None, _) => None,
+        (Some(_), None) => return Err(WriteError::Storage("a marked write needs the auth guard: no table holds its mark".into())),
+        (Some(mark), Some(_)) if mark.user != user.id => {
+            return Err(WriteError::Storage("the mark of a write names another user than the user of the write".into()));
+        }
+        (Some(mark), Some(guard)) => Some((mark, guard.marks_table)),
+    };
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     if let Some((key, hash)) = key
         && let Some(stored) = lookup_key(&tx, user, key)?
@@ -1385,6 +1409,12 @@ fn write_batch(
             rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, at],
         )
         .map_err(write_storage)?;
+    }
+    if let Some((mark, table)) = marks_table {
+        let _scope = auth.scope.enter();
+        // The table name is a constant of the auth crate, checked by `guard_auth`; each value is bound.
+        let sql = format!("INSERT INTO \"{table}\" (\"seq\", \"session\", \"actor\", \"user\", \"at\") VALUES (?1, ?2, ?3, ?4, ?5)");
+        tx.execute(&sql, rusqlite::params![seq, mark.session, mark.actor.as_str(), mark.user.as_str(), at]).map_err(write_storage)?;
     }
     tx.commit().map_err(write_storage)?;
     tracing::debug!(seq, stamped, tombstones, "commit");
@@ -1570,11 +1600,34 @@ fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
-    Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
-    Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
-    Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
-    System { first: Option<AlsoJob>, ops: Vec<Op>, also: AlsoJob, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
-    Guard { guard: AuthGuard, done: Sender<Result<(), WriterError>> },
+    Write {
+        user: User,
+        ops: Vec<Op>,
+        key: Option<(WriteKey, PayloadHash)>,
+        mark: Option<CommitMark>,
+        span: tracing::Span,
+        reply: Sender<Result<u64, WriteError>>,
+    },
+    Run {
+        job: Box<dyn FnOnce(&mut Connection) + Send>,
+        span: tracing::Span,
+        done: Sender<Result<(), WriterError>>,
+    },
+    Trim {
+        span: tracing::Span,
+        reply: Sender<Result<TrimReport, WriterError>>,
+    },
+    System {
+        first: Option<AlsoJob>,
+        ops: Vec<Op>,
+        also: AlsoJob,
+        span: tracing::Span,
+        reply: Sender<Result<u64, WriteError>>,
+    },
+    Guard {
+        guard: AuthGuard,
+        done: Sender<Result<(), WriterError>>,
+    },
     Shutdown,
 }
 
@@ -1745,7 +1798,7 @@ fn writer_loop(
             WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
                 let _ = reply.send(read_seq(&conn).map_err(write_storage));
             }
-            WriterCommand::Write { user, ops, key, span, reply } => {
+            WriterCommand::Write { user, ops, key, mark, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 // At most once in the interval; a clock that went back trims at once (harmless: the
@@ -1760,7 +1813,7 @@ fn writer_loop(
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
-                let run = Run { user: &user, ops, at: now, key: key.as_ref().map(|(key, hash)| (key, hash)) };
+                let run = Run { user: &user, ops, at: now, key: key.as_ref().map(|(key, hash)| (key, hash)), mark: mark.as_ref() };
                 let auth = Auth { guard: guard.as_ref(), scope: &scope, again: &again };
                 let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, run, auth);
                 let answer = match result {
@@ -2628,6 +2681,13 @@ impl Database {
                 guard.changes_table
             )));
         }
+        // The marks table goes into the text of the insert of a marked batch: the same rule.
+        if !plain(guard.marks_table) || !guard.private_tables.contains(&guard.marks_table) {
+            return Err(WriterError::Guard(format!(
+                "the marks table {:?} must be a private table with a name of `_[a-z0-9_]*`",
+                guard.marks_table
+            )));
+        }
         self.not_on_writer()?;
         if self.guard.get_or_init(|| guard) != &guard {
             return Err(WriterError::Guard("the database has another auth guard already".into()));
@@ -3488,7 +3548,7 @@ impl Database {
         self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Write { user: user.clone(), ops, key: None, span: tracing::Span::current(), reply })
+            .send(WriterCommand::Write { user: user.clone(), ops, key: None, mark: None, span: tracing::Span::current(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
@@ -3511,11 +3571,31 @@ impl Database {
     ///
     /// As [`Database::write`], and `KeyReused`.
     pub fn write_keyed(&self, user: &User, key: &WriteKey, ops: Vec<Op>) -> Result<u64, WriteError> {
+        self.write_keyed_marked(user, key, ops, None)
+    }
+
+    /// [`Database::write_keyed`] with the `mark` of a write of an impersonation session (part 1c spec 21): the commit
+    /// also writes one row of the auth guard's marks table in its transaction, in the auth scope: the commit's number,
+    /// the session, the actor and the target. A replay of a stored key makes no commit and no row. A mark needs the
+    /// guard, and its `user` must be the user of the batch: else the batch is refused with `storage`, and nothing is
+    /// stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_keyed`].
+    pub fn write_keyed_marked(&self, user: &User, key: &WriteKey, ops: Vec<Op>, mark: Option<CommitMark>) -> Result<u64, WriteError> {
         self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let hash = payload_hash(&ops);
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Write { user: user.clone(), ops, key: Some((key.clone(), hash)), span: tracing::Span::current(), reply })
+            .send(WriterCommand::Write {
+                user: user.clone(),
+                ops,
+                key: Some((key.clone(), hash)),
+                mark,
+                span: tracing::Span::current(),
+                reply,
+            })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }

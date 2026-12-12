@@ -5,6 +5,7 @@ pub mod address;
 pub mod admin_routes;
 pub mod error;
 pub mod guard;
+pub mod impersonate_routes;
 pub mod invite_routes;
 pub mod mfa_routes;
 pub mod otp_routes;
@@ -568,6 +569,17 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
         step_up: StepUp::No,
     },
+    // R33 needs step-up, so an API token never calls it (spec 12.7, 21).
+    RouteInfo {
+        id: "R33",
+        method: Method::POST,
+        path: "/impersonate",
+        auth: RouteAuth::Superuser,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
 ];
 
 /// What the routes share. The settings, the throttle and the timer are those of [`HttpState::auth`].
@@ -609,6 +621,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(mfa_routes::routes())
         .merge(otp_routes::routes())
         .merge(token_routes::routes())
+        .merge(impersonate_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

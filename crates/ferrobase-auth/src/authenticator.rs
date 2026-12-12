@@ -2,7 +2,7 @@
 //! for the `token` frame. The hub calls both on a blocking thread.
 use std::sync::Arc;
 
-use ferrobase_data::{UserId, WriteError};
+use ferrobase_data::{CommitMark, UserId, WriteError};
 use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind, session_user};
 use rusqlite::OptionalExtension as _;
 use serde_json::json;
@@ -41,13 +41,15 @@ struct SessionRow {
     last_used_at: i64,
     /// The role and `disabled` of the user; `None` when the user is gone.
     account: Option<(String, bool)>,
+    /// The actor of an impersonation session (spec 21).
+    actor: Option<String>,
 }
 
 /// The session `id` and its user, with one read.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
     conn.query_row(
         "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
-         u.disabled FROM _sessions s LEFT JOIN users u ON u.id = s.user WHERE s.id = ?1",
+         u.disabled, s.actor FROM _sessions s LEFT JOIN users u ON u.id = s.user WHERE s.id = ?1",
         [id],
         |row| {
             let role: Option<String> = row.get(6)?;
@@ -60,6 +62,7 @@ fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Optio
                 expires_at: row.get(4)?,
                 last_used_at: row.get(5)?,
                 account: role.map(|role| (role, disabled.unwrap_or(true))),
+                actor: row.get(8)?,
             })
         },
     )
@@ -184,6 +187,15 @@ impl Authenticator for AuthAuthenticator {
         // The socket ends at the session's absolute limit (review 15, item 5): the end of an impersonation session, or
         // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
         let expires_at = Some(row.expires_at);
+        // Each commit of an impersonation session writes its mark (spec 21). A row of that kind with no actor is not a
+        // session that R33 made: it is refused, so that no write of it goes unmarked.
+        let mark = match (kind, row.actor) {
+            (SessionKind::Impersonation, Some(actor)) => {
+                Some(CommitMark { session: claims.sid.clone(), actor: UserId::from(actor), user: UserId::from(claims.sub.clone()) })
+            }
+            (SessionKind::Impersonation, None) => return Err(AuthRefusal::InvalidToken),
+            _ => None,
+        };
         Ok(Identity {
             user: session_user(UserId::from(claims.sub), role, kind, row.mfa),
             kind,
@@ -191,6 +203,7 @@ impl Authenticator for AuthAuthenticator {
             scopes: None,
             binding: Binding::Session(claims.sid),
             expires_at,
+            mark,
         })
     }
 

@@ -211,6 +211,7 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
     private_tables: PRIVATE_TABLES,
     users_columns: &["superuser", "disabled", "email"],
     changes_table: "_auth_changes",
+    marks_table: "_impersonation_commits",
     triggers: PRIVATE_OBJECTS,
 };
 

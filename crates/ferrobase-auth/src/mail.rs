@@ -167,6 +167,36 @@ pub fn text_for(kind: MailKind, issuer: &str, link_or_token: &str) -> (String, S
     (subject.to_string(), text)
 }
 
+/// The subject and the text of the notice of an impersonation (spec 21): the actor (`actor`, as the notice shows it)
+/// and the time of the start (`at`, milliseconds), in UTC.
+#[must_use]
+pub fn impersonation_notice(issuer: &str, actor: &str, at: i64) -> (String, String) {
+    let (subject, _) = text_for(MailKind::ImpersonationNotice, issuer, "");
+    let text = format!(
+        "An administrator of {issuer}, {actor}, signed in as you at {} to give support. The session ends after at most one \
+         hour. If you did not expect this, contact another administrator of {issuer}.",
+        utc_minute(at)
+    );
+    (subject, text)
+}
+
+/// The time `at` (milliseconds since 1970) as `YYYY-MM-DD hh:mm UTC` (the proleptic Gregorian calendar).
+fn utc_minute(at: i64) -> String {
+    let minutes = at.div_euclid(60_000);
+    let (days, minute_of_day) = (minutes.div_euclid(24 * 60), minutes.rem_euclid(24 * 60));
+    // Civil from days (H. Hinnant): the year, the month and the day of a day count from 1970-01-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", minute_of_day / 60, minute_of_day % 60)
+}
+
 /// Sends mail. A flow that sends calls it after its answer is decided; a failure is a log line, not an error of the
 /// flow (spec 15.1).
 pub trait Mailer: Send + Sync {

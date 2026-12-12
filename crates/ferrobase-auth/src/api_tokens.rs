@@ -339,6 +339,7 @@ impl Auth {
             scopes: Some(scopes_of(&scopes)),
             binding: Binding::ApiToken(id.to_string()),
             expires_at,
+            mark: None,
         };
         Ok(FoundToken { identity, superuser })
     }

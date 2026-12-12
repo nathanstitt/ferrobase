@@ -9,9 +9,10 @@ use ferrobase_data::{AuthGuard, CollectionName, Commit, Database, Op, Options, P
 
 /// The private tables of the fixture, the guarded columns of `users`, the changes table and the triggers.
 pub const GUARD: AuthGuard = AuthGuard {
-    private_tables: &["_secrets", "_changes"],
+    private_tables: &["_secrets", "_changes", "_marks"],
     users_columns: &["superuser", "disabled", "email"],
     changes_table: "_changes",
+    marks_table: "_marks",
     triggers: &["users_change_role", "users_insert_guard"],
 };
 
@@ -50,6 +51,8 @@ const APP: &str = r#"{
 const PRIVATE_DDL: &str = r#"
     CREATE TABLE "_secrets" ("user" TEXT NOT NULL, "value" TEXT NOT NULL) STRICT;
     CREATE TABLE "_changes" ("n" INTEGER PRIMARY KEY AUTOINCREMENT, "user" TEXT NOT NULL, "kind" TEXT NOT NULL) STRICT;
+    CREATE TABLE "_marks" ("seq" INTEGER PRIMARY KEY NOT NULL, "session" TEXT NOT NULL, "actor" TEXT NOT NULL,
+        "user" TEXT NOT NULL, "at" INTEGER NOT NULL) STRICT;
     CREATE TRIGGER "users_change_role" AFTER UPDATE OF "role" ON "users" WHEN OLD."role" IS NOT NEW."role"
     BEGIN INSERT INTO "_changes" ("user", "kind") VALUES (OLD."id", 'role'); END;
     CREATE TRIGGER "users_insert_guard" BEFORE INSERT ON "users"

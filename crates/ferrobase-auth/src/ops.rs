@@ -340,7 +340,8 @@ impl Auth {
         }
         // A role change and a superuser removal change the trust in the account: each open mail token goes (review
         // 23, item 1). A disable deletes them in its trigger.
-        let trust_changed = set.contains_key("role") || (patch.superuser == Some(false) && old.superuser);
+        let superuser_removed = patch.superuser == Some(false) && old.superuser;
+        let trust_changed = set.contains_key("role") || superuser_removed;
         let disable = patch.disabled.filter(|on| *on != old_disabled);
         if let Some(on) = disable {
             set.insert("disabled".into(), DataValue::Bool(on));
@@ -363,10 +364,17 @@ impl Auth {
         let (_, ended) = self
             .db
             .system_write_checked(first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
-                let ended = match disable {
-                    Some(true) => auth.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "disabled", now)?,
+                let target_id = ferrobase_data::UserId::from(target.clone());
+                let mut ended = match disable {
+                    Some(true) => auth.end_all_in(tx, &target_id, "disabled", now)?,
                     _ => Vec::new(),
                 };
+                // A disable, or the loss of `superuser`, ends each impersonation session that the user started, in this
+                // transaction (spec 21, 29a); the change row of the trigger does the same for each other path.
+                if disable == Some(true) || superuser_removed {
+                    let reason = if disable == Some(true) { "disabled" } else { "superuser_removed" };
+                    ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&target_id), reason, now)?);
+                }
                 if trust_changed {
                     crate::mail_tokens::revoke_all(tx, &target)?;
                 }

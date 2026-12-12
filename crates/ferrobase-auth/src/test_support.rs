@@ -864,6 +864,9 @@ fn open_database(dir: &Path, clock: &TestClock, user_changes: Arc<Mutex<Vec<User
 type ServerCallbacks = (Box<dyn Fn(Vec<UserChange>) + Send>, Box<dyn Fn(Arc<ferrobase_data::Commit>) + Send>);
 
 /// As [`open_database`]; with `server`, the changes also go to the cell and the commits to the hub.
+/// The compiled schema of the package `app` of the test server: one collection, `notes`.
+pub const APP_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#;
+
 fn open_database_with(
     dir: &Path,
     clock: &TestClock,
@@ -871,6 +874,10 @@ fn open_database_with(
     server: Option<ServerCallbacks>,
 ) -> Database {
     let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    // One app collection that each signed-in user writes, for the tests of the writes of a socket (the commit marks of
+    // impersonation, spec 21): `app/notes` with a text `title` and rules that allow each user.
+    let app = Schema::from_compiled(&PackageName::parse("app").expect("a package name"), APP_SCHEMA).expect("the app schema");
+    schema.merge(app).expect("the schemas merge");
     schema.validate().expect("a valid core schema");
     let (forward, on_commit) = match server {
         Some((forward, on_commit)) => (Some(forward), on_commit),
@@ -891,7 +898,8 @@ fn open_database_with(
         ..Options::default()
     };
     let database = Database::open(&dir.join("db"), schema.clone(), options).expect("the database opens");
-    let statements = ferrobase_migrate::create_statements(&schema, "users").expect("the DDL of users");
+    let mut statements = ferrobase_migrate::create_statements(&schema, "users").expect("the DDL of users");
+    statements.extend(ferrobase_migrate::create_statements(&schema, "app_notes").expect("the DDL of app/notes"));
     // Before the guard: the test stands for the migrations of `serve`.
     database
         .with_writer(move |conn| -> rusqlite::Result<()> {
