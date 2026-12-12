@@ -25,6 +25,7 @@ import {
     type KeyUnanswered,
     MAX_KEY_SET_BYTES,
     MAX_KEY_VALUES,
+    STORAGE_RETRY_ATTEMPTS,
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
@@ -372,6 +373,8 @@ interface Subscription {
     appliedSeq: number | null
     // The answer to the `sub` on the current socket (a `snapshot` or a `delta`) has come.
     answered: boolean
+    // How many times in a row the `sub` went again after `server_busy` (see BUSY_RETRY_ATTEMPTS).
+    busyRetries: number
 }
 
 interface LiveAggregate {
@@ -386,6 +389,8 @@ interface LiveAggregate {
     established: boolean
     // The `aggSnapshot` of the current `agg` has come: a change before it cannot be applied.
     answered: boolean
+    // How many times in a row the `agg` went again after `server_busy` (see BUSY_RETRY_ATTEMPTS).
+    busyRetries: number
 }
 
 interface PendingWrite {
@@ -393,8 +398,8 @@ interface PendingWrite {
     key: string
     // The place of the write among the app's writes: writes go to the server in this order.
     order: number
-    // The server did not run it (`rate_limited`, or a transient code of a queued write): it waits to be sent again, and
-    // the later writes wait behind it.
+    // The server did not run it (`rate_limited`, a code of RESENT_WRITE_CODES that the server did not keep with the key,
+    // or a transient code of a queued write): it waits to be sent again, and the later writes wait behind it.
     heldBack: boolean
     // The transient refusals of a queued write (a close keeps the count): the last code and the count.
     transient: { code: string; attempts: number } | null
@@ -402,6 +407,9 @@ interface PendingWrite {
     heldFor: string | null
     // The `rate_limited` answers in a row to a queued write: its wait doubles with each, and it shows `stalled` from 3.
     rateAnswers: number
+    // How many times in a row a write with no queue went again after a code of RESENT_WRITE_CODES (see
+    // BUSY_RETRY_ATTEMPTS).
+    busyRetries: number
     // Its wait after the refusal has passed: it goes out again as soon as no later write is on the wire.
     retryDue: boolean
     // The overtaken rule (spec section 7, a ruling of the group review of Tasks 11 to 14): the server held this queued
@@ -471,6 +479,16 @@ export const RATE_MARGIN = 0.8
  * subscription keeps its load.
  */
 export const RATE_RETRY_MS = 1000
+
+// How many times in a row a `sub` or an `agg` goes again after `server_busy` (spec section 8.10): the bound that the
+// client has for `storage`. The answer after the last one goes to the app.
+const BUSY_RETRY_ATTEMPTS = STORAGE_RETRY_ATTEMPTS
+
+// The refusals of a write that the server does not keep with the write key, and that load can clear (spec section 14.2
+// of the JS runtime): the write goes again with its key after a wait that doubles each time, BUSY_RETRY_ATTEMPTS times
+// at most in a row. `rate_limited` goes again with no such bound. `server_error` is not sent again: a hook that throws
+// throws again, and retries would only delay the app's error.
+const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_timeout'])
 
 // The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
 interface SendBucket {
@@ -954,7 +972,8 @@ export function connect(options: ConnectOptions): Connection {
             }
         }
         if (write.entry === null) {
-            afterRateRetry(due)
+            // A code of RESENT_WRITE_CODES waits twice as long each time (`busyRetries` counts them).
+            afterRateRetry(due, code === 'rate_limited' ? 0 : Math.max(write.busyRetries - 1, 0))
             return
         }
         if (code === 'rate_limited') {
@@ -992,13 +1011,22 @@ export function connect(options: ConnectOptions): Connection {
     // `answered` rejects after the refusal is in the store (and in `refused()`, with `onRefused`), so that a caller that
     // reads the refusal finds it stored. The refusal of an overtaken write is a step of the overtaken rule: write frames wait
     // for it (`orderStep`).
-    function refuseQueued(wireId: string, write: PendingWrite, code: string, message: string, overtaken = false) {
+    function refuseQueued(
+        wireId: string,
+        write: PendingWrite,
+        code: string,
+        message: string,
+        overtaken = false,
+        details: { field?: string; reason?: string } = {}
+    ) {
         writes.delete(wireId)
         unanswered.delete(wireId)
         clearStalled(write)
-        const refusal = new FerrobaseError(code, message)
+        const refusal = new FerrobaseError(code, message, undefined, details)
         if (write.entry !== null && core !== null) {
-            const settling = core.settle(write.entry, { code, message })
+            // The refused write keeps the field and the app's reason of the server (protocol 6, part 3a): a form shows
+            // the error at its field from `refused()`.
+            const settling = core.settle(write.entry, { code, message, ...details })
             if (overtaken) orderStep(settling)
             void settling.then(() => write.reject(refusal))
         } else {
@@ -1080,6 +1108,7 @@ export function connect(options: ConnectOptions): Connection {
             transient: null,
             heldFor: null,
             rateAnswers: 0,
+            busyRetries: 0,
             retryDue: false,
             behind: false,
             unmarking: false,
@@ -1532,6 +1561,10 @@ export function connect(options: ConnectOptions): Connection {
         writes.delete(wireId)
         if (write.seq !== null) {
             write.resolve()
+        } else if (write.heldBack && write.heldFor !== null && write.heldFor !== 'rate_limited') {
+            // The server refused each send with a refusal that it did not keep: the write is not stored.
+            write.reject(new FerrobaseError(write.heldFor, `The server refused the write with ${write.heldFor} until its wait limit passed; the write was not stored`))
+            flushOutbox()
         } else if (write.heldBack || (write.firstSentAt === null && isReady)) {
             // The socket was open: the write waited for the server's message rate, and it is not stored.
             write.reject(new FerrobaseError('rate_limited', `The server's message rate was exceeded for ${maxWriteWaitMs / 1000} s; the write was not stored`))
@@ -1659,9 +1692,10 @@ export function connect(options: ConnectOptions): Connection {
         settleCarriedWrites()
     }
 
-    // A write that the server applied after an earlier write that it did not run (the two were on the way
-    // together): sending the earlier one again would apply it after the later one, so it rejects with the code of its
-    // wait and is not stored. A queued write leaves the queue as a refusal, so the next start does not send it either.
+    // A write that the server applied after an earlier write that it did not run (`rate_limited`, a code of
+    // RESENT_WRITE_CODES, or a transient code of a queued write; the two were on the way together): sending the earlier
+    // one again would apply it after the later one, so it rejects with the code of its wait and is not stored. A queued
+    // write leaves the queue as a refusal, so the next start does not send it either.
     function rejectOvertakenWrites(applied: PendingWrite) {
         let rejected = false
         for (const [wireId, write] of writes) {
@@ -1674,9 +1708,12 @@ export function connect(options: ConnectOptions): Connection {
                 continue
             }
             writes.delete(wireId)
-            write.reject(
-                new FerrobaseError('rate_limited', 'The server refused this write for its message rate, and a later write was applied first; this write was not stored')
-            )
+            const code = write.heldFor ?? 'rate_limited'
+            const message =
+                code === 'rate_limited'
+                    ? 'The server refused this write for its message rate, and a later write was applied first; this write was not stored'
+                    : `The server refused this write with ${code}, and a later write was applied first; this write was not stored`
+            write.reject(new FerrobaseError(code, message))
         }
         // The writes that waited behind it can go now.
         if (rejected) {
@@ -2120,6 +2157,7 @@ export function connect(options: ConnectOptions): Connection {
                     }
                     sub.established = true
                     sub.answered = true
+                    sub.busyRetries = 0
                     unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
                     const { expanded, ignored } = message
@@ -2145,6 +2183,7 @@ export function connect(options: ConnectOptions): Connection {
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
                     sub.answered = true
+                    sub.busyRetries = 0
                     unanswered.delete(message.sub)
                     const expanded = message.expanded
                     sub.appliedSeq = callHandler(() =>
@@ -2198,6 +2237,7 @@ export function connect(options: ConnectOptions): Connection {
                     unanswered.delete(message.agg)
                     agg.established = true
                     agg.answered = true
+                    agg.busyRetries = 0
                     callHandler(() => agg.handlers.onSnapshot(message.groups))
                 }
                 break
@@ -2243,12 +2283,23 @@ export function connect(options: ConnectOptions): Connection {
                         settleWrites()
                     }
                 } else if (write.entry !== null && answerKind(message.error.code) === 'refusal') {
-                    refuseQueued(message.id, write, message.error.code, message.error.message)
+                    const { field, reason } = message.error
+                    refuseQueued(message.id, write, message.error.code, message.error.message, false, { field, reason })
                 } else if (message.error.code === 'rate_limited' || write.entry !== null) {
+                    // Not an error for the app: the server did not run the write. It goes out again with its key, inside
+                    // its wait limit (a queued write: until it gets an answer that it can keep); a socket that closes
+                    // meanwhile sends it after its ready. The later writes wait behind it, so that the server gets the
+                    // writes in the order of the app.
+                    holdBack(write, message.error.code)
+                } else if (RESENT_WRITE_CODES.has(message.error.code) && write.busyRetries < BUSY_RETRY_ATTEMPTS) {
+                    // A write with no queue: the server did not keep this refusal with the key, so the write goes again
+                    // with its key after a wait that doubles each time, in order before the later writes.
+                    write.busyRetries += 1
                     holdBack(write, message.error.code)
                 } else {
                     writes.delete(message.id)
-                    write.reject(new FerrobaseError(message.error.code, message.error.message))
+                    const { code, message: text, field, reason } = message.error
+                    write.reject(new FerrobaseError(code, text, undefined, { field, reason }))
                 }
                 // An answer can free a refused earlier write to go out again (no later write on the wire).
                 releaseBehind()
@@ -2332,6 +2383,22 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // Whether an error of a `sub` or an `agg` sends it again, and after how many doublings of the wait: `rate_limited`
+    // always, with the plain wait; `server_busy` (the server stopped the read to free its WAL) at most
+    // BUSY_RETRY_ATTEMPTS times in a row, each wait twice the one before. Null: the error goes to the app.
+    function retriesFor(target: { busyRetries: number }, code: string): number | null {
+        if (code === 'rate_limited') {
+            target.busyRetries = 0
+            return 0
+        }
+        if (code !== 'server_busy' || target.busyRetries >= BUSY_RETRY_ATTEMPTS) {
+            target.busyRetries = 0
+            return null
+        }
+        target.busyRetries += 1
+        return target.busyRetries - 1
+    }
+
     function handleError(message: { code: string; message: string; id?: string; n?: number; limit?: ErrorLimit }) {
         const error = new FerrobaseError(message.code, message.message, message.limit)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
@@ -2339,7 +2406,8 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
-        if (agg && message.code === 'rate_limited' && message.id !== undefined) {
+        const aggRetries = agg ? retriesFor(agg, message.code) : null
+        if (agg && aggRetries !== null && message.id !== undefined) {
             // As for a `sub`: not an error for the app. The `agg` goes out again, with a new id, after a wait.
             const wireId = message.id
             unanswered.delete(wireId)
@@ -2348,7 +2416,7 @@ export function connect(options: ConnectOptions): Connection {
                     aggByWireId.delete(wireId)
                     sendAgg(agg)
                 }
-            })
+            }, aggRetries)
             return
         }
         if (agg) {
@@ -2359,7 +2427,8 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
-        if (sub && message.code === 'rate_limited' && message.id !== undefined) {
+        const subRetries = sub ? retriesFor(sub, message.code) : null
+        if (sub && subRetries !== null && message.id !== undefined) {
             // Not an error for the app: the server did not take the `sub`. It goes out again as the same
             // subscription; its load stays pending, and so do the writes that wait for the resumed answers.
             const wireId = message.id
@@ -2370,7 +2439,7 @@ export function connect(options: ConnectOptions): Connection {
                     awaitedSnapshots.delete(wireId)
                     sendSub(sub)
                 }
-            })
+            }, subRetries)
             return
         }
         if (sub) {
@@ -2517,7 +2586,18 @@ export function connect(options: ConnectOptions): Connection {
                 return failLater(handlers.onError, failure)
             }
             const key = nextId++
-            const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
+            const sub: Subscription = {
+                collection,
+                query,
+                where: written.where,
+                end: null,
+                handlers,
+                wireId: null,
+                established: false,
+                appliedSeq: null,
+                answered: false,
+                busyRetries: 0,
+            }
             subs.set(key, sub)
             // With a queue, a `sub` waits for the load of the store (`sendSubscriptions`).
             if (isReady && loaded) {
@@ -2562,7 +2642,7 @@ export function connect(options: ConnectOptions): Connection {
                 return failLater(handlers.onError, failure)
             }
             const key = nextId++
-            const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }
+            const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false, busyRetries: 0 }
             aggs.set(key, agg)
             if (isReady && loaded) {
                 sendAgg(agg)

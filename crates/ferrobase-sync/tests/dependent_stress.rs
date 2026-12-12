@@ -5,7 +5,7 @@
 //! the rows of a new snapshot.
 use std::{collections::BTreeSet, sync::Arc, thread};
 
-use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Op, Row, User, Value as Data};
+use ferrobase_data::{Database, Op, Row, User, Value as Data};
 use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, start_with_commit_buffer, test_id};
 use serde_json::{Value, json};
 
@@ -16,10 +16,6 @@ const NOTE_IDS: usize = 40;
 const TITLES: [&str; 3] = ["x", "y", "z"];
 /// The names of the users whose memberships the writer changes (their ids are `test_id` of the names); `carol` (an admin) is a member of every project and writes every batch.
 const MOVERS: [&str; 2] = ["alice", "bob"];
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn carol() -> User {
     User { id: test_id("carol").into(), role: "admin".into() }
@@ -52,6 +48,9 @@ impl Lcg {
 struct State {
     /// note index -> project index
     notes: std::collections::BTreeMap<usize, usize>,
+    /// note index -> index in `TITLES`: an update always sets another title (an update to the stored value is no
+    /// change and makes no commit).
+    titles: std::collections::BTreeMap<usize, usize>,
     /// (project, mover) of each member row of alice and bob.
     members: BTreeSet<(usize, usize)>,
 }
@@ -78,7 +77,9 @@ fn next_op(random: &mut Lcg, state: &mut State) -> Op {
             0..=2 if !free.is_empty() => {
                 let (note, project) = (free[random.next(free.len())], random.next(PROJECTS));
                 state.notes.insert(note, project);
-                let (id, project, title) = (note_id(note), project_id(project), TITLES[random.next(TITLES.len())]);
+                let title = random.next(TITLES.len());
+                state.titles.insert(note, title);
+                let (id, project, title) = (note_id(note), project_id(project), TITLES[title]);
                 return Op::Insert {
                     collection: name("notes"),
                     row: row(&[("id", &id), ("project", &project), ("title", title), ("owner", &test_id("carol"))]),
@@ -86,11 +87,13 @@ fn next_op(random: &mut Lcg, state: &mut State) -> Op {
             }
             3 | 4 if !held.is_empty() => {
                 let note = held[random.next(held.len())];
-                let title = TITLES[random.next(TITLES.len())];
-                return Op::Update { collection: name("notes"), id: note_id(note).into(), set: row(&[("title", title)]) };
+                let title = (state.titles[&note] + 1 + random.next(TITLES.len() - 1)) % TITLES.len();
+                state.titles.insert(note, title);
+                return Op::Update { collection: name("notes"), id: note_id(note).into(), set: row(&[("title", TITLES[title])]) };
             }
             5 if !held.is_empty() => {
-                let (note, project) = (held[random.next(held.len())], random.next(PROJECTS));
+                let note = held[random.next(held.len())];
+                let project = (state.notes[&note] + 1 + random.next(PROJECTS - 1)) % PROJECTS;
                 state.notes.insert(note, project);
                 let project = project_id(project);
                 return Op::Update { collection: name("notes"), id: note_id(note).into(), set: row(&[("project", &project)]) };
@@ -154,7 +157,7 @@ async fn follow(mut client: Client, mut held: Held, last: u64) -> (Client, Held)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snapshot() {
-    let server = start_with_commit_buffer(PROJECTS_SCHEMA, no_hooks(), usize::try_from(COMMITS).unwrap() * 2).await;
+    let server = start_with_commit_buffer(PROJECTS_SCHEMA, usize::try_from(COMMITS).unwrap() * 2).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     let mut setup: Vec<Op> =
         (0..PROJECTS).map(|project| Op::Insert { collection: name("projects"), row: row(&[("id", &project_id(project))]) }).collect();

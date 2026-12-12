@@ -92,7 +92,18 @@ describe('the types of the offline write queue', () => {
             stalled: { key: string; code: string; attempts: number } | null
             durable: boolean | null
         }>()
-        expectTypeOf<RefusedWrite>().toEqualTypeOf<{ key: string; ops: WriteOp[]; code: string; message: string; createdAt: number; refusedAt: number }>()
+        // `field` and `reason`: the field at fault and the app's code of a refusal of protocol 6 (part 3a), when the server
+        // gave them.
+        expectTypeOf<RefusedWrite>().toEqualTypeOf<{
+            key: string
+            ops: WriteOp[]
+            code: string
+            message: string
+            field?: string
+            reason?: string
+            createdAt: number
+            refusedAt: number
+        }>()
     })
 
     it('answered takes the transaction of a collection write and of createTransaction', () => {

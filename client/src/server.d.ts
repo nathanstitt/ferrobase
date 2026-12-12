@@ -1,0 +1,291 @@
+// The declarations of `ferrobase:server`, the module of server code (spec section 6). The server supplies the module
+// at run time; it does not exist on disk. An app gets these declarations through its generated
+// `<app>/server/ferrobase-env.d.ts`, which references `@ferrobase/client/server` and fills `Schemas`.
+//
+// The builder functions of a filter are not in this module: they come from `@ferrobase/client/filter`, and the field
+// references of each collection come from the generated `<app>/server/ferrobase-fields.ts` (spec section 6.10).
+
+declare module 'ferrobase:server' {
+    import type { FieldRef, Filter } from '@ferrobase/client/filter'
+    import type { CollectionHandle, coreSchema, FieldsOf, InferInsert, InferRow, KindOf, ValueOf } from '@ferrobase/client/schema'
+
+    /**
+     * The schemas of the app, by package name: `notes: typeof notes` for `packages/notes/schema.ts`. It is empty here;
+     * the generated declaration file `<app>/server/ferrobase-env.d.ts` fills it.
+     */
+    export interface Schemas {}
+
+    type CoreHandles = (typeof coreSchema)['collections']
+    type CollectionsOf<S> = S extends { readonly collections: infer C } ? C : never
+    type PackageAddress = { [P in keyof Schemas & string]: `${P}/${keyof CollectionsOf<Schemas[P]> & string}` }[keyof Schemas & string]
+
+    /** The address of each collection of the app: `<package>/<collection>`, and the name of each core collection (`users`). */
+    export type Address = PackageAddress | (keyof CoreHandles & string)
+
+    type HandleOf<A extends string> = A extends `${infer P}/${infer N}`
+        ? P extends keyof Schemas
+            ? N extends keyof CollectionsOf<Schemas[P]>
+                ? CollectionsOf<Schemas[P]>[N]
+                : never
+            : never
+        : A extends keyof CoreHandles
+          ? CoreHandles[A]
+          : never
+    type Handle<A extends Address> = Extract<HandleOf<A>, CollectionHandle>
+    type Specs<A extends Address> = FieldsOf<Handle<A>>
+    type IsJson<S> = KindOf<S> extends 'json' ? true : false
+
+    /** The record of a collection, as the database returns it: `id`, each field, and the read-only `_version`. */
+    export type Rec<A extends Address> = InferRow<Handle<A>> & { readonly _version: number }
+
+    /** A record to create: a field with a default, and a field that is not required, can be left out; `id` too. */
+    export type New<A extends Address> = Omit<InferInsert<Handle<A>>, 'id'> & { id?: string }
+
+    /** The field references of a collection: `id` and each field that is not json, with its kind and value type. */
+    export type Fields<A extends Address> = { readonly id: FieldRef<'ordered', string, A> } & {
+        readonly [K in keyof Specs<A> & string as IsJson<Specs<A>[K]> extends true ? never : K]: FieldRef<KindOf<Specs<A>[K]>, ValueOf<Specs<A>[K]>, A>
+    }
+
+    /** The names of the fields of a collection that a filter and an order can name: `id` and each field that is not json. */
+    type FieldName<A extends Address> = 'id' | { [K in keyof Specs<A> & string]: IsJson<Specs<A>[K]> extends true ? never : K }[keyof Specs<A> & string]
+    type FieldValue<A extends Address, K> = K extends 'id' ? string : K extends keyof Specs<A> ? ValueOf<Specs<A>[K]> : never
+    type IsOrdered<A extends Address, K> = K extends 'id' ? true : K extends keyof Specs<A> ? (KindOf<Specs<A>[K]> extends 'ordered' ? true : false) : false
+
+    type FieldOperand<A extends Address> = { readonly _field: FieldName<A> }
+    type EqualityOperators<A extends Address, V> = {
+        readonly _eq?: V | FieldOperand<A>
+        readonly _neq?: V | FieldOperand<A>
+        readonly _in?: readonly V[]
+        readonly _nin?: readonly V[]
+        readonly _is_null?: boolean
+    }
+    type OrderingOperators<A extends Address, V> = {
+        readonly _lt?: V | FieldOperand<A>
+        readonly _lte?: V | FieldOperand<A>
+        readonly _gt?: V | FieldOperand<A>
+        readonly _gte?: V | FieldOperand<A>
+    }
+    type Operators<A extends Address, K> = IsOrdered<A, K> extends true
+        ? EqualityOperators<A, FieldValue<A, K>> & OrderingOperators<A, FieldValue<A, K>>
+        : EqualityOperators<A, FieldValue<A, K>>
+
+    /** The filter JSON of a collection (2b revised spec, section 5), with its field names and value types. */
+    type FilterJson<A extends Address> = { readonly [K in FieldName<A>]?: Operators<A, K> } & {
+        readonly _and?: readonly FilterJson<A>[]
+        readonly _or?: readonly FilterJson<A>[]
+        readonly _not?: FilterJson<A>
+    }
+
+    /** A filter of a collection: the result of the builder functions on its field references, or its filter JSON. */
+    export type Where<A extends Address> = Filter<A> | FilterJson<A>
+
+    type OrderTerm<A extends Address> = { readonly field: FieldName<A>; readonly direction: 'asc' | 'desc'; readonly nulls?: 'first' | 'last' }
+
+    /** The order of a read: 1 to 3 terms, as in a `sub`. */
+    export type OrderBy<A extends Address> = readonly [OrderTerm<A>] | readonly [OrderTerm<A>, OrderTerm<A>] | readonly [OrderTerm<A>, OrderTerm<A>, OrderTerm<A>]
+
+    export type Operation = 'create' | 'update' | 'delete'
+
+    /** A caller: the user of a context (`ctx.user`), or a record of `users`. */
+    export interface User {
+        readonly id: string
+        readonly role: string
+    }
+
+    /** A value of raw SQL. An array or an object binds as its JSON text, for `json_each`. */
+    export type SqlValue = null | boolean | number | string | readonly unknown[] | { readonly [key: string]: unknown }
+
+    /** One operation of `db.batch`. */
+    export type BatchOperation = {
+        [A in Address]:
+            | { readonly create: A; readonly record: New<A> }
+            | { readonly update: A; readonly id: string; readonly set: Partial<New<A>> }
+            | { readonly delete: A; readonly id: string }
+    }[Address]
+
+    export interface ReadDb {
+        get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
+        find<A extends Address>(collection: A, query?: { readonly where?: Where<NoInfer<A>>; readonly orderBy?: OrderBy<NoInfer<A>>; readonly limit?: number }): Promise<Rec<A>[]>
+    }
+    /**
+     * The options of a write. `key` is the own write key of a write of a job run (spec section 11.4): 16 to 64
+     * characters of `[A-Za-z0-9_-]`. Give it to a write that only some runs make; such a write takes no order number,
+     * and a run again with the key gets the stored answer, whatever its values are. Outside a job run, and on a write
+     * inside a transaction, it is a `TypeError`.
+     */
+    export interface WriteOptions {
+        readonly key?: string
+    }
+    export interface UserDb extends ReadDb {
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
+        delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
+        batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
+    }
+    export interface Tx extends UserDb {
+        /** The same API with the rules of `user` on every read and write. It has no `sql`. */
+        as(user: User): UserDb
+        sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
+    }
+    export interface Db extends Tx {
+        /**
+         * In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). Its result must be
+         * JSON: a run again that finds the key stored does not call `run`, and returns the stored result.
+         */
+        transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
+    }
+
+    // The contexts of the hooks (spec section 9), one for each kind and operation.
+
+    /** A guard of a `create`: `values` is the record as sent. */
+    export interface GuardCreateContext<A extends Address> {
+        readonly user: User
+        readonly values: Readonly<New<A>>
+        readonly db: ReadDb
+    }
+    /** A guard of an `update`: `values` is the fields to set; `old` is null when the record does not exist yet. */
+    export interface GuardUpdateContext<A extends Address> {
+        readonly user: User
+        readonly values: Readonly<Partial<New<A>>>
+        readonly old: Readonly<Rec<A>> | null
+        readonly db: ReadDb
+    }
+    /** A guard of a `delete`: `old` is null when the record does not exist yet. */
+    export interface GuardDeleteContext<A extends Address> {
+        readonly user: User
+        readonly old: Readonly<Rec<A>> | null
+        readonly db: ReadDb
+    }
+    /** A `before` hook of a `create`: it changes `record` in place. `user` is null for a full-authority write. */
+    export interface BeforeCreateContext<A extends Address> {
+        readonly record: Rec<A>
+        readonly user: User | null
+        readonly db: Tx
+    }
+    /** A `before` hook of an `update`: it changes `record` in place. */
+    export interface BeforeUpdateContext<A extends Address> {
+        readonly record: Rec<A>
+        readonly old: Readonly<Rec<A>>
+        readonly user: User | null
+        readonly db: Tx
+    }
+    /** A `before` hook of a `delete`: it can only reject. */
+    export interface BeforeDeleteContext<A extends Address> {
+        readonly record: Readonly<Rec<A>>
+        readonly user: User | null
+        readonly db: Tx
+    }
+    /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
+    export interface Change<A extends Address> {
+        readonly operation: Operation
+        readonly id: string
+        readonly record: Readonly<Rec<A>> | null
+        readonly old: Readonly<Rec<A>> | null
+    }
+    export interface BeforeCommitContext<A extends Address> {
+        readonly changes: Change<A>[]
+        readonly user: User | null
+        readonly db: Tx
+    }
+    export interface AfterCreateContext<A extends Address> {
+        readonly record: Readonly<Rec<A>>
+        readonly user: User | null
+        readonly seq: number
+        readonly db: Db
+    }
+    export interface AfterUpdateContext<A extends Address> {
+        readonly record: Readonly<Rec<A>>
+        readonly old: Readonly<Rec<A>>
+        readonly user: User | null
+        readonly seq: number
+        readonly db: Db
+    }
+    /** An `after` hook of a `delete`: `record` is the deleted record. */
+    export interface AfterDeleteContext<A extends Address> {
+        readonly record: Readonly<Rec<A>>
+        readonly user: User | null
+        readonly seq: number
+        readonly db: Db
+    }
+    export interface JobContext<P> {
+        readonly payload: P
+        readonly job: { readonly id: string; readonly name: string; readonly attempt: number }
+        readonly db: Db
+    }
+
+    type Run<C> = (context: C) => void | Promise<void>
+
+    /** The registration of hooks. It works only while the entry module loads. The collection alone gives `A`. */
+    export const hooks: {
+        guard<A extends Address>(collection: A, operation: 'create', run: Run<GuardCreateContext<NoInfer<A>>>): void
+        guard<A extends Address>(collection: A, operation: 'update', run: Run<GuardUpdateContext<NoInfer<A>>>): void
+        guard<A extends Address>(collection: A, operation: 'delete', run: Run<GuardDeleteContext<NoInfer<A>>>): void
+        before<A extends Address>(collection: A, operation: 'create', run: Run<BeforeCreateContext<NoInfer<A>>>): void
+        before<A extends Address>(collection: A, operation: 'update', run: Run<BeforeUpdateContext<NoInfer<A>>>): void
+        before<A extends Address>(collection: A, operation: 'delete', run: Run<BeforeDeleteContext<NoInfer<A>>>): void
+        beforeCommit<A extends Address>(collection: A, run: Run<BeforeCommitContext<NoInfer<A>>>): void
+        after<A extends Address>(collection: A, operation: 'create', run: Run<AfterCreateContext<NoInfer<A>>>): void
+        after<A extends Address>(collection: A, operation: 'update', run: Run<AfterUpdateContext<NoInfer<A>>>): void
+        after<A extends Address>(collection: A, operation: 'delete', run: Run<AfterDeleteContext<NoInfer<A>>>): void
+    }
+
+    /** Jobs: `define` works only while the entry module loads; `enqueue` returns the id of the job. */
+    export const jobs: {
+        define<P = unknown>(name: string, run: Run<JobContext<P>>, options?: { readonly attempts?: number }): void
+        enqueue(name: string, payload: unknown, options?: { readonly delay?: number; readonly key?: string }): Promise<string>
+    }
+
+    /** The database with full authority. */
+    export const db: Db
+
+    /**
+     * True when the rules let `user` do `operation` on `record`. For `'update'`, `set` is the changed fields.
+     * For `'create'`, `record` is the candidate record. For `'read'`, `'update'` and `'delete'`, only `record.id`
+     * is used: the rules run on the stored record with that id (and for `'update'` on the stored record with
+     * `set` on it), never on this copy. When no record has that id, the answer is `false`.
+     */
+    export function can<A extends Address>(
+        user: User,
+        operation: 'read' | Operation,
+        collection: A,
+        record: Readonly<Rec<NoInfer<A>>> | Readonly<New<NoInfer<A>>>,
+        set?: Readonly<Partial<New<NoInfer<A>>>>
+    ): Promise<boolean>
+
+    /** As `can` (the same record is read), but it throws the forbidden error (`rule_denied`) when the answer is no. */
+    export function authorize<A extends Address>(
+        user: User,
+        operation: 'read' | Operation,
+        collection: A,
+        record: Readonly<Rec<NoInfer<A>>> | Readonly<New<NoInfer<A>>>,
+        set?: Readonly<Partial<New<NoInfer<A>>>>
+    ): Promise<void>
+
+    /** The error that rejects a write: `throw reject('last_owner', 'A project needs one owner', { field: 'role' })`. */
+    export function reject(code: string, message: string, options?: { readonly field?: string }): Error & {
+        readonly code: 'rejected'
+        readonly reason: string
+        readonly field?: string
+    }
+
+    /**
+     * Log events with the target `ferrobase::server_code`. `context` is a short dotted text, the same for one call site.
+     * `extra` is logged as its JSON text, at most 8 KiB (longer text is cut, and the event has `extra_cut`); a value that
+     * JSON cannot write is logged as `[not JSON: <reason>]` with `extra_invalid`. A log call never throws.
+     */
+    export const log: {
+        debug(context: string, message: string, extra?: unknown): void
+        info(context: string, message: string, extra?: unknown): void
+        warn(context: string, message: string, extra?: unknown): void
+        error(context: string, message: string, extra?: unknown): void
+    }
+
+    /**
+     * A new ULID. In a job run, the next id of the run: each run of the job makes the same ids until the run diverges;
+     * then the ids are random (spec section 11.4).
+     */
+    export function newId(): string
+
+    // Only the declarations above with `export` are the module's exports.
+    export {}
+}

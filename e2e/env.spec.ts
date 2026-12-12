@@ -65,7 +65,7 @@ test('a public value from .env is on the page and any other name is undefined', 
     expect(errors).toEqual([])
 
     // No file of the web output holds a value that is not public, or the value of `.env.local`.
-    const assets = join(work, 'data/web')
+    const assets = join(work, 'data/build')
     const files = [join(assets, 'index.html'), ...readdirSync(join(assets, 'assets')).map((name) => join(assets, 'assets', name))]
     for (const file of files) {
         const text = readFileSync(file, 'utf8')

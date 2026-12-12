@@ -15,6 +15,7 @@ use super::{
     storage,
 };
 use crate::{
+    authority::Authority,
     expr::Expr,
     names::{CollectionName, RowId},
     order::{Extent, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
@@ -63,7 +64,9 @@ impl Database {
         budget: u64,
     ) -> Result<OrderedSnapshot, QueryError> {
         let extent = Extent::Limit(limit);
-        let read = self.ordered_read(user, collection, filter, order, &extent)?;
+        // A search is a read of the sync server: the rules of its user apply (part 3a; server code has no search).
+        let authority = &Authority::User(user.clone());
+        let read = self.ordered_read(authority, collection, filter, order, &extent)?;
         let parts = search_parts(read.definition, collection, search, Scope::All)?;
         let Some(parts) = parts else {
             let seq = self.with_reader(read_seq)?;
@@ -75,7 +78,7 @@ impl Database {
                 // The first read of the transaction fixes its snapshot; both statements read the same one.
                 let seq = read_seq(conn)?;
                 let end = search_end(conn, &read, &parts, limit)?;
-                let rows = self.search_rows(conn, user, collection, &read, &end, &parts)?;
+                let rows = self.search_rows(conn, authority, collection, &read, &end, &parts)?;
                 Ok(OrderedSnapshot { rows, seq, end })
             });
             answer
@@ -95,21 +98,21 @@ impl Database {
         snapshot
     }
 
-    /// The rows of the window that ends at `end`, projected for `user`, with their snippets: at most
+    /// The rows of the window that ends at `end`, projected for `authority`, with their snippets: at most
     /// [`MAX_SNAPSHOT_ROWS`], else `QueryError::TooManyRows`.
     fn search_rows(
         &self,
         conn: &Connection,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         read: &OrderedRead<'_>,
         end: &WindowEnd,
         parts: &SearchParts,
     ) -> Result<Vec<Row>, QueryError> {
         let window = effective_filter(read.filter, read.order.terms(), end);
-        let condition = self.condition(read.definition, user, collection, window.as_ref(), read.order)?;
+        let condition = self.condition(read.definition, authority, collection, window.as_ref(), read.order)?;
         let condition = with_condition(&condition, parts.matched.clone());
-        limited_search_rows(conn, collection, &condition, user, &parts.snippets)
+        limited_search_rows(conn, collection, &condition, authority, &parts.snippets)
     }
 
     /// The rows of a live search window, in id order: the full query of the change feed. At most `MAX_SNAPSHOT_ROWS`, else `TooManyRows`.
@@ -130,7 +133,8 @@ impl Database {
         window: &Window,
         budget: u64,
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(user, collection, filter, Some(window))?;
+        let authority = &Authority::User(user.clone());
+        let condition = self.checked_condition(authority, collection, filter, Some(window))?;
         let Some(parts) = search_parts(condition.definition, collection, search, Scope::All)? else {
             return self.no_term_snapshot(collection);
         };
@@ -139,7 +143,7 @@ impl Database {
             with_budget(conn, budget, |conn| {
                 // The first read of the transaction fixes its snapshot; the rows come from the same one.
                 let seq = read_seq(conn)?;
-                let rows = limited_search_rows(conn, collection, &condition, user, &parts.snippets)?;
+                let rows = limited_search_rows(conn, collection, &condition, authority, &parts.snippets)?;
                 Ok(Snapshot { rows, seq })
             })
             .0
@@ -171,7 +175,8 @@ impl Database {
         ids: &[RowId],
         budget: u64,
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(user, collection, filter, Some(window))?;
+        let authority = &Authority::User(user.clone());
+        let condition = self.checked_condition(authority, collection, filter, Some(window))?;
         let Some(parts) = search_parts(condition.definition, collection, search, Scope::Ids)? else {
             return self.no_term_snapshot(collection);
         };
@@ -189,7 +194,7 @@ impl Database {
                         Condition { sql: format!("({}) AND {ROW_ALIAS}.\"id\" IN ({marks})", condition.sql), ..condition.clone() };
                     asked.params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
                     let (found, snippets) = select_search_rows(conn, collection, &asked, &parts.snippets, None)?;
-                    rows.extend(with_snippets(projected(condition.definition, user, found), snippets, !parts.snippets.is_empty()));
+                    rows.extend(with_snippets(projected(condition.definition, authority, found), snippets, !parts.snippets.is_empty()));
                 }
                 Ok(Snapshot { rows, seq })
             })
@@ -217,20 +222,20 @@ fn log_answer(collection: &CollectionName, search: &CheckedSearch, answer: &Resu
     }
 }
 
-/// The rows of `condition` with their snippets, projected for `user`, in its order: at most [`MAX_SNAPSHOT_ROWS`], else
-/// `QueryError::TooManyRows`.
+/// The rows of `condition` with their snippets, projected for `authority`, in its order: at most [`MAX_SNAPSHOT_ROWS`],
+/// else `QueryError::TooManyRows`.
 fn limited_search_rows(
     conn: &Connection,
     collection: &CollectionName,
     condition: &Condition<'_>,
-    user: &User,
+    authority: &Authority,
     snippets: &[(String, SearchSql)],
 ) -> Result<Vec<Row>, QueryError> {
     let (rows, parts) = select_search_rows(conn, collection, condition, snippets, Some(MAX_SNAPSHOT_ROWS + 1))?;
     if rows.len() > MAX_SNAPSHOT_ROWS {
         return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
     }
-    Ok(with_snippets(projected(condition.definition, user, rows), parts, !snippets.is_empty()))
+    Ok(with_snippets(projected(condition.definition, authority, rows), parts, !snippets.is_empty()))
 }
 
 /// The rows with the key `_snippets`, when the search asks for snippets (spec 8.6).
@@ -479,13 +484,14 @@ mod tests {
     fn the_budget_counts_the_statement_pair() {
         let (_dir, db) = budget_db();
         let (user, order, extent) = (alice(), id_desc(), Extent::Limit(50));
-        let read = db.ordered_read(&user, &notes(), None, &order, &extent).expect("read");
+        let authority = Authority::User(user.clone());
+        let read = db.ordered_read(&authority, &notes(), None, &order, &extent).expect("read");
         let parts = search_parts(read.definition, &notes(), &checked(&db, "many"), Scope::All).expect("parts").expect("a term");
         let (end_ops, rows_ops) = db
             .with_reader(|conn| {
                 let (end, end_ops) = with_budget(conn, u64::MAX, |conn| search_end(conn, &read, &parts, 50));
                 let end = end?;
-                let (rows, rows_ops) = with_budget(conn, u64::MAX, |conn| db.search_rows(conn, &user, &notes(), &read, &end, &parts));
+                let (rows, rows_ops) = with_budget(conn, u64::MAX, |conn| db.search_rows(conn, &authority, &notes(), &read, &end, &parts));
                 assert_eq!(rows?.len(), 50);
                 Ok((end_ops, rows_ops))
             })
@@ -496,7 +502,7 @@ mod tests {
         db.with_reader(|conn| {
             let (end, _) = with_budget(conn, budget, |conn| search_end(conn, &read, &parts, 50));
             let end = end.expect("the end value alone passes");
-            let (rows, _) = with_budget(conn, budget, |conn| db.search_rows(conn, &user, &notes(), &read, &end, &parts));
+            let (rows, _) = with_budget(conn, budget, |conn| db.search_rows(conn, &authority, &notes(), &read, &end, &parts));
             rows.expect("the rows alone pass");
             Ok(())
         })
@@ -510,7 +516,7 @@ mod tests {
     fn the_id_query_is_not_affected() {
         let (_dir, db) = budget_db();
         let (user, order, extent) = (alice(), id_desc(), Extent::Limit(50));
-        let read = db.ordered_read(&user, &notes(), None, &order, &extent).expect("read");
+        let read = db.ordered_read(&Authority::User(user.clone()), &notes(), None, &order, &extent).expect("read");
         let index = read.definition.search.clone().expect("index");
         let query = read_text("many", false).expect("text");
         let by_ids = engine().condition("app_notes", &index, &query, Scope::Ids);

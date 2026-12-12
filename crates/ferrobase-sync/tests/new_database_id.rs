@@ -4,7 +4,7 @@
 //! restored file lost runs one time.
 use std::path::PathBuf;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, replace_database_id};
+use ferrobase_data::{User, replace_database_id};
 use ferrobase_sync::test_support::{Client, TEST_SCHEMA_VERSION, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 
@@ -30,8 +30,7 @@ const SCHEMA: &str = r#"{
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 
 async fn serve() -> TestServer {
-    let hooks: HooksFactory = Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>);
-    start(SCHEMA, hooks).await
+    start(SCHEMA).await
 }
 
 fn insert() -> Json {

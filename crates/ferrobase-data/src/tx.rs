@@ -1,0 +1,706 @@
+//! The requests of server code on an open transaction (spec sections 6.4, 8.5 and 8.8): [`TxScope`] serves them on
+//! the writer's connection, for a hook while its call runs and for an explicit transaction ([`Database::transaction`]).
+//! The explicit transaction holds the single writer from "begun" to its end. It ends with a commit, a rollback,
+//! a dropped [`TxHandle`] (also when its owner panics), the limit of `db.transaction`, or a fatal error. Each end
+//! that is not a commit rolls back on the writer thread, and the writer then serves the next command.
+use std::{
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    time::Instant,
+};
+
+use rusqlite::Connection;
+
+use crate::{
+    authority::{Authority, check_on},
+    capture::has_net_change,
+    database::{
+        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
+        begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key, transaction_gone,
+        write_storage,
+    },
+    names::CollectionName,
+    raw_sql::{RawFailure, SqlValue, raw_on_writer},
+    scalar::User,
+    server_read::{find_on, get_on},
+    session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
+};
+
+/// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
+const NESTED: &str = "nested_write";
+
+/// One request, the channel of its answer, and the claim of a request of a call (`TxHandle::request_claimed`).
+type Envelope = (TxRequest, Sender<TxReply>, Option<Arc<WriteClaim>>);
+
+/// What the writer does for a request of server code on the open transaction: a hook's request while its call
+/// runs (`apply` makes one for each hook call), or a request of an explicit transaction. A record write runs
+/// `apply` for each op, in order, in a savepoint, with the guards of a user's op in the transaction.
+pub(crate) struct TxScope<'s, 'a, 'f> {
+    w: &'s mut Writing<'a, 'f>,
+    /// The origin of the writes of this scope, at their depth: one level below a hook, or the depth of the
+    /// transaction's origin.
+    origin: Origin,
+    /// For a hook: its deadline, which a write of the hook and the hooks of that write share. `None` for an
+    /// explicit transaction: each op gets its own hook deadline (`op_deadline`).
+    outer: Option<Deadline>,
+    /// The collection of each hook above the writes of this scope, from the outermost.
+    chain: Vec<CollectionName>,
+    /// For a guard: its user. A guard's handle is the caller's view (spec section 9.1): it reads only with the
+    /// authority of that user, and it cannot write.
+    guard: Option<User>,
+}
+
+/// The refusal of a request that does not work in this place (spec section 14.1).
+fn unavailable(message: &str) -> TxReply {
+    TxReply::Failed(DbError { code: "unavailable_here", message: message.into(), field: None, reason: None })
+}
+
+impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
+    /// The scope of a hook call: its writes are one level deeper than the hook and share its deadline. `guard` is
+    /// the user of a guard call.
+    pub(crate) fn for_hook(
+        w: &'s mut Writing<'a, 'f>,
+        hook: &Origin,
+        deadline: Deadline,
+        chain: Vec<CollectionName>,
+        guard: Option<User>,
+    ) -> Self {
+        TxScope { w, origin: Origin { depth: hook.depth.saturating_add(1), ..hook.clone() }, outer: Some(deadline), chain, guard }
+    }
+
+    /// The scope of an explicit transaction: its writes have the depth of its origin.
+    fn for_transaction(w: &'s mut Writing<'a, 'f>, origin: &Origin) -> Self {
+        TxScope { w, origin: origin.clone(), outer: None, chain: Vec::new(), guard: None }
+    }
+
+    /// The refusal of a request that a guard may not make: a write, a commit or a rollback, and a read with
+    /// another authority than its caller's.
+    fn guard_refusal(&self, request: &TxRequest) -> Option<TxReply> {
+        let user = self.guard.as_ref()?;
+        let as_caller = |authority: &Authority| authority.user() == Some(user);
+        match request {
+            TxRequest::Write { .. } | TxRequest::Commit { .. } | TxRequest::Rollback => {
+                Some(unavailable("a guard cannot write: its database handle is the caller's view"))
+            }
+            TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
+            // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
+            TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
+            TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
+                Some(unavailable("a guard reads only as its caller: use the caller's view"))
+            }
+            TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Check { .. } => None,
+        }
+    }
+
+    /// The answer to a failed request whose error is `error`: a storage error is fatal (SQLite can have ended the
+    /// transaction, and a statement after that would commit at once); any other error goes to the caller.
+    fn failure(&mut self, error: WriteError) -> TxReply {
+        if matches!(error, WriteError::Storage(_)) { self.fail(error) } else { TxReply::Failed(DbError::from(&error)) }
+    }
+
+    /// The answer to a failed read: a storage error or an internal error is fatal, as in `failure`.
+    fn read_failure(&mut self, error: QueryError) -> TxReply {
+        match error {
+            QueryError::Storage(text) | QueryError::Internal(text) => self.fail(WriteError::Storage(text)),
+            other => TxReply::Failed(DbError::from(&other)),
+        }
+    }
+
+    /// The request without the guards of `serve`.
+    fn dispatch(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        let (conn, schema) = (self.w.conn, self.w.schema);
+        match request {
+            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id) {
+                Ok(record) => TxReply::Record(record),
+                Err(error) => self.read_failure(error),
+            },
+            TxRequest::Find { authority, collection, filter, order, limit } => {
+                match find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit) {
+                    Ok(records) => TxReply::Records(records),
+                    Err(error) => self.read_failure(error),
+                }
+            }
+            TxRequest::Check { user, operation, collection, record, set } => {
+                match check_on(conn, schema, &user, operation, &collection, &record, set.as_ref()) {
+                    Ok(allowed) => TxReply::Allowed(allowed),
+                    Err(error) => self.failure(error),
+                }
+            }
+            TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
+            TxRequest::Sql { text, params } => self.raw(&text, &params),
+            TxRequest::Enqueue(job) => self.enqueue(&job),
+            // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
+            TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
+        }
+    }
+
+    /// A record write: its ops in order, in a savepoint, so that a write that fails leaves nothing of any of its
+    /// ops and the caller can go on. A failure that is not a decision about the ops is also put in
+    /// `Batch::fatal`, so the transaction rolls back.
+    fn write(&mut self, authority: &Authority, ops: Vec<Op>, session: &mut dyn HookSession) -> TxReply {
+        let depth = self.origin.depth;
+        if depth > self.w.limits.depth {
+            let chain: Vec<String> = self.chain.iter().map(ToString::to_string).collect();
+            tracing::error!(request_id = %self.origin.request_id, depth, limit = self.w.limits.depth, chain = %chain.join(" > "), "a hook chain is too deep; its transaction fails");
+            let error = WriteError::ServerError(format!(
+                "a write at depth {depth} is above the hook depth limit of {}; the chain of hooks: {}",
+                self.w.limits.depth,
+                chain.join(" > ")
+            ));
+            return self.fail(error);
+        }
+        let start = self.w.feed.capture.recorded();
+        // The jobs that the hooks of this write enqueue are undone with the savepoint, so their count is too.
+        let jobs_before = self.w.batch.jobs_added;
+        if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
+            return self.fail(write_storage(error));
+        }
+        let place = Place { origin: &self.origin, outer: self.outer, chain: &self.chain, guards_in_tx: true, records: true };
+        let mut records = Vec::new();
+        let mut failure = None;
+        for op in ops {
+            // One request cannot hold the writer past its end: the end is checked before each op, also for an op
+            // with no hook.
+            if let Some(late) = self.past_end() {
+                failure = Some(late);
+                break;
+            }
+            match apply(self.w, Some(&mut *session), authority, &place, op) {
+                Ok(Some(record)) => records.push(record),
+                Ok(None) => {}
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        // A fatal error of an op, or a transaction that SQLite ended: no savepoint statement runs after it.
+        if let Some(fatal) = self.w.batch.fatal.clone().or_else(|| transaction_gone(self.w.conn)) {
+            return self.fail(fatal);
+        }
+        let Some(error) = failure else {
+            return match self.w.conn.execute_batch(&format!("RELEASE {NESTED}")) {
+                Ok(()) => TxReply::Written(records),
+                Err(error) => self.fail(write_storage(error)),
+            };
+        };
+        if let Err(undo) = self.w.conn.execute_batch(&format!("ROLLBACK TO {NESTED}; RELEASE {NESTED}")) {
+            return self.fail(write_storage(undo));
+        }
+        // The capture forgets the changes that the savepoint undid, so that the commit does not send them.
+        self.w.feed.capture.truncate(start);
+        self.w.batch.jobs_added = jobs_before;
+        self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
+        if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
+    }
+
+    /// A raw statement on the transaction (`raw_on_writer`): no hook and no record validation run. The progress
+    /// handler stops it at the end of this scope's time (`end`). A refusal leaves the transaction usable; the limit
+    /// and a failure of SQLite are fatal.
+    fn raw(&mut self, text: &str, params: &[SqlValue]) -> TxReply {
+        let end = self.end().unwrap_or_else(|| Deadline::after(self.w.timer.as_ref(), self.w.limits.db_transaction, Limit::DbTransaction));
+        let start = self.w.feed.capture.recorded();
+        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, text, params, end, self.w.timer) {
+            Ok(rows) => TxReply::SqlRows(rows),
+            Err(RawFailure::Refused(error)) => {
+                // The savepoint undid the statement's changes, and the capture forgot them.
+                self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
+                TxReply::Failed(error)
+            }
+            Err(RawFailure::Fatal(error)) => self.fail(error),
+        }
+    }
+
+    /// `jobs.enqueue` on the transaction (spec 11.2): the row is part of it. A row that it added counts in
+    /// `Batch::jobs_added`, so the transaction commits for it, and the commit wakes the runner. A refusal (the size of the
+    /// payload) leaves the transaction usable; a failure of SQLite is fatal.
+    fn enqueue(&mut self, job: &crate::jobs::NewJob) -> TxReply {
+        let now = self.w.clock.now_ms();
+        let id = crate::jobs::new_job_id(now);
+        match crate::jobs::enqueue_on(self.w.conn, job, &self.origin, now, &id) {
+            Ok(enqueued) => {
+                if enqueued.added {
+                    self.w.batch.jobs_added += 1;
+                }
+                TxReply::Enqueued(enqueued.id)
+            }
+            Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
+            Err(error) => TxReply::Failed(error),
+        }
+    }
+
+    /// The end of this scope's time: for a hook, its deadline; for an explicit transaction, the end of `db.transaction`.
+    fn end(&self) -> Option<Deadline> {
+        self.outer.or(self.w.cap)
+    }
+
+    /// `hook_timeout` when the time of this scope is over, as the hook timer says: for a hook, its deadline; for an
+    /// explicit transaction, the end of `db.transaction`. The error is not a decision, so it is fatal.
+    fn past_end(&self) -> Option<WriteError> {
+        let end = self.end()?;
+        if self.w.timer.now() < end.at {
+            return None;
+        }
+        tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = end.limit.as_str(), "a request of server code came after the end of its time; its transaction fails");
+        Some(WriteError::HookTimeout { limit: end.limit })
+    }
+
+    /// A failure that the transaction cannot survive: it is kept in `Batch::fatal` and goes to the caller. The first
+    /// one wins, also in the reply: a transaction that SQLite ended because a raw statement was stopped answers with
+    /// the limit, not with the end of the transaction.
+    fn fail(&mut self, error: WriteError) -> TxReply {
+        TxReply::Failed(DbError::from(&*self.w.batch.fatal.get_or_insert(error)))
+    }
+}
+
+impl TxServer for TxScope<'_, '_, '_> {
+    /// Serves one request, with three guards of atomicity: a request after a fatal error runs no SQL and gets
+    /// that error; a storage error of any request is fatal; and when the transaction is gone after the request
+    /// (SQLite rolled it back by itself), that is fatal too, whatever the request answered. A request that comes
+    /// after the end of the scope's time (`past_end`) runs nothing and is fatal.
+    fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        if let Some(fatal) = &self.w.batch.fatal {
+            return TxReply::Failed(DbError::from(fatal));
+        }
+        if let Some(refusal) = self.guard_refusal(&request) {
+            return refusal;
+        }
+        if let Some(late) = self.past_end() {
+            return self.fail(late);
+        }
+        let injected = self.w.fault.and_then(|fault| fault(self.w.conn, &request));
+        let reply = match injected {
+            Some(error) => self.failure(error),
+            None => self.dispatch(request, session),
+        };
+        match transaction_gone(self.w.conn) {
+            Some(gone) => self.fail(gone),
+            None => reply,
+        }
+    }
+}
+
+/// An explicit transaction for the writer thread.
+pub(crate) struct TransactionCommand {
+    pub(crate) origin: Origin,
+    /// Runs the hooks of the record writes of the transaction. It ends with the transaction.
+    pub(crate) session: Box<dyn HookSession>,
+    pub(crate) requests: Receiver<Envelope>,
+    /// "Begun", or the error that stopped the start.
+    pub(crate) begun: Sender<Result<(), WriteError>>,
+    /// Why the transaction ended when it ended by itself (the limit, a fatal error, a failed commit): the
+    /// handle puts it in the `reason` of `transaction_closed`.
+    pub(crate) ended: Arc<OnceLock<&'static str>>,
+    pub(crate) span: crate::TraceContext,
+}
+
+/// The parts of a [`TransactionCommand`] that `serve_transaction` uses, and the time of its tombstones.
+pub(crate) struct Open<'o> {
+    pub(crate) origin: &'o Origin,
+    pub(crate) session: &'o mut dyn HookSession,
+    pub(crate) requests: Receiver<Envelope>,
+    pub(crate) begun: Sender<Result<(), WriteError>>,
+    pub(crate) ended: Arc<OnceLock<&'static str>>,
+    /// The time in milliseconds, for tombstones.
+    pub(crate) at: i64,
+}
+
+/// How an explicit transaction ended.
+pub(crate) enum Ended {
+    /// The transaction committed as `seq`. The writer publishes it and then answers `reply`.
+    Committed { seq: u64, reply: Sender<TxReply> },
+    /// A commit with no net change (none, or changes that cancel out): the transaction rolled back, with no number, no
+    /// stamp and no publish. The writer
+    /// answers `reply` with `Committed(seq)`, the current number.
+    Unchanged { seq: u64, reply: Sender<TxReply> },
+    /// Rolled back: nothing to publish. Each answer is sent.
+    RolledBack,
+}
+
+/// Why the loop of an explicit transaction stopped.
+enum Stop {
+    /// The commit, with the claim of its request, and the key of the transaction of a job run with the JSON text of the
+    /// result of its callback (the answer that the key stores).
+    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>, Option<(Keyed, String)>),
+    Rollback(Option<Sender<TxReply>>),
+}
+
+/// Rolls `tx` back and logs a failure. The writer loop then checks that the connection has no open transaction.
+fn roll_back(tx: rusqlite::Transaction<'_>, origin: &Origin) {
+    // SQLite ended the transaction by itself: there is nothing to roll back.
+    if tx.is_autocommit() {
+        return;
+    }
+    if let Err(error) = tx.rollback() {
+        tracing::error!(request_id = %origin.request_id, error = %error, "the rollback of a transaction failed");
+    }
+}
+
+/// Runs an explicit transaction on the writer thread: `begin_batch`, "begun", then each request until the end. The
+/// requests come with `recv_timeout` until the end of `db.transaction` (`limits.db_transaction` from "begun"). The
+/// transaction ends at `Commit` (`run_before_commit` when there is a change, then `finish_batch`), `Rollback`, a
+/// closed channel (the handle was dropped), the limit, or the first fatal error of a request; each end but a commit
+/// rolls back here. The receiver of the
+/// requests is dropped at the end, so a later request gets `transaction_closed`.
+pub(crate) fn serve_transaction(
+    conn: &mut Connection,
+    schema: &crate::schema::Schema,
+    feed: &Feed<'_>,
+    tools: Tools<'_>,
+    open: Open<'_>,
+) -> Ended {
+    let Open { origin, session, requests, begun, ended, at } = open;
+    let limits = tools.limits;
+    let (tx, seq) = match begin_batch(conn, None) {
+        Ok(Begun::Open(tx, seq)) => (tx, seq),
+        Ok(Begun::Replayed(_)) => {
+            let _ = begun.send(Err(WriteError::Storage("a transaction with no write key was replayed".into())));
+            return Ended::RolledBack;
+        }
+        Err(error) => {
+            let _ = begun.send(Err(error));
+            return Ended::RolledBack;
+        }
+    };
+    // Each check of the writer reads the end on the clock of the hook timer; the wait for a request ends at the end on
+    // the real clock.
+    let end = Deadline::after(tools.timer.as_ref(), limits.db_transaction, Limit::DbTransaction);
+    if begun.send(Ok(())).is_err() {
+        // The caller went away before "begun": nobody can end the transaction.
+        roll_back(tx, origin);
+        return Ended::RolledBack;
+    }
+    let mut w: Writing<'_, '_> = tools.writing(&tx, schema, feed, Batch::new(seq), Some(end));
+    let stop = loop {
+        if let Some(fatal) = &w.batch.fatal {
+            let _ = ended.set(fatal.code());
+            tracing::warn!(request_id = %origin.request_id, code = fatal.code(), "a transaction had a fatal error; it is rolled back");
+            break Stop::Rollback(None);
+        }
+        // The wait for the next request is on the real clock (`end.real`). With the system timer the two clocks agree.
+        // With an injected timer the end on the timer's clock is checked when a request comes (`past_end`), so a
+        // request after the end gets `hook_timeout` whether the writer began this wait before or after the timer moved.
+        // With a held timer (`HookTimer::held`) no wait ends by real time: the end is checked at each request.
+        let message = if crate::database::timer_is_held(tools.timer.as_ref()) {
+            requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            match end.real.checked_duration_since(Instant::now()) {
+                Some(rest) if !rest.is_zero() => requests.recv_timeout(rest),
+                _ => Err(RecvTimeoutError::Timeout),
+            }
+        };
+        let (request, reply, claim) = match message {
+            Ok(envelope) => envelope,
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = ended.set(Limit::DbTransaction.as_str());
+                tracing::error!(event = "hook_timeout", request_id = %origin.request_id, limit = Limit::DbTransaction.as_str(), "a transaction did not end in time; it is rolled back");
+                break Stop::Rollback(None);
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                tracing::warn!(request_id = %origin.request_id, "the handle of a transaction was dropped with no commit; it is rolled back");
+                break Stop::Rollback(None);
+            }
+        };
+        // A request whose call ended before the writer reached it does not run, and the call's transaction ends with
+        // it: the call can make no later request.
+        if claim.as_ref().is_some_and(|claim| !claim.begin()) {
+            tracing::debug!(request_id = %origin.request_id, "the call of a transaction ended before the writer reached its request; it is rolled back");
+            break Stop::Rollback(None);
+        }
+        match request {
+            // The limit of `db.transaction` counts to the commit (spec section 8.7): a commit that comes after the end
+            // is refused as any request after it is (fatal `hook_timeout`, reason `db_transaction`), and the next turn
+            // of the loop rolls the transaction back.
+            TxRequest::Commit { key } => match TxScope::for_transaction(&mut w, origin).past_end() {
+                Some(late) => {
+                    let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
+                    let _ = reply.send(answer);
+                }
+                None => break Stop::Commit(reply, claim, key.map(|commit| (Keyed::job_transaction(&commit.key), commit.result))),
+            },
+            // A rollback after the end gets what it asks for: the transaction rolls back, and the answer is `Done`.
+            TxRequest::Rollback => break Stop::Rollback(Some(reply)),
+            request => {
+                let answer = TxScope::for_transaction(&mut w, origin).serve(request, &mut *session);
+                let _ = reply.send(answer);
+            }
+        }
+    };
+    // The key of the transaction of a job run is looked up at its commit too, before the `beforeCommit` hooks (plan 2,
+    // Task 2B; the primitive looks it up at the begin first): a stored key rolls the transaction back and answers its
+    // stored number, or its stored refusal.
+    let stop = match stop {
+        Stop::Commit(reply, claim, Some((keyed, result))) => {
+            let stored = match stored_key(&tx, &keyed) {
+                Ok(None) => None,
+                Ok(Some(Ok(seq))) => Some(TxReply::Committed(seq)),
+                Ok(Some(Err(error))) | Err(error) => Some(TxReply::Failed(DbError::from(&error))),
+            };
+            if let Some(answer) = stored {
+                roll_back(tx, origin);
+                let _ = reply.send(answer);
+                return Ended::RolledBack;
+            }
+            Stop::Commit(reply, claim, Some((keyed, result)))
+        }
+        stop => stop,
+    };
+    // The `beforeCommit` hooks run at the commit, when there is a net change (`has_net_change`: changes that cancel
+    // out are none); their time counts in `hooks_slow`.
+    let refused = match &stop {
+        Stop::Commit(..) if has_net_change(feed) => {
+            run_before_commit(&mut w, Some(&mut *session), origin).err().or_else(|| w.batch.fatal.clone())
+        }
+        Stop::Commit(..) | Stop::Rollback(_) => None,
+    };
+    let Writing { batch, .. } = w;
+    log_slow(&batch.clock, &limits, origin);
+    match (stop, refused) {
+        (Stop::Commit(reply, _, keyed), Some(error)) => {
+            let _ = ended.set(error.code());
+            tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
+            roll_back(tx, origin);
+            // A decided refusal is the answer of the key, as for a record write.
+            if let Some((keyed, _)) = keyed.filter(|_| error.is_decided()) {
+                store_keyed_refusal(conn, &keyed, at, &error);
+            }
+            let _ = reply.send(TxReply::Failed(DbError::from(&error)));
+            Ended::RolledBack
+        }
+        // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish. An
+        // enqueue is a change (plan 2, E10): a transaction that only enqueued commits.
+        (Stop::Commit(reply, _, keyed), None) if !crate::jobs::commits(feed, &batch) => {
+            roll_back(tx, origin);
+            match u64::try_from(batch.seq - 1) {
+                Ok(seq) => {
+                    if let Some((keyed, result)) = keyed {
+                        store_unchanged(conn, &keyed, seq, Some(&result), at);
+                    }
+                    Ended::Unchanged { seq, reply }
+                }
+                Err(error) => {
+                    let error = write_storage(format!("the sequence number {} is out of range: {error}", batch.seq - 1));
+                    let _ = reply.send(TxReply::Failed(DbError::from(&error)));
+                    Ended::RolledBack
+                }
+            }
+        }
+        // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
+        (Stop::Commit(reply, claim, keyed), None) => {
+            let (key, result) = keyed.map_or((None, None), |(keyed, result)| (Some(keyed), Some(result)));
+            let stamp_end = Some((end, tools.timer.as_ref()));
+            // A transaction stores its callback's result, and no creates: its result is not an answer of creates.
+            let stored = crate::database::StoredAnswer { answer: result.as_deref(), created: None };
+            match finish_batch(tx, feed, batch.seq, at, key.as_ref(), stored, stamp_end, claim.as_deref()) {
+                Ok(seq) => {
+                    tools.wake_jobs(batch.jobs_added);
+                    Ended::Committed { seq, reply }
+                }
+                Err(error) => {
+                    // `finish_batch` dropped the transaction, which rolled it back.
+                    let _ = ended.set(error.code());
+                    tracing::error!(request_id = %origin.request_id, error = %error, "the commit of a transaction failed; it is rolled back");
+                    let _ = reply.send(TxReply::Failed(DbError::from(&error)));
+                    Ended::RolledBack
+                }
+            }
+        }
+        (Stop::Rollback(reply), _) => {
+            roll_back(tx, origin);
+            if let Some(reply) = reply {
+                let _ = reply.send(TxReply::Done);
+            }
+            Ended::RolledBack
+        }
+    }
+}
+
+/// An open explicit transaction (`db.transaction` of server code). Each request goes to the writer thread, which
+/// holds the transaction. Dropping the handle without a commit rolls the transaction back; so does the end of the
+/// thread that holds it, also by a panic. Server code has no write key (spec section 10.4): a request has none.
+pub struct TxHandle {
+    requests: Sender<Envelope>,
+    ended: Arc<OnceLock<&'static str>>,
+}
+
+impl TxHandle {
+    /// Sends one request and waits for its reply. `Commit` answers `Committed(seq)` after the commit and after
+    /// `on_commit` has run; the commit survives a crash of the process, and a power loss can lose it (spec section
+    /// 8.10). `Rollback` answers `Done`. After the transaction ended (a commit, a rollback, the
+    /// limit of `db.transaction`, a fatal error, a failed commit) each request gets
+    /// `DbError { code: "transaction_closed", .. }` and does nothing; when the transaction ended by itself, the
+    /// `reason` names why (`db_transaction`, or the code of the error).
+    pub fn request(&self, request: TxRequest) -> TxReply {
+        self.send(request, None)
+    }
+
+    /// [`TxHandle::request`] for a call that can end while its request waits or runs (spec 8.9, `WriteClaim`): a
+    /// request that the writer has not begun when the caller gives `claim` up does not run, and the transaction rolls
+    /// back; a `Commit` that the caller abandons before its commit step rolls back.
+    pub fn request_claimed(&self, request: TxRequest, claim: Arc<WriteClaim>) -> TxReply {
+        self.send(request, Some(claim))
+    }
+
+    fn send(&self, request: TxRequest, claim: Option<Arc<WriteClaim>>) -> TxReply {
+        let (reply, answer) = mpsc::channel();
+        if self.requests.send((request, reply, claim)).is_ok()
+            && let Ok(answer) = answer.recv()
+        {
+            return answer;
+        }
+        TxReply::Failed(DbError {
+            code: "transaction_closed",
+            message: "the transaction has ended".into(),
+            field: None,
+            reason: self.ended.get().map(|reason| (*reason).to_string()),
+        })
+    }
+}
+
+impl Database {
+    /// Opens a write transaction for server code (spec section 8.5). It returns when the writer has begun it. From
+    /// then on the transaction holds the single writer: each other write waits in the writer's queue, in order,
+    /// and runs after the transaction ends. Readers are not blocked and see the state before the transaction
+    /// until it commits. `session` runs the hooks of its record writes; their hook deadlines end no later than
+    /// the limit of `db.transaction` (`HookLimits::db_transaction`, from "begun").
+    ///
+    /// # Errors
+    ///
+    /// `server_busy` when the writer thread has stopped (part 1 fixes, M4); `storage` when the transaction cannot begin.
+    pub fn transaction(&self, origin: Origin, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
+        let (requests, inbox) = mpsc::channel();
+        let (begun, started) = mpsc::channel();
+        let ended = Arc::new(OnceLock::new());
+        let command =
+            TransactionCommand { origin, session, requests: inbox, begun, ended: ended.clone(), span: crate::TraceContext::capture() };
+        self.writer.send(WriterCommand::Transaction(Box::new(command))).map_err(|_| WriteError::Busy)?;
+        started.recv().map_err(|_| WriteError::Busy)??;
+        Ok(TxHandle { requests, ended })
+    }
+}
+
+/// The tests that need the writer's queue or the raw channel of a handle. The tests of the public behavior are in
+/// `tests/transaction.rs`.
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::{
+        database::{Commit, Options},
+        names::PackageName,
+        scalar::{Row, Value},
+        schema::Schema,
+        session::{HookCall, HookError, HookLimits, HookReply, HookTable, Written},
+    };
+
+    /// A wait for an event that does not come within this time is a hang: the test fails.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    struct EmptySession(HookTable);
+
+    impl HookSession for EmptySession {
+        fn table(&self) -> &HookTable {
+            &self.0
+        }
+
+        fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+            Err(HookError::Failed("no hook is registered".into()))
+        }
+    }
+
+    fn notes() -> CollectionName {
+        CollectionName::parse("app/notes").unwrap()
+    }
+
+    fn open() -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(
+            &PackageName::parse("app").unwrap(),
+            r#"{"formatVersion":5,"collections":{"notes":{"fields":{"title":{"type":"text","required":true}},"indexes":[],
+                "rules":{"read":{},"create":{},"update":{},"delete":{}}}}}"#,
+        )
+        .unwrap();
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let sink = commits.clone();
+        let options = Options {
+            on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)),
+            durability: crate::Durability::Off,
+            hook_limits: HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() },
+            ..Options::default()
+        };
+        let db = Database::open(dir.path(), schema, options).unwrap();
+        // The table name is a validated collection name.
+        let ddl = format!(
+            "CREATE TABLE \"{table}\" (\"id\" TEXT PRIMARY KEY, \"title\" TEXT NOT NULL, \"_version\" INTEGER NOT NULL DEFAULT 1,
+                \"_seq\" INTEGER NOT NULL DEFAULT 0) STRICT; CREATE INDEX \"ix_{table}:_seq\" ON \"{table}\" (\"_seq\");",
+            table = notes().table()
+        );
+        db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+        (db, commits, dir)
+    }
+
+    fn note(id: &str) -> Op {
+        let row: Row = [("id".to_string(), Value::Text(crate::test_id(id))), ("title".to_string(), Value::Text(id.into()))].into();
+        Op::Insert { collection: notes(), row }
+    }
+
+    fn origin() -> Origin {
+        Origin { request_id: "unit".into(), caller: None, depth: 0, chain: Vec::new() }
+    }
+
+    fn begin(db: &Database) -> TxHandle {
+        db.transaction(origin(), Box::new(EmptySession(HookTable::default()))).unwrap()
+    }
+
+    fn queued(db: &Database, id: &str) -> Receiver<Result<Written, WriteError>> {
+        db.enqueue_write(Authority::Full, origin(), vec![note(id)], None, None, false).unwrap()
+    }
+
+    fn titles(reply: TxReply) -> Vec<Value> {
+        match reply {
+            TxReply::Records(rows) => rows.into_iter().filter_map(|row| row.get("title").cloned()).collect(),
+            other => panic!("expected records, got {other:?}"),
+        }
+    }
+
+    /// The writes of other callers are in the writer's queue (`enqueue_write` returned) while the transaction is
+    /// open: none runs inside it, none is lost, and they run after it, in the order of the queue.
+    #[test]
+    fn writes_that_come_during_a_transaction_wait_and_run_after_it_in_order() {
+        let (db, commits, _dir) = open();
+        let tx = begin(&db);
+        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
+        let waiting: Vec<_> = ["w1", "w2", "w3"].into_iter().map(|id| queued(&db, id)).collect();
+        let find = || TxRequest::Find { authority: Authority::Full, collection: notes(), filter: None, order: Vec::new(), limit: None };
+        assert_eq!(titles(tx.request(find())), vec![Value::Text("own".into())], "no queued write ran inside the transaction");
+        let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
+        let seqs: Vec<u64> = waiting.into_iter().map(|answer| answer.recv_timeout(HANG_GUARD).unwrap().unwrap().seq).collect();
+        assert_eq!(seqs, vec![seq + 1, seq + 2, seq + 3]);
+        let commits = commits.lock().unwrap();
+        assert_eq!(commits.len(), 4);
+        assert!(commits.iter().all(|commit| commit.changes.len() == 1), "each commit has only its own write");
+    }
+
+    /// A commit request is the owner's decision: when the owner goes away before the answer comes, the commit
+    /// still stands, it is published one time, and the writer serves the next write.
+    #[test]
+    fn a_commit_whose_answer_nobody_waits_for_stands_and_the_writer_goes_on() {
+        let (db, commits, _dir) = open();
+        let tx = begin(&db);
+        assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
+        let (reply, answer) = mpsc::channel();
+        drop(answer);
+        tx.requests.send((TxRequest::Commit { key: None }, reply, None)).unwrap();
+        let next = queued(&db, "next").recv_timeout(HANG_GUARD).expect("the writer serves the next write").unwrap();
+        assert_eq!(next.seq, 2);
+        assert_eq!(commits.lock().unwrap().len(), 2);
+        assert_eq!(db.seq().unwrap(), 2);
+        assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Failed(DbError { code: "transaction_closed", .. })));
+    }
+}

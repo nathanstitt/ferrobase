@@ -1,0 +1,1311 @@
+# JS runtime and primitives (sub-project 3), and its part 3a: design
+
+Date: 2026-12-06
+Status: accepted by the owner on 2026-12-06, with the changes that section 18 records. The pool model is decided: the hybrid with a runtime for each call on the shared threads (section 7.8, decided by the owner on 2026-12-07; the first decision of that day, a context for each call, was replaced after the facts of the job queue). The rule of the writer and the disk is decided on the same day (section 8.10). Section 18.1 lists each decision of that day, with a mark that tells an owner's decision from a ruling.
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 6. Builds on the data core (parts 1a and 1b, `crates/ferrobase-data`), on the sync server (parts 2a and 2b, `crates/ferrobase-sync`), on the production web build (part 5a, `crates/ferrobase-build`) and on the thin slice's hook runtime (`crates/ferrobase-js`). Part 3a is built after the null logic work (`docs/specs/2026-12-04-null-three-valued-logic-design.md` on the branch `null-logic`), which takes protocol version 5 and `formatVersion` 4 of the compiled schema. Part 3a takes protocol version 6 (section 14.2) and does not change the format of the compiled schema.
+
+This spec has two jobs. Section 2 gives the shape of the three parts of sub-project 3. The other sections are the full design of part 3a.
+
+## 1. Goal
+
+Package server code is TypeScript that runs in QuickJS sandboxes inside the server. Part 3a gives that code a place to live, a runtime pool to run in, limits, a database primitive, record hooks, jobs and a log.
+
+After part 3a, an app can do these things in `<app>/server/`:
+
+- change or reject a write inside its transaction (fill a secret, compute a field, refuse to remove the last owner, allocate a number);
+- reject a request by the identity of the caller, before the transaction starts;
+- write a filter with the builder functions of client code (`eq(note.owner, id)`);
+- do work one time at the end of a transaction (restate a journal entry after many line changes);
+- do slow work after the commit, or in a job that survives a restart;
+- read and write records with full authority, or with the rules of a given user, through one API.
+
+The size of the need comes from a survey of the app that will move to Ferrobase (8 packages, about 200,000 lines of Go server code): in-transaction hooks that change or reject a write are in 6 of 8 packages (one has 73); record reads and writes are in 8 of 8; after hooks that start a job are in 7 of 8; raw SQL with aggregates, window functions or a recursive CTE is in 5 of 8; explicit transactions are in 5 of 8; commit-time hooks are in 2 of 8; guards by caller identity are in 5 of 8.
+
+## 2. The parts of sub-project 3
+
+Each part has its own spec, plan and build.
+
+| Part | Contents | Depends on |
+|---|---|---|
+| 3a | Runtime pool, the server bundle, limits, the database primitive, record hooks (`guard`, `before`, `beforeCommit`, `after`), jobs, `log` (this document) | 1b, 5a |
+| 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and the other WinterTC globals, KV, cron, the test harness | 3a; 1c for the caller of a route; 1e for files |
+| 3c | Registries and listeners | 3a, 3b |
+
+These stay where they are: RPC, channels and Yjs in part 2d; files, email and push in part 1e; MIME, images and the omnidoc port in sub-project 6.
+
+### 2.1 The shape of 3a
+
+One directory of server code is bundled by `ferrobase build`. `serve` loads the bundle into a pool of QuickJS runtimes of two kinds: write runtimes for the hooks of a write, and a runtime of its own for each other call, many of them on each shared thread. The entry file registers hooks and jobs at load time. The data core calls the hooks from its write path. Server code calls the database through `db`. Sections 5 to 16 have the details.
+
+### 2.2 The shape of 3b
+
+- **Routes.** A route is registered at load time (`routes.get(path, fn)` and the other methods), under `/api/<package>/`. A signed-in caller is required by default. A public route says so in its registration (`{ public: true }`). In a route, `ctx.db` is `db.as(caller)`, and full authority has the longer name `ctx.admin.db`, so that the easy path is the safe path. A helper for one-time codes and signed tokens comes with public routes. Upload and download are streams in a route.
+- **Globals.** `fetch`, `Request`, `Response`, `Headers`, `AbortController`, `URL`, `URLSearchParams`, timers, `crypto.subtle` and `structuredClone`. In 3a, `fetch` and the timers exist and always throw (section 6.7).
+- **KV**, and **cron** (a schedule that enqueues a job of 3a).
+- **The test harness.** vitest. The harness starts a server in-process with a temporary database and the app's server bundle. The test acts as a client. Helpers wait on events (`await jobs.idle()`, `await hooks.settled()`), never on time. Hook code runs in QuickJS as in production. Part 3a builds the two events in Rust (section 7.7 and 11.6); part 3b gives them to vitest.
+
+### 2.3 The shape of 3c
+
+- **Registries.** The core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Server code registers an implementation at load time, with the same rule as hooks: no registration after the load.
+- **Listeners.** A package asks for a TCP/TLS port. Rust accepts, does TLS and splits frames. JS handles each command as one call on the pool.
+
+## 3. Not in part 3a
+
+- Routes, `fetch`, timers, KV, cron, the vitest harness (3b). Registries and listeners (3c).
+- The package system. There is one server directory (section 5.1). Sub-project 4 loads many directories with the same loader.
+- Rebuild on a file change (part 5d). Part 3a swaps the pool only when it is told (section 7.6).
+- Delivery of log events to Sentry and to SQLite (part 1e).
+- The TypeScript data step of a migration. The overall design gives it to sub-project 3; it needs only the database primitive, and it moves to part 3b.
+- `expand` and aggregates in `db.find`. Full authority has raw SQL for them. Part 3b adds them for `db.as(user)`, because a route cannot use raw SQL.
+- Auth. The caller of a write is the user of the connection, as today (`dev_users`); part 1c changes where it comes from, not what a hook sees.
+- A graceful stop of the calls. A stop does not wait for a job or an `after` run; section 11.5 says what jobs do then. The writer stops in order (section 8.10).
+- A debugger. The overall design has none in v1.
+- A change of the names of the spans that exist today (section 12.5).
+- **Later: a memory limit that counts the arenas of QuickJS** (the owner accepted the known limit on 2026-12-11; section 7.4 and risk 14 of section 21 say what it is). Two ways to close it:
+  - (a) A counting allocator: Ferrobase gives QuickJS its own allocator functions, and they count the real size of each block, the small-block arenas included. It needs an `unsafe` waiver, because the allocator functions of QuickJS are `unsafe extern "C"`.
+  - (b) A patched `rquickjs-sys`: a change in the QuickJS build that counts the arenas in its own limit. It needs a fork of the crate, which the project must keep up to date.
+
+## 4. The decisions of the owner
+
+These decisions are binding. Each one names the section that designs its details. Rows 2, 4, 5, 7 and 15 hold the owner's answers of 2026-12-06 to section 18. Rows 12, 13 and 15 also hold the owner's decision of 2026-12-07 for the pool model (section 7.8).
+
+| # | Decision | Section |
+|---|---|---|
+| 1 | Until the package system exists, server code is one directory of the app, `<app>/server/`, with one entry file, treated as one package | 5.1 |
+| 2 | The server bundle accepts npm modules that are pure JavaScript, through the Rolldown pipeline of part 5a. A module that needs a Node built-in or a native addon is a build error that names the module. A package that has an install script and no native addon gets a warning. No Node polyfills | 5.3 |
+| 3 | Server code is TypeScript. The build removes types and does no type check. Types for hooks and primitives come from the schema file, as the client types do | 5.2, 6.9 |
+| 4 | A `before` hook runs inside the write transaction and holds the single writer. It gets only the database primitive on that transaction, plus pure computation; `fetch`, timers and every other primitive throw there. It can change or reject the write. Limit: 100 ms by default for the `before` hooks of one record. It has the caller when the write comes from a client | 8, 9.2 |
+| 5 | Server code has full authority. Security checks are very easy to call: `db.as(user)`, `can(user, operation, collection, record)`, `authorize(user, operation, collection, record)`, all on the rule engine of client writes and queries. In a route, `ctx.db` is `db.as(caller)` and full authority is `ctx.admin.db`. In hooks and jobs, `db` has full authority. Validation runs on record writes. A filter is written with the builder functions of client code. Raw SQL skips hooks and validation and still feeds subscriptions and FTS | 6.5, 6.6, 6.10, 10, 15 |
+| 6 | A `guard` hook, for a collection and an operation: it runs before the write transaction starts; it gets the caller, the new values and the old record; it can only allow or reject. It runs for client writes and for writes through `db.as(user)`, not for full-authority writes | 9.1 |
+| 7 | A `beforeCommit` hook for a collection: one time at the end of a transaction, inside it; it gets the list of that collection's changes; it can write and can reject the whole transaction; the restrictions of a `before` hook, and its own limit of 100 ms for each collection | 9.3 |
+| 8 | Rejection is `throw reject(code, message, { field })`. The client gets it in the shape of a validation error. Every other thrown error is a server error: the write rolls back, the client gets a general message, the full error goes to the log | 6.7, 14 |
+| 9 | The entry file registers hooks, guards, routes and jobs with calls at load time. No registration after the load. The server refuses a bundle that names a collection that does not exist | 6.1, 7.2 |
+| 10 | Hooks on one collection and operation run in registration order; each sees the changes of the one before; the first rejection stops the rest | 9.5 |
+| 11 | `after` hooks run after the commit. The client's write gets its answer at the commit. A throw or a time-out: the write stays, the error is logged, no retry. A run that the server did not start before a stop is lost | 9.4 |
+| 12 | `jobs.enqueue(name, payload, { delay, key })`, JSON payload. An enqueue inside a transaction is part of it. At least one run; retries with a growing delay up to a limit (default 5), then failed and logged. `key` removes duplicates while the first waits. A core table, survives a restart. Jobs run on the shared threads with a limit on the jobs at one time (default: 4 for each shared thread). No order guarantee | 11 |
+| 13 | `db.transaction(callback)` in a route, job or after hook holds the single writer: only database calls on `tx` and pure computation; limit 1 s by default. The callback runs in the runtime of its call, on a shared thread. The hooks of its writes run on a write runtime. A loop of another call on that shared thread can end the transaction with a time-out | 6.4, 8.5 |
+| 14 | Raw SQL only with full authority; `db.as(user).sql` throws | 6.5 |
+| 15 | Limits, each one a setting: the `before` hooks of one record 100 ms; the `beforeCommit` hooks of one collection 100 ms; the guards of one op 100 ms; all hooks of one transaction 5 s; after hook, route and job step 10 s; 128 MiB for each write runtime (a write runtime that reaches its limit is recreated) and 16 MiB for the runtime of each call on a shared thread (a call that reaches it ends alone); 2 GiB as the total for one shared thread, which gives 128 calls at one time on it; the write runtimes are the CPU cores less the shared threads, at least 2; the shared threads are a quarter of the CPU cores, at least 1; JS of one call on a shared thread runs 1 s at most with no `await`; hook depth 8 | 7.1, 7.4, 8.7, 13 |
+| 16 | The server bundle is an output of `ferrobase build`, in the same output directory and under the same build id as the web build. `serve` loads it at start; a new build swaps the pool with no restart | 5.4, 7.6 |
+| 17 | Logging uses `tracing`, in the conventions of the omnidoc Rust port. The JS API is `log.debug/info/warn/error(context, message, extra)`. Stack traces are mapped to the TypeScript source. Sentry waits for part 1e | 12 |
+| 18 | Tests of server code (3b): vitest, a server in-process, waits on events | 2.2 |
+| 19 | Routes (3b): a signed-in caller by default; `{ public: true }`; a helper for one-time codes and signed tokens | 2.2 |
+
+## 5. Server code and the server bundle
+
+### 5.1 The directory
+
+- Server code is the directory `<app>/server/`. Its entry file is `<app>/server/index.ts`. An app with no such file has no server code: the pool then loads an empty bundle.
+- The directory is one package. Its name in logs and errors is `app`.
+- The entry file can import other files of the app and npm modules. The read rule of part 5a (`crates/ferrobase-build/src/sources.rs`) applies to each file.
+- Server code names a collection by its client address: `<package>/<collection>`, or `<collection>` for a core collection (`notes/notes`, `users`).
+- **This replaces the thin slice's layout.** `packages/<name>/server.ts`, `defineHooks` and the table `globalThis.__ferrobaseHooks` are removed. `example/packages/notes/server.ts` moves to `example/server/index.ts`.
+- The web build's guard changes with it: a web module must not import a file under `<app>/server/` (by canonical path) or the module `ferrobase:server`. `is_server_code` and `package_roots` in `crates/ferrobase-build/src/server_bundle.rs` change to that rule; the error code stays.
+
+### 5.2 TypeScript
+
+Oxc inside Rolldown removes the types, as today (`only_remove_type_imports`: an unused value import stays, so a wrong path in it is an error). The build does no type check. `tsc` in the app project checks the types (section 6.9).
+
+### 5.3 npm modules
+
+- The bundle resolves a bare import from `<app>/node_modules`, with the conditions `import` and `default`, the main fields `module` and `main`, and Rolldown's CommonJS support. The platform is neutral, as today.
+- `process.env.NODE_ENV` is defined as `production`. Nothing else of `process` exists.
+- "A package of the server bundle" is an npm package of which one module or more is in the bundle. The build reads its `package.json` and its directory (without its own `node_modules`).
+- Two cases are build errors. Each names the npm package and the file of the app that reaches it (the first import chain):
+
+| Code | Case | How the build finds it |
+|---|---|---|
+| `server_node_builtin` | Bundled code imports a Node built-in | The specifier of an `import` or a `require()` starts with `node:`, or is in the fixed list of Node's built-in names, and no file of `node_modules` has that name |
+| `server_native_addon` | A package of the server bundle has a native addon | One of the five checks below. The error names the check |
+
+- The checks for a native addon, on each package of the server bundle:
+  1. bundled code imports a file whose name ends in `.node`;
+  2. the directory of the package holds a file whose name ends in `.node`;
+  3. the package root holds a `binding.gyp`;
+  4. its `package.json` has `"gypfile": true`;
+  5. its `dependencies` or `optionalDependencies` name a loader or a builder of native addons. The list is fixed, in one constant: `node-gyp-build`, `node-gyp-build-optional-packages`, `prebuild-install`, `node-pre-gyp`, `@mapbox/node-pre-gyp`, `node-gyp`, `cmake-js`, `bindings`, `node-addon-api`, `nan`.
+- **An install script is a warning, not an error.** A package of the server bundle whose `package.json` has `scripts.preinstall`, `scripts.install` or `scripts.postinstall`, and that passes the five checks, gets the warning `server_install_script`. The warning names the package, the script and the text of the script, and says: "Ferrobase did not run this script. If the package needs the result of the script, it does not work on the server." The build continues. The build runs no install script (part 5a). A package with an install script and a native addon gets only the error.
+- A missing export and an unresolved import are errors, in app code and in `node_modules` (as today for the server bundle).
+- There are no Node polyfills and no shims.
+- The module `ferrobase:server` is not in the bundle. The bundle keeps the import, and the runtime supplies the module (section 7.2).
+
+### 5.4 The output
+
+`ferrobase build` writes the server bundle into the output directory of the web build:
+
+```
+<out>/
+    index.html, assets/, public files, build.json     (part 5a)
+    server/
+        index.js          one ES module, not minified, no code splitting
+        index.js.map      its source map, with no `sourcesContent`
+```
+
+- `build.json` gets `formatVersion` 2 and a new key: `"server": { "entry": "server/index.js", "map": "server/index.js.map", "files": { "<path>": { "bytes", "sha256" } } }`. An app with no server code gets the same two files, from an empty entry.
+- `files` (the list that the static handler serves) does not hold the server files. The handler serves only `files`, so the server code and its map are never served.
+- `buildId` covers the server files too: the hash takes the path and the SHA-256 of each file of `files` and of `server.files`. One build id names the client code and the server code that go together.
+- The bundle has the same bytes on each machine: paths in the bundle and in the map are relative to the app, the order is fixed, and there is no time in it. The CI check of part 5a that compares build ids between the three targets covers it.
+- `read_manifest` verifies the server files as it verifies the web files. A version 1 manifest is refused with the manifest error (there is no reader of the old format).
+- `ferrobase build` still loads the bundle one time to check it (section 7.2), as `build_command.rs` does today for the hook bundle.
+
+### 5.5 `serve`
+
+- `serve` with no `--prebuilt` builds the web output and the server bundle into `<data>/build` (today `<data>/web`) and loads both from there.
+- `serve --prebuilt <dir>` loads the server bundle from that directory and builds no server code. `--app` is still required: the schema and the migrations come from the app.
+- The functions that change: `build_server` in `crates/ferrobase/src/lib.rs` goes (the bundle is part of the build output); `load_web` becomes `load_build` and returns the site, the build id and the server bundle; `ferrobase_build::build_server_bundle` writes its two files into the staging directory of `build_web`, before the output swap.
+
+## 6. The API of `ferrobase:server`
+
+The module has eight exports: `hooks`, `jobs`, `db`, `can`, `authorize`, `reject`, `log`, `newId`. Part 3b adds `routes` and `kv`. The builder functions of a filter are not in this module: they come from `@ferrobase/client/filter` (section 6.10).
+
+### 6.1 Registration
+
+```ts
+import { hooks, jobs } from 'ferrobase:server'
+
+hooks.guard('mail/messages', 'create', fn)
+hooks.before('boards/cards', 'create', fn)
+hooks.beforeCommit('books/lines', fn)
+hooks.after('drive/items', 'update', fn)
+jobs.define('send-notice', fn)
+jobs.define('import-step', fn, { attempts: 3 })
+```
+
+- The operation is `'create'`, `'update'` or `'delete'`.
+- These calls work only while the entry module loads. A later call throws `unavailable_here`.
+- At load, no primitive works: `db`, `can`, `authorize` and `jobs.enqueue` throw `unavailable_here`. So the load has the same result on each runtime.
+- The server refuses the bundle when a registration names a collection that the schema does not have, an operation that does not exist, a function that is not a function, or a job name twice. The error names the collection or the job, and the source line of the call.
+- Several hooks for one collection and operation are permitted (section 9.5).
+
+### 6.2 A record
+
+A record is a plain object with the fields of the schema as JavaScript values, as a hook sees a row today: an `int` and a `date` are numbers (safe integers), a `bool` is a boolean, a `json` field is the value that it holds, a relation is the id text. It has `id`, and a record that the database returned has `_version` (read-only; a write ignores it).
+
+### 6.3 Reads and record writes
+
+```ts
+import { and, eq } from '@ferrobase/client/filter'
+import { fields } from './ferrobase-fields'
+
+const note = fields['notes/notes']
+
+const one   = await db.get('notes/notes', id)                 // the record, or null
+const notes = await db.find('notes/notes', {
+    where: and(eq(note.owner, user.id), eq(note.private, false)),
+    orderBy: [{ field: 'title', direction: 'asc' }],
+    limit: 50,
+})
+const made  = await db.create('notes/notes', { title: 'Milk', private: false, owner: user.id })
+const next  = await db.update('notes/notes', id, { title: 'Bread' })
+await db.delete('notes/notes', id)
+await db.batch([
+    { create: 'notes/notes', record: { title: 'A', private: false, owner: user.id } },
+    { update: 'notes/notes', id, set: { private: true } },
+    { delete: 'notes/authors', id: authorId },
+])
+```
+
+- **The query shape is the client's.** `where` is a filter that the builder functions of client code make (section 6.10). The builder's result becomes the filter tree in the public spelling of the 2b revised spec (section 5): the same JSON that a `sub` frame carries. `where` also accepts that JSON. `orderBy` has 1 to 3 terms and `limit` is a row count, as in a `sub`. The server parses them with the same code as a `sub` (`ferrobase_data::Expr`, `OrderTerm`), so a value is always a bound parameter.
+- `db.find` returns at most 10,000 records (`too_many_rows` above that). A larger read uses pages: order by `id`, and `where: gt(note.id, last)`.
+- `db.create` fills `id` with `newId()` when the record has none, and returns the stored record (with defaults and hook changes). `db.update` returns the stored record. A missing record is the error `not_found`. For `db.as(user)`, a record that the user cannot read is also `not_found` (section 6.6).
+- `db.batch` runs its operations in one transaction, in order, as a client's `write` frame does. It returns nothing.
+- Each record write runs the validation and the hooks of section 9. A write outside `db.transaction` is its own transaction.
+- A value that is not valid for the schema is the error `invalid_row`, with `field` when one field is at fault.
+
+### 6.4 Transactions
+
+```ts
+const number = await db.transaction(async (tx) => {
+    const [row] = await tx.sql<{ next: number }>`
+        UPDATE boards_projects SET next_card = next_card + 1 WHERE id = ${projectId} RETURNING next_card - 1 AS next`
+    await tx.update('boards/cards', cardId, { number: row.next })
+    return row.next
+})
+```
+
+- `tx` has the API of `db` without `transaction`. `tx.as(user)` works.
+- The callback's result is the result of `db.transaction`. A throw rolls the transaction back and is thrown again.
+- While the transaction is open, the call holds the single writer. Only calls on `tx`, `jobs.enqueue`, `can`, `authorize`, `log`, `reject`, `newId`, the builder functions of a filter and pure computation work. The global `db`, `fetch` and the timers throw `unavailable_here` (section 8.6).
+- The limit is 1 s from the start of the transaction to its commit (section 13). The hooks of the writes on `tx` also have the hook limits; section 8.7 says how the two relate.
+- A `before`, `beforeCommit` or `after` hook and a `guard` get their database handle in the context (`ctx.db`). In a `before` and a `beforeCommit` hook it is the transaction of the write.
+
+### 6.5 Raw SQL
+
+```ts
+const totals = await db.sql<{ account: string; total: number }>`
+    SELECT account, sum(amount) AS total FROM books_lines
+    WHERE entry IN (SELECT value FROM json_each(${entryIds})) GROUP BY account`
+```
+
+- `sql` is a tagged template. The text parts are the SQL text; each `${value}` is a bound parameter. The function accepts only a template call (a frozen strings array with `raw`); `db.sql('…' + x)` throws. This check stops a mistake, not server code that wants to get round it: server code can make a frozen array with `raw` from any text (server code is trusted, section 15.1). The guarantee is the authorizer below: whatever the text, a statement can do only what the authorizer permits. (A ruling after the review of Task 13.)
+- A value is `null`, a boolean, a number, a string, or an array or a plain object. An array or object binds as its JSON text, for `json_each`. There is no way to put a table or column name in from a value.
+- One statement for each call. The result is an array of row objects, keyed by column name; a statement that returns no rows gives `[]`.
+- Outside a transaction, a read-only statement (`sqlite3_stmt_readonly`) runs on a reader connection; another statement runs as its own write transaction. On `tx` it runs in the transaction.
+- **Raw SQL needs full authority.** `db.as(user).sql` throws `unavailable_here`, and the type of `db.as(user)` has no `sql`.
+- A raw write skips validation and every hook (`guard`, `before`, `beforeCommit`, `after`). The change capture sees it, so it feeds subscriptions and FTS. The commit step gives each row that it changed the commit's `_seq` and a tombstone for a delete (`crates/ferrobase-data/src/stamp.rs`, as today), and raises `_version` by one where the statement did not raise it.
+- The SQLite authorizer is on while a raw statement of server code is prepared. It refuses: schema changes (`CREATE`, `DROP`, `ALTER`), `PRAGMA`, `ATTACH`, `DETACH`, `VACUUM` (by its keyword: SQLite asks the authorizer nothing about it), a write to a table whose name starts with `_`, a read of a table whose name starts with `_` or `sqlite_` (the server's tables, the private tables of the auth crate, SQLite's own: server code reaches an internal table only through a primitive), and an update of the columns `id`, `_seq` and `_version` in any table. The error is `forbidden_sql`. This is the guard that rejects DDL outside a migration, which the overall design gives to sub-project 3. (`id`, `VACUUM` and the reads: the final review of 3a and the ruling after it.)
+- Each connection has one authorizer, a chain of layers (`ferrobase_data::authorizer`): the layers of the connection (the guard of the auth tables of part 1c is one) and, while a raw statement runs, its raw layer. An action is allowed only when each layer allows it. A raw statement pushes its layer and takes off only that layer, so the layers of the connection stay. The first refusal is kept on the thread (`take_last_refusal`), for the message of the error.
+- A raw statement inside the writer is stopped at the transaction's limit by SQLite's progress handler.
+
+### 6.6 Authority checks
+
+```ts
+// 1. The same database API, with the user's row rules and field rules on every read and write.
+const note = fields['notes/notes']
+const visible = await db.as(user).find('notes/notes', { where: eq(note.private, false) })
+await db.as(user).update('notes/notes', id, { title })        // throws rule_denied when a rule refuses
+
+// 2. A question.
+const showDelete = await can(user, 'delete', 'notes/notes', record)
+
+// 3. A demand: throws the forbidden error (rule_denied) when the answer is no.
+await authorize(user, 'update', 'notes/notes', record)
+```
+
+- `user` is an object with `id` and `role`: the caller of a context (`ctx.user`), or a record of `users`.
+- `db.as(user)` reads through the read rule and the field read rules, and writes through the row rules, the field write rules and the guards, exactly as a client of that user does (section 10.2).
+- `can(user, operation, collection, record)` returns a promise of `true` or `false`. `operation` is `'read'`, `'create'`, `'update'` or `'delete'`. For `'update'`, a fifth argument is the changed fields.
+- **Which record the check uses.** For `'create'`, `record` is the candidate record, and the check prepares it as the write does (defaults, normalization). For `'read'`, `'update'` and `'delete'`, the check uses only `record.id`. It reads the STORED record with that id (with full authority, on the same connection or transaction) and runs the rule on the stored record. For `'update'`, it also makes the merged record from the stored record and the fifth argument, as the write does, and runs the rule on the merged record and the field write rules. When no record has that id, the answer is `false`, the same answer as a refusal. A record with no `id`, or with an `id` that is not a ULID, is the error `invalid_row`.
+- The reason: the caller's copy of a record can be wrong. A record that `db.as(user)` read has no hidden fields, and code can change a field of a copy before the check. A rule that ran on such a copy could give `true` where the write gives `rule_denied`. So the check reads the values that the write will read, and `can` and the write always agree. A caller cannot make a check pass with false field values.
+- `authorize(user, operation, collection, record)` has the same arguments, also the fifth, and reads the same record. It returns a promise of nothing, or throws the forbidden error.
+- Inside a transaction, `can` and `authorize` read that transaction.
+- **No existence oracle.** A write of a user (a client write, and a write of `db.as(user)` or `tx.as(user)`) that updates or deletes a record that exists, but that the user cannot read, fails with `not_found`. The user cannot read the record when the read rule refuses it or when the collection has no read rule. The result is the same as for a record that does not exist: the same code, the same message form (the message names the collection and the id that the caller sent), the same answer stored with the write key, no change, no commit, no `before` hook, and a guard gets `old: null`. The read rule runs on the stored record at the step where the write reads it, before the guards in a transaction and before the update or delete rule. Only the time of the answer can differ (the read rule can run a query).
+- **What can still tell that an unreadable record exists** (open, for the owner): a unique index (a write that sets a taken value gets `conflict`; its message names the fields and no record); an insert with the id of a record that the user cannot read (`conflict`); a delete that a `restrict` relation from a record that the user cannot read blocks (`conflict`); the relation check of a write that names a record that the user cannot read (it passes, where a missing record gives `invalid_row`).
+- **A record that the user can read** and whose update or delete rule (or a field write rule) refuses the write fails with `rule_denied`, as before: the user knows that the record exists, so the refusal tells nothing new.
+- `can` gives `false` for a record that the user cannot read, as for a record that does not exist, and `authorize` throws the forbidden error for both. So the check and the write agree, and neither tells the user that the record exists.
+- **The forbidden error** is the standard error of a refused rule: code `rule_denied`. A client write that a rule refuses gets the same code.
+
+### 6.7 `reject`, `newId`, and the globals
+
+- `throw reject(code, message, { field })` rejects a write from a `guard`, a `before` hook or a `beforeCommit` hook. `code` is the app's own code (`last_owner`), in `snake_case`. `field` is optional. Section 14 has the wire shape.
+- `newId()` gives a ULID, as `newId` of `@ferrobase/client` does. Rust makes it.
+- The globals of 3a: the base objects of QuickJS (with `Date`, `Math.random`, typed arrays, `Promise`, `eval`), `console` (its calls are log events with the context `console`), `crypto.getRandomValues`, `crypto.randomUUID`, `TextEncoder`, `TextDecoder` and `queueMicrotask`.
+- `fetch`, `setTimeout`, `setInterval`, `clearTimeout` and `clearInterval` exist in 3a and throw `unavailable_here` on every call. Part 3b makes them work outside a transaction.
+- No Node API exists: no `process`, `require()`, `Buffer`, `fs`.
+
+### 6.8 Jobs and the log
+
+```ts
+await jobs.enqueue('send-notice', { noteId: note.id }, { delay: 60_000, key: `notice:${note.id}` })
+log.warn('notes.notice', 'the note has no owner', { noteId: note.id })
+```
+
+Section 11 has jobs. Section 12 has the log.
+
+### 6.9 Types
+
+- The declarations of `ferrobase:server` are in the npm package `@ferrobase/client`, as the subpath `@ferrobase/client/server` (a declaration file, no run-time code). `example/ferrobase-server.d.ts` is removed.
+- The row types are inferred from the schema files, as the client types are. `InferRow` and `InferInsert` of `@ferrobase/client/schema` give the record of each collection.
+- The declarations need the list of the app's schemas. One generated declaration file gives it: `<app>/server/ferrobase-env.d.ts`. It has a companion module with the field references of each collection, `<app>/server/ferrobase-fields.ts` (section 6.10).
+
+```ts
+// Generated by ferrobase. Do not edit.
+/// <reference types="@ferrobase/client/server" />
+import type notes from '../packages/notes/schema'
+declare module 'ferrobase:server' {
+    interface Schemas { notes: typeof notes }
+}
+```
+
+- `ferrobase types --app <dir>` writes the two files. `serve` without `--prebuilt` writes them at start, before it builds, when their content differs. `ferrobase build` does not write in the app directory. For the declaration file it gives the warning `server_types_stale` when the file differs from what it would write. For the companion module it fails with the error `server_fields_stale` when server code imports the module and the module is absent or differs: the module is code of the bundle. The error names the command `ferrobase types`.
+- From `Schemas` and `coreSchema`, the declarations derive: `Address` (the union of all collection addresses), `Rec<A>` (the record of an address, with `readonly _version`), `New<A>` (`InferInsert`, with `id` optional), `Fields<A>` (the field references of the collection), `Where<A>` (a `Filter<A>` of the builder functions, or the filter JSON with the field names and value types of the collection) and `OrderBy<A>`.
+- The main declarations:
+
+```ts
+type Operation = 'create' | 'update' | 'delete'
+interface User { readonly id: string; readonly role: string }
+
+interface ReadDb {
+    get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
+    find<A extends Address>(collection: A, query?: { where?: Where<A>; orderBy?: OrderBy<A>; limit?: number }): Promise<Rec<A>[]>
+}
+interface UserDb extends ReadDb {
+    create<A extends Address>(collection: A, record: New<A>): Promise<Rec<A>>
+    update<A extends Address>(collection: A, id: string, set: Partial<New<A>>): Promise<Rec<A>>
+    delete<A extends Address>(collection: A, id: string): Promise<void>
+    batch(operations: BatchOperation[]): Promise<void>
+}
+interface Tx extends UserDb {
+    as(user: User): UserDb
+    sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
+}
+interface Db extends Tx {
+    transaction<T>(run: (tx: Tx) => Promise<T>): Promise<T>
+}
+
+// The contexts of an 'update'. A 'create' has no `old`; a 'delete' has a read-only `record` and no `values`.
+interface GuardContext<A>        { user: User; values: Readonly<Partial<New<A>>>; old: Readonly<Rec<A>> | null; db: ReadDb }
+interface BeforeContext<A>       { record: Rec<A>; old: Readonly<Rec<A>>; user: User | null; db: Tx }
+interface BeforeCommitContext<A> { changes: Change<A>[]; user: User | null; db: Tx }
+interface AfterContext<A>        { record: Readonly<Rec<A>>; old: Readonly<Rec<A>>; user: User | null; seq: number; db: Db }
+interface JobContext<P>          { payload: P; job: { id: string; name: string; attempt: number }; db: Db }
+interface Change<A>              { operation: Operation; id: string; record: Readonly<Rec<A>> | null; old: Readonly<Rec<A>> | null }
+```
+
+- The declarations have one context type for each kind and operation; the block shows those of an `'update'`. Section 9 has each context.
+- A hook function can be `async`.
+
+### 6.10 Filters
+
+```ts
+import { and, eq, gt, inList, isNull, ne, not, or } from '@ferrobase/client/filter'
+import { fields } from './ferrobase-fields'
+
+const note = fields['notes/notes']
+
+await db.find('notes/notes', { where: eq(note.owner, user.id) })
+await db.find('notes/notes', { where: and(eq(note.private, false), inList(note.author, authorIds)) })
+await db.find('notes/notes', { where: or(isNull(note.author), ne(note.author, authorId)) })
+await db.find('notes/notes', { where: { owner: { _eq: user.id } } })      // the filter JSON stays accepted
+```
+
+- **The functions are those of client code.** `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `isNull` and `inList` are the functions that a rule of a schema file calls. They move from `client/src/schema.ts` into a new module that imports nothing, `client/src/filter.ts`, with their operand types, their brand sets (`madeOperands`, `madeExpressions`) and the function that writes an expression in the public spelling. The npm package gets the subpath `@ferrobase/client/filter`. `@ferrobase/client/schema` exports the same functions again from that module. So a schema file does not change, and there is one implementation. `user` and `exists` stay in the schema module: they are for rules only.
+- **The builder is on top of the filter JSON.** `db.find` writes the builder's result as the public filter JSON and sends that. The server has one reader. A `where` that is a plain object is sent as it is.
+- **In the server bundle.** Server code imports the functions from `@ferrobase/client/filter`. Rolldown bundles that module as it bundles each pure npm module (section 5.3). The schema module does not go into the server bundle. The build fails with `server_imports_schema` when a module of the server bundle imports a value from `@ferrobase/client/schema` or from a schema file (`packages/<package>/schema.ts`). An `import type` is permitted: the build removes it (section 5.2).
+- **Field references.** A field reference comes from a generated accessor. `ferrobase types` writes the companion module of the declaration file, `<app>/server/ferrobase-fields.ts`, from the compiled schemas. The module holds only the address and the field names of each collection, also of the core collections. It imports no schema file for a value.
+
+```ts
+// Generated by ferrobase. Do not edit.
+import { fieldRefs } from '@ferrobase/client/filter'
+import type { Address, Fields } from 'ferrobase:server'
+
+export const fields = {
+    'notes/authors': fieldRefs('notes/authors', ['id', 'name', 'user']),
+    'notes/notes': fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author']),
+    users: fieldRefs('users', ['id', 'role']),
+} as unknown as { readonly [A in Address]: Fields<A> }
+```
+
+- `fieldRefs(address, names)` is a new function of the filter module. It makes one frozen `{ field }` operand for each name, with the brand that the row of a rule has, and it records the address of each operand. A `json` field has no accessor: it takes no operator.
+- **Type safety.** The types come from the schema files, through the generated declaration file:
+  - `Fields<A>` has one property for each field of the collection, of the type `FieldRef<K, V>`: `K` is the kind of the field (`ordered` or `equality`) and `V` is its value type, as the row of a rule has them. A field that the collection does not have is an error of `tsc`. An ordering (`gt`) on a `bool` or on a relation is an error.
+  - A comparison gets typed forms: with a field reference of the value type `V` on one side, the other side is a `V` that is not null, or a field reference of `V`. `inList` takes a list of `V`.
+  - The result type of the builder functions gets a type parameter for the collection of its field references: `Filter<A>`. `Where<A>` accepts a `Filter<A>`, so a filter on the fields of another collection is an error.
+  - The build makes no type check (section 5.2). At run time, `db.find` refuses a filter that has a field reference of another collection, and an object that the filter module did not make. The server checks the JSON against the schema, as it checks the `where` of a `sub`. The error is `invalid_expression`.
+- **What a filter of server code can hold** is what the `where` of a `sub` can hold: a comparison of a field with a literal or with a field of the same record, `inList`, `isNull`, `and`, `or` and `not`. A value of the calling user (`_user`) and `_exists` are for rules only (2b revised spec, section 5); the filter module has no function for them, and the JSON form with them is refused. Server code has the user as a value: in `eq(note.owner, user.id)`, `user.id` is a string.
+- **Null: three-valued logic.** The rules of `docs/specs/2026-12-04-null-three-valued-logic-design.md` apply to each filter of server code, in the two forms, with full authority and with `db.as(user)`. The engine is the one of a `sub` and of a rule.
+  - A comparison with a null operand is unknown, and a filter matches a record only when its result is true. So `not(eq(note.author, id))` does not match a note whose `author` is null. The form that matches it is `or(isNull(note.author), ne(note.author, id))`.
+  - `isNull(x)` and `not(isNull(x))` are the only tests for null.
+  - A null literal is refused in each place of section 3.4 of that spec: in `eq`, `ne`, `lt`, `lte`, `gt` and `gte`, and in the list of `inList`. The message has the hint of that spec: `use isNull(x), or not(isNull(x))`.
+  - Server code gets the rule of a schema rule (refuse), not the rule of a client's live query (fold a null literal to a constant). Reason: a variable of server code that is null by an error then throws. A fold gives no record for it, or each record under a `not`, with no error.
+  - The refusal is made by the `db` call that takes the filter, not by the builder function: the same functions make the filter of a client's aggregate, where a null folds. The code is `invalid_expression`. The filter JSON gets the same refusal from the server's reader.
+  - The types refuse it before the run: the value operand of a comparison is not null. A variable whose type has null needs a branch: `id === null ? isNull(note.author) : eq(note.author, id)`.
+
+## 7. The runtime pool
+
+The pool is in `crates/ferrobase-js`. `HookRuntime` is removed; `evaluate_pure` stays as it is.
+
+### 7.1 Runtimes and threads
+
+- The pool has two kinds of OS thread, each with its own mailbox: write threads and shared threads. Each `rquickjs` runtime has one context, made with all intrinsics, so each has `DOMException`, which `ferrobase:server` needs (only the first full context of a runtime gets it; facts file, section 12, fact 1b). JS memory is not shared between runtimes.
+- **Write runtimes.** W runtimes (a setting; the CPU cores less the shared threads, at least 2). A write runtime has its own thread and lives for many calls. It runs one top-level call at a time: the hook session of a write batch or of an explicit transaction. Nested hook calls run on the same runtime while the outer call waits on a write (section 8.4).
+- **Shared threads, and a runtime for each call.** S threads (a setting; a quarter of the CPU cores, at least 1). Each call on a shared thread gets a new runtime of its own, with its own heap, memory limit, job queue, interrupt handler, globals and load of the bundle; the runtime is dropped when the call ends. A shared thread holds many such runtimes at one time, up to its places (section 7.5). The calls take turns on the one thread: a call gives the thread up at each `await` of a primitive.
+- **Which call runs where** is fixed by the kind of the call. A write session runs on a write runtime. An `after` run and a job run on a shared thread, and so does a route of part 3b. Server code does not choose.
+- **One call runs at a time on a thread, and Rust knows which.** The thread gives the answer of one primitive call to the runtime of that call, and runs the job queue of that runtime until it is empty, before it gives the next answer. On a shared thread the queue of a runtime holds only the jobs of its one call, so the JS between two answers belongs to one call. A turn is the JS of one call between two waits. A job that throws does not end the turn: the thread runs the queue again until it is empty or the interrupt fired (the engine's `idle()` returns at the first job that throws; facts file, section 13.1, J9).
+- **Why not a context for each call in one runtime** (the first decision of 2026-12-07). One runtime has one job queue. A call that the interrupt stops can leave a job there; no function removes it, and it runs in the turn of the next call, on that call's clock (facts file, section 12, fact 3, and section 13). A runtime for each call has no such queue: the drop of the runtime frees its jobs, and no job of them runs.
+- On each thread, a single-thread tokio runtime runs the Rust futures of the thread. Each primitive returns a Promise, as the overall design says. No future of a call is spawned into a JS runtime.
+- **Words.** A **call runtime** is the runtime of one call on a shared thread. A **place** is the right to run one call on a shared thread. A **server session** is a write runtime that the write or the transaction of a call on a shared thread holds for its guards and hooks (section 8.4).
+
+### 7.2 Loading
+
+- A bundle is loaded as one ES module. The module `ferrobase:server` is a module that Rust declares in the context of each runtime; its registration functions fill a table of that runtime.
+- The load has its own limit (5 s, a setting; today `LOAD_LIMIT`). A top-level `await` is permitted; a load that leaves its promise pending fails.
+- After the load, Rust reads the table: for each registration its kind, collection, operation or job name, its order, and the source position of the call. Rust checks the table against the schema (decision 9 of section 4).
+- At its start, each write runtime loads the bundle, and each shared thread loads it one time in a runtime that it then drops (the load gives the table of the thread and proves that the bundle loads there). Every such load of a pool must give the same table. A difference refuses the bundle with `registration_differs`: the load used a random value or the clock to decide what to register.
+- A bundle that fails to load, or whose table is refused, never serves a call. At start, `serve` stops with the error before it runs a migration (as today). At a swap, the old pool stays.
+- The functions of the table stay in the runtime. A call names its function by index.
+- **The load of a call runtime.** A call on a shared thread loads the bundle into its new runtime before its function runs. The load is inside the time of the call and has the load limit too. A top-level `await` is permitted; a load that leaves its promise pending fails the call at once. The table of the call runtime must be the table of the pool: Rust compares the number of registrations and a hash of them. A load that throws or that runs out of time fails its call as a server error, with a `warn` event `call_load_failed`. A load whose table differs fails its call with the `error` event `registration_differs`. An out-of-memory error at a load is the memory rule of section 7.4. Each of them ends only its call.
+
+### 7.3 What survives between calls
+
+- **Module-level state and globals are a cache only.** A call can find them empty at any time, and code must give the same result with an empty cache. On a write runtime they last between the calls of that runtime, until it is recreated. On a shared thread each call starts with a new runtime, so they are empty at the start of each call. (With the setting for idle runtimes above 0, a call can get the runtime of an earlier call that ended clean, with no load. A runtime that uses more than half of the memory limit of a call at its end is not kept idle: it is dropped, so that the next call does not start near the limit. The default is 0. A measurement of a real app bundle comes before any other default.)
+- A hook never sees the module state of the job or the `after` run whose write it serves: the hook runs on a write runtime (section 8.4).
+- Two calls that run at one time on a shared thread share no JS object, no heap, no memory limit and no job queue. They share the thread (section 7.4). On a write runtime, nothing is isolated between two calls that run one after the other. Server code is trusted (section 15).
+- **The end of a call.** When the promise of a top-level call settles, the call must be idle: no JS job of its runtime waits, and no primitive call of it is in flight. Work that the call left behind (a promise that it did not await) is cancelled: its primitive calls get no answer, its JS never runs again, and the log gets a `warn` event `floating_promise` with the call's span. On a shared thread the runtime of the call is dropped (section 7.4, the drop of a runtime). On a write runtime the runtime is recreated.
+- **A cut call runs no JS after the cut.** On a shared thread this is a fact of the engine: the runtime of the call is dropped, and a runtime drops with the jobs of its queue and runs none of them (facts file, section 13.1, J15). On a write runtime the runtime is recreated, and the JS that a cut call left can still be in the runtime while another call of it lives: a job in the one job queue (a call that the interrupt stopped inside its turn), or a reaction that a waiting call hung on a promise of module state (it runs when another call settles that promise, in that call's turn, filed under that call). So on a write runtime, each end of a call that recreates the runtime (a time-out, also a cut of a call that waits; out of memory; a call that could never end; work left behind) ends each other call of that runtime too (the parents end with the outcome `timeout`, the nested calls first), and the runtime is recreated before any JS runs on it (Task 12B fix round 1 and Task 12 fix round 1, rulings: the writer fails the write of a hook that timed out with `hook_timeout` in any case, so the parent's own result is not used). A primitive call is filed under the call whose turn runs: on a write runtime the JS of an earlier call (a function saved in a global, a callback of a registry) runs as the call of that turn, so the host must not trust a view of `db` that the text of a request names (a note for Task 13).
+- **The end value of a call is read inside its turn.** The engine reads a thrown value (its `toString`, its `name`, `message` and `stack`, which can be getters of server code) while the limits of the turn are armed and `running()` names the call. A reading that loops ends the call by its limit; a reading that throws gives a fixed text ("the script threw a value with no text").
+- **`FinalizationRegistry` and `WeakRef`** stay available to server code. On a shared thread a callback of a registry is a job of the runtime of its call: it runs in a turn of that call or never, and a callback that did not run when its call ended never runs. On a write runtime the runtime serves many calls: a callback (and a reaction on a promise of module state) that a call left when it ended clean can run in a turn of a later call of that runtime, as that call; nothing is isolated between the calls of a write runtime (section 15).
+- **An out-of-memory error in a promise reaction** rejects a promise that has no handler at that moment; the call then ends as out of memory, also when the rejection is handled later. A call that catches the `null` form itself (a `try`/`catch`, or a handler that it attached before the rejection) is not changed (Task 12 fix round 1).
+- A call whose promise is pending while its runtime has no job and none of its primitive calls is in flight can never end. It fails at once as a server error ("the call awaits a promise that nothing resolves"). It does not wait for its time limit. On a shared thread this is judged for each call: other calls that wait do not hide it.
+- **What an app author can see differently on the two kinds:**
+
+| Subject | In a guard or a hook (write runtime) | In an `after` hook, a job, a route of 3b (a call runtime on a shared thread) |
+|---|---|---|
+| Module state | Lasts between the calls of the runtime (a cache) | Empty at each call |
+| Cost of a call | No load | A new runtime and one load of the bundle |
+| A loop of other code | Never holds this call | Holds this call up to the turn limit |
+| The memory limit | 128 MiB for the runtime; the limit of other code never ends this call | 16 MiB for this call; the limit of other code never ends this call |
+| JS with no `await` | Up to the hook limits (100 ms) | Up to the turn limit (1 s), inside the call limit (10 s) |
+| A record write with hooks | Runs on the same runtime, on the open transaction | Waits for a write runtime; can throw `server_busy` |
+| The hooks of that write | See the module state of the caller's runtime | Never see the caller's module state |
+| `db.transaction` | Not applicable (the hook is in a transaction) | Works; a loop of another call on the thread can make it time out (section 8.5) |
+| `fetch`, timers (3b) | Throw | Work outside a transaction |
+
+### 7.4 Limits and recreation
+
+- **Time, JS that runs.** Each call has a deadline. Each runtime has its own QuickJS interrupt handler, and the handler reads one end. On a write runtime that is the earliest deadline of the active (nested) calls. On a shared thread it is the end of the one call of the runtime: the earlier of the call's deadline and the start of the turn plus the turn limit (1 s, a setting). The engine polls only the handler of the runtime that runs, so a call whose deadline passes while another call runs does not stop that call. A turn that reaches the turn limit fails its call with the outcome `timeout` and the reason `turn`. The turn limit stays with a runtime for each call: the calls of a shared thread share the thread, and a loop holds the others. The engine reads its own flag to know that the handler fired: server code can throw an `InternalError` that it cannot catch (facts file, section 13.1, J8).
+- **Time, a call that waits.** The caller's side ends a call that waits at its deadline. The JS of that call never runs again.
+- **Memory.** Each runtime has `set_memory_limit`: 128 MiB for a write runtime, and 16 MiB for the runtime of a call on a shared thread (two settings). The limit of a call runtime is the limit of one call: an allocation beyond it throws QuickJS's out-of-memory error in that call, and no other runtime of the thread is touched. The limit is never passed (the allocation that fails leaves the heap some tens of KiB below it). The limit counts the live bytes that QuickJS asked for, so it is the same on every OS: QuickJS allocates through the Rust allocator (the `rust-alloc` feature of `rquickjs`), whose usable size of a block is the size asked for. With the allocator functions of QuickJS, the count is the usable size of the C allocator (`malloc_size` on macOS), and on macOS a large block that the process freed and that the allocator gave again for a smaller request counted megabytes that the runtime never asked for (the ruling after review 6 of 3a). The thrown value has two forms (facts file, section 13.5). `InternalError: out of memory` cannot be caught by server code. `null` (QuickJS throws it when no memory is left for the error object) is an ordinary value: a `catch` of server code, or a promise of the engine (`Promise.all`, a `then` reaction), can catch it. Which form comes depends on the heap at the failure, on Linux and on macOS. The engine reads each form that reaches it as out of memory, and a call that throws `null` itself ends as out of memory too. A call that catches the `null` form goes on, under the same limit, and can end with its own result; the limit, the deadline and the turn limit still bound it, and its runtime is dropped at its end as for each call (the owner, 2026-12-09). The JS stack limit (1 MiB) is the same on the two kinds: one call runs at a time on a thread.
+  - **Known limit: the arenas of QuickJS are not counted** (the owner accepted it, 2026-12-11). The limit counts the live bytes that QuickJS asked for. QuickJS takes its small blocks from arenas of 4 KiB, and the arena is not counted, only the blocks that live in it. A script that keeps one small object in each arena can hold several times the limit in real memory. A probe held about 112 MB under a limit of 16 MiB. The outer bound is the memory setting of the process (the operating system or the container). The risk is in section 21, risk 14, and the two ways to close it are in section 3.
+- **The total of a shared thread.** A shared thread has a total (2 GiB, a setting). Its places are the total divided by the limit of a call: 128 with the defaults. So the heaps of the call runtimes of one thread cannot be more than the total. The default comes from the measurement (facts file, section 13.4): a waiting call holds about 0.3 MiB of resident memory with a small bundle and 1.5 MiB with a bundle of 153 KB, so 128 waiting calls hold 35 to 190 MiB, and 2 GiB is the case in which each call fills its heap. A call above the places waits for one (section 7.5).
+- **What ends only the call, on a shared thread:** a time-out (a wait, a turn, or a load), an out-of-memory error, a load that fails, a call that could never end, work left behind. The runtime of the call is dropped. No other call is touched. A job that reaches the memory limit counts one failed attempt with the stored error `out_of_memory`; an `after` run that reaches it fails as an `after` run that throws (section 9.4). No job counts an attempt for the memory of another call.
+- **What recreates a runtime.** A recreation throws the runtime away and makes it again, with a new load of the bundle. On a write runtime, each of these recreates it: a time-out, an out-of-memory error, a call that could never end, work left behind, a panic in a primitive, a thread that ended. So no later call sees the state of a call that was cut. A recreation is a `warn` event `runtime_recreated` with `kind` (`write` or `shared`), `reason`, and `calls` (the number of calls that it ended).
+- **What starts a shared thread again.** A panic in a primitive, and a thread that ended or that was abandoned. The Rust state of a thread is not trusted after a panic, so the thread ends with each of its call runtimes. This is a `runtime_recreated` event with the kind `shared`. Each call that has started on the thread ends with the outcome `recreated` and the reason (`panic`, `thread_ended` or `thread_abandoned`), also when it is not the cause. A job counts one failed attempt. An `after` run is lost, with an `error` event `after_hook_lost`. A call that has a place and whose JS did not start is not failed: it starts on a thread that lives. An open transaction of an ended call rolls back (the call's handle is dropped). A write of an ended call that is in the writer's queue goes on to its commit; nobody reads its answer.
+- **The drop of a runtime.** The drop of a runtime that still has a JS value held by Rust aborts the process (facts file, section 12, the drop order). With a runtime for each call, that drop comes at the end of each call. So each drop of a runtime (the end of a call on a shared thread, a recreation, a swap, the stop) has these steps: the engine removes the resolve and reject functions of the call from its map and drops each other JS value that it holds; it drops the context; when the job queue is empty it runs the GC and reads the object count of the runtime. The count is 0: it drops the runtime. The count is not 0: it does **not** drop the runtime. It keeps it aside, counts it, and logs the `error` event `runtime_kept` with the kind, the object count and the number of kept runtimes. A kept runtime is never dropped; its memory is lost until the process ends, and on a shared thread it holds one place of its thread, so the total of the thread stays true. When the job queue is not empty (a call that was stopped inside a turn), the count is not 0 because of the jobs, and the engine drops the runtime: the drop frees the jobs (facts file, section 13.6).
+- **The bound on kept runtimes.** A kept runtime is a defect of the engine, never of server code. The process keeps 8 at most (a constant: 8 write runtimes are 1 GiB). When a ninth would be kept, the log gets the `error` event `kept_runtimes_full`, and the server makes an orderly stop with a failure status, so that its supervisor starts it again. It does not drop the runtime and does not abort.
+- **A thread that does not come back.** A native loop of the engine does not poll the interrupt handler (the known open class; an engine patch can close it, and the owner holds that patch back, so this spec does not depend on it). A watchdog of the pool sees a turn that runs past its end plus a grace (2 s). The thread is abandoned: it is not joined, it is counted, and the log gets the `error` event `runtime_thread_abandoned`. The call that ran gets the outcome `abandoned`. On a shared thread each call runtime lives on its thread, so each one is lost with the thread: the other started calls end with the outcome `recreated` and the reason `thread_abandoned`. A new thread starts in the slot. An abandoned thread holds one core and the heaps of its runtimes (on a shared thread, up to its total) until the process ends; part 3a has no cap on their number.
+  - **Known limit: a legal native call that is long.** The watchdog cannot tell a native loop that never ends from a bounded native call that is only long: a large sort, a regular expression or JSON work on a heap of 16 MiB can run past the turn end plus the grace (1 s plus 2 s with the defaults). The watchdog then abandons the whole shared thread, though the call would end, and each other started call of the thread (up to 128 with the defaults) ends with `recreated` and the reason `thread_abandoned`. Such a thread ends later by itself and frees its runtimes. Only a patch of the engine (an interrupt poll in its native loops) or a runtime in a separate process closes this; the owner decides. `abandoned_threads()` and `PoolCounts::abandoned` count each thread that was ever abandoned (since the start of the process, and of the pool); a thread that ends later by itself stays counted. They do not say how many abandoned threads still run.
+- A call that ends with a throw or a rejection recreates nothing.
+- When a recreation fails to load the bundle, the slot is empty and the next call for that slot tries again. With no live write runtime, a write session gets `server_busy`. With no live shared thread, a job stays in its table and an `after` run stays in the backlog. A shared slot has at most one load at a time. While calls wait for a place, the pool itself loads the empty slot again one load limit (5 s) after each failed load, so that the calls that wait never wait for ever; each failed load is one `error` event `runtime_start_failed`, not one for each call that waits. With no call that waits, the slot stays empty until the next call.
+- **The log budget** (1 MiB of log text) is for each top-level call, on the two kinds. A nested hook call uses the budget of its top-level call. The event `log_budget_spent` comes one time for each call.
+
+### 7.5 The queues and back-pressure
+
+- **The write runtimes** have one queue, served in arrival order. It holds two kinds of session: the session of a client batch that needs hooks, and a server session (section 8.4).
+  - Client sessions: at most 1,000 wait, each for 5 s at most (two settings). Beyond either limit the write fails with `server_busy`. The refusal is not stored with the write key, so a retry runs.
+  - Server sessions: at most half of the write runtimes (at least 1, and always below the write runtimes, so 0 for 1 write runtime; a setting, section 13) are held by server sessions at one time. 0 server sessions is allowed only for a bundle with no job and no `after` hook: the start, and a reload, refuse such a bundle with 0 server sessions (review 8 of 3a, item 3). A server session beyond that number waits, and it joins the arrival order when one of its kind ends. A server session waits until the earlier of 5 s and the end of its call; then its database call throws `server_busy` in JS. Waiting server sessions do not count in the 1,000: the places of the shared threads bound their number.
+  - **The 5 s is wall time.** It counts all that holds the write runtimes: the hooks, and the time that the sessions before it wait for the writer and for the disk (section 8.10). A `server_busy` is not proof that a hook is slow or that the pool is too small.
+- **The shared threads** have places: the total of a thread divided by the memory limit of a call (128 with the defaults; section 7.4), times the number of shared threads. A place is one call runtime. A runtime that is kept aside (section 7.4) holds a place for good. An idle runtime that is kept for the next call (section 7.3) is inside the places of its thread, and it is dropped when a new call needs its place. A call takes a place on the thread with the fewest calls. A call that finds no free place waits for one: a job as a row of its table, an `after` run in its backlog, and a route of part 3b up to a wait limit that the 3b spec sets, after which it gets `server_busy`. Part 3a has no call that gets `server_busy` for a place. There is no order between the classes. A call whose thread ended before it started its JS goes back to the head of its own class: it is counted at the head before its place on the ended thread is freed, so no other call of its class takes a place before it; a call of the other class does not wait for it. The limit of a call (section 7.4) starts when the call first has a place, at its first attempt; the wait for that first place is not in the limit. From then on the limit covers each later attempt and each wait for a new place: a thread that ends before it starts the call does not give the call more time. A call waits for a place on an event of the pool, and needs no OS thread of its own while it waits or runs. Each class has its own largest number of calls at one time: `after` runs, half of the places (a setting); jobs, the job concurrency (section 11.3).
+  - **`after` hooks.** Their backlog holds at most 10,000 runs (a setting). A run beyond it is dropped: the log gets an `error` event `after_hook_dropped` with the collection, the operation and the commit number. The write that caused it is not slowed and not failed.
+  - **Jobs.** The job runner takes a place before it claims a job (section 11.3). A job that waits is a row in the table, not an entry in memory.
+- A write session never waits for a place, and a call on a shared thread never takes a write runtime except as a server session. So calls that wait on the network cannot hold the hooks out, and a constant load of writes cannot starve the other calls.
+- No caller waits without a limit, and no call is lost without an `error` event. Section 8.9 has the wait for the writer.
+
+### 7.6 The swap
+
+- `Pool::swap(bundle)` loads the bundle into new runtimes (a new generation), checks its table (section 7.2), then makes the new generation the current one. New calls go to it. A generation has write runtimes and shared threads.
+- The old generation takes no new call. A write runtime of it ends when its call ends. An old shared thread ends when its last call ends and its generation has no hold (below). Each call and each lease has a time limit, so the old generation ends by itself.
+- A server session of a call of an old generation takes a write runtime of the current generation: the hooks of a write are those of the current code, as for a client write that arrives at that time.
+- A queued call starts on the generation that is current when it starts. A job resolves its name in the table of the generation of its place.
+- **An `after` run keeps the generation of its commit to its end** (the ruling after review 6 of 3a; it replaces the rule that a waiting run took the hooks of the generation of its place). The generation of a commit is the generation of the write runtime whose session served the write (`Commit::generation`; the writer holds the session until the listener has the commit); a write with no session takes the generation that is current at the commit. The runs of a commit run the `after` hooks of that generation, on a shared thread of that generation, old or current: never one run old and one new. While a write lease of a generation lives, or a run of it waits in the backlog, the generation has a hold, and an old shared thread of it ends only when it has no call and its generation has no hold. When each thread of an old generation ended (a panic, the watchdog), its runs that wait are lost with `after_hook_lost` and the reason `thread_ended`; an old generation is never started again.
+- An old shared thread that ends before its last call (a panic, the watchdog) ends its started calls as a current thread does, and is not started again; its jobs that did not start go to the current generation, and its `after` runs that did not start are lost (above).
+- A swap whose bundle is refused changes nothing.
+- `PoolCounts::old_write` and `PoolCounts::old_shared` count the live runtimes of old generations.
+- **The trigger in 3a.** `serve` reloads on the signal `SIGHUP`: with `--prebuilt` it reads the directory again; without it, it builds again. It verifies the manifest, loads the server bundle into a new generation, and then replaces the static site and the pool together, so that a client never gets web files of one build id with server code of another. A build whose schema version differs from the running one is refused with the log event `schema_changed` (a schema change needs the migrations of a start; the install sequence of sub-project 4 lifts this). What a connected client with the old build id gets is not changed by 3a. A reload build goes to its own directory, `<data>/build/reloads/<n>`, and the directory of a reload build is deleted when another build replaced it and no request holds its web files any more (the site owns the directory; review 7 of 3a, item 4); a refused build's directory is deleted at once. One reload runs at a time; a `SIGHUP` while one runs is kept as one more reload (plan 2, E6). The handler of `SIGHUP` is the first step of the binary, before it reads its arguments and sets up its log: a `SIGHUP` never ends the process; one that comes before `serve` is ready is kept, and its reload runs after the ready line; each other command ignores it with the `info` event `sighup_ignored` (review 7 of 3a, item 7). The log events: `reload_requested` (info), `reloaded` (info, with `build_id`), `reload_failed` (error, with `code`: `app`, `build`, `verify` or the code of the refused bundle), `schema_changed` (error); each end event has `started_seq` and `ended_seq` from one counter.
+
+### 7.7 Events for tests
+
+`Pool::settled()` is a future that resolves when no `after` hook run is queued or running. It is the Rust side of `hooks.settled()` of part 3b.
+
+### 7.8 The pool model: how it was decided
+
+**The decision (2026-12-07, the owner).** The hybrid. Write sessions run on write runtimes that take one call at a time (model (a) below). Each other call gets a runtime of its own, and many such runtimes live on one shared OS thread, one running at a time (the threads of model (b) below, with a runtime for each call and not one runtime for all). Sections 7.1 to 7.5 and 8.2 to 8.6 hold the design. The memory limit of a call on a shared thread is 16 MiB, and a shared thread has a total. The owner accepts these results:
+
+1. Criterion 2 below holds for the write sessions of clients only. It does not hold for the callback of `db.transaction` in a call on a shared thread: a loop of another call on that thread can end that transaction with a time-out (section 8.5). A single record write of server code runs its hooks on a write runtime, so a fault on the shared thread of its caller does not end its transaction; the caller can end before it reads the answer.
+2. A loop of one call holds the other calls of its shared thread up to the turn limit. The memory limit of a call ends only that call.
+3. Module-level state is empty at the start of each call on a shared thread, and each such call pays a new runtime and a load of the bundle. The cost of that load for a real app bundle is not measured; the task that builds the shared threads measures it (section 21, risk 10).
+4. A waiting call costs more memory than a context would: 139 to 144 MiB of resident memory for 512 waiting calls with a small bundle, and 758 to 773 MiB with a bundle of 153 KB (facts file, section 13.4).
+
+**How the decision changed on that day.** The first decision was option D of the facts file, section 9.6: a context for each call in one shared runtime. The facts of the engine then showed that a call that is stopped leaves its jobs in the one queue of the runtime, that they run in the turn of the next call, and that only the first context of a runtime has `DOMException` (facts file, sections 12 and 13). Five remedies were examined (facts file, section 13.2), and the owner chose a runtime for each call.
+
+**The criteria below, with a runtime for each call.** Criterion 1 is true by the construction: each native function belongs to one runtime, and a runtime has one call; the tests of the engine hold it (section 16.1). Criterion 2 is true for client write sessions, as before; in addition, the memory limit of a call on a shared thread no longer ends another call. Criteria 3 and 4 were measured for a context for each call (`hctx6+2` below: 1.03 times and 99 %), not for a runtime for each call. The set-up of a runtime with its context costs 1.01 to 1.19 times the set-up of a context (facts file, section 13.3), and the end of a call no longer needs a GC of a heap that all calls share. The harness was not run with a runtime for each call; the task that builds the shared threads measures the cost of a call with real bundles.
+
+The rest of this section is the record of the measurement. It was written before the decision, and it keeps the words of that time.
+
+The owner did not fix the rule "one top-level call at a time on a runtime". The first task of the 3a plan measured two models before the pool was built.
+
+**The two models.**
+
+- **(a) One call at a time on each runtime** (section 7.1). A call holds its runtime from its start to its end, also while it waits.
+- **(b) Many calls at one time on one runtime.** Each top-level call is an async function on the one thread of its runtime. The calls take turns at each `await`. This is the "async with tokio" of the overall design. The pool still has N runtimes, for the CPU cores, and each runtime has a largest number of calls (a setting).
+
+**The reason.** In part 3b, a route that waits 10 s on `fetch` holds a full runtime in model (a). Eight such routes on a pool of 8 stop all hooks and jobs: each write that needs a hook waits 5 s and then gets `server_busy`.
+
+**What the measurement compares.** The task builds a small form of each model in `crates/ferrobase-js`: enough to load the fixture bundle, to run a `before` hook that makes one `db.get`, and to run a test-only kind of call, the "slow call", which awaits a Rust future that ends after 10 s (it stands for a `fetch` of 3b). The two pools have 8 runtimes. Each run has S slow calls that wait: 0, 8, 64 and 512. Model (a) is also measured with a share of the runtimes that only write sessions can take (a quarter, at least 1). The numbers go into this section. No test asserts them.
+
+| # | Subject | What the task records, for each model and each S |
+|---|---|---|
+| 1 | Hooks while slow calls wait | 16 connections send writes with one `before` hook for 30 s: the writes for each second, the median and the 99th percentile of the time from the `write` frame to the `writeResult`, and the number of `server_busy` answers |
+| 2 | Hooks with no slow call | The same numbers at S = 0, with a hook that only computes (1 ms): the cost when calls share one thread |
+| 3 | Memory | The resident memory of the process with the pool at rest, and with S slow calls that wait. For model (a) also the memory and the number of threads of the pool that holds S slow calls with no `server_busy` (8 + S runtimes) |
+| 4 | Isolation: what a cut call takes down | Four cuts, each with 64 other calls in flight (write sessions, slow calls, jobs): JS that loops for ever; a call that waits beyond its limit; a call that reaches the memory limit; a call that can never end. For each cut: the number and the kinds of the other calls that fail, if the open transaction of another call rolls back, and the time until the pool serves hooks at the rate of before |
+| 5 | The complexity of cancel | The cancel path of each model as a list of states, each state with a test. The tests prove: a cut call makes no database request, no enqueue and no log event after the cut; a cut call in the writer scope frees the writer after one statement at most. For model (b) also: how Rust knows the top-level call of each primitive call, for a handle of the call (`ctx.db`, `tx`) and for a global (`db`, `log`, and `fetch` of 3b). The candidates are an own context for each call in one runtime, and handles only |
+| 6 | The cost of one hook call | Risk 4 of section 21, for each model |
+
+**The criteria.** Model (b) is chosen only when each of these is true:
+
+1. Rust knows the top-level call of each primitive call, also of a global. Without that, the writer scope (section 8.6), the span of a log event (section 12.2) and the cancel of one call are not possible for each call.
+2. A cut call ends no write transaction of another call.
+3. With 512 slow calls that wait, the 99th percentile of the hook time in model (b) is at most two times its value at S = 0, with no `server_busy`. And model (a) cannot do the same, or needs more than two times the memory of model (b) for it.
+4. At S = 0, model (b) does at least 90 % of the writes for each second of model (a).
+
+In each other case model (a) stays. Then the share for write sessions becomes a setting of the pool when subject 1 shows that it keeps the hook time below two times its value at S = 0, and the 3b spec says how many slow routes can wait (a larger pool, or a limit for routes).
+
+The task writes the numbers and the result into this section, the owner confirms it, and row 3 of section 18 gets its status.
+
+**The numbers (measured 2026-12-06).** All tables, the method and the noise are in `docs/plans/2026-12-06-js-runtime-3a-facts.md`. Medians of 5 runs, release build, Apple M4 Pro with 14 cores. The machine was busy (load 3.6 to 12), and the 99th percentiles are noisy. The cause found later: the writer of the harness waited for the disk (`synchronous = FULL`), and other disk work stretched its WAL checkpoints (facts file, section 10). So the writes/s and the p99 of this table are disk-in figures. Model (b) was measured in two forms: (ii) handles only, and (i) an own context for each call.
+
+| Number | a (8 runtimes) | a, share 2 | b (ii) | b (i), a new load for each call | a, 8 + S runtimes (`a_big`) |
+|---|---|---|---|---|---|
+| Writes/s at S = 0 (subject 1) | 9456 | 8910 | 8965 | 3430 | – |
+| p99 ms at S = 0 | 8.26 | 16.22 | 16.11 | 23.45 | – |
+| p99 ms, `server_busy` at S = 512 | 3.89 †, 22 | 2.78 †, 0 | 16.13, 0 | 56.20, 0 | 7.53, 0 |
+| Slow calls that ended in 30 s at S = 512 (the most: about 1536) | 8 (0.27/s) | 6 (0.20/s) | 1536 (51.2/s) | 1184 (39.5/s) | 1495 (49.8/s) |
+| RSS MiB, threads with 512 waiting slow calls (subject 3) | 7.73, 14 (only 8 wait) | – | 11.14, 14 | 44.73, 14 | 136, 526 |
+| Other calls that fail when a call loops for ever (subject 4) | – | – | 18 (0–19) writes roll back ‡ | 18 (0–19) writes roll back ‡ | 0 (73 runtimes) |
+| Other calls that fail at the memory limit (subject 4) | – | – | 2 writes roll back, 3 slow calls, 2 jobs | the same | 0 (73 runtimes) |
+| µs for each empty hook call in a batch (subject 6) | 6.84 | – | 7.19 | 97.85 | – |
+
+† Not "while 512 slow calls wait". With write sessions served first (section 7.5), 16 connections that write all the time kept the write queue full, and no slow call started after the first batch ended at 10 s. The same 8 and 6 slow calls ended at S = 8 and S = 64. Jobs and `after` runs take the same path in the queue (not measured).
+
+‡ A race: in some runs a hook's 100 ms deadline on the same runtime stopped the loop early, and fewer writes failed. When the loop runs to its limit, 19 writes roll back in each run (facts file, section 9.4).
+
+**The second session (measured 2026-12-07): the hybrid and a fair queue.** The facts file, sections 9 and 10, has all tables, with the lowest and highest of 5 runs. The writer of the harness ran with `synchronous = OFF` for every subject, because commits that waited for the disk gave two states of the machine in a first session (withdrawn); the runs were interleaved. So the writes/s and the p99 of this table cannot be compared with the table above; the counts can. `h6+2`: 6 write runtimes of model (a) for write sessions, and 2 shared runtimes of model (b) for each other call, with handles only; `hctx6+2`: the same with a context for each call on the shared runtimes. `a_fair`: model (a) with the share for write sessions, and a quarter of the runtimes that serve the other calls first. Medians of 5 runs.
+
+| Number | a | a, share 2 | a_fair | b (ii) | h6+2 | hctx6+2 |
+|---|---|---|---|---|---|---|
+| Writes/s at S = 0 | 29345 | 29236 | 29280 | 28867 | 29476 | 29166 |
+| p99 ms at S = 0 | 0.74 | 0.74 | 0.75 | 0.74 | 0.72 | 0.75 |
+| p99 ms, `server_busy` at S = 512 | 0.83 †, 23 | 0.80 †, 0 | 0.74 †, 0 | 0.79, 0 | 0.73, 0 | 0.77, 0 |
+| Slow calls that ended in a 25 s window at S = 512 (the most: 1024) | 8 | 6 | 8 | 1024 | 1024 | 1024 |
+| Short calls of 10 ms ended in 25 s at S = 512; writes/s at that time | – | – | – | 1,162,741; 24284 | 924,672; 28834 | 281,060; 27258 |
+| RSS MiB, threads with 512 waiting slow calls | 7.77, 14 (only 8 wait) | – | – | 11.34, 14 | 11.48, 14 | 46.11, 14 |
+| Other calls that fail when a call loops to its limit | – | – | – | 19 writes roll back | 0; the calls of its shared runtime wait until the loop ends (2 s) | – |
+| Other calls that fail at the memory limit | – | – | – | 2 writes roll back, 3 slow calls, 2 jobs | 0 writes; 16 slow calls and 8 jobs (the calls of its shared runtime) | – |
+
+† Not "while 512 slow calls wait". In `a` and `a_share`, no slow call started after the first ones ended at 10 s. In `a_fair`, 8 ended (measured); by reading, the 6 that started before the writes and 2 that 2 runtimes took at 10 s: under write load it runs at most the share (2) at one time, so its rate is 2 for each length of a call.
+
+Subject 5: model (a) has 6 cancel states, model (b) has 7; each state has a test. With handles only, a global of a cut call runs after the cut, and a global `db` of another call joins the transaction of a hook.
+
+**The result (the owner decides).** Criterion 1: false for (ii), true for (i). Criterion 2: false for (ii) and (i). A loop holds the one thread of a shared runtime (a property of the model); at the memory limit the other calls fail because the runtime is recreated (section 7.4), and the limit and the heap belong to the whole runtime, not to a context. Criterion 3: true for (ii): model (a) with 8 runtimes or with the share starves the slow calls, and model (a) that serves them needs 12 times the memory; false for (i) as measured (2.4 times, a disk-in figure). Criterion 4: true for (ii) (95 %), false for (i) as measured (36 %, a disk-in figure). The (i) numbers measure a new load of the bundle for each call; a pool of contexts on each runtime was not measured. Criterion 2 is false for each measured form of model (b), and section 7.8 asks that each criterion be true; the owner decides whether that rejects model (b) (option E of the facts file, section 9.6). Model (a) with the queue of section 7.5 starves calls that are not write sessions under constant write load. The data does not show whether the share for write sessions keeps the hook p99 below two times its value at S = 0 while slow calls wait. **The hybrid (measured 2026-12-07, second session).** Write sessions on runtimes of model (a), each other call on shared runtimes of model (b). With handles only on the shared runtimes (`h6+2`): criterion 1 false on the shared runtimes (tested there: a global of a cut call still runs after the cut), but a global `db` there never joins a hook's transaction (tested); criterion 2 true for client write sessions (0 failed writes for each cut, and tests); criterion 3 true (p99 1.01 times, 0 `server_busy`, the most slow calls ended); criterion 4 true (100 %). With a context for each call on the shared runtimes (`hctx6+2`): criteria 1, 3 and 4 measured true (1.03 times; 99 %), criterion 2 true by reading (the same runtime loop; its subject 4 was not run). Its costs: 46.11 MiB for 512 waiting calls against 11.48, and about 124 µs more thread time for each call on a shared runtime (3.3 times fewer short calls). That cost is for a new context and the harness's script of about 50 lines, compiled for each call, not for an app module; the product cost needs its own measurement in the task that builds the shared pool. Criterion 2 holds only while no transaction of a call on a shared runtime runs on that runtime: a record write with hooks from a slow call, a job or an `after` run must take a write runtime for its hooks (section 8.4 changes), and `db.transaction` there is refused or accepted at risk. A loop on a shared runtime holds each call on that runtime until its limit; the memory limit ends each call on it. Model (a) with a fair queue (`a_fair`) does not starve the other calls to zero, but under write load it runs at most its share of them at one time, and a slow call still holds a whole runtime. In this session, model (b) also met criteria 3 and 4 (1.07 times; 98 %), and a loop that runs to its limit rolled back 19 writes of other calls. A finding: the product writer waits for the disk (`synchronous = FULL`), and a wait of the writer holds the places of the write sessions, so a `server_busy` after the 5 s of section 7.5 can come from the disk and not from JS (facts file, section 10). The effect depends on the model (by reading): in model (a) and in the write runtimes of a hybrid a place is a whole runtime, in model (b) one of 8 × 128 places. So with the disk in, `server_busy` would rank model (b) best, then model (a) and a hybrid with 8 write runtimes, then `h6+2` (6 write runtimes) worst; the one `server_busy` from the disk that was measured (10, first session) came from `h6+2`. The criteria 3 and 4 above for the hybrid hold with the disk out of the writer; with the disk in, the hybrid's answer to criterion 3 is not measured: in a session of 10 runs with `synchronous = FULL`, no run of `b` or of a hybrid had `server_busy`, and `b` had the lower p99 (facts file, section 9.7). For options C and D, the number of write runtimes must be chosen with the disk in mind. The facts file, section 9, has the options and what each changes in the plan. When this paragraph was written, the model, the queue and the default of `PoolSettings::write_share` were open. The decision at the top of this section closed them: option D, arrival order on the write runtimes, and no `write_share` (the write runtimes are the share).
+
+**What each section assumed, and what changed under model (b).** This table was the plan for model (b). Sections 7.1 to 7.5 and 8.2 to 8.6 now hold the text for the hybrid. The API of section 6, the hooks of section 9, the database primitive of section 10, the job table and the errors of section 14 are the same in the two models.
+
+| Section | Under model (a), the working assumption | Under model (b) |
+|---|---|---|
+| 7.1 | One top-level call for each runtime | Many top-level calls for each runtime, up to a setting (`--runtime-calls`). The pool gives a new call to the runtime with the fewest calls. One thread for each runtime stays |
+| 7.3 | "Idle at the end of a call" and `floating_promise` are facts of the runtime | They are facts of one call, so they need criterion 1. Module-level state is seen by calls that run at the same time, not only one after the other |
+| 7.4 | A cut call loses its runtime. No other call is on it | A recreation ends each call on the runtime. Each one fails as a server error: a client write is not stored, so its retry runs; an `after` run is lost with an `error` event; a job run counts as an attempt. A call that waits at its deadline is cancelled with no recreation when subject 5 proves that cancel; else the runtime is recreated. JS that runs beyond a deadline stops each call of the runtime until the interrupt |
+| 7.5 | A call waits for a free runtime | A call waits for a free place on a runtime. The classes, the limits and the codes stay |
+| 7.6 | The old generation ends when its calls end | The same |
+| 8.2, 8.4 | Lock order: runtime, then writer. A hook chain uses the runtime of its write | Lock order: a place on a runtime, then writer. A hook chain runs on the runtime of its write, between the turns of the other calls |
+| 8.6 | Rust knows the writer scope of each runtime | Rust knows the writer scope of each call (criterion 1) |
+| 8.7 | A time-out recreates the runtime of the hook | As 7.4. Criterion 2 decides if a write session can share a runtime with other calls |
+| 11.3 | Job permits: half of the runtimes | Job permits: a number of calls |
+| 12.2 | The thread of the runtime runs inside the span of its one call | The span is entered at each turn of a call (criterion 1) |
+| 13 | Pool size | Pool size, and calls for each runtime |
+| 15.2 | No call sees the memory of another runtime | The same. Calls on one runtime share its memory limit |
+| 16.1 | The tests of the limits use one call | The tests of subject 4 and subject 5 stay as tests of the pool |
+
+## 8. The write path with hooks
+
+This section is the thread model. It names the code of `crates/ferrobase-data/src/database.rs` that changes.
+
+### 8.1 Today
+
+`writer_loop` runs on one OS thread. It owns the writer connection. `write_batch` opens an `IMMEDIATE` transaction, runs `apply` for each `Op`, runs `stamp`, stores the sequence number and commits. `apply` calls `run_hook`, which calls a `Hooks` object. That object is a QuickJS runtime that lives on the writer thread (`HooksFactory`), and a hook is a synchronous function with no database access.
+
+### 8.2 The model
+
+- **JS never runs on the writer thread.** A hook runs on a pool runtime, on that runtime's thread.
+- **The writer thread drives the hook.** When `apply` reaches a hook, the writer thread sends the call to the runtime of the batch, and then serves that hook's database requests on the open transaction until the hook's result comes. Meanwhile the writer does nothing else: the transaction stays open, and every other `WriterCommand` waits in the channel, as it does today while a hook runs.
+- **The lock order is: a place on a shared thread, then a write runtime, then the writer.** A write that can need a hook takes its write runtime before it takes the writer. `db.transaction` in a call on a shared thread takes its write runtime before its command goes to the writer, and never later. So the writer never waits for a runtime, and a write runtime never waits for a place. A full pool cannot stop the writer, and the order has no cycle.
+- **Why there is no deadlock.** A call on a write runtime is a guard or a hook. It never asks for a place: an `after` run goes to a backlog through a listener that never waits (section 9.4), and an enqueue is a row. The writer never asks for a runtime: each session comes with its command. Each holder of the writer has its session already, so it ends by itself: a batch after 5 s of hook time at most, a transaction after 1 s. The one way to make a deadlock is a session that is taken after its command holds the writer; the rule above forbids it, and a test holds the rule (section 16.1).
+
+### 8.3 Types
+
+`ferrobase-data` stays free of JS. It gets these types, and `ferrobase-js` implements the traits:
+
+- `Authority`: `Full`, or `User(User)`. It replaces the `user: &User` parameter of `apply` and of the query functions (section 10).
+- `Origin`: the request id, the caller (`Option<User>`), and the depth of the hook chain.
+- `HookSession` (a trait): one write runtime, held for one transaction. `fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError>`. The implementation in `ferrobase-js` (`Lease`) sends the call to the runtime's mailbox and loops on a channel: a `TxRequest` from the hook goes to `tx.serve(request)` and the reply goes back; the hook's result ends the loop; `recv_timeout` ends it at the deadline.
+- `TxServer`: what the writer does for a `TxRequest` on the open transaction: `get`, `find`, `create`, `update`, `delete`, `batch`, `sql`, `check` (for `can` and `authorize`), `enqueue`.
+- `ServerCode` (a trait): what the sync server and the binary hold. `fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy>` takes a runtime when the batch can need one, and `fn guard(&self, session: &mut dyn HookSession, user: &User, ops: &[Op], old: &[Option<Row>]) -> Result<(), WriteError>` runs the guards (section 9.1). `ferrobase_js::Pool` implements it. The traits say nothing about the kind of a runtime. `ferrobase_js::Pool` also gives a session to its own primitives (`Pool::server_session`): the write runtime of a write or a transaction that a call on a shared thread makes.
+- `Hooks`, `NoHooks`, `HooksFactory`, `Options::hooks` and `HookError::Rejected(String)` in their present form are removed, and so is `crates/ferrobase/src/hooks.rs`.
+
+### 8.4 One batch, step by step
+
+A client's `write` frame (`Connection::write` in `crates/ferrobase-sync/src/server.rs`):
+
+1. The sync server asks `ServerCode::session(ops)`. It gives a session when a collection of the ops has a `guard` or a `before` hook, or when the bundle has any `beforeCommit` hook (a foreign-key action can change another collection). Otherwise it gives none, and the batch runs with no JS, as a batch with no hook does today.
+2. With a session, the guards run (section 9.1). A rejection ends the batch here.
+3. `Database::write_keyed_with(authority, origin, key, ops, session)` sends `WriterCommand::Write`, which now carries the authority, the origin and the session.
+4. `write_batch` is split into three functions: `begin_batch` (the transaction, the key lookup, the sequence number), `apply` (as today, for each op), and `finish_batch` (the `beforeCommit` hooks, `stamp`, the stored sequence number, the write key, the commit).
+5. In `apply`, `run_hook` is replaced by `run_before_hooks`: for each `before` hook of the collection and operation, in order, `session.call(…)`. The checks around it stay in their order: the row rule, the field write rules, the type check, the hooks, then `normalize`, `check_types` again, the unchanged `id`, `check_relations`, and the statement.
+6. After the commit, the writer builds the `Commit` (with its `Origin`) and calls `on_commit`, as today. The session ends and its runtime is free.
+
+A write of server code outside a transaction (`db.create` in a job or an `after` hook) is the same from step 1, with these differences. The caller is a call on a shared thread. The pool gives the write a **server session**: a write runtime, taken from the queue of section 7.5, only when a client batch with the same ops would get a session (step 1). For `db.as(user)`, the guards run on that write runtime (step 2). The JS of the caller waits on the promise of the write and runs no part of the transaction. A write that needs no session goes to the writer with none. When no write runtime is free in time, the database call throws `server_busy`.
+
+A hook chain uses one runtime at any depth: the write runtime of its session. A write that a hook makes runs its hooks on the same write runtime, one level deeper, while the outer hook waits. A hook chain never runs on the runtime of a call on a shared thread.
+
+### 8.5 An explicit transaction
+
+`db.transaction` sends a new command, `WriterCommand::Transaction`, with the origin, the session and a channel of `TxRequest`s. The session is a server session (section 8.4). The call takes it before the command goes to the writer, when the bundle has a guard, a `before` hook or a `beforeCommit` hook; else the transaction has a session of no hooks, which holds no runtime. The callback runs in the runtime of its call, on its shared thread. The call waits for "begun" until its own end at most; when its end comes first, its handle is dropped and the writer rolls back when it reaches the command. The writer runs `begin_batch`, answers "begun", and serves the requests of the channel: a record write runs `apply`, with its hooks through the session. A `commit` request runs `finish_batch`. A `rollback` request, a closed channel or the limit rolls back. A `commit` that comes after the end of the 1 s is refused as every other request after the end: `hook_timeout` with the reason `db_transaction`, the transaction rolls back, and a later request gets `transaction_closed`. A `rollback` after the end answers as asked (`Done`): the transaction rolls back. The 1 s limit counts from "begun". The hooks of a record write on `tx` run under the hook limits of section 8.7, inside the 1 s.
+
+**What another call can do to it.** The callback shares its thread with the other calls of its shared thread. A turn of another call can hold the callback for the turn limit (1 s) at most; then the transaction rolls back (the limit of `db.transaction`) and the call fails; a job runs again. A thread that ends (section 7.4) ends the call, and the dropped handle rolls the transaction back. The memory of another call cannot end it: each call has its own heap. No write session of a client is touched, and the writer is held for the 1 s of `db.transaction` at most.
+
+### 8.6 The writer scope
+
+A **call** is in the writer scope while a transaction of it is open: during a `before` or `beforeCommit` hook, and inside a `db.transaction` callback. Rust knows the scope of each call: on a write runtime the call is the one session of the runtime; on a shared thread it is the one call of the runtime. Two calls on one shared thread have each their own scope: one can be inside `db.transaction` while the global `db` of the other works. In the scope, a primitive that is not on the list of section 6.4 throws `unavailable_here` before it does anything. The message names the primitive and says why ("fetch is not available while a transaction is open: the call holds the single writer").
+
+### 8.7 Time limits, time-outs and rollback
+
+The hooks of one transaction have three limits. Each is a setting.
+
+| Limit | Default | What it covers |
+|---|---|---|
+| The record limit | 100 ms | The `before` hooks of one op, together: the hook chain of one record. An op is an op of a client batch or of `db.batch`, one record write of server code, or one record write on `tx` |
+| The commit limit | 100 ms | The `beforeCommit` hooks of one collection in one transaction, together |
+| The transaction limit for hooks | 5 s | All `before` and `beforeCommit` hooks of one transaction, together |
+
+- Each limit counts the wall time of each outermost hook call, from the send to the result. The database requests that the hook makes are inside that time. A write that a hook makes, and the hooks of that write, count inside the limit of the hook that made it; they get no limit of their own. The time of the batch's own statements is not counted.
+- The deadline of a hook call is the earliest end of its limits: the record limit or the commit limit, the transaction limit for hooks, and the limit of `db.transaction` when there is one.
+- **A batch of 500 rows passes.** An import of 500 inserts with one `before` hook runs 500 hook calls on one runtime. Each record has its own 100 ms. Together they have 5 s: 10 ms for each record as a mean. The limit of one record does not shrink with the size of the batch.
+- **`db.transaction` and its 1 s.** The 1 s is the wall time from "begun" to the commit. It counts all: the JS of the callback, the statements and the hooks. The hook limits apply inside it, so in an explicit transaction the 1 s usually ends first. The reason for the two sizes: in an explicit transaction, JS of the app runs between the statements while the writer is held; in a batch, the writer runs the ops one after the other with no JS between them but the hooks. So a large import is a `db.batch` (or a client batch), not a `db.transaction`. An import that needs an explicit transaction is a chain of job steps, or has a larger `--transaction-limit-ms`.
+- When a limit ends, `session.call` returns `HookError::Timeout`, with the limit that ended. The writer rolls the transaction back, answers `hook_timeout`, and goes to the next command. It does not wait for the JS to stop. The interrupt handler stops JS that still runs, and the write runtime of the hook is recreated (section 7.4). Hooks run only on write runtimes, so no other call is ended. A database request that comes late from that hook finds its transaction closed and gets an error. The `error` event has the field `limit`: `record`, `commit`, `transaction` or `db_transaction`.
+**What holds the single writer, and for how long in the worst case** (default settings):
+
+| Holder | Longest hold |
+|---|---|
+| A client batch, a `db.batch`, or one record write | 5 s of hook time, plus the time of the batch's own statements |
+| A `db.transaction` | 1 s from "begun" to the commit, with all inside, also when another call holds the thread of its callback |
+| A raw write outside a transaction | 1 s: the progress handler stops the statement at the limit of `db.transaction` |
+| An enqueue outside a transaction, a job claim | One small statement |
+
+To each row, add the time in which the progress handler stops one SQLite statement, and the time that the commit waits for the disk (section 8.10). Section 8.9 has the back-pressure that follows.
+
+- When the hook time of one transaction goes above one fifth of the transaction limit for hooks (1 s), the log gets one `warn` event `hooks_slow` with the collections, the number of hook calls and the time, so that the operator finds the hook before it reaches the limit.
+- A hook that throws, returns a wrong value, or reaches the memory limit fails the transaction the same way, with the codes of section 14.
+- A Rust panic in the hook path fails only its batch, as `run_hook` does today.
+
+### 8.8 Re-entrancy and depth
+
+- A record write inside a hook runs `apply` again, on the same transaction, through `TxServer`. Its hooks run through the same session, one level deeper.
+- The depth is a field of `Origin`. A client write and a job start at 0. A write made by a hook has the depth of that hook plus 1. An `after` hook has the depth of the commit that caused it plus 1, so a loop through `after` hooks is also bounded.
+- A write at a depth above 8 fails with a server error that names the chain of collections. The transaction rolls back.
+
+### 8.9 Guards, and the back-pressure of a held writer
+
+- **Guards.** The guards of one op have 100 ms together (`--guard-limit-ms`). The guards of one batch together have a limit of the size of the transaction limit for hooks (5 s), with its own count. Guards run before the transaction: they hold the write runtime of the batch and not the writer.
+- **Back-pressure.** While a transaction holds the writer, each other `WriterCommand` waits in the channel, in order, as today. These limits stop the wait from growing without an end:
+  - A write that can need a hook takes its write runtime first (section 8.2) and holds it while it waits for the writer. So at most W sessions wait for the writer (W is the number of write runtimes). The next session waits in the queue of the write runtimes, for 5 s at most, and then gets `server_busy` (section 7.5). The refusal is not stored, so the client's retry runs.
+  - A write of server code (in an `after` hook or a job) that needs a session waits for a write runtime first (5 s at most, then `server_busy` in JS), and then for the writer inside the limit of its call (10 s). At most half of the write runtimes serve such writes at one time, so client writes always have write runtimes. When the limit of the call ends first, the call fails as a time-out. A job then runs again later (section 11.4).
+  - **No write commits after the end of its call** (a ruling, 2026-12-10). It applies to each write of a call on a shared thread: a record write outside a transaction (`db.create`, `db.update`, `db.delete`, `db.batch`, and those of `db.as(user)`), a raw write of `db.sql` outside a transaction, and each request of `db.transaction`, its commit too. (A write that a hook makes is part of the transaction of its hook; the hook limits end it with that transaction. The start of `db.transaction` commits nothing: a transaction whose call ended rolls back when its handle is dropped. Plan 2 adds the enqueue outside a transaction, which takes the same rule.) Each such write has a claim (`WriteClaim`) that the writer takes when it begins the write and again at its commit step, the last step before SQLite's `COMMIT`.
+    - At the limit of the call: a write that the writer has not begun does not run: no hook, no row, no commit. A write that the writer has begun runs to its answer, and the end of the call waits for that answer; the hook limits of section 8.7, and the limit of `db.transaction` for its requests, bound the wait. The call then ends with its time-out, after the answer. So a write of a call that timed out either committed before the end or did not run. A request of `db.transaction` that the writer has not begun ends the transaction, which rolls back.
+    - When the future of the call is dropped (its caller drops it: a stop of the server or of the job runner): the drop cannot wait. A write that the writer has not begun does not run, and a write that the writer has begun rolls back at its commit step. **The limit of the rule:** a drop that comes after the writer passed the commit step of a write does not stop it. Only SQLite's `COMMIT` of that write is left, and the write was decided before the drop. A drop cannot wait for it, because a drop is not async, and a block of the thread that drops would hold a thread of the async runtime. For a job this is the at-least-once case below: the job runs again, and its write keys (plan 2, Task 2B) give the stored answer.
+    - A thread end or a pool stop does not drop the future: a write that waits for the writer gets its answer first, and the call ends after it.
+  - **A job is at-least-once.** A job step that ends at its limit after a write committed runs again, and the write runs again with it. Each write of a job run gets a write key from the job id and the write's order number in the run, so that a write that committed in an earlier run of the job is not made two times (owner decision, 2026-12-10; plan 2, Task 2B "Job write keys").
+  - A client write that needs no hook takes no runtime. It waits in the channel with no limit of its own, as today; part 3a does not change that. The commands before it bound its wait: W sessions at most, and the writes with no hook, which hold the writer for their statements only.
+- **The worst case.** A client that can send batches whose hooks use the full 5 s holds the writer for 5 s for each batch. For that time the server commits no other write. With defaults, a write session that waits behind W such batches gets `server_busy` after 5 s in the queue. The cure is the setting: a smaller transaction limit for hooks gives a shorter hold and fails the large batch earlier.
+
+### 8.10 The writer and the disk
+
+The owner decided this section on 2026-12-07. The measurement is in the facts file, section 11. The owner's decisions and the rulings are rows W1 to W10 of section 18.1.
+
+- **The setting.** The writer connection of the server runs with `synchronous = NORMAL`, in WAL mode. SQLite's automatic checkpoint stays as it is: in line, in a commit of the writer, at 1,000 pages of the WAL (SQLite's default). There is no checkpoint thread, and `wal_autocheckpoint` is not made larger. Linux is the production system. macOS is not, and part 3a does no `fullfsync` work.
+- **What "durable" means.** A commit whose answer went out, and whose `seq` was published, survives a crash of the server process. A power loss or a crash of the operating system can lose the last commits: those after the last sync of the WAL. SQLite syncs the WAL before each checkpoint, so in the usual case the loss is at most about 1,000 pages of commits, and at most the WAL ceiling (below). The database is not damaged: SQLite gives the state of an earlier commit. All the rows of one transaction are lost together or kept together: the record changes, the write key, the tombstones and the job rows. So after such a loss a published `seq` has rolled back, and a later commit can take the same number with other changes.
+- **The sync contract after a stop that was not clean.** Reconnect by sequence number is correct only while the numbers grow (the 2a spec, `docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`, section 8). So after a stop that was not clean, the server writes a new database id before it accepts a connection. It uses the function behind `ferrobase data new-id` (`replace_database_id`). The id is a part of the session fingerprint. What a client sees is the existing path of the 2a spec for another database, with no new message: `ready.resumed` is false; the client sends each `sub` with no `since`; each gets a snapshot, and the client replaces the rows of that subscription; a key subscription sends its values again. A change that a client got from a lost commit goes away with the snapshot. A write whose `writeResult` the client got is not sent again: when its commit was lost, the write is lost, and the owner accepts that. A write with no answer is sent again with its key; when the key was lost with its commit, the write runs again.
+- **How the server knows that a stop was not clean.** The table `_meta` gets the row `open`. `Database::open` does these steps on the writer connection, before any other work:
+  1. The connection starts with `synchronous = FULL`.
+  2. In one transaction: when the row `open` is there, the last stop was not clean, and the transaction replaces the database id; then the transaction writes the row `open`. The log gets the `warn` event `unclean_stop` when the id was replaced.
+  3. The commit of that transaction waits for the disk. So the row is on the disk before the first commit of this run is published.
+  4. The connection changes to `synchronous = NORMAL`.
+- **An orderly stop** removes the row: after its last command, the writer sets `synchronous = FULL`, deletes the row `open`, commits, and closes the connection. A drop of the `Database` is an orderly stop. `serve` makes an orderly stop on `SIGTERM` and on `SIGINT`: it stops the listener, closes the database, and ends the process. It does not wait for a call of server code (section 3). (The merge with 2c, 2026-12-11: before the database closes, `serve` closes each sync socket with 1001, "the server stops", as the final stop of `dev` does, with a bound of 30 s. A write on the way then gets its real answer or none, never the `server_busy` of a closed writer, which would make a queued write with a later write on the wire end as overtaken.) A stop in any other way (a kill, a panic of the writer thread, a power loss) leaves the row.
+- **Each failure of the mark goes to the safe side.** A delete of the row that did not reach the disk gives a resync that was not necessary. The write of the row cannot be lost after a publish, because step 3 comes first. The server cannot tell a crash of the process (which loses no commit) from a power loss, so each of them gives a new id and a full resync of each client.
+- **Tests** open the database with `Durability::Off` (`synchronous = OFF`), so that their commit rate does not depend on the disk. The mark works in the same way there.
+- **A long read and the WAL.** A read on a reader connection holds its view of the database from its first statement to its end. While a read holds an old view, a checkpoint cannot go past it, the WAL cannot start again at its beginning, and the WAL file grows with each commit (measured: gigabytes in 20 s at the full write rate, when the WAL never starts again).
+  - **The ceiling** is a size of the WAL file: 256 MiB (a setting, `--wal-ceiling-mb`). The writer sets `journal_size_limit` to the ceiling, so SQLite cuts the file back when the WAL starts again. A file above the ceiling then means a WAL above the ceiling now. The writer reads the size of the file after each commit.
+  - **A stop round.** When the file is above the ceiling, the writer stops each read that runs on a reader connection at that moment, with SQLite's interrupt. The log gets the `warn` event `reads_stopped` with the number of reads and the size. The next round comes when the file has grown by one more quarter of the ceiling. The writer cannot know which read holds the WAL, so it stops them all; a short read costs little to send again. A read that is between two statements at a round is not stopped by that round.
+  - **Which reads.** The reads on reader connections: the snapshot and the delta of a `sub` and of a key subscription, an aggregate, the `old` records for the guards of a batch, and the reads of server code outside a transaction (`db.get`, `db.find`, a read-only `db.sql`, `can`, `authorize`). A read of a hook or of `db.transaction` is on the writer connection and is never stopped by this rule.
+  - **The error** of a stopped read is `server_busy`, with the message "the server stopped this read; send it again".
+  - **The retry.** A client sends a `sub`, a `keys` frame or an `agg` again when it gets `server_busy`, with the wait that it has for `rate_limited` (1 s, doubled each time), and with no error for the app. After 5 answers of `server_busy` in a row for one frame, the app gets the error (the bound that the client has for `storage`). In server code the database call throws `server_busy`: a job fails and runs again by its retry rule; a guard that does not catch it fails closed, the write gets `server_error`, and nothing is stored with its key, so the app can send the write again (the client does not, section 14.2). When the read of the `old` records of a client batch is stopped, the write gets `server_busy`, which is not stored.
+- **The wait for a write runtime is wall time.** The 5 s of section 7.5 count the time that the sessions before a write wait for the writer, and so the time that the writer waits for the disk at a commit or at a checkpoint. On the measured machine no commit took more than 100 ms in any variant (facts file, section 11). The storage of a production system is not known, so a `server_busy` there can come from the disk.
+
+## 9. The hooks
+
+### 9.1 `guard`
+
+- **When.** Before the transaction of the write starts, for each op of the batch whose collection and operation have a guard. For a client batch and for a write through `db.as(user)` outside a transaction.
+- **Context.** `user` (never null), `values` (for `create`: the record as sent; for `update`: the fields to set; for `delete`: absent), `old` (for `update` and `delete`: the stored record; null when the record does not exist yet or is made by an earlier op of the same batch), and `db` (the caller's view: `get` and `find` of `db.as(user)`; it has no write).
+- **Result.** It returns nothing to allow. It throws `reject(…)` to reject. Any other return value and any other throw fail the batch as a server error: a guard fails closed.
+- **It cannot change the write.** `values` and `old` are frozen.
+- `old` is read on a reader connection before the transaction (`Database::stored_rows(user, ids)`). The read rule of the caller decides whether there is an `old`: for a record that the caller cannot read, `old` is null, as for a record that does not exist. A record that the caller can read is given with every field (full authority: no field read rule applies). The record can change before the transaction reads it again. So a guard is a check of the request against the caller (reject a forged sender); a rule of the data (the last owner) belongs in a `before` hook.
+- A guard runs before the row rule. For a record that the user cannot read, `old` is null, as for a record that does not exist (section 6.6, "No existence oracle"). So a guard cannot tell the user that such a record exists. A user who can read the record but cannot write it can learn from a guard's message what the rule would say; the user knows that the record exists already.
+- For `tx.as(user)` inside a transaction there is no "before the transaction": the guard runs before its op, inside the transaction. Its time counts in the record limit of that op (section 8.7).
+- **Limits.** Section 8.9.
+- Not for full-authority writes, and not for raw SQL.
+- **A repeat of a write key.** A repeat whose key has a stored answer gets that answer: no guard and no hook runs. A repeat that comes while the first attempt of the key is in the writer (sent again on a new socket, or by a second client) finds no stored answer yet, so its guards run again; a guard reads only, so this changes nothing. In the writer the key is decided one time: the first attempt commits, and the repeat gets the stored answer with no `before` hook and no second commit (a ruling, 2026-12-10).
+
+### 9.2 `before`
+
+- **When.** Inside the transaction, after the rules and the type check of the op, before its statement (section 8.4, step 5). For client writes, `db.as(user)` writes and full-authority record writes. Not for raw SQL, and not for a row that a foreign-key action deletes or sets to null (SQLite does those inside one statement).
+- **Context.** `record`, `old`, `user` (the caller, or null for a full-authority write of server code), and `db` (the transaction, full authority).
+- **Result.** A `create` or `update` hook changes `record` in place. It returns nothing. Any return value other than `undefined` is a server error, so that `return { ...record }` is found at the first run and not lost. A `delete` hook can only reject.
+- A change of `id` is refused, as today. The changed record passes the type check again. The field write rules do not apply to a hook's changes: a hook is full-trust code.
+- **Restrictions.** The writer scope (section 8.6).
+
+```ts
+hooks.before('boards/cards', 'create', async ({ record, db }) => {
+    const [row] = await db.sql<{ n: number }>`
+        UPDATE boards_projects SET next_card = next_card + 1 WHERE id = ${record.project} RETURNING next_card - 1 AS n`
+    record.number = row.n
+})
+
+hooks.before('boards/members', 'delete', async ({ record, db }) => {
+    const member = fields['boards/members']
+    const owners = await db.find('boards/members', { where: and(eq(member.project, record.project), eq(member.role, 'owner')), limit: 2 })
+    if (record.role === 'owner' && owners.length === 1) throw reject('last_owner', 'A project needs one owner')
+})
+```
+
+### 9.3 `beforeCommit`
+
+- **When.** One time for each transaction, in `finish_batch`, after the last op and before `stamp`.
+- **Context.** `changes`: one entry for each record of the collection that the transaction changed: `{ operation, id, record, old }` (`record` is null for a delete, `old` is null for a create). The list is the capture's view (`to_changes`): one entry for each record, with the record before the transaction and after it. It includes rows that a foreign-key action changed. It does not include a row that only raw SQL changed. Also `user` and `db` (the transaction).
+- **Result.** It can write through `db`. It can throw `reject(…)`: the whole transaction rolls back.
+- **Order.** The server walks the `beforeCommit` hooks one time, in registration order. At a hook's turn, the hook runs when its collection has changes so far, with all of them. A hook never runs twice in one transaction.
+- **Late changes.** When a hook changes a collection whose own `beforeCommit` hook had its turn already, that hook would miss the change. The transaction then fails with a server error that names both hooks ("register the hook of books/entries after the hook of books/lines"). A hook's writes to its own collection during its own run are not late. When a collection has two `beforeCommit` hooks, a write of the second hook to that collection is late: the first hook had its turn and would miss the change. The error is the same late-change error; the remedy is to register the hook that writes first, or to merge the two hooks.
+- **Limits and restrictions.** The writer scope, as a `before` hook. The `beforeCommit` hooks of one collection have the commit limit (100 ms), and their time counts in the transaction limit for hooks (section 8.7). A write that the hook makes, and the `before` hooks of that write, count inside the commit limit.
+
+```ts
+hooks.beforeCommit('books/lines', async ({ changes, db }) => {
+    const entries = [...new Set(changes.map((c) => (c.record ?? c.old).entry))]
+    for (const entry of entries) {
+        const [sum] = await db.sql<{ debit: number; credit: number }>`
+            SELECT sum(debit) AS debit, sum(credit) AS credit FROM books_lines WHERE entry = ${entry}`
+        if (sum.debit !== sum.credit) throw reject('unbalanced', 'The entry does not balance')
+        await db.update('books/entries', entry, { total: sum.debit })
+    }
+})
+```
+
+### 9.4 `after`
+
+- **When.** After the commit. The writer calls `on_commit`; a second listener beside the sync hub's puts one run in the pool's backlog for each change of the commit whose collection and operation have an `after` hook. The listener never waits (the rule of `Options::on_commit`). The client's `writeResult` does not wait for the runs.
+- The runs start at once, each one a top-level call on a shared thread with the 10 s limit. Runs can run at the same time, on one thread or on more. There is no order between the runs of one commit, and none between the runs of different commits; `seq` in the context tells the commit.
+- **Context.** `record` (for a delete: the deleted record), `old` (for an update), `user`, `seq` (the commit's number) and `db` (full authority, outside any transaction).
+- A throw, a time-out, the memory limit of its runtime, or the end of its thread: the write stays, the error is logged with the hook's span (for a thread that started again and for an abandoned thread: the `error` event `after_hook_lost`, with the collection, the operation, `seq` and the reason), and there is no retry.
+- A record write of an `after` hook that has hooks takes a server session (section 8.4), and `db.transaction` works there (section 8.5).
+- The runs are in memory only. A run that the server did not start before it stops is lost. Work that must survive is a job, enqueued in a `before` or `beforeCommit` hook, so that the job exists exactly when the write commits.
+- Changes by raw SQL only fire no `after` hook. Rows that a foreign-key action changed do.
+
+### 9.5 Order
+
+Several hooks of one kind on one collection and operation run in registration order (the order of the calls while the entry module loads). Each `before` hook sees the record as the hook before it left it. The first rejection or error stops the rest. Between kinds the order is fixed: guards, then for each op the `before` hooks, then the `beforeCommit` hooks, then the commit, then the `after` hooks.
+
+## 10. The database primitive in Rust
+
+### 10.1 Where it lives
+
+The JS functions of `db` are thin: they check their arguments and send one request. The work is in `ferrobase-data`. `ferrobase-js` uses the public API of `ferrobase-data` and has no SQLite dependency, as today.
+
+### 10.2 One code path for rules
+
+- A write of `db.as(user)` becomes the same `Op` values as a client's write, with `Authority::User(user)`, and runs the same `apply`. A full-authority write runs the same `apply` with `Authority::Full`.
+- In `apply`, the rule steps move into three functions: `authorize_insert`, `authorize_update` and `authorize_delete`. They hold the calls of `allow` and `check_field_writes` that `apply` has today, in the same order. With `Authority::Full` they do nothing. The validation steps (`apply_defaults`, `normalize`, `check_types`, `check_new_id`, `check_relations`) run for both.
+- `can` and `authorize` call the same three functions (and `rule_passes` on the read rule for `'read'`), through `TxServer::check` in a transaction or `Database::check` on a reader. They run no other rule code. For `'read'`, `'update'` and `'delete'` they run the rules on the stored record of `record.id`, never on the caller's copy (section 6.6).
+- A read of `db.as(user)` calls the query functions that a `sub` calls (`Database::query_ordered` and the others), with the user: the read rule and the field read rules (`project_row`) apply. With `Authority::Full` the condition has no rule and no field is hidden.
+- So there is no second rule engine and no copy of a rule check. A differential test (section 16) holds this in place.
+
+### 10.3 Reads inside and outside a transaction
+
+The query functions today take a reader connection (`with_reader`). Their bodies already work on a `&Connection` (`select_rows`, `read_window`). Part 3a gives each a form that takes the connection, so that `TxServer` can run it on the open transaction. Outside a transaction, a read of server code runs on a reader connection on tokio's blocking pool, as the sync server's reads do (`blocking`).
+
+### 10.4 The change feed
+
+- A transaction of server code commits through `finish_batch`, so it gets a sequence number, `_seq` stamps, tombstones and one `Commit` for the sync hub, exactly as a client batch.
+- **An enqueue is a change.** A transaction that enqueued a job has a net change, also when it changed no record: it commits, it takes a sequence number, and it publishes a `Commit` (with no record change when there is none). Without this rule, a transaction that only enqueues would roll back and lose the job. An enqueue outside a transaction is its own small transaction on `_jobs` only and takes no sequence number (section 11.2).
+- **No change, no commit.** A transaction with no net change makes no commit: it rolls back, and it gets no sequence number, no stamp, no tombstone and no `Commit`. Its answer is the current sequence number. A transaction has no net change when it changed no row, and also when its changes cancel out: each row that it made it also removed, and each other row that it changed has at the end the values that it had at the start (only `_version` and `_seq` would differ, and the rollback keeps them as they were). This applies to a client batch, a write of server code, `db.transaction` and a raw statement outside a transaction. A keyed batch with no net change (also an empty one) keeps the contract of the write key (2a spec, section 9): after the rollback, the writer stores the key with its payload hash and the current sequence number, in its own small transaction, as for a stored refusal. That write touches only `_writes`: it makes no commit and takes no sequence number. A resend of the key gets the stored answer and does not run again; the key with another payload is `key_reused`. The stored records of such a batch are read again after the rollback (a record that the batch made and removed is not in the answer).
+- **The records of `db.transaction` with no net change.** A request inside `db.transaction` answers at once, with the record as the open transaction holds it (`db.update` and `db.create` return it; `tx.get` reads it). When the commit then finds no net change, the transaction rolls back, so no answer given inside it is ever stored: an intermediate value is gone, and `_version` is the stored one, not the raised one. A record that the caller got can show values that are never stored, also for the last request on a row: a later write that the caller does not see (a `beforeCommit` hook, a `before` hook of a later op, `tx.sql`) can set the row back to its start values. Then the commit has no net change, and the caller's last record shows a value that the row never had in a committed state. `Committed` gives the current sequence number. Code that needs the stored record after such a commit reads it again.
+- The check runs at the commit. When the ops leave no net change, no `beforeCommit` hook runs. When the ops leave a change, the hooks run; when the hooks' writes cancel the change, the transaction makes no commit either.
+- `Commit` gets the `Origin`. Each `Change` gets a flag that tells whether a record write (or a foreign-key action of one) touched the row, or only raw SQL. The writer sets a mark on the capture (`crates/ferrobase-data/src/capture.rs`) while a raw statement runs. `beforeCommit` and `after` hooks skip a change with only raw SQL.
+- Server code has no write key, with one exception: each write of a job run has a key (section 11.4). That key is the SHA-256 of `j<job id>-<number>` or `j<job id>-k-<key>`, as a write key of 43 characters, and its user column is the empty text, which no user id can be, so a job key is never a client key. It uses the lookup, the stored refusal and the trim of the client keys. Its row also stores the answer of the write (`_writes.answer`), and its payload hash holds the authority of the write (an own key holds a fixed hash: it is checked by the key only).
+
+## 11. Jobs
+
+### 11.1 The table
+
+Jobs are in the main database, so that an enqueue is part of the write's transaction. `open_writer_connection` makes the table, beside `_writes` and `_tombstones`. Its name starts with `_`, so the change capture ignores it.
+
+```sql
+CREATE TABLE IF NOT EXISTS _jobs (
+    id TEXT PRIMARY KEY,            -- a ULID
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,          -- JSON, at most 256 KiB
+    key TEXT,                       -- the dedupe key, or null
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'running', 'failed', 'replaced')),
+    attempts INTEGER NOT NULL,      -- the runs that started
+    run_at INTEGER NOT NULL,        -- ms: not before this time
+    origin TEXT,                    -- the request id of the enqueue
+    error TEXT,                     -- the last error, mapped, at most 8 KiB
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (state, run_at);
+CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (name, key) WHERE key IS NOT NULL AND state = 'waiting';
+```
+
+States: `waiting` (also between retries), `running`, `failed`, `replaced`. A job that ends well is deleted. A failed or replaced job is kept for 7 days (a setting) and then removed by the writer's trim.
+
+**`replaced`.** A key means "at most one job waiting" for its name. While a keyed job runs, an enqueue with its name and key makes a waiting twin (section 11.2). When the running job then must wait again (a retry, or the recovery after a stop, section 11.5), the twin already waits: the running row ends as `replaced`, a final state, with the error of its own last attempt (for the recovery: `server_stopped: the server stopped during the attempt`) and a last line `replaced_by: <twin id>`, and the `warn` event `job_replaced` (`job_id`, `by`). The twin runs in its place. The start of the runner never fails on this.
+
+### 11.2 Enqueue
+
+- `jobs.enqueue(name, payload, { delay, key })` returns the job's id. `name` must be a defined job, else the error `unknown_job`. `payload` must be JSON. `delay` is in milliseconds (default 0).
+- Inside a transaction (a `before` hook, a `beforeCommit` hook, `db.transaction`), the insert is a `TxRequest` on that transaction. The job exists exactly when the transaction commits.
+- Outside a transaction it is its own small write transaction.
+- **`key`.** The insert is `INSERT OR IGNORE`, and the unique index refuses the second row. A second enqueue with the same name and key while the first waits does nothing and returns the id of the first. When the first runs already, the second makes a new waiting row: the running job may have read the state before the change.
+- After a commit that added a job, the writer wakes the runner.
+
+### 11.3 The runner and the claim
+
+- One runner task runs in the server. One server holds the data directory (the lock of `lock_data_dir`), so there is one runner for a database.
+- The runner takes a job permit (at most 4 for each shared thread at one time, at least 1; a setting), then a place on a shared thread, then claims one job. A job does not hold a runtime; the permit bounds the load of jobs on the writer and on the places of the shared threads. The claim is a new writer command, `WriterCommand::Jobs`, in its own transaction:
+
+```sql
+UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?now
+WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?now ORDER BY run_at, id LIMIT 1)
+RETURNING id, name, payload, attempts, origin
+```
+
+- The writer is single, so one claim gives a job to one run. With no due job, the runner gives the place and the permit back and waits for an event: the wake of an enqueue, or the `run_at` of the next waiting job. It reads the time and waits through the `Clock` of `Options`, which gets a `sleep_until`; a test clock ends that wait when the test moves the time.
+- A claimed job whose name the current bundle does not define is set to `failed` with the error `unknown_job`, and logged at `error`.
+- A claim that fails (a storage error) makes the runner wait on the clock: 1 s after the first failure, twice as long after each next one, at most 60 s, and 0 again after a claim that works. Each wait logs one `error` event `job_claim_failed` with `backoff_ms`; the runner never loops on a failing claim.
+- Order is not guaranteed.
+
+### 11.4 A run, a retry, a failure
+
+- A run is one call of the job's function, a top-level call with the 10 s limit ("a job step"). Long work is a chain of steps: a step does a part and enqueues the next step, with its progress in the payload. A step that writes its progress and enqueues the next step in one `db.transaction` moves forward exactly one time.
+- A run that ends well deletes the row.
+- A run that throws, times out (the call limit, or the turn limit of section 7.4), reaches the memory limit of its own runtime, or is ended because its thread started again or was abandoned (section 7.4) is a failure. For the memory limit the stored error is `out_of_memory`; for a thread that started again it is `runtime_recreated: <reason>`; for an abandoned thread it is `runtime_thread_abandoned`. The error is logged at `warn` with the mapped stack. If `attempts` is below the limit (default 5; `jobs.define` can set it), the row goes back to `waiting` with `run_at = now + min(10 s × 2^(attempts − 1), 1 h)`: 10 s, 20 s, 40 s, 80 s. Else the row becomes `failed`, and the log gets an `error` event `job_failed`.
+- **At least one run.** A job's function can run more than one time for one enqueue (a failure after a part of the work, a stop of the server). A job can also run again though its own code has no fault: another call on its runtime can end it, and that run counts as an attempt. It must be safe to run again.
+- **The write keys of a run.** Each write of a job run has a write key, so that a run again gets the stored answer of each write that committed, and that write does nothing (no guard, no hook, no commit). One write is a record write outside a transaction (`db.create`, `db.update`, `db.delete`, `db.batch`, and the same of `db.as(user)`) or one `db.transaction`. The key is the job id and the order number of the write in the attempt: the writes count from 0 in the order in which their requests come, and a read takes no number. A write that a hook makes is part of the write of its hook; a raw write of `db.sql` outside a transaction and an enqueue outside a transaction have no key (an enqueue has its own `key`). A decided refusal (a guard's `rejected`, for example) is stored with the key, and a run again gets it again.
+- **The stored answer is the answer of the first run.** The key stores the answer as it was at the commit (`_writes.answer`): the records of a record write, and the result of the callback of a `db.transaction`. A run again gets that answer, also when a record was changed or deleted later: `db.create` and `db.update` return the record as the first run got it, never `undefined`. The run again sees what the first run saw. So in a job run the result of the callback of `db.transaction` must be JSON (else a `TypeError` before the commit), and a run again gets its JSON value.
+- **What a key holds.** An order number holds the authority of the write (full, or the user of `db.as(user)`) and its ops: the same ops with another authority are another write. The key of `db.transaction` holds no ops, because what a transaction writes can depend on what it reads. It is looked up at the begin, before the callback runs: when it holds an answer, the callback does not run again (so no guard and no hook of its writes runs again), and `db.transaction` returns the stored result. The commit looks it up again.
+- **The ids of a run.** In a job run, `newId()` and the id of a `db.create` (or a create of `db.batch`) with no id are not random: each is a ULID whose time part is the time part of the job id (the time of the enqueue) and whose random part comes from the job id and a label of the place of the id (`job_ulid`): the order number k of its write and the index of the id within that write (`w:<k>:<i>`); for a write with its own key, the key and the index (`o:<key>:<i>`); in a `db.transaction`, the label of the transaction and a count; for a `newId()` outside a transaction, the next order number and a count (`n:<k>:<n>`). A replayed write or transaction takes its order number as the first run did (a replayed transaction does not run its callback, and its number still counts), and a write with its own key takes no number, so unchanged code makes the same ids in each run and never diverges. Outside a job run, and after a divergence, the ids are random.
+- **A run that goes another way (a divergence).** A run again can make another write at a place than the first run made: its writes depend on what it reads, and the data changed. An example: a job deletes each row of a `find` and fails after the first delete. The run again finds one row less, so its write 0 is the delete of another row than the stored write 0. When the write at an order number differs from the stored one (another kind, other ops, another authority, a transaction at the place of a record write), the run stops its replay: that write and each later write of the run go out as new writes, with no key and no order number, and the server logs the `warn` event `job_replay_diverged` with the job id and the place. A write with the job's own key keeps its key after a divergence: an own key does not depend on the order of the writes, and it is checked by the key only. From the answer that reports the divergence on, the ids of the run are random again: a later `newId()` is random, and so is the id of a later create with no id. **Create-as-update (the ruling of 2026-12-10, which the owner accepted).** A create whose id the run made before that answer (a `newId()` of the run, or the id of a create with no id, in the write that diverged or in a write that was sent before its answer) keeps its id. When a row with that id exists and a create of a stored record write of this job made that id in the same collection (`_writes.created`, the `[collection, id]` of each create of a record write of a job key: an earlier run of this job made it; reviews 4 and 5 of 3a), the create becomes an update of that row with the values of the create; the update rule of the authority of the write applies, and the server logs the `warn` event `job_create_as_update` with the job id, the collection and the place of the op in its write. So a job such as `const a = newId(); await db.create(address, { id: a, … })` ends with one row that has the values of its last run, not a `conflict` at each run again. When no row has the id, the create goes out with it. A create with an id that the app gave (not an id of the run) stays a create, and so does a create of an id that no stored create of this job made in that collection (a row with that id that another writer made is not overwritten: the create fails with the error that the id exists). The answer of an update, of a find or of a `db.transaction` never counts, also when it holds the id. The rule is for the record writes outside a `db.transaction`; a create inside a transaction is not changed. A job never fails because of a key that does not match: after a divergence the run is as safe as a run with no keys, and no worse. The writes before the divergence replayed. An id that the job gave itself (a `newId()` before the divergence) stays as given.
+- **The job's own key.** A write whose place depends on the time or on chance (a write that only some runs make) gives its own key: `{ key }` in the last argument of the write (`db.create(address, record, { key })`, `db.update(address, id, set, { key })`, `db.delete(address, id, { key })`, `db.batch(ops, { key })`, `db.transaction(fn, { key })`). Such a write takes no order number. An own key is checked by the key only, with no payload hash: a write with a stored own key gets the stored answer, whatever its values are, and a divergence does not drop it. The key is a write key (16 to 64 characters of `[A-Za-z0-9_-]`), else a `TypeError`. Outside a job run (a hook, an `after` run), and on a write inside a transaction, `key` is a `TypeError`.
+- A job retries after 1 h at most, so the retention of the write keys (`DEFAULT_WRITE_KEY_RETENTION`) covers each run again.
+- A job has full authority and no caller. A job that acts for a user reads the user and uses `db.as(user)`.
+- A job starts a new hook chain at depth 0.
+
+### 11.5 A pool swap and a server stop
+
+- **Swap.** A running job ends on its old generation (an old shared thread ends when its last call ends). A retry and every waiting job run on the generation that is current then.
+- **Stop.** The process ends. A row that was `running` stays `running` on disk. At the next start, before the runner starts, the writer sets each `running` row to `waiting` with `run_at = now`. Its `attempts` stays as it is: the run that the stop cut counts, so a job that stops the server is not run for ever. A row at the limit becomes `failed`.
+
+### 11.6 Events for tests
+
+`Jobs::idle()` is a future that resolves when no job runs and no waiting job is due at the clock's time. It is the Rust side of `jobs.idle()` of part 3b.
+
+## 12. Logging
+
+### 12.1 What the crates use today
+
+- Every crate logs through the `tracing` crate (0.1, a workspace dependency), at about 140 places. No crate uses `log`, `println!` or `eprintln!` for a log line.
+- Spans exist for a connection, a `sub`, a `write`, an aggregate, a migration run, a build step and a hook call (`debug_span!("hook", collection, hook, duration_us, outcome)` in `crates/ferrobase-js/src/lib.rs`). A span's result fields are declared empty and recorded at the end.
+- The writer thread and the blocking pool take the caller's span on (`WriterCommand` carries a `Span`; `blocking` uses `span.in_scope`).
+- Only the binary installs a subscriber (`init_tracing` in `crates/ferrobase/src/main.rs`): `tracing_subscriber::fmt()` to stderr, a filter from `RUST_LOG`, a line when a span closes.
+- A hook's `console.log` is one `info` event with the target `ferrobase::hook`.
+
+So Ferrobase is on `tracing` already. The omnidoc Rust port has these conventions (its `README.md`, `docs/DEPENDENCIES.md`, `crates/omnidoc-cli/src/log.rs`, `crates/render/src/trace.rs`, `crates/testlog`): a library crate only emits events and spans, and the binary installs the subscriber; each call that does work opens a span named `<product>.<operation>` with fields; a worker thread carries the dispatcher and the span of its caller (`TraceContext`); the subscriber is global, because a scoped one can lose the events of a thread that reaches a call site first; the command line has a text format and a JSON format (`--log-format json`, with the current span and the span list); a test-support crate collects the events of a closure.
+
+### 12.2 What changes
+
+1. **The JS `log` API makes `tracing` events.** `log.debug/info/warn/error(context, message, extra)` is one event at that level, with the target `ferrobase::server_code` and three fields: `context` (a short dotted text that stays the same for one call site, such as `notes.notice`), `message`, and `extra` (the JSON text of the third argument, at most 8 KiB; longer text is cut and the event gets `extra_cut = true`). `tracing` has no field names at run time, so `extra` is one field. A log call never changes the result of the call that makes it, as the `CONSOLE` glue ensures today. `RUST_LOG=ferrobase::server_code=debug` sets the level for server code alone.
+2. **Each call runs in a span.** The span is `ferrobase.guard`, `ferrobase.before`, `ferrobase.before_commit`, `ferrobase.after` or `ferrobase.job` (part 3b adds `ferrobase.route`), at level `info` for a job and `debug` for a hook. It replaces the `hook` span. Its fields:
+
+| Field | Value |
+|---|---|
+| `package` | `app` in 3a |
+| `kind` | `guard`, `before`, `before_commit`, `after`, `job` |
+| `collection`, `operation` | for a hook |
+| `job`, `job.id`, `attempt` | for a job |
+| `request_id` | below |
+| `user.id` | the caller, when there is one (the name of the connection span's field) |
+| `seq` | for an `after` hook |
+| `depth` | the depth of the hook chain |
+| `build_id` | the build of the code that runs |
+| `duration_us`, `outcome` | recorded at the end: `ok`, `rejected`, `error`, `timeout`, `out_of_memory`, `recreated`, `abandoned` |
+| `reason` | for `timeout`: `call`, `turn` or `load`; for `recreated`: `thread_abandoned`, `thread_ended` or `panic` (a call on a shared thread whose thread ended) |
+
+3. **The request id.** The server makes a ULID for each entry: a client's `write` frame (also recorded on the `write` span) and a job run. The hooks of a batch and the `after` hooks of its commit have the id of the write. A job run has its own id, and its span has `enqueued_by`: the request id that `_jobs.origin` holds.
+4. **Threads.** A call message to a runtime carries a `TraceContext` (the caller's dispatcher and span), as in omnidoc. The runtime thread enters the `TraceContext` and the span of a call at each turn of that call, and leaves them at the end of the turn. So an event of server code has the span of its call, and above it the `write` and `connection` spans, and two calls that take turns on one shared thread never log in the span of the other. `TraceContext` is a small type in `ferrobase-js`.
+5. **Levels of the runtime's own events.** A rejection: `debug` (it is a normal answer). A throw in server code, a time-out, the memory limit, a dropped `after` run, a lost `after` run (`after_hook_lost`), an abandoned thread (`runtime_thread_abandoned`), a call runtime whose table differs (`registration_differs`), a runtime that is kept aside (`runtime_kept`, `kept_runtimes_full`), a job that failed for good: `error`. A failed job attempt, a recreated runtime (with `kind` and `calls`), `floating_promise`, `hooks_slow`, a full queue (`runtime_queue_full`: at most one event in each 10 s of the pool's timer, with `refused`, the count of the writes refused since the event before; a count that waits is logged at the end of its period, or when the pool stops), a failed load of a call runtime (`call_load_failed`), `unclean_stop`, `reads_stopped`: `warn`. A swap and a load: `info`.
+6. **No values of records.** A span and an event of the runtime hold names, ids, counts and codes, never a field value, as the `hook` span today. What an app puts in `extra` is the app's choice.
+7. **JSON output.** `serve --log-format text|json` (default `text`). JSON is one object for each event, with the current span and the span list, as `omnidoc-cli` writes it. `tracing-subscriber` gets its `json` feature. The filter lets the spans of Ferrobase pass, so an event has their fields. As in the text format, the end of a span is one object with the fields that the span records at its end (`duration_us`, `outcome`, `reason`); in JSON this is so for each span of Ferrobase, also one below the level of `RUST_LOG` (review 6 of 3a, item 1).
+8. **Tests.** A test-support module collects events with their fields and spans, in the way of `omnidoc-testlog` (also its second dispatcher, so that a call site is not set to "never" by a thread with no subscriber).
+
+### 12.3 Stack traces
+
+- An error of server code is logged with its stack. Rust maps each frame of the QuickJS stack through `server/index.js.map` to the TypeScript file, line and column, relative to the app. A frame with no mapping stays as it is.
+- The pool reads the map one time for each generation. A map larger than 16 MiB does not stop the start: the stacks of that generation stay unmapped, and one `warn` event `source_map_too_large` names the size (the ruling after review 5 of 3a). The same is true for a map with more than 4 tokens for each byte of its bundle; the event names the count (review 6 of 3a, item 3). The map reader is the crate that Rolldown already brings (`oxc_sourcemap`), when its lookup is enough; the plan's first task checks that.
+- The positions of registration errors (section 6.1) and the stored `error` of a job use the same mapping.
+
+### 12.4 Not in 3a
+
+Sentry and the log table in SQLite (part 1e). They are layers on the same subscriber; the events and fields above are what they will get.
+
+### 12.5 Names of the spans that exist
+
+The spans of today have short names (`write`, `connection`, `web_build`). Part 3a does not rename them. The new spans use `ferrobase.<kind>`.
+
+## 13. Limits and settings
+
+Each limit is a field of a new `ServerCodeSettings` in `Settings` (`crates/ferrobase/src/lib.rs`) and a flag of `serve`. The configuration file of part 1e will read the same names. The type is not named `RuntimeSettings`: `ferrobase_js::RuntimeSettings` (the limits of one runtime) has that name, and two public types with one name in two crates are a source of wrong imports.
+
+| Setting | Default | Flag |
+|---|---|---|
+| Write runtimes | CPU cores less the shared threads, at least 2 | `--write-runtimes` |
+| Shared threads | A quarter of the CPU cores, at least 1 | `--shared-threads` |
+| Memory of one write runtime | 128 MiB | `--runtime-memory-mb` |
+| Memory of the runtime of one call on a shared thread | 16 MiB (the owner, 2026-12-07; owner decision, 2026-12-10) | `--shared-call-memory-mb` |
+| Total memory of the call runtimes of one shared thread; the places of a thread are this total divided by the memory of one call | 2 GiB, which gives 128 places (owner decision, 2026-12-10) | `--shared-thread-memory-mb` |
+| JS of one call with no `await`, on a shared thread (the turn limit) | 1 s | `--shared-turn-limit-ms` |
+| Idle runtimes kept on one shared thread | 0 (owner decision, 2026-12-10) | `--shared-idle-runtimes` |
+| Write runtimes that server sessions hold at one time | half of the write runtimes, at least 1, and always below the write runtimes (0 for 1 write runtime; 0 refuses a bundle with jobs or `after` hooks) | `--server-sessions` |
+| `after` runs at one time | half of the places | `--after-hook-concurrency` |
+| Load of the bundle in one runtime, also in the runtime of a call | 5 s | `--runtime-load-limit-ms` |
+| `before` hooks of one record, together (the record limit) | 100 ms | `--hook-limit-ms` |
+| `beforeCommit` hooks of one collection in one transaction, together (the commit limit) | 100 ms | `--before-commit-limit-ms` |
+| All `before` and `beforeCommit` hooks of one transaction (the transaction limit for hooks); also all guards of one batch, with their own count | 5 s | `--transaction-hook-limit-ms` |
+| Guards of one op, together | 100 ms | `--guard-limit-ms` |
+| `after` hook, job step (and route, 3b) | 10 s | `--call-limit-ms` |
+| `db.transaction` | 1 s | `--transaction-limit-ms` |
+| Hook depth | 8 | `--hook-depth` |
+| Waiting write sessions | 1,000 | `--runtime-queue-limit` |
+| Wait of a write session | 5 s | `--runtime-queue-wait-ms` |
+| Backlog of `after` runs | 10,000 | `--after-hook-backlog` |
+| Jobs at one time | 4 for each shared thread, at least 1 | `--job-concurrency` |
+| Job attempts | 5 | `--job-attempts` |
+| Retry delay: first, and largest | 10 s, 1 h (a first delay above the largest is refused at start) | `--job-retry-base-ms`, `--job-retry-max-ms` |
+| Failed jobs kept | 7 days | `--failed-job-retention-days` |
+
+Constants: 8 runtimes kept aside in one process (section 7.4); 10,000 records for one `db.find`; 256 KiB for a job payload; 8 KiB for `extra` and for a stored job error; one fifth of the transaction limit for hooks for the event `hooks_slow`.
+
+The table has 25 flags. `--runtime-pool-size` does not exist. A total that is smaller than the memory of one call is refused at the start. Each count has a largest value. A given value above it is refused at the start with the name of its flag (review 6 of 3a, item 2); a default that follows other values is clamped to it (review 7 of 3a, item 5): write runtimes 1,024; shared threads 256; idle runtimes 1,024; `after` runs at one time 1,000,000; waiting write sessions 1,000,000; backlog of `after` runs 10,000,000; jobs at one time 100,000; job attempts 100 (the largest `attempts` of `jobs.define`). The write runtimes that server sessions hold must be fewer than the write runtimes, so that one write runtime always stays free for the writes of clients (review 6 of 3a, item 4). The default follows that rule, so `--write-runtimes 1` gives 0 server sessions. 0 server sessions is allowed, but only for a bundle with no job and no `after` hook: their writes with hooks would all get `server_busy`, so the start and a reload refuse such a bundle with 0 server sessions, with a message that names `--write-runtimes` and `--server-sessions` (review 8 of 3a, item 3). A given `--server-sessions` at or above `--write-runtimes` is refused, with a message that names the two flags; `PoolSettings` refuses the same settings (the ruling of review 7 of 3a, item 6). On a machine with 2 cores the defaults give 2 write runtimes and 1 shared thread: 3 threads. `ferrobase build` checks a bundle with 1 write runtime and 1 shared thread: two loads, so `registration_differs` has two tables to compare.
+
+Section 8.7 says how the hook limits and the limit of `db.transaction` relate.
+
+**The writer** has one more setting, a field of `Settings` beside the retention settings and not of `ServerCodeSettings` (section 8.10):
+
+| Setting | Default | Flag |
+|---|---|---|
+| The ceiling of the WAL file, above which the writer stops the reads that run | 256 MiB | `--wal-ceiling-mb` |
+
+## 14. Errors and codes
+
+### 14.1 In JS
+
+A primitive throws a `FerrobaseError`: an `Error` with `code`, `message`, and `field` and `reason` when they apply. The codes of a database call are those of `WriteError::code` and `QueryError::code` (`not_found`, `invalid_row`, `conflict`, `rule_denied`, `unknown_collection`, `invalid_expression`, `invalid_order`, `too_many_rows`, `storage`). New codes for server code:
+
+| Code | Meaning |
+|---|---|
+| `rejected` | Made by `reject(code, message, { field })`; `reason` holds the app's code |
+| `unavailable_here` | The primitive does not work in this place: at load, in the writer scope, `sql` on `db.as(user)`, a registration after the load |
+| `forbidden_sql` | The authorizer refused a raw statement |
+| `unknown_job` | `jobs.enqueue` with a name that is not defined |
+| `transaction_closed` | A call on a `tx` after its transaction ended |
+| `server_busy` | A record write or `db.transaction` of a job, an `after` hook or a route needed a write runtime for its hooks, and none was free in time (section 7.5); or the writer stopped a read of the call to free the WAL (section 8.10). An uncaught `server_busy` fails the call: a job runs again later |
+
+### 14.2 What a client sees
+
+`ErrorBody` (`crates/ferrobase-sync/src/protocol.rs`) gets two optional keys, `field` and `reason`. The protocol version becomes 6. It follows version 5, which the null logic work takes (`docs/specs/2026-12-04-null-three-valued-logic-design.md`, section 6). There is no reader for version 5: an older client gets `unsupported_protocol`.
+
+```json
+{ "t": "writeResult", "id": "w1", "ok": false,
+  "error": { "code": "rejected", "reason": "last_owner", "message": "A project needs one owner", "field": "role" } }
+```
+
+| What happened in a guard, a `before` hook or a `beforeCommit` hook | `code` for the client | `message` | Stored with the write key |
+|---|---|---|---|
+| `throw reject(code, message, { field })` | `rejected`, with `reason` and `field` | the app's message | yes |
+| An uncaught forbidden error (`authorize`, or a write of `db.as(user)`) | `rule_denied` | "this write is not permitted" | yes |
+| Any other throw, a wrong return value, a depth above 8, a late change (9.3), the memory limit | `server_error` | "the server could not do this write" | no |
+| A hook limit ended: the record limit, the commit limit, the transaction limit for hooks, or a guard limit (sections 8.7, 8.9) | `hook_timeout` | "the server could not do this write in time" | no |
+| No write runtime in time (7.5), or the read of the `old` records was stopped (8.10) | `server_busy` | "the server is busy; send the write again" | no |
+
+- **The shape of a validation error.** An `invalid_row` of the server also gets `field` when one field is at fault (`WriteError::InvalidRow` gets an optional field name; today the name is only in the message). So a rejection and a validation error have one shape: `code`, `message`, `field`. The client's `FerrobaseError` gets `field` and `reason`, and a form puts an error with a `field` on that field. A `conflict` of a unique index (`WriteError::Taken`) has `field` when the index has one field; for an index on several fields it has no `field`, and the message lists the fields. Its message names no record and no value.
+- **The client's retry of a write.** A refusal that is not stored and that load can clear, `server_busy` and `hook_timeout`, makes the client send the write again with its key, with the wait of `rate_limited` (1 s, doubled each time), 5 times at most in a row; then the app gets the error. `server_error` is not stored either, but the client does not send the write again: a hook that throws throws again, and retries would only delay the app's error (a ruling, 2026-12-10). The app can send it again with a new write.
+- **No detail for a server error.** The client's message is fixed text. The full error, with the mapped stack, is an `error` event in the hook's span (section 12). This changes the thin slice, which sent the thrown message to the client.
+- The code `hook_rejected` is removed. `WriteError::HookRejected` and `HookPanicked` become `Rejected { reason, message, field }` and `ServerError`. `STORED_CODES` gets `rejected` in the place of `hook_rejected`; `is_decided` is false for `ServerError`, `HookTimeout` and the new `Busy`.
+- An `after` hook and a job have no client: their errors go to the log only.
+- **A read that the writer stopped** (section 8.10) answers its `sub`, `keys` or `agg` frame with an `error` frame whose code is `server_busy`. The client sends the frame again; the app sees an error only after 5 such answers in a row for one frame.
+
+## 15. Security
+
+### 15.1 The trust model
+
+Package code is **trusted with the data and bounded in resources**. It has full authority over the database: the sandbox does not protect the data from the code that the owner of the instance installed. The sandbox protects the server from that code's mistakes: a loop, a leak, a slow call.
+
+### 15.2 What server code can and cannot reach in 3a
+
+| Can | Cannot |
+|---|---|
+| Every collection, through records or raw SQL | The file system |
+| The job table, through `jobs.enqueue` only | A process, the environment, a signal |
+| The log | The network (`fetch` throws in 3a; no socket API exists) |
+| The clock and a random source | The schema (no DDL, no `PRAGMA`, no `ATTACH`) |
+| Its own memory, up to the limit | The tables of the server (`_meta`, `_writes`, `_tombstones`, `_jobs`, `_migrations`) by raw write, and the columns `_seq` and `_version` |
+| | The memory of another runtime, the JS objects of another call, and Rust memory |
+| | The writer for longer than its limits |
+
+Two calls on one shared thread share the thread and its total of memory (the places), and nothing of JS: each has its own runtime and heap. This is a limit of resources, not of data: server code is trusted (section 15.1).
+
+
+- The only way out of the sandbox is a primitive, and each primitive is a Rust function with its own checks.
+- A build never runs code of `node_modules` on the host (part 5a); the server bundle does not change that. The build runs no install script; a package that has one gets a warning, and a package with a native addon is refused (section 5.3).
+- The server bundle and its source map are never served (section 5.4). A web module cannot import server code (section 5.1).
+- A value never becomes SQL text: `where` is a filter of the builder functions or the filter JSON, the server parses it to the filter tree with bound values (section 6.10), and `sql` is a template with bound values (section 6.5).
+
+### 15.3 The checks: the safe path is the short path
+
+Full authority is the default in hooks and jobs, because that code acts for the system: it allocates numbers, restates totals, cleans up. When code acts **for a person**, it says so in one word, and the rules of that person then apply to everything it does.
+
+```ts
+// Acts for the caller. Every read and write obeys the caller's rules. One name, no rule copied.
+const mine = await db.as(user).find('drive/items', { where: eq(fields['drive/items'].folder, folderId) })
+await db.as(user).update('drive/items', id, { name })
+
+// The same work with full authority needs a check by hand, and a second check for the write.
+// It is longer, and it is wrong when a rule changes:
+const item = await db.get('drive/items', id)
+if (!item || item.owner !== user.id) throw reject('forbidden', 'Not yours')    // a copy of the rule: do not do this
+
+// When full authority is needed for the work, but the caller must be permitted, one line:
+await authorize(user, 'update', 'drive/items', item)
+await db.sql`UPDATE drive_items SET size = ${size} WHERE id = ${item.id}`
+
+// A choice in the code, with no throw:
+const canShare = await can(user, 'update', 'drive/items', item)
+```
+
+- `db.as(user)` cannot grant more than the user has: it is the client's own code path (section 10.2).
+- `authorize` throws the same error that a refused client write gets, so a caller cannot tell the two apart.
+- A guard fails closed (section 9.1). A hook that returns a wrong value fails the write (section 9.2).
+- In a route (3b) the order is reversed, because a route always acts for its caller: `ctx.db` is `db.as(caller)`, and full authority is the longer `ctx.admin.db`.
+- `db.as(user)` takes the role that the `user` object holds. Code that reads a user from `users` gets the current role; a `ctx.user` has the role of its connection, as rules have today.
+
+## 16. Proof
+
+Rules for every test of 3a: no test asserts an upper bound on elapsed time; no test polls with a deadline; a test waits on an event (`Pool::settled()`, `Jobs::idle()`, a commit, a log event, a gate that the test opens). No test sleeps. Time limits are tested with small settings and with code that never ends, or with an injected timer that only the test moves (`HookTimer`, `start_with_timer`, a test clock), so the result does not depend on the speed of the machine. A check that passes because a step did not run is a failed check.
+
+### 16.1 Rust tests of the pool (`crates/ferrobase-js`)
+
+- Load: a good bundle; a throw at load; a registration for a collection that does not exist, with the mapped source line; a registration after the load; a primitive at load; two runtimes with different tables.
+- The engine facts (section 21, risk 9; facts file, sections 12 and 13): Rust holds the resolve function of a promise and resumes one call at a time; `idle()` returns at a job that throws; a runtime drops with the jobs of its queue and runs none; a clean call leaves no object after the drop of its context, and a leftover is seen in the object count; the memory limit of one runtime does not touch another runtime of the thread; the first context of each runtime has `DOMException`.
+- The engine with a runtime for each call: a job that a stopped call left never runs, in no other call; the guard at the end of a call keeps a runtime with a leftover value and logs `runtime_kept`, and the process does not abort (the abort itself is tested in a child process); the memory limit of a call ends only that call, for the two forms of the thrown value; a call above the places of its thread waits; the interrupt of one call does not stop another call.
+- Isolation: module-level state stays on one write runtime and is not seen on another; a recreated runtime has fresh state; a call on a shared thread starts with empty module state; two calls at one time on one shared thread do not see the globals of the other.
+- Limits: `for (;;) {}` in each kind of hook gives its time-out and a recreated write runtime; `for (;;) {}` in a job gives the time-out of the turn limit, and no recreation; `await new Promise(() => {})` fails at once as a call that can never end, also while another call waits on the same shared thread; a hook that fills memory gives the memory error and a recreated runtime; a job that fills memory ends alone, and a call that waits on the same shared thread goes on; a call whose deadline passes does not stop the call that runs; the next call on the pool works.
+- The queues: with every write runtime held by a gate, a write session beyond the queue limit gets `server_busy` at once; client sessions and server sessions get a write runtime in arrival order; server sessions hold at most their number of write runtimes, and those that wait do not count in the queue limit; `after` runs take at most their share of the places; an `after` run beyond the backlog is dropped with its `error` event.
+- Server sessions: a hooked write of a job runs its hooks on a write runtime and never sees the module state of the job; a write with no hooked collection takes no write runtime; no write runtime in time throws `server_busy` in the job; a transaction of a job takes its write runtime before the writer (the lock order of section 8.2); two calls on one shared thread have each their own writer scope.
+- The watchdog: a native loop on a shared thread abandons the thread, answers each call of the thread (the call that ran: `abandoned`; the others: `recreated` with `thread_abandoned`), and a new thread serves the next call.
+- The swap: a call that a gate holds ends on the old generation while a new call runs the new code; a refused bundle changes nothing.
+- The source map: a throw three calls deep in a TypeScript fixture is logged with the right files and lines.
+- The pool model: the tests of subject 4 and subject 5 of section 7.8, for the hybrid: a loop and the memory limit on a shared thread end no write session; a write session gets its runtime while each place is taken; a cut call runs no JS and makes no request after the cut; a cut call in the writer scope frees the writer after one statement at most, for a hook and for a `db.transaction` of a job.
+
+### 16.2 Rust tests of the write path (`crates/ferrobase-data`, `crates/ferrobase-sync`)
+
+- The existing tests of `apply` and `write_batch` pass with `Authority::User` and a session of no hooks.
+- With a scripted `HookSession` (no JS): the order of rule, type check, hook and statement; a `Timeout` in the middle of a batch rolls back and the writer serves the next command; depth 9 fails; a late change of `beforeCommit` fails.
+- **The hook limits**, each with small settings and a scripted hook that never ends, so that the event names the limit: the record limit (`limit = record`); the commit limit (`limit = commit`); the transaction limit for hooks, with a record limit that is larger (`limit = transaction`); the limit of `db.transaction`, with hook limits that are larger (`limit = db_transaction`); the guard limits. A batch of 500 inserts with one `before` hook on each row passes with the default settings, and each record gets a new record limit (the scripted session reads the deadline of each call). The event `hooks_slow`.
+- **Back-pressure:** with a gate that holds one transaction in a hook, N write sessions wait for the writer, the next session beyond the queue limit gets `server_busy`, a write with no hook commits after the gate opens, and no refusal is stored with a write key.
+- **Filters:** for generated filters, the builder form and the JSON form give the same records through `db.find`, and the same records as a `sub` with that `where`. Each row of the table in section 2 of the null logic spec gives no match through `db.find`, with full authority and with `db.as(user)`. A null literal in each comparison and in the list of `inList` is refused with `invalid_expression` and the hint, in the two forms. A filter with a field reference of another collection is refused. `tsc` on a fixture refuses: a field that does not exist, `gt` on a `bool`, a null value operand, and a filter of another collection.
+- **A reject in the middle of a batch:** ops 1 to 3 of 5 pass, the hook of op 4 rejects: no row of the batch is stored, no `Commit` is sent, the refusal is stored with the write key, and the same key gives the same answer with no hook call.
+- **A differential test of authority:** for generated rules, users and rows, `db.as(user)` (through the JS API) and a client `write` frame give the same result for each op, and `can` gives the answer that the write then proves.
+- Raw SQL: a write feeds a subscription; it fires no hook; the authorizer refuses each forbidden statement; `db.sql` with a string argument throws.
+- **The writer and the disk** (section 8.10): the server's writer has `synchronous = NORMAL` and the default automatic checkpoint; a database that was closed in order keeps its id at the next open; a database that was not closed in order gets a new id, and a client that reconnects gets `resumed: false` and snapshots; `serve` keeps the id over a `SIGTERM` and changes it over a kill; a read that holds the WAL above a small ceiling is stopped with `server_busy`, and the WAL file goes back below the ceiling; a client sends a stopped `sub` again and its load ends well. The facts of SQLite that the ceiling uses each have a test.
+
+### 16.3 An app with real hooks
+
+- `example/server/index.ts` gets real server code for the notes app: a `before` hook that trims the title and rejects an empty one with `field: 'title'`; a guard that rejects a note whose `author` is not the caller's author row; a `beforeCommit` hook that keeps a note count on the author; an `after` hook that logs; a job. The Playwright tests of the example show the field error on the form.
+- A fixture app for the Rust tests (`crates/ferrobase-js/tests/fixtures/boards`) has the cases of the survey: fill a secret on create; compute a field from another; refuse to remove the last owner; reject a folder move that makes a cycle (a recursive CTE); allocate a card number for each project; refuse to delete a posted entry; restate an entry in `beforeCommit`; enqueue a job in a `before` hook. Each case has a test that goes through the sync server with a real client frame.
+- A fixture with an npm module that is pure JavaScript. A fixture with a Node built-in, and one fixture for each of the five checks for a native addon (section 5.3): each fails the build, and the error names the module and the check. A fixture with a package that has only a `postinstall` script: the build passes, and the warning names the package and the script.
+- A fixture whose server code imports a value from a schema file fails the build with `server_imports_schema`. A fixture with a stale `ferrobase-fields.ts` fails with `server_fields_stale`. The server bundle of the example holds no code of `@ferrobase/client/schema` (a test reads the source map's list of sources).
+
+### 16.4 Fault tests
+
+| Fault | What the test proves |
+|---|---|
+| A hook that never ends | `hook_timeout`; the transaction is rolled back; the writer serves the next write; the write runtime is recreated |
+| A loop in a job | The job fails with `timeout` (the turn limit); the other calls of its runtime end well; a client write with a hook commits while the loop runs |
+| A job that uses all memory of its runtime (16 MiB) | That job: `out_of_memory`, one attempt. Each other job and `after` run on the thread goes on and ends as it would alone. No client write fails |
+| A native loop in a job | The thread is abandoned; the job counts an attempt; the other calls of the thread end as `recreated` (a job: one attempt; an `after` run: `after_hook_lost`); a new thread serves the next call; a client write commits |
+| A recreation while a job has a transaction open | The transaction rolls back; the writer serves the next write; the job runs again |
+| A stop that was not clean | The next start writes a new database id; a client that reconnects takes snapshots (section 8.10) |
+| A hook that uses all memory | `server_error`; the same three facts |
+| A reject in the middle of a batch | Section 16.2 |
+| A stop between the commit and an `after` hook | A gate holds the `after` backlog; the test commits, drops the server and opens the database again: the row is there; the `after` run never happens; a job that the same transaction enqueued runs one time |
+| A stop while a job runs | A gate holds the job inside a database call; the test drops the server and opens again: the job runs again with `attempts` 2 |
+| A job that fails 5 times | With a test clock: five runs at the stated delays, then `failed`, the `error` event, and no sixth run |
+| Two enqueues with one key | One row while the first waits; a second row when the first runs |
+| A random script of enqueues, failures, stops and clock moves (a property test) | Each enqueued job whose transaction committed ends as done or `failed`; no job of a rolled-back transaction runs; no job runs more than its attempt limit |
+
+### 16.5 Logging
+
+A test collects the events of one client write with a `before` hook that calls `log.info`: the event has `context`, `message` and `extra`, and is inside `ferrobase.before`, `write` and `connection`, with the fields of section 12.2.
+
+## 17. Changes to the overall design
+
+The owner accepted each change on 2026-12-06. The edits are made in `docs/specs/2026-11-30-ferrobase-design.md`. This section is the record of what changed, and where.
+
+| # | The overall design said | It says now | Where |
+|---|---|---|---|
+| 1 | Logs and jobs are in a separate SQLite file | Logs are in a separate file. The job table is in the main database, so that an enqueue is part of the transaction of its write | Section 4, "Storage" |
+| 2 | Jobs belong to the data core and to part 1e | Jobs are in part 3a, and cron is in part 3b | Section 3 (parts 1 and 3); section 4, "Other services"; section 12, the row of 1e |
+| 3 | Jobs and cron are declared in the manifest | They are registered by calls while the server entry loads | Section 6, "Extension points" |
+| 4 | The server makes no id | A client's write brings its own id. Server code makes an id with `newId()` | Section 4, "Row ids" |
+| 5 | There are no generated type files | None for the client. Server code has one generated declaration file, with a companion module of field references | Section 4, "Schema and migrations" |
+| 6 | Validation starts with the row rule | A `guard` hook runs before the transaction, and so before the row rule | Section 4, "Validation" |
+| 7 | The WinterTC globals, with no exception | They come in part 3b. `fetch` and the timers throw while a transaction is open | Section 6, "Package server code" |
+| 8 | Each package's server code is one module | Until sub-project 4 there is one directory, `<app>/server/`, treated as one package | Section 6, "Runtime pool" |
+| 9 | (Part 5a) `ferrobase build` and `serve --prebuilt` write and load the web output only | They write and load the server bundle too, under the same build id | Section 6, "Package server code". Sections 5.4 and 5.5 of this spec replace the sentences of the 5a spec |
+| 10 | (The thin slice) a thrown message goes to the client as `hook_rejected` | A rejection is `reject(…)` with the code `rejected`. A plain throw sends no detail. `hook_rejected` is removed | Section 6, "Extension points" |
+| 11 | `log` sends warnings and errors to Sentry; logs go to stderr and to SQLite | Sentry and the log table in SQLite wait for part 1e. Part 3a writes `tracing` events to stderr | Section 6, "Logging, debugging, and tests"; section 10, "Operations" |
+| 12 | A listener connection is pinned to one runtime and keeps its state in JS memory | The same text, marked as a question for part 3c (section 20) | Section 6, "Extension points" |
+
+The owner's answers to section 18 changed four more places of the overall design:
+
+| # | The overall design said | It says now | Where |
+|---|---|---|---|
+| 13 | A batch runs its hooks under one time budget for the batch | A limit for each record (100 ms) and a larger limit for all hooks of the transaction (5 s) | Section 6, "Extension points" |
+| 14 | A dependency with an install script does not work, and the build gives an error | The error is for a Node built-in and a native addon. An install script alone is a warning. npm modules that are pure JavaScript are confirmed | Section 6, "Package server code" |
+| 15 | Async with tokio (no word about the calls on one runtime) | One call or many calls at a time on a runtime: the first task of part 3a measures, and the owner chooses | Section 6, "Runtime pool" |
+| 16 | The database primitive has the same query shape as the client | The same, and a filter uses the builder functions of client code | Section 6, "Primitives" |
+
+The owner's decisions of 2026-12-07 change two more places. The last task of plan 2 makes these edits with the others:
+
+| # | The overall design said | It says now | Where |
+|---|---|---|---|
+| 17 | (Row 15) one call or many calls at a time on a runtime: the owner chooses | Two kinds of runtime: write runtimes run the hooks of one write at a time; each other call gets its own runtime, and many such runtimes take turns on a shared thread | Section 6, "Runtime pool" |
+| 18 | SQLite in WAL mode, with no word about the wait for the disk | The writer does not wait for the disk at each commit (`synchronous = NORMAL`). A power loss can lose the last commits; after a stop that was not clean the server writes a new database id, and each client takes snapshots | Section 4, "Storage" |
+
+Not edited: the protocol version of the overall design (4). The null logic work changes it to 5, and part 3a changes it to 6 when it is built. "No debugger in v1" has no conflict: mapped stack traces are what the design asks for.
+
+## 18. Decisions of this spec
+
+The dialogue did not fix these. The owner answered each one on 2026-12-06. Each has the reason and the cost if it is wrong. The status is one of: **accepted** (as it was written), **changed** (the row has the new text, and what it replaced), **open** (until the first task of the plan). In the column "Reason", a decision with a number and no section is a row of section 4.
+
+| # | Decision | Reason | Cost if wrong | Status |
+|---|---|---|---|---|
+| 1 | **JS never runs on the writer thread.** The writer drives a hook on a pool runtime and serves its database requests on the open transaction (section 8.2) | A runtime on the writer thread cannot be shared with jobs and routes, and async hooks would need a promise loop inside the writer | The core of 3a: a change moves `HookSession`, `TxServer` and the pool's mailbox | Accepted 2026-12-06 |
+| 2 | **Lock order: a place on a shared thread, then a write runtime, then the writer; a hook chain uses one write runtime** (sections 8.2, 8.4) | The writer never waits for a runtime, so a full pool cannot stop writes, and depth 8 needs no 8 runtimes | A deadlock class comes back; a redesign of the session | Changed 2026-12-07. It replaced: runtime, then writer; the session of a server write was the caller's own runtime |
+| 3 | **The pool is a hybrid: write runtimes (one top-level call at a time, one OS thread each) for write sessions, and for each other call a runtime of its own; many such runtimes take turns on one shared OS thread** (sections 7.1 to 7.5, 7.8) | The measurement of section 7.8: model (b) ends write transactions of other calls; model (a) starves the other calls or needs a thread for each waiting call. The facts of the job queue (facts file, section 13): calls cannot share one runtime | A loop of a call on a shared thread holds the other calls of the thread up to the turn limit; each such call pays a new runtime and a load of the bundle (not measured for a real bundle); more memory for each waiting call; two kinds of runtime to build and to test | Decided 2026-12-07 by the owner, in two steps: first a context for each call in a shared runtime, then, after the facts of the job queue, a runtime for each call (section 7.8). The record of the measurement (2026-12-06 and 2026-12-07): model (b) fails criterion 2 of section 7.8; model (a) with the queue of 7.5 starves the calls that are not write sessions under write load; model (a) with a fair queue runs at most a quarter of them at one time; the hybrid (write sessions on model (a) runtimes, other calls on shared model (b) runtimes) passes criteria 2, 3 and 4 with a writer that does not wait for the disk (criterion 3 with the disk in is not measured), and criterion 1 only with a context for each call on the shared runtimes, on the condition that a transaction of a shared call does not run on its shared runtime (section 7.8; facts file, sections 9 and 10). It replaced: "one top-level call at a time on a runtime" as a fixed rule, and then the open choice between model (a) and model (b) |
+| 4 | **A time-out, the memory limit or a stuck call recreates the runtime** (section 7.4) | QuickJS cannot cancel a suspended async function; a new runtime leaves no state behind | A user who can cause slow hooks causes reloads; the cost is one load of the bundle each time | Accepted 2026-12-06 for a write runtime. Changed 2026-12-07 for a call on a shared thread: a time-out, the memory limit or a stuck call ends only its call (its runtime is dropped); only a panic in a primitive or a thread that ended or was abandoned ends the other calls of the thread (section 7.4) |
+| 5 | **Three hook limits: 100 ms for the `before` hooks of each record; 100 ms for the `beforeCommit` hooks of each collection; 5 s for all hooks of the transaction. Each is wall time with the database calls of the hooks. The guards have 100 ms for each op and 5 s for the batch. `db.transaction` keeps its 1 s from "begun" to the commit, with the hook limits inside it** (sections 8.7, 8.9) | A batch of 500 rows with a hook on each row must pass; one slow record must still fail fast; the writer must have a known longest hold | One transaction can hold the writer for 5 s of hook time, and other writes then wait or get `server_busy`; the cure is a setting | Changed 2026-12-06. It replaced: one budget of 100 ms for all `before` and `beforeCommit` hooks of a transaction |
+| 6 | **The global `db` throws while a transaction of the call is open; a hook uses `ctx.db`, a callback uses `tx`. `can`, `authorize` and `jobs.enqueue` join the transaction** (sections 6.4, 8.6) | A global `db` that joins without a word makes a write of another async branch part of a transaction; one that goes to a reader waits on its own writer | More typing (a helper takes `db` as a parameter); a later change to a joining `db` is compatible | Accepted 2026-12-06 |
+| 7 | **A `before` hook changes `record` in place and returns nothing; a return value is an error** (section 9.2) | One way to change a record; a forgotten `return` cannot lose a change | Code in the style of the thin slice (`return { ...row }`) must be rewritten | Accepted 2026-12-06 |
+| 8 | **`can` and `authorize` take the collection as an argument: `can(user, operation, collection, record)`** (section 6.6). The owner's first form had no collection | A plain record does not tell its collection, and a hidden mark is lost by a spread (`{ ...note }`) | One more argument at each call; a change later is a rename in app code | Accepted 2026-12-06 |
+| 9 | **The check that throws is named `authorize(user, operation, collection, record)`. `can(user, operation, collection, record)` stays** (section 6.6) | An import named `require` can collide with CommonJS tools (TypeScript's TS2441 with CommonJS output, a bundler's `require` detection). `authorize` has no such collision, and the plan needs no proof of the name | A rename before any app code exists | Changed 2026-12-06. It replaced: the name `require` |
+| 10 | **Namespaces for registration: `hooks.guard/before/beforeCommit/after` and `jobs.define/enqueue`** (section 6.1), in the place of a bare `job(…)` | Few names, one form; 3b adds `routes.*` in the same form | A rename | Accepted 2026-12-06 |
+| 11 | **Collections are named by the client address (`notes/notes`)** (section 5.1) | One name for a collection on the client and on the server; no rule for short names is needed before sub-project 4 | Sub-project 4 may want short names inside a package: an addition | Accepted 2026-12-06 |
+| 12 | **Server code writes a filter with the builder functions of client code (`eq(note.owner, id)`, `and`, `or`, `not`, `isNull`, `inList`), on top of the public filter JSON. The JSON form stays accepted. The functions come from `@ferrobase/client/filter`; the field references come from a generated module; the schema module stays out of the server bundle; the three-valued null logic applies, and a null literal is refused** (section 6.10) | One way to write a filter on the client and on the server, with the types of the schema; the JSON stays the one public format | A generated module to keep current (`build` fails when it is stale); the builder functions move to a new module of the client package | Changed 2026-12-06. It replaced: `where` is only the filter JSON |
+| 13 | **`guard` details: it gets `old` from a reader before the transaction, runs before the row rule, and runs inside the transaction for `tx.as(user)`** (section 9.1) | A rule check before the guard is not possible outside the transaction: a rule with `exists` reads the earlier ops of the batch | A guard can see a record that the caller cannot write; a guard is not a data rule (the record can change before the transaction) | Accepted 2026-12-06 |
+| 14 | **`beforeCommit`: one walk in registration order, each hook at most one time, a late change is an error** (section 9.3) | No loop, and a wrong order is found at the first run | An app with two hooks that feed each other must merge them | Accepted 2026-12-06 |
+| 15 | **Foreign-key actions and raw SQL:** a cascaded row fires no `before` hook but is in `beforeCommit` and `after`; a row that only raw SQL changed fires no hook at all (sections 9.2 to 9.4) | SQLite does a cascade inside one statement; decision 5 says raw SQL skips hooks | An `after` hook that keeps an index misses raw writes; the app must do that work beside its raw SQL | Accepted 2026-12-06 |
+| 16 | **`after` runs are dropped, with an `error` event, beyond a backlog of 10,000. An `after` run is also lost when its shared thread ends (`after_hook_lost`)** (sections 7.4, 7.5) | Decision 11: a write never waits for `after` hooks | Lost runs under a burst or beside a faulty call; work that must not be lost is a job | Accepted 2026-12-06; the second sentence added 2026-12-07 |
+| 17 | **The job table is in the main database, with no lease time:** a `running` row at start is waiting again, and the cut run counts as an attempt (sections 11.1, 11.5) | One server holds the data directory; an enqueue must commit with its write | Job writes share the single writer with data writes | Accepted 2026-12-06 |
+| 18 | **`key` is unique for each job name, only among waiting jobs; a done job is deleted; a failed job is kept 7 days** (sections 11.1, 11.2) | "While the first waits" in decision 12; the log has the history | No list of done jobs for an admin screen (sub-project 7 can add a table) | Accepted 2026-12-06 |
+| 19 | **Retry delays 10 s × 2^(n − 1), at most 1 h, with no random part** (section 11.4) | One server, so no herd; tests are exact | Retries against an outside service are in step; a random part is a small addition | Accepted 2026-12-06 |
+| 20 | **Protocol version 6: `field` and `reason` in `writeResult.error`; `hook_rejected` removed; `server_error`, `server_busy` and `rejected` added** (section 14.2) | Decision 8: a rejection has the shape of a validation error, and that shape had no `field` | The client adapter changes in 3a; an optional key under version 5 is the other choice | Accepted 2026-12-06. The number was 5. The null logic work takes 5, and this version follows it |
+| 21 | **The build fails only for a package of the server bundle that has a native addon (five checks), and for bundled code that imports a Node built-in. A package that has an install script and none of those gets a warning that names the package and the script** (section 5.3) | An install script that only prints a text, or that builds an optional part, does not stop a pure package | A package that needs the result of its script fails at run time, after a warning | Changed 2026-12-06. It replaced: each install script fails the build |
+| 22 | **The swap trigger in 3a is `SIGHUP`, and a build with another schema version is refused** (section 7.6) | Part 5d owns the file watch, and sub-project 7 the admin API; a signal needs neither | A second trigger later; none is removed | Accepted 2026-12-06 |
+| 23 | **`<data>/web` becomes `<data>/build`, and `build.json` gets format version 2 with a `server` key** (sections 5.4, 5.5) | Decision 16: one output, one build id | A change of server code alone changes the build id, so web clients reload after it | Accepted 2026-12-06 |
+| 24 | **Raw SQL of server code runs under an authorizer** (section 6.5): no DDL, no `PRAGMA`, no write to a `_` table, `_seq` or `_version` | The overall design asks for the DDL guard; a raw write to `_seq` would break reconnect | A statement that an app needs is refused; the list can shrink | Accepted 2026-12-06 |
+| 25 | **One generated declaration file, `server/ferrobase-env.d.ts`, with its companion module `server/ferrobase-fields.ts`, and the command `ferrobase types`** (sections 6.9, 6.10) | The types of `db` need the list of schemas; the row types stay inferred; the field references need the field names with no import of a schema file | Two files to keep current; `build` warns for the first and fails for the second when it is stale | Accepted 2026-12-06. Row 12 added the companion module |
+
+### 18.1 The decisions of 2026-12-07: the hybrid, and the writer
+
+The column "Who" tells who decided. **Owner**: the owner's own decision; it is binding. **Ruling**: the owner did not answer this question; it has the recommendation of the design draft (Q rows), or a design that the plan writer made for an owner's decision (W and X rows). The owner can change a ruling; the cost is an edit of this spec and of the plan before the task that builds it. Rows 2, 3, 4 and 16 above hold the same decisions in short.
+
+| # | Question | Decision | Section | Who | Cost if wrong |
+|---|---|---|---|---|---|
+| A | The pool model | The hybrid with a runtime for each call on the shared threads (design E of the facts file, section 13.2). It replaced, on the same day, the hybrid with a context for each call (option D of the facts file, section 9.6): a stopped call left its jobs in the one queue of the shared runtime | 7.1, 7.8 | Owner | Row 3 above. A real bundle can need more memory for each runtime than the measured 0.3 to 1.5 MiB; then fewer calls wait on a thread. The way back is a drain of the queue (design A), with the same engine interface |
+| A2 | The memory limit of a call on a shared thread | 16 MiB, a setting. The write runtimes keep 128 MiB | 7.4, 13 | Owner | A job that needs more memory fails with `out_of_memory` until the setting is raised |
+| A3 | A total for each shared thread | Yes: the calls at one time on a thread times the limit of a call stay under a total, and a call above it waits | 7.4, 7.5 | Owner | None known for the rule |
+| A4 | The size of the total, and what "waits" means | 2 GiB for each thread, a setting: 128 places. The reason: the worst case of one thread is then 2 GiB, and the measured memory of 128 waiting calls is 35 to 190 MiB. A job waits as a row, an `after` run in its backlog; no call of 3a gets `server_busy` for a place; a route of 3b gets it after a wait that the 3b spec sets. No setting for a count of calls beside the total | 7.4, 7.5, 13 | Ruling | 128 calls for each thread are half of the 256 of the first decision: with S shared threads only 128 × S slow calls wait at one time. On a machine with little memory, 2 GiB for each thread is too much when many calls fill their heaps at one time. The cure is the setting. Owner decision, 2026-12-10: the default stays 2 GiB |
+| A5 | The guard at the drop of a runtime | The engine drops its JS values and the context, and reads the object count when the queue is empty. Not 0: the runtime is kept aside, counted and logged (`runtime_kept`), never dropped; on a shared thread it holds a place. A stopped call with jobs in its queue is dropped with no read | 7.4 | Ruling | A leftover in a stopped call that left a job aborts the process: the count cannot tell it from the jobs. The tests of the engine hold that a stopped call leaves no value |
+| A6 | The bound on kept runtimes | 8 for the process, a constant. At the bound: the event `kept_runtimes_full` and an orderly stop with a failure status | 7.4 | Ruling | A defect of the engine that leaves a value at each call stops the server after 8 calls, again after each start. Without the bound the process would lose memory with no end |
+| A7 | A panic in a primitive on a shared thread | As before: the thread ends with each of its call runtimes, and each started call ends `recreated` with the reason `panic` | 7.4 | Ruling | One defect in a primitive ends up to 128 calls. To end only the call of the panic, the Rust state of the thread must be proved good after a panic |
+| A8 | `FinalizationRegistry` and `WeakRef` in server code | They stay. A callback is a job of the runtime of its own call | 7.3 | Ruling | None known: a clean call with a registry leaves no object (facts file, section 13.1, J16) |
+| A9 | The criteria of section 7.8 with a runtime for each call | 1: true by the construction, with tests. 2: true for client write sessions (measured for the hybrid), and the memory limit of a call ends no other call (measured: facts file, section 13.5). 3 and 4: measured for a context for each call (1.03 times; 99 %), not measured for a runtime for each call; the set-up ratio is 1.01 to 1.19 | 7.8 | Ruling (the reading of the measurements) | The cost of a call with a real bundle is higher than the ratio says; Task 12C of the plan measures it and stops for the owner |
+| Q1 | Which call runs where, and who says so | Fixed by the kind of the call, in Rust: a write session on a write runtime; an `after` run, a job and a route on a shared thread. The app declares nothing | 7.1 | Ruling | A job that needs the isolation of a write runtime cannot get it until an option of `jobs.define` is added |
+| Q2 | Where jobs and `after` runs go | The shared threads | 7.1, 9.4, 11.3 | Owner | A job or an `after` run waits behind a loop of another call up to the turn limit, and ends when its thread ends |
+| Q3 | `db.transaction` in a call on a shared thread | Permitted. Its hooks run on a leased write runtime. Criterion 2 of section 7.8 then holds for client write sessions only | 8.5 | Owner | Under a call that loops, the transactions of other calls on its shared thread roll back, and the writer is held up to 1 s each time |
+| Q4 | A record write with hooks from a call on a shared thread | It takes a server session: a write runtime for its guards and hooks, only when a client batch of the same ops would take a session. `db.transaction` takes its session before its command goes to the writer | 8.4, 8.5 | Ruling | Each hooked write of a job waits for a write runtime; a hook does not see the module state of the job |
+| Q5 | The queue of the write runtimes for server sessions | One queue in arrival order; at most half of the write runtimes for server sessions; those that wait do not count in the 1,000; a wait until 5 s or the end of the call, then `server_busy` in JS | 7.5 | Ruling | With a cap that is too small, jobs with hooked writes are slow; with one that is too large, client writes wait. The two values are settings |
+| Q6 | Deadlock and starvation | The lock order of section 8.2; the wait for "begun" ends with the call | 8.2, 8.5 | Ruling | A deadlock stops each write that needs a hook; a test holds the order |
+| Q7 | A new runtime for each call, or runtimes that are used again | A new runtime and a new load for each call (the owner). Reuse stays behind the same setting, now for idle runtimes (`--shared-idle-runtimes`), default 0: a runtime of a call that ended clean, with its context, serves the next call with no load; an idle runtime is inside the places of its thread and is dropped when a call needs its place (a ruling: the reuse of the first decision, moved from a context to a runtime). A real app bundle is measured before reuse becomes a default | 7.3, 7.5, 13 | Owner; Ruling for the idle runtimes | Each call on a shared thread can cost milliseconds of load for a real bundle (measured for a made bundle of 153 KB: 4.7 ms on macOS, 19 ms on the Linux machine) |
+| Q8 | The promise about module state | One promise for all code: a cache only, which a call can find empty at any time | 7.3 | Ruling | An app that keeps a counter in a module variable works in a hook and not in a job; the words forbid that app |
+| Q9 | How Rust knows which call runs; JS of a cut call | Rust resumes one call at a time: it holds the resolve function of each primitive's promise. A cut call runs no JS after the cut: its runtime is dropped with its jobs. The first form of this row (a context for each call) was false for the engine: a job that a stopped call left ran in the next turn (section 21, risk 9). With a runtime for each call, Rust also knows the call of each native function with no look-up: a runtime has one call | 7.1, 7.3 | Owner (with Q14) | The fallback of the first form (spawned futures with refused primitives) is not used: it does not stop the JS of a cut call (facts file, section 13.2, design D) |
+| Q10 | The load of the runtime of a call | Inside the time of the call and under the load limit; a failed load fails only its call; the table is compared by count and hash | 7.2 | Ruling | A bundle whose load depends on the clock passes the start and fails calls later; the event names the cause |
+| Q11 | One runtime loop or two | One engine with a kind (`Write`, `Shared`) | 7.1 | Ruling | A defect of the engine reaches the two kinds; the limit tests run on the two |
+| Q12 | The memory limit on a shared thread | It ends only the call that reaches it, with `out_of_memory`. No runtime is recreated, and no other call gets `recreated`. A job counts one attempt only for its own memory. An `after` run that reaches the limit fails as one that throws; no other `after` run is lost. (The first form recreated the shared runtime and ended each started call.) **Changed 2026-12-09:** the limit throws `null` when no memory is left for its error object, and `null` can be caught; a call that catches it goes on under the same limit and can end with its own result, not `out_of_memory`. Memory stays bounded by the limit, time by the deadline and the turn limit, and the runtime is dropped at the end of the call (facts file, section 13.5) | 7.4, 11.4 | Owner (with A and A2); the change: Owner, 2026-12-09 | A job that fills its 16 MiB at each attempt reaches `failed` after its attempts; no other job pays. A job that catches the `null` form can succeed at an attempt that reached the limit |
+| Q13 | The size of the memory limits on a shared thread | Row A2 (16 MiB for a call) and row A4 (2 GiB for a thread). The admission rule is the places. With 0 idle runtimes (row Q7), the three defaults are an owner decision, 2026-12-10 | 7.4, 13 | Owner; Ruling; owner decision, 2026-12-10 | Rows A2 and A4 |
+| Q14 | The interrupt handler with many calls on one thread | Each runtime has its own handler. It reads only the end of its own call: the deadline, and on a shared thread the turn limit of 1 s. The turn limit stays, because a loop holds the thread | 7.4 | Owner | A job that computes for more than 1 s with no `await` fails; the setting raises the limit |
+| Q15 | The JS stack | No change: 1 MiB on the two kinds | 7.4 | Ruling | None known |
+| Q16 | The log budget | For each top-level call | 7.4 | Ruling | None known |
+| Q17 | How many runtimes of each kind | Two settings for the counts (write runtimes, shared threads); the calls for each shared thread come from the two memory settings (row A4); no pool size and no `write_share` | 13 | Ruling | Defaults that are wrong for a small machine; each value is a setting |
+| Q18 | The places of each class, and job concurrency | No order between the classes; `after` runs take at most half of the places; job concurrency 4 for each shared thread | 7.5, 11.3 | Ruling | A job queue that grows; a setting |
+| Q19 | An abandoned shared thread | A watchdog of the pool; the call that ran is `abandoned`; each other started call of the thread is `recreated` (its runtime lives on the lost thread); a new thread in the slot; no cap on abandoned threads. The engine patch that would close the class is on hold, and nothing here depends on it | 7.4 | Ruling | A bundle with a native loop in a job takes one core for each run, up to the attempt limit |
+| Q20 | A shared thread that ends while calls wait on it | It fails only a call that has started; a call with a place and no JS run starts again on a live thread | 7.4 | Ruling | Without the rule, calls fail that did nothing |
+| Q21 | The writes of a call that a recreation ends | No new mechanism: a queued write commits; a server session ends with its batch; an open transaction rolls back when its handle drops | 7.4 | Ruling | A transaction that stays open holds the writer until its 1 s limit |
+| Q22 | What the owner of a call learns | The outcomes `recreated` and `abandoned`, with `reason`; `runtime_recreated` gets `kind` and `calls` | 12.2 | Ruling | An operator cannot tell a faulty job from a job beside one |
+| Q23 | Order | No new guarantee; the runs of different commits have no order | 9.4 | Ruling | An app that needs `after` runs in commit order has none |
+| Q24 | What an app author sees differently on the two kinds | The table of section 7.3 | 7.3 | Ruling | None: it states the other rows |
+| Q25 | The swap | An old shared thread ends when its last call ends; a server session takes a write runtime of the current generation | 7.6 | Ruling | A job of the old code runs hooks of the new code for one write |
+| Q26 | Parts 3b and 3c | A route holds a place; for listeners only "state held in Rust" needs no third kind of runtime | 19, 20 | Ruling | Part 3c needs a runtime that is pinned to a connection |
+| W1 | The writer and the disk | `synchronous = NORMAL`; the automatic checkpoint in line (SQLite's default); no checkpoint thread; no larger `wal_autocheckpoint` | 8.10 | Owner | A power loss loses the last commits (accepted) |
+| W2 | After a stop that was not clean | A new database id, so each client takes snapshots | 8.10 | Owner | A full resync of each client after each such stop |
+| W3 | The production system | Linux. macOS is not: no `fullfsync` work | 8.10 | Owner | None for Linux |
+| W4 | A long read | The server may stop a read that holds the WAL above a ceiling | 8.10 | Owner | A read that must be sent again |
+| W5 | How the server knows that a stop was not clean | The row `open` of `_meta`, written with a wait for the disk at open and removed at an orderly stop. A crash of the process counts as not clean | 8.10 | Ruling | A resync after each crash of the process, though it lost nothing. A check of the boot id of the operating system could spare it: an addition |
+| W6 | The stop of `serve` | An orderly stop of the writer on `SIGTERM` and `SIGINT`; no wait for calls | 8.10 | Ruling | Without it, each restart is a full resync |
+| W7 | The measure and the size of the ceiling | The size of the WAL file, read after each commit; 256 MiB; `journal_size_limit` equals the ceiling | 8.10, 13 | Ruling | Reads stopped too often, or a WAL that is too large; a setting. The facts of SQLite behind it have a test first |
+| W8 | Which reads a round stops | Each read that runs on a reader connection; the next round after one more quarter of the ceiling | 8.10 | Ruling | Short reads are sent again with no need |
+| W9 | The error of a stopped read, and the retry | `server_busy`; the client sends the frame again as for `rate_limited`, 5 times at most | 8.10, 14.2 | Ruling | An app sees `server_busy` for a read that is always long under write load |
+| X1 | A transaction that only enqueues a job | The enqueue counts as a change: the transaction commits, takes a sequence number and publishes a `Commit` | 10.4 | Ruling | One sequence number and one empty `commit` frame for each such transaction |
+| X2 | Two public types named `RuntimeSettings` | The type of the binary is `ServerCodeSettings`; `ferrobase_js::RuntimeSettings` keeps its name (it is built and in use) | 13 | Ruling | A rename |
+| X3 | How a call names an `after` hook or a job | `CallTarget` in `ferrobase-js`; `HookKind` of the data core keeps its three kinds | 8.3 | Ruling | A rename |
+
+## 19. Open questions for part 3b
+
+Decided: decisions 18 and 19 of section 4, and the shape of section 2.2. Part 3a leaves these for the 3b spec:
+
+- The route API: the path syntax, the request and response objects (WinterTC `Request` and `Response`, or a smaller form), streams for upload and download, and the body limits.
+- How a route gets its caller before part 1c exists.
+- The one-time code and signed-token helper: the storage of codes, the key of the signature, the life of a token.
+- Closed by the hybrid (section 7.8): a route runs on a shared thread and holds a place, not a runtime. Open for 3b: the largest number of routes at one time (a share of the places, as `after` runs and jobs have).
+- `expand` and aggregates in `db.find` for `db.as(user)`.
+- KV: its scope (for each package), its limits, and whether a KV write can join a transaction.
+- Cron: the schedule syntax, the time zone, and the rule for a run that the server missed while it was stopped.
+- The TypeScript data step of a migration.
+- The vitest harness: how a test process starts the server in-process with no Node add-on (the server is a Rust binary), and how `jobs.idle()` and `hooks.settled()` cross to the test.
+
+## 20. Open questions for part 3c
+
+Decided: registries and listeners are part 3c, and both register at load time as hooks do.
+
+- **Listeners against the pool of 3a** (row 12 of section 17). A connection's state in JS memory is lost when its runtime is recreated for the fault of another call. The choices: runtimes that only listeners use; state of a connection held in Rust and passed to each call; or the accepted rule "a recreated runtime closes its connections". With a runtime for each call, no state of a connection lasts in JS memory between two commands. Of the three choices, only "the state of a connection is held in Rust and passed to each call" needs no third kind of runtime.
+- A call that is sent to a named runtime (the connection's), which the pool of 3a does not have.
+- The drain of the old generation at a swap: 30 s for listener connections, against "the old generation ends when its calls end".
+- The registries: the list of extension points, and the call form of each (a registry call is a new kind of top-level call, with a span and a limit).
+
+## 21. Risks, and what the plan's first task must find out
+
+1. **The pool model** (section 7.8). The first task of the plan measures model (a) and model (b), writes the numbers into section 7.8, and the owner chooses. No other task of the pool starts before that.
+   - *What the task found (2026-12-06):* model (b) fails criterion 2 in each measured form, and criterion 1 with handles only; model (a) with the queue of 7.5 starves the calls that are not write sessions under write load (8 slow calls in 30 s, against 1536 for (b)). Open: the owner's decision (section 7.8).
+   - *Decided 2026-12-07:* the hybrid; first with a context for each call, and then, after risk 9, with a runtime for each call on the shared threads (section 7.8).
+2. **`rquickjs` 0.15 with its async runtime on one thread for each runtime.** The same task proves: an `async` hook that awaits a Rust future; a nested call on the same context while the first waits; the interrupt handler with two active deadlines; the memory limit with pending promises; the drop of a runtime that has pending promises. If the async runtime cannot do a nested call, the fallback is the sync API with a job loop that Ferrobase drives (`Runtime::execute_pending_job`), with the same model.
+   - *What the task found:* the five proofs pass with the async runtime; no fallback. The out-of-memory error at 16 MiB is `null`. New: the futures of a runtime have one waker, so a cut call that polled last takes the wake-up of the others with it; a driver task (`AsyncRuntime::drive`) cures it. New: the memory limit and the heap belong to the whole runtime, not to a context.
+3. **An ES module with a module that Rust declares** (`ferrobase:server`) in `rquickjs`, and the read of the registration table after the load.
+   - *What the task found:* confirmed with `Module::declare_def`, without the feature `loader`. Rolldown 1.3.2 keeps the import with `external: Some(ResolvedExternal::Bool(true))`.
+4. **The cost of a hook call across threads.** Each call and each database request of a hook crosses two channels. The first task measures an empty `before` hook for each of 500 inserts and one `db.get` inside a hook, for each pool model, and puts the numbers in the spec. The numbers also show how much of the transaction limit for hooks (5 s) a batch of 500 rows uses. No test asserts them.
+   - *What the task found:* an empty hook costs about 7 µs for each record in models (a) and (b); 500 rows use 0.08 % of 5 s. A hook with one `db.get` adds less than the noise of one commit (about 60 µs).
+5. **The SQLite authorizer and the progress handler** on the writer connection, beside the preupdate hook: `rusqlite` features, and their cost when no raw statement runs.
+   - *What the task found:* the three hooks work on one connection with the feature `preupdate_hook`; the cost is +2.3 % for 10,000 inserts. The DDL action is not always the first action of a statement. A stopped statement leaves its transaction open, so the writer rolls back by itself.
+6. **Stack frames of QuickJS** for an ES module: the file name and the positions that the source map needs.
+   - *What the task found:* the frame is `    at name (server/index.js:8:15)`, with lines and columns from 1. `oxc_sourcemap` maps it with no new crate; the `sources` of the map are relative to the map, so the build sets `sourcemap_path_transform`.
+7. **Same bytes of the server bundle on each machine**, with `node_modules` in it.
+   - *What the task found:* not part of the first task; Task 3 of the plan proves it.
+8. **The move of the builder functions** into `client/src/filter.ts`: the brand sets must stay one set when the server bundle holds `@ferrobase/client/filter` and a schema file holds `@ferrobase/client/schema`, and the typed forms of the comparisons must not break a rule of a schema file (`eq(user.role, 'admin')`).
+   - *What the task found:* not part of the first task; Task 2 of the plan proves it.
+9. **The engine for a context for each call.** Three facts are not proved: an ES module loads in a second context of one runtime with its own module state; Rust can hold the resolve function of a promise and so resume one call at a time; a dropped context with pending promises frees its memory and runs no JS. Task 12A of the plan proves them before any code of the pool, and stops for the owner when one is false.
+   - *What the task found (2026-12-07, corrected in its fix round):* on macOS and on Linux, facts 1 and 2 are true, and so is the fact of the turn limit (an interrupt in one context leaves the other contexts usable). Fact 3 is true only in part: a dropped context with no job in the queue runs no JS and frees its memory; a job left in the queue by a stopped call runs at the start of the next turn, also when its context is dropped, under that turn's interrupt. So "a cut call runs no JS after the cut" does not hold for the engine as it is: Task 12B waits for the owner's decision on the remedy. Also, a second `AsyncContext::full` context of a runtime has no global `DOMException`, so `ferrobase:server` does not load in it; a context of `custom` intrinsics has it (a choice for the owner or Task 12B). The drop order: every `Persistent` is dropped before the runtime, and no JS value is held in Rust state that a value of the same runtime owns without a removal path; else the drop of the runtime aborts the process, in release builds too (facts file, section 12).
+   - *The remedy (2026-12-07, the owner):* a runtime for each call on the shared threads. Five remedies were probed on macOS and on Linux (facts file, section 13): a drain of the queue works only with a bound and with `unsafe` calls of the engine; a recreation of the shared runtime ends each other call on it; the engine has no function that removes a job; the fallback of Q9 does not stop the JS of a cut call; a runtime for each call has no shared queue, and it also gives each call its own memory limit and `DOMException`. Its costs are in the facts file, sections 13.3 and 13.4. The abort at a leftover value stays a risk, at the end of each call now; the guard of section 7.4 keeps such a runtime and does not drop it.
+10. **The load of a call runtime for a real bundle.** The measured costs are for a script of about 50 lines (about 0.1 ms for a context) and for made modules (facts file, section 13.3: 0.4 ms for a small module and 4.7 ms for one of 153 KB on macOS; 1.5 ms and 19 ms on the Linux machine). The task that builds the shared threads (Task 12C of the plan) measures the example bundle and one bundle with npm modules, with the real engine. The result decides the default of the idle runtimes and of the total of a shared thread; until then those defaults are provisional.
+   - *What the task found (2026-12-10, facts file, section 14):* with the engine, a call with a new runtime takes 2.0 ms (the example bundle, which has no server code yet), 2.2 ms (a bundle with two npm modules) and 18 ms (a made module of 170 KB) on the Linux machine (median of 20 runs; 0.6, 1.5 and 6.5 ms on macOS under a high load); a call on an idle runtime takes 66 to 139 µs (18 to 43 µs on macOS). A loaded call runtime uses 0.2 to 1.4 MiB of its 16 MiB; a call that waits holds 0.3 to 1.5 MiB of resident memory. No real app bundle exists yet: plan 2, Task 8 measures the example app's server code. The defaults (0 idle runtimes, 2 GiB for a thread, 16 MiB for a call) are an owner decision, 2026-12-10.
+11. **An abandoned shared thread** holds each call of the thread until the watchdog acts, and then one core and the heaps of its call runtimes for the life of the process. Each call that had started on it ends. The engine patch that would close the class is on hold; the design does not depend on it.12. **The writer and the disk** (section 8.10). The measurement is from one Linux machine with a fast sync of its RAID controller, a small database and short runs. The storage of a production system is not known: there, a commit or a checkpoint can take longer, and then the 5 s wait for a write runtime can end with `server_busy` though no hook is slow. The ceiling of the WAL uses facts of SQLite (`journal_size_limit`, the interrupt of a read) that Task 11W of the plan proves first.
+13. **A leftover JS value at the drop of a runtime** aborts the process. The guard of section 7.4 sees it by the object count only when the job queue is empty. A leftover in a call that was stopped with a job in its queue is not seen; the tests of Task 12B prove that a stopped call leaves no value.
+14. **The memory limit does not count the small-block arenas of QuickJS** (section 7.4, "Known limit"). A script that keeps one small object in each 4 KiB arena holds several times the limit in real memory: about 112 MB under a limit of 16 MiB in a probe. The owner accepted this on 2026-12-11. A shared thread with its total of 2 GiB can then hold more resident memory than its total says. The memory setting of the process stays the outer bound. The two ways to close the limit are in section 3 (a counting allocator with an `unsafe` waiver, or a patched `rquickjs-sys`).
+15. **A stop that is not clean gives a new database id** (section 8.10). The orderly stop runs for `SIGTERM`, `SIGINT`, the drop of the `Database`, and a panic of the main thread of `serve` (the wait on the writer holds no `Database`, so the unwind drops it in order). It does not run after a panic of the writer thread, a kill or a power loss: the mark `open` stays, and the next start gives the database a new id. Each client then takes new snapshots, and a commit that only the lost WAL held is gone. A panic of the writer thread also stops the server (`writer_died`), so that its supervisor starts it again.

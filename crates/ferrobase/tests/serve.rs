@@ -8,7 +8,7 @@ use std::{
 };
 
 use common::dev_users;
-use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app, start_app_with};
+use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app, start_app_with, wait_guarded};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -126,14 +126,14 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
     let app = example_copy();
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
-    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), bad).unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/0006_bad.sql"), bad).unwrap();
     let data = tempfile::tempdir().unwrap();
     let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line");
     let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
-    for needle in ["notes", "0005_bad.sql", "no_such_table"] {
+    for needle in ["notes", "0006_bad.sql", "no_such_table"] {
         assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
     }
     // One transaction: no migration of core or notes is applied; only the bookkeeping tables of the database exist.
@@ -145,14 +145,15 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(tables, ["_meta", "_tombstones", "_writes"], "{stderr}");
+    // The tables of the database itself (the open makes `_jobs` too, plan 2 Task 2), and none of a migration.
+    assert_eq!(tables, ["_jobs", "_meta", "_tombstones", "_writes"], "{stderr}");
 }
 
 #[test]
 fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0005_bad.sql", "ferrobase migration"]);
+    std::fs::write(app.path().join("packages/notes/migrations/0006_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0006_bad.sql", "ferrobase migration"]);
 }
 
 #[test]
@@ -239,7 +240,6 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
-    std::fs::remove_file(journal.join("server.ts")).unwrap();
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
@@ -481,7 +481,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
         json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
-    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql"]);
+    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql", "0005_author_note_count.sql"]);
 }
 
 /// The dev users are written with `with_writer`, which gives no `_seq` and no tombstone: when they add
@@ -518,6 +518,291 @@ fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
         }
     }
     start_and_stop(data.path(), &["--tombstone-retention-days", "1", "--write-key-retention-days", "30"]);
+}
+
+/// Sends SIGTERM to the process.
+#[cfg(unix)]
+fn sigterm(child: &std::process::Child) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+}
+
+/// Sends SIGTERM to the server and waits for its end (with the hang guard): an orderly stop ends the process with
+/// success.
+#[cfg(unix)]
+fn stop_with_sigterm(mut server: Server) {
+    sigterm(&server.child);
+    let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
+    assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
+}
+
+/// The merge of 3a and 2c: an orderly stop closes each sync socket with 1001 before the database closes, as the final
+/// stop of `dev` does. A write on the way then gets its real answer or none (the client sends it again with its key
+/// after the next `ready`), never the `server_busy` of a closed writer: a queued write that gets a transient answer
+/// while a later write is on the wire ends as overtaken (spec 2c), so each restart would refuse such writes.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_closes_each_sync_socket_with_1001_before_the_database_closes() {
+    let (mut server, _data) = start();
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert_eq!(alice.write("w1", note("n1", "alice")).await["ok"], true);
+    sigterm(&server.child);
+    assert_eq!(alice.read_close().await, Some((1001, "the server stops".to_string())));
+    let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
+    assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
+}
+
+/// Spec section 8.10: SIGTERM during the start, after the database opened and before the ready line, is an orderly
+/// stop too: the process ends with success, the mark of an open database is gone, and the next start keeps the id.
+/// The seam is the hidden test flag `--test-hold-start`: after the event "database open", the start waits for a line
+/// on stdin, so the signal comes while the start waits (an event of the child, no time).
+#[cfg(unix)]
+#[test]
+fn sigterm_during_the_start_is_an_orderly_stop() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    let a = database_id(data.path());
+
+    let mut child = serve_command(app.path(), data.path())
+        .arg("--test-hold-start")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = String::new();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    loop {
+        let mut line = String::new();
+        assert_ne!(lines.read_line(&mut line).unwrap(), 0, "serve ended before the database opened:\n{log}");
+        log.push_str(&line);
+        if line.contains("the start waits for a line on stdin") {
+            break;
+        }
+    }
+    assert!(log.contains("database open"), "{log}");
+    // `Child::wait` closes the child's stdin before it waits, and the end of stdin also ends the hold. Held here, stdin
+    // stays open until the child ends, so only the signal can end the start.
+    let stdin = child.stdin.take();
+    sigterm(&child);
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    drop(stdin);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut lines, &mut rest).unwrap();
+    assert!(status.success(), "SIGTERM during the start ends serve with success: {status:?}\n{log}{rest}");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(!stdout.contains("ready"), "the start was stopped before its ready line: {stdout}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`");
+    assert_eq!(database_id(data.path()), a);
+
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_eq!(database_id(data.path()), a, "the next start keeps the id");
+}
+
+/// Review M3: a writer that dies does not leave a server that answers `storage` to each write. The server stops and
+/// ends with a failure status, so that its supervisor starts it again. The seam is the hidden test flag
+/// `--test-kill-writer` (feature `test-support`): after the ready line, a line on stdin makes the writer thread panic.
+/// Mutation: `serve_until` does not wait for the end of the writer → the server serves on, and the test fails at the
+/// hang guard of `wait_guarded`.
+#[cfg(unix)]
+#[test]
+fn a_writer_that_dies_stops_the_server_with_a_failure_status() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(app.path(), data.path())
+        .arg("--test-kill-writer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    assert!(ready.contains("\"ready\""), "{ready}");
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"kill\n").unwrap();
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    drop(stdin);
+    let mut log = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut log).unwrap();
+    assert!(!status.success(), "a dead writer ends serve with a failure status: {status:?}\n{log}");
+    assert!(log.contains("writer_died"), "{log}");
+    // W5 (Task 1 review, item 5): the dead writer could not remove the mark of an open database, so the next start
+    // gives the database a new id, and each client takes new snapshots.
+    assert!(open_mark(data.path()), "the row `open` stays after a dead writer");
+    let before = database_id(data.path());
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_ne!(database_id(data.path()), before, "the next start gives the database a new id");
+}
+
+/// Task 8 follow-up (the open failure of `the_example_job_runs`): a server whose stderr was closed (a log pipe whose
+/// reader ended) still stops in order at SIGTERM, with success, and removes the mark of an open database. The log line
+/// of the stop cannot be written; that is no reason to fail or to hang.
+/// Red before the fix: the line of the stop panicked on the main thread (`eprintln!` of the subscriber into the closed
+/// pipe), and the drop of the runtime waited for ever for the blocking wait on the writer: `did not end within 60s`.
+/// Mutation: drop `.log_internal_errors(false)` from `init_tracing` → the panic ends the process with a failure status
+/// (`catch_unwind` in `main`), not with success.
+#[cfg(unix)]
+#[test]
+fn a_server_whose_stderr_closed_stops_in_order() {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(Path::new(EXAMPLE), data.path())
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The log is read up to the line before the ready line (a full pipe would hold the start).
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    let mut kept = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "serve ended before it listened:\n{kept}");
+        kept.push_str(&line);
+        if line.contains("listening") {
+            break;
+        }
+    }
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    assert!(ready.contains("\"ready\""), "{ready}\n{kept}");
+    // The reader of the log ends: each later write of the server to stderr fails with a broken pipe.
+    drop(log);
+    sigterm(&child);
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    assert!(status.success(), "SIGTERM ends serve with success also when its stderr is closed: {status:?}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`");
+}
+
+/// Task 8 follow-up: a panic of the main thread during the stop (here the seam `--test-panic-at-stop`) ends the process
+/// with a failure status. It never leaves the process waiting for ever for the blocking wait on the writer, which only
+/// a closed database ends.
+/// Mutation: `main` runs the command without `catch_unwind` → the panic unwinds through the drop of the tokio runtime,
+/// which waits for that blocking task with no limit: the test fails at the hang guard.
+#[cfg(unix)]
+#[test]
+fn a_panic_at_the_stop_ends_the_process_with_a_failure_status() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-panic-at-stop"]);
+    let (status, text) = log.stop_with(server, |_| {});
+    assert!(!status.success(), "a panic at the stop ends serve with a failure status: {status:?}\n{text}");
+    assert!(text.contains("a test panic at the stop"), "{text}");
+    assert!(!open_mark(data.path()), "a panic of the main thread still closes the database in order:\n{text}");
+}
+
+/// Task 8 follow-up (the open failure of `the_example_job_runs`, made deterministic): a job run held at the end of its
+/// run (its call ended, its place given back, its row not yet ended) when SIGTERM comes; the test lets it go on after
+/// the signal. The stop ends in order, with success, and the mark of an open database is gone. The release races with
+/// the stop on purpose (the run ends its row, or the stop cuts it and the next start recovers it, spec 11.5): the stop
+/// ends in both orders. This test passed before the fix: the end of a job run does not hold the stop; the cause of the
+/// failure was the closed stderr (`a_server_whose_stderr_closed_stops_in_order`).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_while_a_job_run_ends_is_an_orderly_stop() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-hold-job-ends"]);
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    log.wait_for("the digest of an author").await;
+    log.wait_for("job_end_held").await;
+    drop(alice);
+    let (status, text) = log.stop_with(server, |child| {
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"release\n").unwrap();
+    });
+    assert!(status.success(), "SIGTERM while a job run ends ends serve with success: {status:?}\n{text}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`:\n{text}");
+}
+
+/// Whether `_meta` has the row `open`: the mark of a database that is open, or that did not close in order.
+#[cfg(unix)]
+fn open_mark(data: &Path) -> bool {
+    meta(data, "open").is_some()
+}
+
+/// The id of the database, as `_meta` holds it.
+#[cfg(unix)]
+fn database_id(data: &Path) -> i64 {
+    meta(data, "database_id").expect("the database has an id")
+}
+
+/// Spec section 8.10: SIGTERM is an orderly stop, which keeps the database id; a kill leaves the mark of an open
+/// database, and the next start gives the database a new id.
+#[cfg(unix)]
+#[test]
+fn serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    let a = database_id(data.path());
+    assert!(!open_mark(data.path()), "an orderly stop removes the row `open`");
+
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_eq!(database_id(data.path()), a, "an orderly stop keeps the id");
+
+    let mut killed = start_app(app.path(), data.path());
+    killed.child.kill().unwrap();
+    killed.child.wait().unwrap();
+    assert!(open_mark(data.path()), "a kill leaves the row `open`");
+
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_ne!(database_id(data.path()), a, "the start after a kill gives a new id");
+    assert!(!open_mark(data.path()));
+}
+
+/// Spec section 7.4, row A6: when the engine keeps too many runtimes, `serve` makes the orderly stop and ends with a
+/// failure status (the `Err` that `main` turns into exit code 1). The server runs in this process, with a future of the
+/// test in the place of `ferrobase_js::kept_runtimes_full()`, so that the test wakes it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_full() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let kept = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (sent, url) = tokio::sync::oneshot::channel::<String>();
+    let (app_dir, data_dir, woken) = (app.path().to_path_buf(), data.path().to_path_buf(), kept.clone());
+    let server = tokio::spawn(async move {
+        let users: Vec<ferrobase::dev_users::DevUser> =
+            ["alice", "bob"].iter().map(|name| ferrobase::dev_users::DevUser::parse(&test_id(name)).unwrap()).collect();
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            dev_users: &users,
+            source_maps: false,
+            prebuilt: None,
+            settings: ferrobase::Settings::default(),
+        };
+        let ends = ferrobase::Ends {
+            stop: std::future::pending::<&'static str>(),
+            kept: async move { woken.notified().await },
+            ready: Box::new(move |line: &serde_json::Value| {
+                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    let url = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, url).await.expect("the server is ready").unwrap();
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let written = alice.write("w1", note("n1", "alice")).await;
+    assert_eq!(written["ok"], true, "{written}");
+    drop(alice);
+    kept.notify_one();
+    let ended = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, server)
+        .await
+        .expect("serve ended after the kept runtimes were full")
+        .unwrap();
+    let error = ended.expect_err("serve ends with a failure status");
+    assert!(format!("{error:#}").contains("kept_runtimes_full"), "{error:#}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`");
+    let a = database_id(data.path());
+    assert_eq!(note_seqs(data.path()).len(), 1, "the row is stored");
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_eq!(database_id(data.path()), a, "the next start keeps the id");
 }
 
 #[test]
@@ -567,16 +852,16 @@ async fn the_aggregate_interval_flag_sets_the_time_between_the_queries_of_an_agg
 }
 
 #[test]
-fn serve_reports_a_server_ts_that_throws_at_load() {
+fn serve_reports_server_code_that_throws_at_load() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "throw new Error('boom at load')\n").unwrap();
     serve_fails(app.path(), 0, &["boom at load"]);
 }
 
 #[test]
-fn serve_names_a_missing_import_of_a_server_ts() {
+fn serve_names_a_missing_import_of_server_code() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "import './no-such-file'\n").unwrap();
     serve_fails(app.path(), 0, &["no-such-file"]);
 }
 
@@ -669,11 +954,11 @@ fn a_schema_import_that_is_not_allowed_stops_serve_and_build_with_the_file_and_t
 fn hooks_for_a_collection_that_the_schema_does_not_declare_stop_serve_and_build() {
     let app = example_copy();
     std::fs::write(
-        app.path().join("packages/notes/server.ts"),
-        "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ tasks: { beforeCreate: (row) => row } })\n",
+        app.path().join("server/index.ts"),
+        "import { hooks } from 'ferrobase:server'\nhooks.before('notes/tasks', 'create', () => {})\n",
     )
     .unwrap();
-    serve_and_build_fail(app.path(), &["packages/notes/server.ts", "\"tasks\""]);
+    serve_and_build_fail(app.path(), &["notes/tasks"]);
 }
 
 #[test]
@@ -739,7 +1024,9 @@ async fn a_write_through_the_websocket_runs_the_typescript_hook() {
 
     let rejected = alice.write("w2", note("n2", "   ")).await;
     assert_eq!(rejected["ok"], false);
-    assert_eq!(rejected["error"]["code"], "hook_rejected");
+    assert_eq!(rejected["error"]["code"], "rejected");
+    assert_eq!(rejected["error"]["reason"], "title_required");
+    assert_eq!(rejected["error"]["field"], "title");
     assert_eq!(rejected["error"]["message"], "A note needs a title");
 }
 
@@ -749,7 +1036,6 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
-    std::fs::remove_file(journal.join("server.ts")).unwrap();
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
@@ -772,6 +1058,45 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     }
 }
 
+/// `serve` gives each commit to the sync hub and to the `after` listener of the pool (plan 2, Task 1): a client write
+/// runs the `after` hook of the app, and the client's subscription gets the row that the hook wrote.
+#[tokio::test]
+async fn a_write_through_the_websocket_runs_the_after_hook_of_the_app() {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join("server/index.ts"),
+        "import { db, hooks } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await db.create('notes/authors', { name: `after:${record.title}`, user: record.owner })
+})
+",
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
+    let row = json!({"id": test_id("n1"), "title": "hello", "private": false, "owner": test_id("alice")});
+    let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    loop {
+        let message = alice.next().await;
+        if message.to_string().contains("after:hello") {
+            break;
+        }
+    }
+}
+
+/// Its servers take a write through the `before` hook of the example app, under the record limit (100 ms). Under the
+/// load of the other tests that limit came by real time (Linux loops, races round); `serve_command` now gives each
+/// server of the tests `--test-held-limits`.
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();
@@ -816,19 +1141,23 @@ fn build_fails(app: &Path, needles: &[&str]) {
 }
 
 #[test]
-fn build_names_a_missing_import_of_a_server_ts() {
+fn build_names_a_missing_import_of_server_code() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "import './no-such-file'\n").unwrap();
     build_fails(app.path(), &["no-such-file"]);
 }
 
 #[test]
-fn build_reports_a_server_ts_that_throws_at_load_or_has_a_wrong_export() {
+fn build_reports_server_code_that_throws_at_load_or_has_a_bad_registration() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "throw new Error('boom at load')\n").unwrap();
     build_fails(app.path(), &["boom at load"]);
-    std::fs::write(app.path().join("packages/notes/server.ts"), "export default 42\n").unwrap();
-    build_fails(app.path(), &["defineHooks"]);
+    std::fs::write(
+        app.path().join("server/index.ts"),
+        "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'frobnicate', () => {})\n",
+    )
+    .unwrap();
+    build_fails(app.path(), &["frobnicate"]);
 }
 
 /// Three broken forms of `app/index.tsx`, with what stderr must name for each.
@@ -913,10 +1242,27 @@ fn map_files(web: &Path) -> Vec<String> {
 }
 
 #[test]
+fn serve_builds_into_the_build_directory_of_the_data_directory() {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    let _server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    let build = data.path().join("build");
+    let manifest = ferrobase_build::read_manifest(&build).unwrap();
+    assert_eq!(ready["buildId"], manifest.build_id, "the served build is the one in <data>/build");
+    for name in ["index.html", "server/index.js", "server/index.js.map"] {
+        assert!(build.join(name).is_file(), "{name}");
+    }
+    assert!(!data.path().join("web").exists(), "the old place of the web output");
+}
+
+#[test]
 fn serve_publishes_no_source_maps_unless_asked() {
     let data = tempfile::tempdir().unwrap();
     let server = start_with(data.path(), &[]);
-    assert_eq!(map_files(&data.path().join("web")), Vec::<String>::new());
+    assert_eq!(map_files(&data.path().join("build")), Vec::<String>::new());
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
     assert!(!index.contains("sourceMappingURL"));
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
@@ -930,7 +1276,7 @@ fn serve_publishes_no_source_maps_unless_asked() {
 fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_modules() {
     let data = tempfile::tempdir().unwrap();
     let server = start_with(data.path(), &["--source-maps"]);
-    let maps = map_files(&data.path().join("web"));
+    let maps = map_files(&data.path().join("build"));
     assert!(!maps.is_empty());
     let map = ureq::get(&format!("{}/assets/{}", server.url, maps[0])).call().unwrap().into_string().unwrap();
     let map: serde_json::Value = serde_json::from_str(&map).unwrap();
@@ -978,7 +1324,8 @@ fn serve_fills_the_cache_of_its_data_directory() {
     assert_eq!(files_below(&cache.join("react-compiler")).len(), 4, "{log}");
     assert!(cache.join("CACHEDIR.TAG").is_file());
     let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
-    for field in ["state=on", "compiled_files=3", "skipped_functions=1", "cache_hits=0", "cache_misses=4"] {
+    // The text log format quotes each text field (`log_format.rs`); a number stays bare.
+    for field in ["state=\"on\"", "compiled_files=3", "skipped_functions=1", "cache_hits=0", "cache_misses=4"] {
         assert!(line.contains(field), "{field} is not in: {line}");
     }
     let again = log_of_a_start(app.path(), data.path());
@@ -1002,9 +1349,9 @@ fn warnings_of(log: &str) -> Vec<&str> {
 fn assert_one_cache_warning(log: &str, reason: &str) {
     let warnings = warnings_of(log);
     assert_eq!(warnings.len(), 1, "{log}");
-    assert!(warnings[0].contains("code=cache_dir_invalid") && warnings[0].contains(reason), "{log}");
+    assert!(warnings[0].contains("code=\"cache_dir_invalid\"") && warnings[0].contains(reason), "{log}");
     let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
-    for field in ["state=on", "compiled_files=3", "cache_hits=0", "cache_misses=0"] {
+    for field in ["state=\"on\"", "compiled_files=3", "cache_hits=0", "cache_misses=0"] {
         assert!(line.contains(field), "{field} is not in: {line}");
     }
 }
@@ -1147,4 +1494,160 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
     // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
     let _b1 = Client::connect(port, &test_id("bob")).await;
     assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
+}
+
+/// The author row of `user`: its id is the user's id (as the page makes it).
+fn author_insert(user: &str, name: &str) -> serde_json::Value {
+    json!([{ "op": "insert", "collection": "notes/authors", "row": { "id": test_id(user), "name": name, "user": test_id(user) } }])
+}
+
+/// Spec 16.3: the guard of the example refuses a note whose author is the author row of another user, with the field
+/// `author`; the twin, a note with the caller's own author row, commits and counts on that author.
+#[tokio::test]
+async fn the_example_guard_refuses_another_users_author() {
+    let (server, _data) = start();
+    let port = server.port();
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let mut bob = Client::connect(port, &test_id("bob")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    assert!(bob.write("b1", author_insert("bob", "Bob")).await["error"].is_null());
+    let note = |id: &str, owner: &str, author: &str| {
+        json!([{ "op": "insert", "collection": "notes/notes", "row": {
+            "id": test_id(id), "title": "a note", "private": false, "owner": test_id(owner), "author": test_id(author)
+        } }])
+    };
+    let refused = bob.write("b2", note("guarded", "bob", "alice")).await;
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["reason"], "not_your_author", "{refused}");
+    assert_eq!(refused["error"]["field"], "author", "{refused}");
+    let own = bob.write("b3", note("own", "bob", "bob")).await;
+    assert!(own["error"].is_null(), "{own}");
+}
+
+/// Review 8 of 3a, item 2: the owner of a note cannot move it to the author row of another user with an update; the
+/// guard of the example refuses it as for a create. The twin: an update of the title alone passes. Red before the fix:
+/// the update committed (`left: Null right: "rejected"`).
+#[tokio::test]
+async fn the_example_guard_refuses_an_update_to_another_users_author() {
+    let (server, _data) = start();
+    let port = server.port();
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let mut bob = Client::connect(port, &test_id("bob")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    assert!(bob.write("b1", author_insert("bob", "Bob")).await["error"].is_null());
+    let note = json!([{ "op": "insert", "collection": "notes/notes", "row": {
+        "id": test_id("mine"), "title": "a note", "private": false, "owner": test_id("alice"), "author": test_id("alice")
+    } }]);
+    assert!(alice.write("a2", note).await["error"].is_null());
+    let update = |set: serde_json::Value| json!([{ "op": "update", "collection": "notes/notes", "id": test_id("mine"), "set": set }]);
+    let refused = alice.write("a3", update(json!({ "author": test_id("bob") }))).await;
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["reason"], "not_your_author", "{refused}");
+    assert_eq!(refused["error"]["field"], "author", "{refused}");
+    let title = alice.write("a4", update(json!({ "title": "a new title" }))).await;
+    assert!(title["error"].is_null(), "{title}");
+}
+
+/// Spec 16.3: the job of the example runs. A new author row enqueues `note-digest` with a delay of 1 s of real time;
+/// the test waits for the log event of the job on stderr, not for a time. `HANG_GUARD` is a failure path only. The
+/// stderr of the server is kept to its end, and a stop that fails prints it.
+#[tokio::test]
+async fn the_example_job_runs() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &[]);
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    let found = log.wait_for("the digest of an author").await;
+    assert!(found.contains(&test_id("alice")), "{found}");
+    drop(alice);
+    log.stop(server);
+}
+
+/// The stderr of a server, read to its end: each line is kept, and a test can wait for a line.
+struct ServerLog {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    wanted: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl ServerLog {
+    /// Waits for the first line that holds `needle` (from the lines not yet waited for).
+    async fn wait_for(&self, needle: &str) -> String {
+        let (needle, wanted, lines) = (needle.to_string(), self.wanted.clone(), self.lines.clone());
+        tokio::task::spawn_blocking(move || {
+            let wanted = wanted.lock().unwrap();
+            loop {
+                match wanted.recv_timeout(ferrobase_sync::test_support::HANG_GUARD) {
+                    Ok(line) if line.contains(&needle) => return line,
+                    Ok(_) => {}
+                    Err(error) => {
+                        // Read before the panic: a lock held through the panic would poison it for the reader.
+                        let text = lines.lock().unwrap().join("\n");
+                        panic!("no line with {needle:?} on stderr ({error}):\n{text}");
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn text(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    /// Stops `server` with SIGTERM and waits for its end with the hang guard. A stop that fails, or ends with a failure
+    /// status, panics with the whole stderr of the server.
+    #[cfg(unix)]
+    fn stop(self, server: Server) {
+        let (status, text) = self.stop_with(server, |_| {});
+        assert!(status.success(), "SIGTERM ends serve with success: {status:?}\nstderr of the server:\n{text}");
+    }
+
+    /// Sends SIGTERM to `server`, then runs `after_signal` on its child, then waits for its end with the hang guard: the
+    /// status and the whole stderr. A stop that does not end panics with the whole stderr.
+    #[cfg(unix)]
+    fn stop_with(self, mut server: Server, after_signal: impl FnOnce(&mut std::process::Child)) -> (std::process::ExitStatus, String) {
+        sigterm(&server.child);
+        after_signal(&mut server.child);
+        let waited = wait_guarded(&mut server.child);
+        // The child has ended (or was killed): its stderr is closed, and the reader ends.
+        let ServerLog { lines, reader, .. } = self;
+        let _ = reader.join();
+        let text = lines.lock().unwrap().join("\n");
+        match waited {
+            Ok(status) => (status, text),
+            Err(message) => panic!("{message}\nstderr of the server:\n{text}"),
+        }
+    }
+}
+
+/// Starts `serve` of `app` on `data` with `more` arguments and `RUST_LOG=info`, and reads its stderr to its end.
+fn start_logged(app: &Path, data: &Path, more: &[&str]) -> (Server, ServerLog) {
+    let mut child = serve_command(app, data)
+        .args(more)
+        .env("RUST_LOG", "info")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sent, wanted) = std::sync::mpsc::channel();
+    let kept = lines.clone();
+    let reader = std::thread::spawn(move || {
+        for line in stderr.lines() {
+            let Ok(line) = line else { break };
+            kept.lock().unwrap().push(line.clone());
+            // A test that waits for no more lines has dropped the receiver: the line is still kept.
+            let _ = sent.send(line);
+        }
+    });
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let log = ServerLog { lines, wanted: std::sync::Arc::new(std::sync::Mutex::new(wanted)), reader };
+    let ready: serde_json::Value =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}\nstderr of the server:\n{}", log.text()));
+    (Server { child, url: ready["url"].as_str().unwrap().to_string() }, log)
 }

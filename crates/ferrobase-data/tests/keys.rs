@@ -6,8 +6,8 @@ mod support;
 use std::path::Path;
 
 use ferrobase_data::{
-    CollectionName, Database, KeyError, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Resume, ResumeRefusal,
-    Row, RowId, Schema, User, Value, test_id,
+    Authority, CollectionName, Database, KeyError, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Resume,
+    ResumeRefusal, Row, RowId, Schema, User, Value, test_id,
 };
 
 const ALL: &str = r#""create": {}, "update": {}, "delete": {}"#;
@@ -272,8 +272,9 @@ fn a_key_delta_holds_the_changed_rows_in_the_set_and_deletes_for_the_others() {
     let since = before.seq;
     let update =
         |id: &str, cells: &[(&str, Value)]| Op::Update { collection: name("items"), id: RowId::from(test_id(id)), set: row(cells) };
-    db.write(
-        &alice,
+    // Full authority: the batch changes rows that alice cannot read (a user's write of one is `not_found`).
+    db.write_as(
+        &Authority::Full,
         vec![
             // i1 leaves the set, i3 enters it, i5 changes in it, i2 becomes public, i4 changes outside it.
             update("i1", &[("team", tv("g2"))]),

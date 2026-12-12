@@ -49,7 +49,7 @@ async fn evaluate(app: &Path) -> Result<String, String> {
 #[tokio::test]
 async fn the_fixture_schema_bundles_and_evaluates_to_its_compiled_json() {
     let app = app();
-    for file in ["schema.ts", "fields.ts", "server.ts", "clean.ts"] {
+    for file in ["schema.ts", "fields.ts", "clean.ts"] {
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/packages/notes").join(file)).unwrap();
         write(app.path(), &format!("packages/notes/{file}"), &text);
     }
@@ -226,7 +226,8 @@ const EXAMPLE_COMPILED: &str = r#"{
         "authors": {
             "fields": {
                 "name": { "type": "text", "required": true },
-                "user": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true }
+                "user": { "type": "relation", "target": "users", "onDelete": "cascade", "required": true },
+                "note_count": { "type": "int", "required": true, "default": 0, "write": { "_or": [] } }
             },
             "indexes": [{ "fields": ["user"], "unique": true }],
             "rules": {
@@ -306,18 +307,38 @@ async fn the_schema_bundle_names_each_file_that_it_read() {
     assert!(files.iter().all(|file| file.starts_with(&package) || file.starts_with(&client)), "{files:#?}");
 }
 
-/// The same for the server bundle: each `server.ts` and what it imports; no virtual module.
+/// The server module of the app in `app` and each file that it read (part 3a's `server/index.ts`, for the watch of
+/// part 5d), with no check of `server/ferrobase-fields.ts`.
+async fn server_module_files(app: &Path) -> (Result<ferrobase_build::ServerModule, ferrobase_build::BuildError>, Vec<PathBuf>) {
+    ferrobase_build::build_server_module_with_files(app, ferrobase_build::ServerModuleInputs::default()).await
+}
+
+/// The same for the server module: `server/index.ts` and what it imports; no virtual module (`ferrobase:server` is
+/// none of the files).
 #[tokio::test]
 async fn the_server_bundle_names_each_file_that_it_read() {
     let app = app();
-    write(app.path(), "packages/notes/server.ts", "import { help } from './helper'\nexport default { help }\n");
-    write(app.path(), "packages/notes/helper.ts", "export const help = 1\n");
-    write(app.path(), "packages/todo/server.ts", "export default {}\n");
-    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
-    assert_eq!(bundle.unwrap(), ferrobase_build::build_server_bundle(app.path()).await.unwrap());
+    write(
+        app.path(),
+        "server/index.ts",
+        "import { hooks } from 'ferrobase:server'\nimport { help } from './helper'\nimport './pure'\nexport const x = [hooks, help]\n",
+    );
+    write(app.path(), "server/helper.ts", "export const help = 1\n");
+    write(app.path(), "server/pure.ts", "export const unused = 1\n");
+    let (module, files) = server_module_files(app.path()).await;
+    assert_eq!(module.unwrap(), ferrobase_build::build_server_module(app.path()).await.unwrap());
     assert_files(&files);
-    let packages = app.path().canonicalize().unwrap().join("packages");
-    assert_eq!(files, [packages.join("notes/helper.ts"), packages.join("notes/server.ts"), packages.join("todo/server.ts")]);
+    let server = app.path().canonicalize().unwrap().join("server");
+    assert_eq!(files, [server.join("helper.ts"), server.join("index.ts"), server.join("pure.ts")]);
+}
+
+/// An app with no `server/index.ts` names the entry all the same: its Create builds the module again.
+#[tokio::test]
+async fn an_app_with_no_server_code_names_the_entry_that_it_lacks() {
+    let app = app();
+    let (module, files) = server_module_files(app.path()).await;
+    module.unwrap();
+    assert_eq!(files, [app.path().canonicalize().unwrap().join("server/index.ts")]);
 }
 
 /// A bundle that fails names the files that it read all the same: a new import of a file with a syntax error must be
@@ -325,14 +346,14 @@ async fn the_server_bundle_names_each_file_that_it_read() {
 #[tokio::test]
 async fn a_failed_server_bundle_names_the_files_that_it_read() {
     let app = app();
-    write(app.path(), "packages/notes/server.ts", "import { x } from './h2'\nexport default { x }\n");
-    write(app.path(), "packages/notes/h2.ts", "export const x = ;\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    write(app.path(), "server/index.ts", "import { x } from './h2'\nexport const y = x\n");
+    write(app.path(), "server/h2.ts", "export const x = ;\n");
+    let (result, files) = server_module_files(app.path()).await;
     let error = result.unwrap_err().to_string();
-    assert!(error.contains("packages/notes/h2.ts:1:18"), "{error}");
+    assert!(error.contains("server/h2.ts:1:18"), "{error}");
     assert_files(&files);
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    assert_eq!(files, [package.join("h2.ts"), package.join("server.ts")]);
+    let server = app.path().canonicalize().unwrap().join("server");
+    assert_eq!(files, [server.join("h2.ts"), server.join("index.ts")]);
 }
 
 /// The same for a schema bundle.
@@ -355,37 +376,37 @@ async fn a_failed_schema_bundle_names_the_files_that_it_read() {
 #[tokio::test]
 async fn the_server_bundle_names_the_config_files_that_resolve_its_imports() {
     let app = app();
-    write(app.path(), "packages/notes/tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./helpers/*"] } } }"#);
-    write(app.path(), "packages/notes/helpers/a.ts", "export const a = 1\n");
-    write(app.path(), "packages/notes/package.json", r##"{ "name": "notes", "imports": { "#b": "./b.ts" } }"##);
-    write(app.path(), "packages/notes/b.ts", "export const b = 2\n");
-    write(app.path(), "packages/notes/data.json", r#"{ "c": 3 }"#);
+    // The server module reads the app's own tsconfig (spec 5.2 of part 3).
+    write(app.path(), "tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./server/helpers/*"] } } }"#);
+    write(app.path(), "server/helpers/a.ts", "export const a = 1\n");
+    write(app.path(), "server/package.json", r##"{ "name": "server", "imports": { "#b": "./b.ts" } }"##);
+    write(app.path(), "server/b.ts", "export const b = 2\n");
+    write(app.path(), "server/data.json", r#"{ "c": 3 }"#);
     write(
         app.path(),
-        "packages/notes/server.ts",
-        "import { a } from '@h/a'\nimport { b } from '#b'\nimport data from './data.json'\nexport default { x: a + b + data.c }\n",
+        "server/index.ts",
+        "import { a } from '@h/a'\nimport { b } from '#b'\nimport data from './data.json'\nexport const x = a + b + data.c\n",
     );
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let (result, files) = server_module_files(app.path()).await;
     result.unwrap();
     assert_files(&files);
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    let expected: Vec<PathBuf> =
-        ["b.ts", "data.json", "helpers/a.ts", "package.json", "server.ts", "tsconfig.json"].iter().map(|file| package.join(file)).collect();
-    assert_eq!(files, expected);
+    assert_eq!(
+        relative_files(app.path(), &files),
+        ["server/b.ts", "server/data.json", "server/helpers/a.ts", "server/index.ts", "server/package.json", "tsconfig.json"]
+    );
 }
 
-/// A `?raw` import is no file of the server bundle: the bundle fails and names the import. The list has the importer,
+/// A `?raw` import is no file of the server module: the build fails and names the import. The list has the importer,
 /// and the file of the import without its query (review of Task 17, probe r4).
 #[tokio::test]
 async fn a_raw_import_in_server_code_fails_and_names_the_importer() {
     let app = app();
-    write(app.path(), "packages/notes/a.txt", "hello\n");
-    write(app.path(), "packages/notes/server.ts", "import t from './a.txt?raw'\nexport default { t }\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    write(app.path(), "server/a.txt", "hello\n");
+    write(app.path(), "server/index.ts", "import t from './a.txt?raw'\nexport const x = t\n");
+    let (result, files) = server_module_files(app.path()).await;
     let error = result.unwrap_err().to_string();
-    assert!(error.contains("packages/notes/server.ts:1:15") && error.contains("a.txt?raw"), "{error}");
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    assert_eq!(files, [package.join("a.txt"), package.join("server.ts")]);
+    assert!(error.contains("a.txt?raw"), "{error}");
+    assert_eq!(relative_files(app.path(), &files), ["server/a.txt", "server/index.ts"]);
 }
 
 /// The files of a bundle relative to the app (`OUT:` before a path outside it).
@@ -400,7 +421,12 @@ fn relative_files(app: &Path, files: &[PathBuf]) -> Vec<String> {
 /// The paths that a relative import of `specifier` (with no extension) from `packages/notes` would have read: the
 /// path, with each extension, its `package.json`, and its `index` file with each extension.
 fn candidates(specifier: &str, extensions: &[&str]) -> Vec<String> {
-    let base = format!("packages/notes/{specifier}");
+    candidates_in("packages/notes", specifier, extensions)
+}
+
+/// As [`candidates`], for an import from the directory `dir` (relative to the app).
+fn candidates_in(dir: &str, specifier: &str, extensions: &[&str]) -> Vec<String> {
+    let base = format!("{dir}/{specifier}");
     let mut paths = vec![base.clone(), format!("{base}/package.json")];
     paths.extend(extensions.iter().map(|ext| format!("{base}{ext}")));
     paths.extend(extensions.iter().map(|ext| format!("{base}/index{ext}")));
@@ -413,32 +439,32 @@ fn candidates(specifier: &str, extensions: &[&str]) -> Vec<String> {
 #[tokio::test]
 async fn the_paths_of_a_missing_import_follow_the_options_of_the_resolver() {
     let app = app();
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    write(app.path(), "packages/notes/server.ts", "import { x } from './helpers.js'\nexport default { x }\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let server = app.path().canonicalize().unwrap().join("server");
+    write(app.path(), "server/index.ts", "import { x } from './helpers.js'\nexport const y = x\n");
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
     for path in ["helpers.js", "helpers.ts", "helpers.tsx"] {
-        assert!(files.contains(&package.join(path)), "{path}: {files:#?}");
+        assert!(files.contains(&server.join(path)), "{path}: {files:#?}");
     }
-    write(app.path(), "packages/notes/helpers.ts", "export const x = 1\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    write(app.path(), "server/helpers.ts", "export const x = 1\n");
+    let (result, files) = server_module_files(app.path()).await;
     result.unwrap();
-    assert_eq!(files, [package.join("helpers.ts"), package.join("server.ts")]);
+    assert_eq!(files, [server.join("helpers.ts"), server.join("index.ts")]);
 
     let app = self::app();
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let server = app.path().canonicalize().unwrap().join("server");
+    write(app.path(), "server/index.ts", "import { x } from './dir'\nexport const y = x\n");
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
-    assert!(files.contains(&package.join("dir/package.json")) && files.contains(&package.join("dir/index.ts")), "{files:#?}");
-    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "main.ts" }"#);
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(files.contains(&server.join("dir/package.json")) && files.contains(&server.join("dir/index.ts")), "{files:#?}");
+    write(app.path(), "server/dir/package.json", r#"{ "main": "main.ts" }"#);
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err(), "the main file is missing");
-    assert!(files.contains(&package.join("dir/main.ts")), "the main of the package.json: {files:#?}");
-    write(app.path(), "packages/notes/dir/main.ts", "export const x = 1\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(files.contains(&server.join("dir/main.ts")), "the main of the package.json: {files:#?}");
+    write(app.path(), "server/dir/main.ts", "export const x = 1\n");
+    let (result, files) = server_module_files(app.path()).await;
     result.unwrap();
-    assert!(files.contains(&package.join("dir/main.ts")), "{files:#?}");
+    assert!(files.contains(&server.join("dir/main.ts")), "{files:#?}");
 
     let app = self::app();
     let package = app.path().canonicalize().unwrap().join("packages/notes");
@@ -454,59 +480,59 @@ async fn the_paths_of_a_missing_import_follow_the_options_of_the_resolver() {
 async fn the_paths_of_a_missing_import_of_the_review_of_task_20() {
     let has = |files: &[std::path::PathBuf], path: &Path| assert!(files.contains(&path.to_path_buf()), "{}: {files:#?}", path.display());
 
-    // c2: a path outside the packages.
+    // c2: a path outside the server directory.
     let app = self::app();
     let root = app.path().canonicalize().unwrap();
-    write(app.path(), "packages/notes/server.ts", "import { x } from '../../lib/shared/h'\nexport default { x }\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    write(app.path(), "server/index.ts", "import { x } from '../lib/shared/h'\nexport const y = x\n");
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
     has(&files, &root.join("lib/shared/h.ts"));
     has(&files, &root.join("lib/shared/h/index.ts"));
 
     // c5: the `main` of a directory's package.json names a directory: the resolver reads its index file.
     let app = self::app();
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
-    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "lib" }"#);
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let server = app.path().canonicalize().unwrap().join("server");
+    write(app.path(), "server/index.ts", "import { x } from './dir'\nexport const y = x\n");
+    write(app.path(), "server/dir/package.json", r#"{ "main": "lib" }"#);
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
-    has(&files, &package.join("dir/lib/index.ts"));
-    write(app.path(), "packages/notes/dir/lib/index.ts", "export const x = 1\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    has(&files, &server.join("dir/lib/index.ts"));
+    write(app.path(), "server/dir/lib/index.ts", "export const x = 1\n");
+    let (result, files) = server_module_files(app.path()).await;
     result.unwrap();
-    has(&files, &package.join("dir/lib/index.ts"));
+    has(&files, &server.join("dir/lib/index.ts"));
 
     // c6: `module` and `main`, both missing.
     let app = self::app();
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
-    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "m.ts", "module": "esm.ts" }"#);
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let server = app.path().canonicalize().unwrap().join("server");
+    write(app.path(), "server/index.ts", "import { x } from './dir'\nexport const y = x\n");
+    write(app.path(), "server/dir/package.json", r#"{ "main": "m.ts", "module": "esm.ts" }"#);
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
-    has(&files, &package.join("dir/m.ts"));
-    has(&files, &package.join("dir/esm.ts"));
+    has(&files, &server.join("dir/m.ts"));
+    has(&files, &server.join("dir/esm.ts"));
 
     // c7: `.mjs` is also `.mts`.
     let app = self::app();
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    write(app.path(), "packages/notes/server.ts", "import { x } from './q.mjs'\nexport default { x }\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let server = app.path().canonicalize().unwrap().join("server");
+    write(app.path(), "server/index.ts", "import { x } from './q.mjs'\nexport const y = x\n");
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
-    has(&files, &package.join("q.mts"));
-    write(app.path(), "packages/notes/q.mts", "export const x = 1\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    has(&files, &server.join("q.mts"));
+    write(app.path(), "server/q.mts", "export const x = 1\n");
+    let (result, files) = server_module_files(app.path()).await;
     result.unwrap();
-    assert_eq!(files, [package.join("q.mts"), package.join("server.ts")]);
+    assert_eq!(files, [server.join("index.ts"), server.join("q.mts")]);
 
     // c8: a directory with no index file.
     let app = self::app();
-    let package = app.path().canonicalize().unwrap().join("packages/notes");
-    write(app.path(), "packages/notes/server.ts", "import { x } from './d2'\nexport default { x }\n");
-    write(app.path(), "packages/notes/d2/other.ts", "export const y = 1\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let server = app.path().canonicalize().unwrap().join("server");
+    write(app.path(), "server/index.ts", "import { x } from './d2'\nexport const y = x\n");
+    write(app.path(), "server/d2/other.ts", "export const y = 1\n");
+    let (result, files) = server_module_files(app.path()).await;
     assert!(result.is_err());
-    has(&files, &package.join("d2/index.ts"));
-    has(&files, &package.join("d2.ts"));
+    has(&files, &server.join("d2/index.ts"));
+    has(&files, &server.join("d2.ts"));
 }
 
 const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
@@ -521,49 +547,45 @@ type FailedCase = (&'static str, &'static [(&'static str, &'static str)], &'stat
 #[tokio::test]
 async fn a_failed_server_bundle_names_the_paths_of_a_missing_import() {
     let cases: [FailedCase; 6] = [
-        ("s1", &[("packages/notes/server.ts", "export default {\n")], "server.ts:2:1", vec!["packages/notes/server.ts".into()]),
+        ("s1", &[("server/index.ts", "export const x = {\n")], "server/index.ts:2:1", vec!["server/index.ts".into()]),
         (
             "s2",
-            &[("packages/notes/server.ts", "import { x } from './missing'\nexport default { x }\n")],
+            &[("server/index.ts", "import { x } from './missing'\nexport const y = x\n")],
             "Could not resolve './missing'",
-            [candidates("missing", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]].concat(),
+            [candidates_in("server", "missing", &SERVER_EXTENSIONS), vec!["server/index.ts".into()]].concat(),
         ),
         (
             "s3",
             &[
-                ("packages/notes/server.ts", "import { x } from './a'\nexport default { x }\n"),
-                ("packages/notes/a.ts", "import { y } from './nope'\nexport const x = y\n"),
+                ("server/index.ts", "import { x } from './a'\nexport const z = x\n"),
+                ("server/a.ts", "import { y } from './nope'\nexport const x = y\n"),
             ],
             "Could not resolve './nope'",
-            [vec!["packages/notes/a.ts".to_string()], candidates("nope", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]]
-                .concat(),
+            [vec!["server/a.ts".to_string()], candidates_in("server", "nope", &SERVER_EXTENSIONS), vec!["server/index.ts".into()]].concat(),
         ),
         (
-            // A bare specifier gives no paths: the session builds again for each Create under `packages/` while the
-            // last load failed (`Layout::backend_failed`).
+            // A bare specifier gives no paths: the session builds again for each Create beside a file that the
+            // bundles read while the last load failed (`Layout::backend_failed`).
             "s4",
             &[
-                ("packages/notes/tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./wrong/*"] } } }"#),
-                ("packages/notes/helpers/a.ts", "export const a = 1\n"),
-                ("packages/notes/server.ts", "import { a } from '@h/a'\nexport default { a }\n"),
+                ("tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./wrong/*"] } } }"#),
+                ("server/helpers/a.ts", "export const a = 1\n"),
+                ("server/index.ts", "import { a } from '@h/a'\nexport const y = a\n"),
             ],
             "Could not resolve '@h/a'",
-            vec!["packages/notes/server.ts".into(), "packages/notes/tsconfig.json".into()],
+            vec!["server/index.ts".into(), "tsconfig.json".into()],
         ),
         (
             "s6",
-            &[
-                ("packages/notes/server.ts", "import t from './data.json'\nexport default { t }\n"),
-                ("packages/notes/data.json", "{ bad json"),
-            ],
+            &[("server/index.ts", "import t from './data.json'\nexport const y = t\n"), ("server/data.json", "{ bad json")],
             "data.json:1:3",
-            vec!["packages/notes/data.json".into(), "packages/notes/server.ts".into()],
+            vec!["server/data.json".into(), "server/index.ts".into()],
         ),
         (
             "s2 through a parent directory",
-            &[("packages/notes/server.ts", "import { x } from '../notes/lib'\nexport default { x }\n")],
-            "Could not resolve '../notes/lib'",
-            [candidates("lib", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]].concat(),
+            &[("server/index.ts", "import { x } from '../server/lib'\nexport const y = x\n")],
+            "Could not resolve '../server/lib'",
+            [candidates_in("server", "lib", &SERVER_EXTENSIONS), vec!["server/index.ts".into()]].concat(),
         ),
     ];
     for (name, writes, error, expected) in cases {
@@ -571,7 +593,7 @@ async fn a_failed_server_bundle_names_the_paths_of_a_missing_import() {
         for (file, text) in writes {
             write(app.path(), file, text);
         }
-        let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+        let (result, files) = server_module_files(app.path()).await;
         let message = result.unwrap_err().to_string();
         assert!(message.contains(error), "{name}: {message}");
         let mut expected = expected;
@@ -588,24 +610,18 @@ async fn the_server_bundle_names_the_tsconfig_files_that_a_tsconfig_extends() {
     write(
         app.path(),
         "tsconfig.base.json",
-        "{\n  // The paths of the notes package.\n  \"extends\": \"./tsconfig.paths\",\n  \"compilerOptions\": { \"baseUrl\": \"packages/notes\", },\n}\n",
+        "{\n  // The paths of the server code.\n  \"extends\": \"./tsconfig.paths\",\n  \"compilerOptions\": { \"baseUrl\": \"server\", },\n}\n",
     );
     write(app.path(), "tsconfig.paths.json", r#"{ "compilerOptions": { "paths": { "@h/*": ["./helpers/*"] } } }"#);
-    write(app.path(), "packages/notes/tsconfig.json", r#"{ "extends": ["../../tsconfig.base.json"] }"#);
-    write(app.path(), "packages/notes/helpers/a.ts", "export const a = 1\n");
-    write(app.path(), "packages/notes/server.ts", "import { a } from '@h/a'\nexport default { a }\n");
-    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    write(app.path(), "tsconfig.json", r#"{ "extends": ["./tsconfig.base.json"] }"#);
+    write(app.path(), "server/helpers/a.ts", "export const a = 1\n");
+    write(app.path(), "server/index.ts", "import { a } from '@h/a'\nexport const y = a\n");
+    let (result, files) = server_module_files(app.path()).await;
     result.unwrap();
     assert_files(&files);
     assert_eq!(
         relative_files(app.path(), &files),
-        [
-            "packages/notes/helpers/a.ts",
-            "packages/notes/server.ts",
-            "packages/notes/tsconfig.json",
-            "tsconfig.base.json",
-            "tsconfig.paths.json"
-        ]
+        ["server/helpers/a.ts", "server/index.ts", "tsconfig.base.json", "tsconfig.json", "tsconfig.paths.json"]
     );
 }
 

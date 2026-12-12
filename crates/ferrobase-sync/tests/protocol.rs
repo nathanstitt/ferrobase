@@ -1,8 +1,7 @@
 //! The sync protocol over a real WebSocket, against a test server.
 use std::time::Duration;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks};
-use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_buffer, test_id};
+use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_buffer, start_with_pool, test_id};
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
@@ -40,12 +39,8 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 fn insert(id: &str, title: &str, owner: &str, private: bool) -> Value {
@@ -257,11 +252,12 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
 
 #[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
-    const BUNDLE: &str =
-        "globalThis.__ferrobaseHooks = { 'notes/notes': { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
-    let hooks: HooksFactory =
-        Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
-    let server = start(SCHEMA, hooks).await;
+    const BUNDLE: &str = "import { hooks } from 'ferrobase:server'
+hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'loop') { for (;;) {} } })
+";
+    let settings =
+        ferrobase_js::PoolSettings { write_runtimes: 1, server_sessions: 0, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
+    let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let stuck = alice.write("w1", insert(&test_id("n1"), "loop", &test_id("alice"), false)).await;
     assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
@@ -461,7 +457,7 @@ const COMMIT_BUFFER: usize = 4;
 
 #[tokio::test]
 async fn a_connection_that_does_not_read_is_closed_and_the_others_get_every_commit() {
-    let server = start_with_commit_buffer(SCHEMA, no_hooks(), COMMIT_BUFFER).await;
+    let server = start_with_commit_buffer(SCHEMA, COMMIT_BUFFER).await;
     let mut slow = Client::connect(server.port, &test_id("bob")).await;
     assert_eq!(subscribe(&mut slow, "s1", Value::Null).await["t"], "snapshot");
     let mut fast = Client::connect(server.port, &test_id("alice")).await;
@@ -704,7 +700,7 @@ async fn write_ok(client: &mut Client, id: &str, ops: Value) -> u64 {
 
 #[tokio::test]
 async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_could_read() {
-    let server = start(RELATIONS, no_hooks()).await;
+    let server = start(RELATIONS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let kid =
@@ -736,7 +732,7 @@ async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_
 
 #[tokio::test]
 async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where_it_leaves_the_filter() {
-    let server = start(RELATIONS, no_hooks()).await;
+    let server = start(RELATIONS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let setup = write_ok(
@@ -774,7 +770,7 @@ async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where
 
 #[tokio::test]
 async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of_its_collection() {
-    let server = start(RELATIONS, no_hooks()).await;
+    let server = start(RELATIONS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let setup = write_ok(
@@ -807,6 +803,26 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 async fn hello_error(client: &mut Client, user: &str) -> Value {
     client.send(json!({"t": "hello", "protocol": 6, "userId": user})).await;
     client.next().await
+}
+
+/// Review M2 (spec 8.10): a read of `hello` (the user, then the sequence number) that a stop round of the WAL ceiling
+/// stopped gives `server_busy` with a fixed message, not `storage` with the text of the error. Mutation: the old
+/// mapping → the code is `storage` and the message holds "stopped this read".
+#[tokio::test]
+async fn a_hello_whose_read_a_stop_round_stopped_gets_server_busy_with_a_fixed_message() {
+    let server = serve().await;
+    for script in [&[true][..], &[false, true]] {
+        server.database.script_reads_for_tests(script);
+        let mut client = Client::connect_raw(server.port).await;
+        let error = hello_error(&mut client, &test_id("alice")).await;
+        assert_eq!(
+            (error["t"].as_str(), error["code"].as_str(), error["message"].as_str()),
+            (Some("error"), Some("server_busy"), Some("the server is busy; connect again")),
+            "{script:?}: {error}"
+        );
+    }
+    let mut client = Client::connect_raw(server.port).await;
+    assert_eq!(hello_error(&mut client, &test_id("alice")).await["t"], "ready");
 }
 
 #[tokio::test]
@@ -931,7 +947,9 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
     ];
     for (n, ops) in attempts.into_iter().enumerate() {
         let result = alice.write(&format!("w{n}"), ops).await;
-        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
+        // Bob's row is one that alice cannot read: its delete is `not_found` (no existence oracle).
+        let code = if n == 5 { "not_found" } else { "rule_denied" };
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!(code)), "{n}: {result}");
     }
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
@@ -950,13 +968,18 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
     let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
         BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
     };
-    let change =
-        |id: &str| Change { collection: CollectionName::parse("users").unwrap(), old: OldRow::Row(row(id, 1)), new: Some(row(id, 2)) };
+    let change = |id: &str| Change {
+        collection: CollectionName::parse("users").unwrap(),
+        old: OldRow::Row(row(id, 1)),
+        new: Some(row(id, 2)),
+        by_record: true,
+    };
+    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() };
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
-    on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))] }));
+    on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))], origin: origin(), generation: None }));
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
-    on_commit(Arc::new(Commit { seq: 2, changes: vec![change(&test_id("alice"))] }));
+    on_commit(Arc::new(Commit { seq: 2, changes: vec![change(&test_id("alice"))], origin: origin(), generation: None }));
     let own = alice.next().await;
     assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some(test_id("alice").as_str())), "{own}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
@@ -1030,7 +1053,7 @@ const WITH_EXISTS: &str = r#"{
 
 #[tokio::test]
 async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_has_exists_gets_its_rows() {
-    let server = start(WITH_EXISTS, no_hooks()).await;
+    let server = start(WITH_EXISTS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let joined = alice
         .write("w1", json!([{"op": "insert", "collection": "notes/members", "row": {"id": test_id("m1"), "user": test_id("alice")}}]))
@@ -1077,7 +1100,7 @@ const FIELD_WRITE: &str = r#"{
 
 #[tokio::test]
 async fn a_field_write_rule_denies_a_change_of_its_field_with_rule_denied_that_names_the_field() {
-    let server = start(FIELD_WRITE, no_hooks()).await;
+    let server = start(FIELD_WRITE).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     let mut carol = Client::connect(server.port, &test_id("carol")).await;
     let row = json!({"id": test_id("p1"), "owner": test_id("alice"), "title": "a", "salary": 100});
@@ -1266,8 +1289,8 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 #[tokio::test]
 async fn a_hello_with_protocol_1_to_5_gets_unsupported_protocol() {
     let server = serve().await;
-    // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub` and
-    // `ready.time`. No server serves two of them.
+    // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub`,
+    // `ready.time`, and the `field` and `reason` of the error of a write. No server serves two of them.
     for protocol in [1, 2, 3, 4, 5] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;

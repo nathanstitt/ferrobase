@@ -151,12 +151,13 @@ impl BackendThreads {
                     match handle.await {
                         Ok(Ok(backend)) => backend.stop_until(Stop::Final, limit.start()).await,
                         Ok(Err(failure)) => {
+                            // The text log format quotes and escapes each text field (`log_format.rs`).
                             let text = format!("{:#}", failure.into_error());
-                            tracing::warn!(error = %printable(&text), "a cancelled start of the backend failed");
+                            tracing::warn!(error = %text, "a cancelled start of the backend failed");
                             Ok(())
                         }
                         Err(error) => {
-                            tracing::warn!(error = %printable(&start_panic_text(error)), "a cancelled start of the backend did not end");
+                            tracing::warn!(error = %start_panic_text(error), "a cancelled start of the backend did not end");
                             Ok(())
                         }
                     }
@@ -1179,7 +1180,7 @@ impl DevSession {
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {
-            tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
+            tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
@@ -1258,7 +1259,7 @@ impl DevSession {
         if let Some(web) = self.web.take()
             && let Err(error) = web.close().await
         {
-            tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
+            tracing::warn!(error = %error, "the web engine did not close cleanly");
         }
         self.engine += 1;
         write_site(&self.shared.site).set_engine(self.engine);

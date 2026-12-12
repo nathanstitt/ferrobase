@@ -671,16 +671,18 @@ impl Expr {
         if self.check_shape().is_err() {
             return ("(0)".to_string(), vec![]);
         }
-        let sql = self.condition_sql(user, &Columns::Bare);
+        let sql = self.condition_sql(Some(user), &Columns::Bare);
         (sql.text, sql.params)
     }
 
-    /// The SQL of an operand: a field reads from `columns`; a user value and a literal are bound.
-    pub(crate) fn operand_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
+    /// The SQL of an operand: a field reads from `columns`; a user value and a literal are bound. With no
+    /// `user` (a filter of full authority, which `check` keeps free of user values), a user value is null:
+    /// each comparison with it is unknown, so it fails closed.
+    pub(crate) fn operand_sql(&self, user: Option<&User>, columns: &Columns<'_>) -> Sql {
         match self {
             Expr::Field(name) => columns.field(name),
-            // `check_shape` refuses an unknown key, so the null is never used.
-            Expr::User(key) => Sql::new("?", vec![user_value(key, user).unwrap_or(Scalar::Null)]),
+            // `check_shape` refuses an unknown key, so the null is never used for one.
+            Expr::User(key) => Sql::new("?", vec![user.and_then(|user| user_value(key, user)).unwrap_or(Scalar::Null)]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
             // The column's value or NULL: its `typeof` is the column's type or 'null', so the kind guard of
             // a comparison treats it as it treats the column. The rule is 1, 0 or NULL, and `CASE WHEN NULL`
@@ -697,7 +699,7 @@ impl Expr {
     /// The SQL of the condition, 1, 0 or NULL (unknown), with each field read from `columns`. The tree must
     /// pass `check_shape`. A null operand has the kind NULL, so a comparison with it is NULL; `AND`, `OR` and
     /// `NOT` are SQLite's own three-valued operators.
-    pub(crate) fn condition_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
+    pub(crate) fn condition_sql(&self, user: Option<&User>, columns: &Columns<'_>) -> Sql {
         let operands = |a: &Expr, b: &Expr| {
             let (left, right) = (a.operand_sql(user, columns), b.operand_sql(user, columns));
             let left_value = a.literal_sql(Sql::new(left.text.clone(), left.params.clone()), b, &right);

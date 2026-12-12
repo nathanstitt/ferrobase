@@ -68,7 +68,8 @@ swc_ecma_transforms_compat.workspace = true
 swc_ecma_visit.workspace = true
 # React Compiler for one file (vendored from Oxc 0.158.0, the Oxc version of Rolldown). Only text crosses its interface.
 ferrobase-react-compiler = { path = "../ferrobase-react-compiler" }
-# Rolldown's source map type (its version): the map of the compiler's output goes to Rolldown in this form.
+# Rolldown's source map type (its version): the map of the compiler's output goes to Rolldown in this form, and the
+# server module finds the source file of a `require` call in its output.
 oxc_sourcemap.workspace = true
 
 [target.'cfg(unix)'.dependencies]

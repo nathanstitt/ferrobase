@@ -104,8 +104,9 @@ fn the_core_migrations_make_the_tables_that_the_core_schema_wants() {
     assert!(differences.is_empty(), "{differences:?}");
 }
 
-/// `0001_init.sql` to `0003_authors.sql` of the example are released history; its last file, `0004_search.sql`,
-/// is what the generator gives from the shape that core's files and the files before it make.
+/// `0001_init.sql` to `0004_search.sql` of the example are released history; its last file,
+/// `0005_author_note_count.sql` (plan 2 of part 3a, Task 8), is what the generator gives from the shape that core's
+/// files and the files before it make.
 #[tokio::test]
 async fn the_last_example_migration_is_what_the_generator_gives_from_the_files_before_it() {
     let schema = ferrobase::load_schema(Path::new(EXAMPLE)).await.expect("schema");
@@ -114,14 +115,14 @@ async fn the_last_example_migration_is_what_the_generator_gives_from_the_files_b
     let notes = PackageMigrations::from_dir(package.clone(), &dir).expect("files");
     assert_eq!(
         notes.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
-        ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql"]
+        ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql", "0005_author_note_count.sql"]
     );
     let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
-    let before = PackageMigrations { package: package.clone(), files: notes.files[..3].to_vec() };
+    let before = PackageMigrations { package: package.clone(), files: notes.files[..4].to_vec() };
     up(&mut conn, &[ferrobase::core_package::migrations(), before]).expect("the migrations run");
     let text = generated_from(&read_shape(&conn).expect("shape"), &schema, &package);
     let refresh = "run the tests with FERROBASE_BLESS=1 to write it again (tests/migrate.rs checks that `ferrobase migrate generate` writes the same bytes)";
-    assert_file(&dir.join("0004_search.sql"), &text, refresh);
+    assert_file(&dir.join("0005_author_note_count.sql"), &text, refresh);
 }
 
 #[test]

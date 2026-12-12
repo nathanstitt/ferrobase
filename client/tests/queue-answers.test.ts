@@ -103,6 +103,26 @@ describe('the answers of the server to a queued write', () => {
         }
     )
 
+    // The merge of 3a and 2c: a refusal of server code names its field and its reason (protocol 6). With the queue the
+    // refusal does not come through the write's transaction, so the refused write keeps both for a form.
+    it('a refusal with a field and a reason keeps them in the refused list and on the error', async () => {
+        const inner = memoryQueue()
+        const { connection, queue, sockets, faults } = opened(inner)
+        await faults.untilDone('load', 1)
+        const socket = online(sockets[0])
+        const done = connection.write(insert('n1'))
+        const frame = await socket.sentFrame(isWrite)
+        const error = { code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' }
+        socket.receive({ t: 'writeResult', id: frame.id, ok: false, error })
+        await expect(done).rejects.toMatchObject(error)
+        await faults.untilDone('settle', 1)
+        const [refused] = await queue.refused()
+        expect(refused).toMatchObject({ key: String(frame.key), ...error })
+        faults.kill()
+        const left = await stored(inner)
+        expect(left.refused.map((each) => [each.field, each.reason])).toEqual([['title', 'title_required']])
+    })
+
     it('the entries after a refused entry are sent and decided on their own', async () => {
         const { connection, queue, sockets, faults } = opened(memoryQueue())
         await faults.untilDone('load', 1)

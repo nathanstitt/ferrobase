@@ -9,6 +9,10 @@
     "exports": {
         ".": "./src/index.ts",
         "./schema": "./src/schema.ts",
+        "./filter": "./src/filter.ts",
+        "./server": {
+            "types": "./src/server.d.ts"
+        },
         "./sqlite-queue": "./src/sqlite-queue.ts",
         "./updates": {
             "react-native": "./src/updates.native.ts",

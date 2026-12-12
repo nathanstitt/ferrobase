@@ -131,8 +131,8 @@ pub(crate) fn app_name(app: &Path) -> String {
 #[derive(Debug)]
 pub(crate) struct OneEntryPlugin {
     app: PathBuf,
-    /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
-    package_roots: BTreeSet<PathBuf>,
+    /// The app's server code by canonical path (`crate::server_module::ServerCode`).
+    server_code: crate::server_module::ServerCode,
     /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
     uniwind: Option<Uniwind>,
     /// The route table: the dev build replaces it when the routes change.
@@ -352,15 +352,15 @@ impl OneEntryPlugin {
         Ok(if query.is_empty() { id } else { format!("{id}?{query}") })
     }
 
-    /// A package's server file: `<app>/packages/<name>/server.<ext>`.
+    /// A file of the app's server code: under the canonical `<app>/server/`, or a package's `server.<ext>`.
     ///
-    /// The id is made canonical first: on a file system that ignores case, the resolver can return the
-    /// path as the import wrote it (`packages/notes/Server`), and the canonical path has the case on
-    /// disk. The fixed parts are also compared with no regard to ASCII case, as a second line.
+    /// The id is made canonical first: a link to a file or a directory leads to its real path, and on a file system
+    /// that ignores case, the resolver can return the path as the import wrote it (`Server/index`), and the
+    /// canonical path has the case on disk.
     fn is_server_file(&self, id: &str) -> bool {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
-        crate::server_bundle::is_server_code(&self.package_roots, &canonical)
+        self.server_code.contains(&canonical)
     }
 }
 
@@ -409,7 +409,8 @@ impl Plugin for OneEntryPlugin {
     }
 
     /// The entry; the route files that the entry imports, by their path relative to the app; and the
-    /// refusal of server code: `ferrobase:server`, or a package's `server.*`, imported by app code.
+    /// refusal of server code: `ferrobase:server`, a file under `<app>/server/`, or a package's `server.*`,
+    /// imported by any module.
     async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
@@ -436,6 +437,10 @@ impl Plugin for OneEntryPlugin {
         // The guard judges the imported file, whoever imports it: app code, an installed package or a linked one.
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
+        }
+        // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`).
+        if let Some(label) = crate::sources::virtual_importer(importer) {
+            return Err(self.unsupported(label, args.specifier, crate::sources::VIRTUAL_IMPORTER_REASON));
         }
         if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
             self.record(importer, args.specifier, &output.id);
@@ -729,8 +734,8 @@ fn map_source_name(app: &Path, map_dir: &Path, source: &str) -> String {
     name
 }
 
-/// Rolldown's hook that renames the sources of each map (see `map_source_name`).
-fn map_path_transform(app: &Path) -> SourceMapPathTransform {
+/// Rolldown's hook that renames the sources of each map (see `map_source_name`). The server module uses it too.
+pub(crate) fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     let app = app.to_path_buf();
     SourceMapPathTransform::new(Arc::new(move |sources: Vec<String>, map_path: &str| {
         let app = app.clone();
@@ -864,6 +869,49 @@ pub(crate) fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &P
 
 fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
     BuildError::Web(diagnostics.iter().map(|d| Diagnostic::from_rolldown(d, app)).collect())
+}
+
+/// The web bundle, with a second run that shims the missing exports of libraries, and its warnings sorted:
+/// an unresolved import is an error, the others go to the warnings of `collected`.
+async fn bundle_web(inputs: &BuildInputs<'_>, collected: &mut Collected) -> Result<Bundled, BuildError> {
+    let app = inputs.app;
+    let bundled = match bundle(inputs, false, collected).await? {
+        Ok(bundled) => bundled,
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+            collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            bundle(inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
+        }
+        Err(errors) => return Err(failure(&errors, app)),
+    };
+    let mut fatal = Vec::new();
+    for warning in &bundled.output.warnings {
+        match warning.kind().to_string().as_str() {
+            // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
+            "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
+            // The plugin edits the text of two modules (One's server-only import, uniwind's `config.js`) and
+            // gives no map for the edit; Rolldown warns for each such file. The maps of those two files are
+            // right everywhere except on the edited line, so the warning is no news for the user.
+            "SOURCEMAP_BROKEN" => {}
+            "UNRESOLVED_IMPORT" => fatal.push(warning),
+            _ => collected.warnings.push(Diagnostic::from_rolldown(warning, app)),
+        }
+    }
+    if !fatal.is_empty() {
+        return Err(BuildError::Web(fatal.into_iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()));
+    }
+    Ok(bundled)
+}
+
+/// The error of a failed web bundle, with the error of the server module when that fails too: one run shows the
+/// errors of the two parts, the web errors first. A cancelled build is only cancelled.
+async fn with_server_errors(web: BuildError, app: &Path, inputs: crate::server_module::ServerModuleInputs<'_>) -> BuildError {
+    if matches!(web, BuildError::Cancelled) {
+        return web;
+    }
+    match crate::server_module::build_server_module_with(app, inputs).await {
+        Ok(_) => web,
+        Err(server) => BuildError::WebAndServer { web: Box::new(web), server: Box::new(server) },
+    }
 }
 
 struct Bundled {
@@ -1060,7 +1108,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
     let BuildInputs { app, tsconfig, public, uniwind, .. } = *inputs;
     Ok(OneEntryPlugin {
         app: app.to_path_buf(),
-        package_roots: crate::server_bundle::package_roots(app)?,
+        server_code: crate::server_module::ServerCode::load(app),
         uniwind: uniwind.cloned(),
         routes: state.routes.clone(),
         assets: state.assets.clone(),
@@ -1172,8 +1220,10 @@ fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
     })
 }
 
-/// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/` and the manifest
-/// `build.json`. The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+/// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/`, the server bundle
+/// (`server/index.js` and `server/index.js.map`, from `build_server_module`; its warnings join the build's) and
+/// the manifest `build.json`. The manifest lists the server bundle apart from `files`, so it is never served.
+/// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
 ///
 /// The output is a product: the same app, options and environment give the same files with the same
 /// bytes, whatever the path of the app or of `out`. The build writes into a new directory beside `out`,
@@ -1222,8 +1272,21 @@ pub async fn build_web_with_report(app: &Path, out: &Path, options: &BuildOption
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, collected: &mut Collected) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _, react_compiler, cache, watch } = options;
+    let BuildOptions {
+        minify,
+        env,
+        source_maps,
+        cancel: _,
+        server_fields_module,
+        app_argument,
+        server_module: _,
+        react_compiler,
+        cache,
+        watch,
+    } = options;
     let minify = *minify;
+    let server_inputs =
+        crate::server_module::ServerModuleInputs { fields_module: server_fields_module.as_deref(), app_argument: app_argument.as_str() };
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
@@ -1273,30 +1336,12 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         mode: Mode::Production,
         refresh_runtime: None,
     };
-    let bundled = match bundle(&inputs, false, collected).await? {
+    let bundled = match bundle_web(&inputs, collected).await {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            bundle(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
-        }
-        Err(errors) => return Err(failure(&errors, app)),
+        // A server module that the caller built has no error to add.
+        Err(web) if options.server_module.is_some() => return Err(web),
+        Err(web) => return Err(with_server_errors(web, app, server_inputs).await),
     };
-    let mut fatal = Vec::new();
-    for warning in bundled.output.warnings {
-        match warning.kind().to_string().as_str() {
-            // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
-            "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
-            // The plugin edits the text of two modules (One's server-only import, uniwind's `config.js`) and
-            // gives no map for the edit; Rolldown warns for each such file. The maps of those two files are
-            // right everywhere except on the edited line, so the warning is no news for the user.
-            "SOURCEMAP_BROKEN" => {}
-            "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => collected.warnings.push(Diagnostic::from_rolldown(&warning, app)),
-        }
-    }
-    if !fatal.is_empty() {
-        return Err(failure(&fatal, app));
-    }
     collected.warnings.extend(bundled.env_warnings);
     collected.keep_pending();
     collected.warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
@@ -1340,6 +1385,14 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         move_maps(out, maps.path())?;
     }
     let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
+    // The server bundle (spec 5.4): in the output under the same build id, and never served (it is not in `files`).
+    // It comes after the web bundle, so that a web module that imports server code gets the web guard's error.
+    let server = match &options.server_module {
+        Some(server) => server.clone(),
+        None => crate::server_module::build_server_module_with(app, server_inputs).await?,
+    };
+    write_server_module(out, &server)?;
+    collected.warnings.extend(server.warnings);
     let public_env = public.pairs();
     let manifest = write_manifest(
         out,
@@ -1352,7 +1405,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
             react_compiler: &bundled.react_compiler.id_text(Build::Web),
         },
     )?;
-    let mut files: Vec<String> = manifest.files.keys().cloned().collect();
+    let mut files: Vec<String> = manifest.files.keys().chain(manifest.server.files.keys()).cloned().collect();
     files.push("build.json".into());
     files.sort();
     // The last step: the maps, then the output. Until here the destinations are as they were. The token is asked
@@ -1366,6 +1419,17 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     destination.replace(stage)?;
     let warnings = std::mem::take(&mut collected.warnings);
     Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest, react_compiler: bundled.react_compiler })
+}
+
+/// Writes the server module and its source map to `server/index.js` and `server/index.js.map` below `out`.
+fn write_server_module(out: &Path, server: &crate::server_module::ServerModule) -> Result<(), BuildError> {
+    let dir = out.join(crate::output::SERVER_DIR);
+    std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+    for (name, text) in [(crate::output::SERVER_ENTRY, &server.code), (crate::output::SERVER_MAP, &server.map)] {
+        let path = out.join(name);
+        std::fs::write(&path, text).map_err(io("write", path))?;
+    }
+    Ok(())
 }
 
 /// One's route key of each route, with the chunk that holds the route's file (`assets/route-...js`).

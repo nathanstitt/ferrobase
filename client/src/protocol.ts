@@ -15,7 +15,9 @@ import type { Condition } from './wire.ts'
  * - 1d, full-text search (1d spec sections 8 and 13): the `search` of `sub`, the key `_snippets` of a row, the
  *   `ignored` of `snapshot`, the code `invalid_search` and the limit `search` of `too_many_rows`;
  * - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
- * - 3a, the JS runtime (when it merges): the `field` and `reason` of the error of a failed write, and its codes.
+ * - 3a, the JS runtime (server code): the error of a failed `writeResult` has the optional keys `field` and `reason`;
+ *   the write codes `rejected` (with `reason`), `server_error` and `server_busy` are new; the refusal code of the thin
+ *   slice's hooks is gone.
  */
 export const PROTOCOL_VERSION = 6
 
@@ -182,6 +184,10 @@ export type ClientMessage =
 export interface ErrorBody {
     code: string
     message: string
+    /** The field at fault, when one field is (`invalid_row`, `rejected`, `conflict` of a unique index on one field). */
+    field?: string
+    /** The app's code of `rejected`. */
+    reason?: string
 }
 
 /** The limits of the server that `ready` tells (spec section 5). */
@@ -286,6 +292,16 @@ export type ServerMessage =
  * `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID,
  * an empty `values` in `sub`, more than 10 000 values or 1 MiB of value text, a field that is not allowed).
  * `forbidden`: the user may not read what a `keys` asks for.
+ * `server_busy`: the server did not do the request now (for a read: it stopped it to free its WAL; for a write: no
+ * runtime of server code was free in time). The client sends a `sub`, a `keys` frame, an `agg` or a `write` again, 5
+ * times at most in a row, and then the app gets the error. A write of the offline queue stays in the queue and goes
+ * again until it gets an answer that it can keep (`TRANSIENT_CODES`).
+ * `rejected`: server code refused the write (`reject(code, message, { field })`): `reason` is the app's code, the
+ * message is the app's, and `field` names the field at fault when there is one. The write key keeps the answer.
+ * `hook_timeout`: a hook of the write ran past its limit. The server does not keep it with the write key: the client
+ * sends the write again with its key, as for `server_busy`. `server_error`: server code failed (a throw, the memory
+ * limit); the message is fixed text. The server does not keep it either, but the client does not send the write again
+ * (a hook that throws throws again): the app gets the error.
  * `invalid_search` (protocol 6): the server refuses the `search` of a `sub`: the collection has no search index; the sub
  * has `keys`, `expand` or `until`, or lacks `orderBy` or `limit`; the text is longer than 256 bytes, has a NUL or more
  * than 16 pieces; a name of `fields` or `snippets` is not a field of the index or is there two times; `fields` is
@@ -301,7 +317,8 @@ export type ServerErrorCode =
     | 'invalid_order'
     | 'rule_denied'
     | 'invalid_row'
-    | 'hook_rejected'
+    | 'rejected'
+    | 'server_error'
     | 'hook_timeout'
     | 'not_found'
     | 'conflict'
@@ -318,6 +335,7 @@ export type ServerErrorCode =
     | 'invalid_search'
     | 'forbidden'
     | 'rate_limited'
+    | 'server_busy'
     | 'unsupported_protocol'
 
 export class FerrobaseError extends Error {
@@ -350,13 +368,23 @@ export class FerrobaseError extends Error {
      * that reads too many rows (1d spec section 8.7: only another text cures it). Absent otherwise.
      */
     readonly limit?: ErrorLimit
+    /** The field at fault of a failed write, when one field is: a form puts the error on that field. */
+    readonly field?: string
+    /** The app's code of a `rejected` write. */
+    readonly reason?: string
 
-    constructor(code: string, message: string, limit?: ErrorLimit) {
+    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string }) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
         if (limit !== undefined) {
             this.limit = limit
+        }
+        if (detail?.field !== undefined) {
+            this.field = detail.field
+        }
+        if (detail?.reason !== undefined) {
+            this.reason = detail.reason
         }
     }
 }
@@ -502,7 +530,16 @@ function parseErrorBody(value: unknown): ErrorBody | null {
     if (!isObj(value) || typeof value.code !== 'string' || typeof value.message !== 'string') {
         return null
     }
-    return { code: value.code, message: value.message }
+    const { field, reason } = value
+    if ((field !== undefined && typeof field !== 'string') || (reason !== undefined && typeof reason !== 'string')) {
+        return null
+    }
+    return {
+        code: value.code,
+        message: value.message,
+        ...(field === undefined ? {} : { field }),
+        ...(reason === undefined ? {} : { reason }),
+    }
 }
 
 /** Checks the shape of one server frame. Returns null for a frame that is not valid. */

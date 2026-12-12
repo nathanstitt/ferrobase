@@ -8,7 +8,7 @@
 //! `commit` frame of the last write, then `Hub::aggregates_settled`, then a `ping` and its `pong`.
 use std::{collections::BTreeMap, time::Duration};
 
-use ferrobase_data::{Expr, Group, Hooks, HooksFactory, NoHooks, Scalar, User, read_condition};
+use ferrobase_data::{Expr, Group, Scalar, User, read_condition};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{ClientMessage, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage},
@@ -44,22 +44,18 @@ const SCHEMA: &str = r#"{
 /// The largest int that a client can hold exactly: 2^53 - 1.
 const MAX_INT: i64 = 9_007_199_254_740_991;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn alice() -> User {
     User { id: test_id("alice").into(), role: "member".into() }
 }
 
 /// A server whose aggregates run again only after an hour: the tests of part 1 see no `aggChange`.
 async fn serve() -> TestServer {
-    start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::from_secs(3600)).await
+    start_with_aggregate_interval(SCHEMA, Duration::from_secs(3600)).await
 }
 
 /// A server whose dirty aggregates run again at the first free turn of their connection's loop.
 async fn serve_live() -> TestServer {
-    start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::ZERO).await
+    start_with_aggregate_interval(SCHEMA, Duration::ZERO).await
 }
 
 fn item(id: &str, owner: &str, amount: i64) -> Value {
@@ -522,7 +518,7 @@ async fn ninety_nine_subscriptions_and_one_aggregate_fill_the_subscription_limit
 #[tokio::test]
 async fn an_agg_takes_a_token_of_the_message_bucket() {
     let limits = Limits { rate_per_second: 0, rate_burst: 4, ..Limits::default() };
-    let server = start_with_config(SCHEMA, no_hooks(), HubConfig { limits, ..HubConfig::default() }).await;
+    let server = start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await;
     let (mut client, _) = connect_v(&server, PROTOCOL_VERSION, &test_id("alice")).await;
     // `hello` took one of 4: three aggregates, then the bucket is empty.
     for index in 0..3 {
@@ -861,7 +857,7 @@ async fn a_live_aggregate_past_1000_groups_ends_with_too_many_groups() {
 /// changes the aggregate of `notes`. A cascade and a `setNull` of one commit change it too.
 #[tokio::test]
 async fn a_change_of_a_dependency_of_an_exists_rule_changes_the_aggregate() {
-    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, Duration::ZERO).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     let carol = User { id: test_id("carol").into(), role: "admin".into() };
     let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
@@ -1110,7 +1106,7 @@ async fn a_rerun_runs_while_every_feed_permit_is_held() {
 /// dependent subscription gives its `change` frames and its `commit` frame.
 #[tokio::test]
 async fn a_feed_query_runs_while_every_aggregate_permit_is_held() {
-    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(PROJECTS_SCHEMA, Duration::ZERO).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     let carol = User { id: test_id("carol").into(), role: "admin".into() };
     let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
@@ -1221,7 +1217,7 @@ async fn the_peak_of_sub_queries_counts_agg_and_stays_within_the_permits() {
         limits: Limits { sub_queries: 1, aggregate_interval: Duration::from_secs(3600), ..Limits::default() },
         ..HubConfig::default()
     };
-    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(SCHEMA, config).await;
     assert_eq!(server.hub.sub_queries().peak, 0);
     let mut clients = Vec::new();
     for user in [test_id("alice"), test_id("bob"), test_id("alice")] {

@@ -1,0 +1,618 @@
+//! The write keys of a job run (plan 2, Task 2B; spec sections 10.4 and 11.4): each write of a job run has a key from
+//! the job id and its order number in the run, or a key that the job gave, so that a run again of the same job gets the
+//! stored answer of each write that already committed, and that write does nothing.
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. The pool and the
+//! writer share a held timer: no limit comes by real time, and a test about a limit moves the timer. `HANG_GUARD` is a
+//! failure path only.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, JobWriteKey, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, User,
+    Value, WriteError, Written, test_id,
+};
+use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
+use support::{Events, TestTimer, bundle, collect_events, on_thread, seen, tokio_runtime, tokio_runtime_with, wait_for, within_guard};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "authors": {
+            "fields": { "name": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const PRELUDE: &str = "import { hooks, jobs, db, reject } from 'ferrobase:server'\n";
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+fn notes() -> CollectionName {
+    CollectionName::parse("notes/notes").unwrap()
+}
+
+fn authors() -> CollectionName {
+    CollectionName::parse("notes/authors").unwrap()
+}
+
+fn alice() -> User {
+    User { id: test_id("alice").into(), role: "member".into() }
+}
+
+fn user_json(user: &User) -> String {
+    format!("{{\"id\":\"{}\",\"role\":\"{}\"}}", user.id.as_str(), user.role)
+}
+
+fn note(id: &str, title: &str) -> Op {
+    Op::Insert {
+        collection: notes(),
+        row: [
+            ("id".to_string(), Value::Text(test_id(id))),
+            ("title".to_string(), Value::Text(title.to_string())),
+            ("owner".to_string(), Value::Text(test_id("alice"))),
+            ("private".to_string(), Value::Bool(false)),
+        ]
+        .into(),
+    }
+}
+
+/// The job id of the tests: a ULID, as the id of each row of `_jobs` is.
+const JOB: &str = "01JKKEYSTEST00000000000000";
+
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+    timer: Arc<TestTimer>,
+}
+
+fn settings() -> PoolSettings {
+    PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: 1,
+        shared_call_memory_bytes: support::CALL_MEMORY,
+        shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
+        ..PoolSettings::default()
+    }
+}
+
+/// The server of `body`: a database in a temporary directory and a pool attached to it, on one held timer.
+fn server(body: &str) -> Server {
+    let timer = TestTimer::held();
+    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings(), timer.clone()) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options {
+        durability: Durability::Off,
+        on_commit: Box::new(pool.after_listener()),
+        hook_timer: timer.clone(),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    pool.attach(db.clone());
+    Server { _dir: dir, db, pool, timer }
+}
+
+impl Server {
+    /// Runs the job `name` with `payload` as a run of the job `job`, on `runtime`; the receiver gets its result.
+    fn job_run(&self, runtime: &tokio::runtime::Runtime, job: &str, name: &str, payload: &str) -> Receiver<Result<String, CallError>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (pool, job, name, payload) = (self.pool.clone(), job.to_string(), name.to_string(), payload.to_string());
+        runtime.spawn(async move {
+            let _ = sender.send(pool.run_job_for_tests(&job, &name, &payload).await);
+        });
+        receiver
+    }
+
+    /// One run of the job `name` of the job id `JOB`, and its result.
+    fn run(&self, name: &str, payload: &str) -> Result<String, CallError> {
+        let runtime = tokio_runtime();
+        within_guard(&self.job_run(&runtime, JOB, name, payload), &format!("the end of a run of {name}"))
+    }
+
+    /// `run`, on a runtime whose threads send their events to `events`.
+    fn run_logged(&self, events: &Events, name: &str, payload: &str) -> Result<String, CallError> {
+        let runtime = tokio_runtime_with(events);
+        within_guard(&self.job_run(&runtime, JOB, name, payload), &format!("the end of a run of {name}"))
+    }
+
+    /// The `requests_for_tests` entries that are `mark:<name>`.
+    fn marks(&self, name: &str) -> usize {
+        let mark = format!("mark:{name}");
+        self.pool.requests_for_tests().iter().filter(|text| **text == mark).count()
+    }
+
+    /// A call of the job `name` that is not a job run: it has no job id, so its writes have no key.
+    fn plain(&self, name: &str, payload: &str) -> Result<String, CallError> {
+        let runtime = tokio_runtime();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let what = format!("the end of the call of {name}");
+        let (pool, name, payload) = (self.pool.clone(), name.to_string(), payload.to_string());
+        runtime.spawn(async move {
+            let _ = sender.send(pool.run_for_tests(&name, &payload).await);
+        });
+        within_guard(&receiver, &what)
+    }
+
+    fn seq(&self) -> u64 {
+        self.db.seq().unwrap()
+    }
+
+    fn count(&self, collection: &CollectionName) -> usize {
+        self.db.find_records(&Authority::Full, collection, None, &[], None).unwrap().len()
+    }
+
+    fn title(&self, id: &str) -> Option<Value> {
+        self.db.get_record(&Authority::Full, &notes(), &RowId::from(test_id(id))).unwrap().and_then(|row: Row| row.get("title").cloned())
+    }
+
+    /// The keys of `_writes` whose user is the empty text (the keys of job writes), in the order of their sequence numbers.
+    fn job_keys(&self) -> Vec<String> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT key FROM _writes WHERE user = '' ORDER BY seq, key")?;
+                statement.query_map([], |row| row.get(0))?.collect()
+            })
+            .unwrap()
+    }
+
+    /// The number of rows of `_jobs`.
+    fn jobs(&self) -> i64 {
+        self.db.read_for_tests(|conn| conn.query_row("SELECT count(*) FROM _jobs", [], |row| row.get(0))).unwrap()
+    }
+
+    /// A client write of `ops` by alice, with no hook session of the guards: only `before` hooks run.
+    fn client_write_on_thread(&self, ops: Vec<Op>) -> Receiver<Result<Written, WriteError>> {
+        let (pool, db) = (self.pool.clone(), self.db.clone());
+        on_thread(move || {
+            let session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+            let origin = Origin { request_id: "job-keys-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new() };
+            db.write_keyed_with(&Authority::User(alice()), origin, None, ops, session)
+        })
+    }
+}
+
+/// The JS text of a note id.
+fn id(name: &str) -> String {
+    test_id(name)
+}
+
+/// K1: a run again of the same job gets the stored answer of each write that committed, and the writes do nothing: the
+/// sequence number does not move, and the `before` hook (it adds one `notes/authors` row for each call) does not run
+/// again. Mutation: the order number of a run does not start at 0 → the keys of run 2 are new, and its first
+/// `db.create` of n1 fails.
+#[test]
+fn a_run_again_gets_the_stored_answers_and_writes_nothing() {
+    let (n1, n2, owner) = (id("n1"), id("n2"), id("alice"));
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ db }}) => {{ await db.create('notes/authors', {{ name: 'before' }}) }})
+jobs.define('two', async ({{ payload }}) => {{
+    const a = await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'one' }})
+    const b = await db.create('notes/notes', {{ id: '{n2}', owner: '{owner}', private: false, title: 'two' }})
+    if (payload.fail) throw new Error('the run fails after its writes')
+    return [a.title, b.title]
+}})
+"
+    ));
+    let start = server.seq();
+    assert!(matches!(server.run("two", "{\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert_eq!((server.count(&notes()), server.seq()), (2, start + 2));
+    assert_eq!(server.run("two", "{\"fail\":false}"), Ok("[\"one\",\"two\"]".to_string()));
+    assert_eq!(server.seq(), start + 2, "a write of the run again committed");
+    assert_eq!(server.count(&authors()), 2, "the before hook ran again");
+}
+
+/// K9: a run again gets the record of each replayed write as it was committed, not as it is stored now: a record that
+/// was changed after the first run has its old values, and a record that was deleted after the first run is still the
+/// answer (not `undefined`). The run again must see what the first run saw (the ruling after Task 2B). Mutation: the
+/// replay reads the records as they are stored now → the answer is `["changed",null]`.
+#[test]
+fn a_run_again_gets_each_record_as_it_was_committed() {
+    let (n1, n2, owner) = (id("n1"), id("n2"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('two', async ({{ payload }}) => {{
+    const a = await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'one' }})
+    const b = await db.create('notes/notes', {{ id: '{n2}', owner: '{owner}', private: false, title: 'two' }})
+    if (payload.fail) throw new Error('the run fails after its writes')
+    return [a === undefined ? null : a.title, b === undefined ? null : b.title]
+}})
+"
+    ));
+    assert!(matches!(server.run("two", "{\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let later = vec![
+        Op::Update {
+            collection: notes(),
+            id: RowId::from(test_id("n1")),
+            set: [("title".to_string(), Value::Text("changed".to_string()))].into(),
+        },
+        Op::Delete { collection: notes(), id: RowId::from(test_id("n2")) },
+    ];
+    server.db.write_as(&Authority::Full, later).unwrap();
+    let after = server.seq();
+    assert_eq!(server.run("two", "{\"fail\":false}"), Ok("[\"one\",\"two\"]".to_string()));
+    assert_eq!(server.seq(), after, "a write of the run again committed");
+    assert_eq!(server.title("n1"), Some(Value::Text("changed".to_string())));
+    assert_eq!(server.count(&notes()), 1);
+}
+
+/// K2: only writes take an order number; a read takes none. The stored keys are the hashes of `j<id>-0` and `j<id>-1`,
+/// with the empty user.
+#[test]
+fn the_order_number_counts_only_writes() {
+    let (n1, n2, owner) = (id("n1"), id("n2"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('rw', async () => {{
+    await db.find('notes/notes')
+    await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'one' }})
+    await db.get('notes/notes', '{n1}')
+    await db.create('notes/notes', {{ id: '{n2}', owner: '{owner}', private: false, title: 'two' }})
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("rw", "null"), Ok("\"ok\"".to_string()));
+    let expected: Vec<String> =
+        (0..2).map(|number| JobWriteKey::Order { job: JOB.to_string(), number }.stored().as_str().to_string()).collect();
+    assert_eq!(server.job_keys(), expected);
+    assert!(expected.iter().all(|key| key.len() == 43), "{expected:?}");
+}
+
+/// K3 (changed by the ruling after the review of Task 2B): a run again that makes another write at a place stops the
+/// replay: that write goes out as a new write with no key, as with no keys at all. Here it is a second create of n1, so
+/// it fails with `conflict`, not `key_reused`; the row keeps the values of the first run, and the server logs
+/// `job_replay_diverged` with the job id and the place. Mutation: a hash mismatch is the answer (no divergence) → the
+/// code is `key_reused`.
+#[test]
+fn another_write_at_a_place_stops_the_replay() {
+    let (n1, owner) = (id("n1"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('one', async ({{ payload }}) => {{
+    await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: payload.title }})
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("one", "{\"title\":\"a\"}"), Ok("\"ok\"".to_string()));
+    let events = collect_events();
+    match server.run_logged(&events, "one", "{\"title\":\"b\"}") {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
+        other => panic!("the new write of the run again did not throw conflict: {other:?}"),
+    }
+    assert_eq!(server.title("n1"), Some(Value::Text("a".to_string())));
+    let diverged = events.named("job_replay_diverged");
+    assert_eq!(diverged.len(), 1, "{:?}", events.all());
+    assert_eq!((diverged[0].field("job_id"), diverged[0].field("place")), (Some(JOB), Some("0")));
+}
+
+/// K4: a write with its own key takes no order number: a run again that does not make it gets the stored answers of
+/// the other writes.
+#[test]
+fn an_own_key_takes_no_number() {
+    let (n3, owner) = (id("n3"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('chance', async ({{ payload }}) => {{
+    if (payload.chance) await db.create('notes/authors', {{ name: 'chance' }}, {{ key: 'chance-write-0001' }})
+    const note = await db.create('notes/notes', {{ id: '{n3}', owner: '{owner}', private: false, title: 'three' }})
+    return note.title
+}})
+"
+    ));
+    assert_eq!(server.run("chance", "{\"chance\":true}"), Ok("\"three\"".to_string()));
+    let after = server.seq();
+    assert_eq!(server.run("chance", "{\"chance\":false}"), Ok("\"three\"".to_string()));
+    assert_eq!(server.seq(), after);
+    assert_eq!(server.count(&authors()), 1);
+}
+
+/// K5: a `db.transaction` is one write with one key: in a run again its key is found at the begin, the callback does
+/// not run, and nothing is written (one n4, one job of the enqueue).
+#[test]
+fn a_transaction_is_one_write_keyed_at_its_commit() {
+    let (n4, owner) = (id("n4"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('other', () => {{}})
+jobs.define('tx', async () => {{
+    await db.transaction(async (tx) => {{
+        if ((await tx.get('notes/notes', '{n4}')) === null) await tx.create('notes/notes', {{ id: '{n4}', owner: '{owner}', private: false, title: 'four' }})
+        await jobs.enqueue('other', {{}})
+    }})
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("tx", "null"), Ok("\"ok\"".to_string()));
+    let after = server.seq();
+    assert_eq!(server.run("tx", "null"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.seq(), after);
+    assert_eq!((server.count(&notes()), server.jobs()), (1, 1));
+}
+
+/// K6: a key outside a job run (in a `before` hook, in a call with no job id) is a `TypeError` that names `key`; so is a
+/// key that is not a write key (15 bytes, or a `:`).
+#[test]
+fn a_key_outside_a_job_is_a_type_error() {
+    let owner = id("alice");
+    let server = server(&format!(
+        "const outcome = async (write) => {{
+    try {{ await write(); return 'ok' }} catch (error) {{ return error instanceof TypeError && error.message.includes('key') ? 'type' : String(error) }}
+}}
+hooks.before('notes/notes', 'create', async ({{ db }}) => {{
+    const seen = await outcome(() => db.create('notes/authors', {{ name: 'x' }}, {{ key: 'abcdefghijklmnop' }}))
+    await db.create('notes/authors', {{ name: 'hook:' + seen }})
+}})
+jobs.define('keyed', async ({{ payload }}) => outcome(() => db.create('notes/authors', {{ name: 'k' }}, {{ key: payload.key }})))
+jobs.define('note', async () => {{ await db.create('notes/notes', {{ owner: '{owner}', private: false, title: 'n' }}); return 'ok' }})
+"
+    ));
+    assert_eq!(server.plain("keyed", "{\"key\":\"abcdefghijklmnop\"}"), Ok("\"type\"".to_string()));
+    assert_eq!(server.run("keyed", "{\"key\":\"abcdefghijklmno\"}"), Ok("\"type\"".to_string()));
+    assert_eq!(server.run("keyed", "{\"key\":\"abcdefghijklmno:\"}"), Ok("\"type\"".to_string()));
+    assert_eq!(server.plain("note", "null"), Ok("\"ok\"".to_string()));
+    let names: Vec<Value> = server
+        .db
+        .find_records(&Authority::Full, &authors(), None, &[], None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| row.get("name").cloned())
+        .collect();
+    assert_eq!(names, [Value::Text("hook:type".to_string())]);
+}
+
+/// K7: a write that the writer did not begin when its call ended took its number and stores no key: run 2 makes write
+/// 0 and commits it one time.
+#[test]
+fn a_write_that_the_writer_did_not_begin_takes_its_number_and_stores_no_key() {
+    let (n9, owner) = (id("n9"), id("alice"));
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
+jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
+"
+    ));
+    server.pool.gate_hooks_for_tests("w");
+    let held = server.client_write_on_thread(vec![note("c1", "held")]);
+    seen(&server.pool, "wait:w");
+    let runtime = tokio_runtime();
+    let job = server.job_run(&runtime, JOB, "j", "null");
+    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
+    wait_for(&server.pool, |counts| counts.server_sessions == 1);
+    server.timer.advance(settings().call_limit);
+    server.pool.wake_limits_for_tests();
+    assert_eq!(within_guard(&job, "the end of run 1"), Err(CallError::Timeout(TimeoutOf::Call)));
+    server.pool.open_for_tests("w");
+    let first = within_guard(&held, "the held client write").unwrap();
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+    assert!(server.job_keys().is_empty(), "a write that did not run stored its key");
+    assert_eq!(server.title("n9"), None);
+    assert_eq!(server.run("j", "null"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.seq(), first.seq + 1);
+    assert_eq!(server.title("n9"), Some(Value::Text("late".to_string())));
+}
+
+/// K8: a guard of a `db.as(user)` write rejects write 0 in run 1; the job catches it. Run 2 gets the same rejection, and
+/// the guard does not run again.
+#[test]
+fn a_rejected_write_of_a_job_gives_the_same_rejection_in_a_run_again() {
+    let n1 = id("n1");
+    let server = server(&format!(
+        "hooks.guard('notes/notes', 'create', ({{ values }}) => {{ __test.mark('guard'); if (values.title === 'no') throw reject('no_title', 'no') }})
+jobs.define('j', async ({{ payload }}) => {{
+    try {{
+        await db.as(payload.user).create('notes/notes', {{ id: '{n1}', owner: payload.user.id, private: false, title: 'no' }})
+        return 'ran'
+    }} catch (error) {{
+        return error.code + ' ' + error.reason
+    }}
+}})
+"
+    ));
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    assert_eq!(server.run("j", &payload), Ok("\"rejected no_title\"".to_string()));
+    let marks = || server.pool.requests_for_tests().iter().filter(|text| text.as_str() == "mark:guard").count();
+    assert_eq!(marks(), 1);
+    assert_eq!(server.run("j", &payload), Ok("\"rejected no_title\"".to_string()));
+    assert_eq!(marks(), 1, "the guard ran again");
+    assert_eq!(server.count(&notes()), 0);
+}
+
+/// P1 (review of Task 2B): in a job run, the id of a create with no id and `newId()` come from the job id and a counter
+/// of the run, with the time part of the job id (its enqueue time): a run again makes the same ids, so its writes replay.
+/// Outside a job run the ids are new for each call. Mutation: `newId()` of a job run is random → run 2 is a divergence
+/// and makes two more authors.
+#[test]
+fn a_create_with_no_id_makes_the_same_id_in_a_run_again() {
+    let server = server(
+        "import { newId } from 'ferrobase:server'
+jobs.define('ids', async ({ payload }) => {
+    const a = await db.create('notes/authors', { name: 'a' })
+    const b = newId()
+    await db.batch([{ create: 'notes/authors', record: { name: 'b' } }])
+    if (payload.fail) throw new Error('the run fails after its writes')
+    return [a.id, b]
+})
+jobs.define('plain', async () => newId())
+",
+    );
+    assert!(matches!(server.run("ids", "{\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let after = server.seq();
+    let second = server.run("ids", "{\"fail\":false}").unwrap();
+    assert_eq!((server.count(&authors()), server.seq()), (2, after), "a write of the run again was new");
+    assert_eq!(server.run("ids", "{\"fail\":false}").unwrap(), second);
+    let ids: Vec<String> = serde_json::from_str(&second).unwrap();
+    // The create is write 0 (its id 0); the `newId()` comes before write 1.
+    let want = [ferrobase_data::job_ulid(JOB, "w:0:0").unwrap(), ferrobase_data::job_ulid(JOB, "n:1:0").unwrap()];
+    assert_eq!(ids, want);
+    assert_ne!(server.plain("plain", "null").unwrap(), server.plain("plain", "null").unwrap());
+}
+
+/// P2 (review of Task 2B): a job whose writes depend on its reads. Run 1 deletes the first row that it found and fails;
+/// run 2 finds the two other rows, so its write 0 is another delete: the replay stops there, both deletes go out as new
+/// writes with no key, the job ends, and the server logs one `job_replay_diverged`. Mutation: a hash mismatch is the
+/// answer → run 2 throws `key_reused`, for good.
+#[test]
+fn a_run_whose_writes_depend_on_its_reads_stops_the_replay_and_ends() {
+    let server = server(
+        "jobs.define('sweep', async ({ payload }) => {
+    for (const row of await db.find('notes/notes')) {
+        await db.delete('notes/notes', row.id)
+        if (payload.fail) throw new Error('the run fails after its first delete')
+    }
+    return 'ok'
+})
+",
+    );
+    let rows = ["n1", "n2", "n3"].iter().map(|name| note(name, name)).collect();
+    server.db.write_as(&Authority::Full, rows).unwrap();
+    assert!(matches!(server.run("sweep", "{\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert_eq!((server.count(&notes()), server.job_keys().len()), (2, 1));
+    let events = collect_events();
+    assert_eq!(server.run_logged(&events, "sweep", "{\"fail\":false}"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.count(&notes()), 0);
+    assert_eq!(server.job_keys().len(), 1, "a write after the divergence stored a key");
+    let diverged = events.named("job_replay_diverged");
+    assert_eq!(diverged.len(), 1, "{:?}", events.all());
+    assert_eq!((diverged[0].field("job_id"), diverged[0].field("place")), (Some(JOB), Some("0")));
+}
+
+/// P3 (review of Task 2B; spec 11.4): the job's own key is checked by the key only: a run again with other values gets
+/// the stored answer, and nothing is written. Mutation: the payload hash is checked for an own key → a divergence, and
+/// a second author.
+#[test]
+fn an_own_key_is_checked_by_the_key_only() {
+    let server = server(
+        "jobs.define('own', async ({ payload }) => (await db.create('notes/authors', { name: payload.name }, { key: 'own-write-key-0001' })).name)
+",
+    );
+    assert_eq!(server.run("own", "{\"name\":\"a\"}"), Ok("\"a\"".to_string()));
+    let after = server.seq();
+    assert_eq!(server.run("own", "{\"name\":\"b\"}"), Ok("\"a\"".to_string()));
+    assert_eq!((server.count(&authors()), server.seq()), (1, after));
+}
+
+/// P4 (review of Task 2B; spec 11.4): the key of a `db.transaction` is looked up at its begin. A stored answer is the
+/// answer: the callback does not run again, so no hook and no guard of its writes runs again, and `db.transaction`
+/// returns the result of the first run. Mutation: the key is looked up at the commit only → the callback runs again
+/// (two marks `body`).
+#[test]
+fn a_transaction_with_a_stored_key_does_not_run_its_callback_again() {
+    let (n4, owner) = (id("n4"), id("alice"));
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async () => {{ __test.mark('hook') }})
+jobs.define('tx', async ({{ payload }}) => {{
+    const result = await db.transaction(async (tx) => {{
+        __test.mark('body')
+        await tx.create('notes/notes', {{ id: '{n4}', owner: '{owner}', private: false, title: 'four' }})
+        return {{ made: 'n4' }}
+    }})
+    if (payload.fail) throw new Error('the run fails after its transaction')
+    return result
+}})
+"
+    ));
+    assert!(matches!(server.run("tx", "{\"fail\":true}"), Err(CallError::Thrown { .. })));
+    assert_eq!((server.marks("body"), server.marks("hook")), (1, 1));
+    let after = server.seq();
+    assert_eq!(server.run("tx", "{\"fail\":false}"), Ok("{\"made\":\"n4\"}".to_string()));
+    assert_eq!((server.marks("body"), server.marks("hook")), (1, 1), "the callback or its hook ran again");
+    assert_eq!((server.count(&notes()), server.seq()), (1, after));
+}
+
+/// P5 (review of Task 2B): the authority of a write is part of its hash. Run 1 writes n1 as alice; run 2 writes the same
+/// row with full authority: that is another write, so the replay stops, and the new write fails with `conflict`.
+/// Mutation: the hash has the ops only → run 2 replays the write of alice and returns `ok`.
+#[test]
+fn the_authority_is_part_of_the_hash_of_a_job_write() {
+    let (n1, owner) = (id("n1"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('who', async ({{ payload }}) => {{
+    const view = payload.user === null ? db : db.as(payload.user)
+    await view.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'w' }})
+    if (payload.fail) throw new Error('the run fails after its write')
+    return 'ok'
+}})
+"
+    ));
+    let as_alice = format!("{{\"user\":{},\"fail\":true}}", user_json(&alice()));
+    assert!(matches!(server.run("who", &as_alice), Err(CallError::Thrown { .. })));
+    match server.run("who", "{\"user\":null,\"fail\":false}") {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
+        other => panic!("the write with full authority replayed the write of alice: {other:?}"),
+    }
+}
+
+/// P6 (review of Task 2B): a transaction at the place of a stored record write is a divergence too: the transaction
+/// runs with no key, and its create of the row that the first run made fails with `conflict`. Mutation: the begin gives
+/// the mismatch as the answer → `key_reused`.
+#[test]
+fn a_transaction_at_the_place_of_a_record_write_stops_the_replay() {
+    let (n5, owner) = (id("n5"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('shape', async ({{ payload }}) => {{
+    const row = {{ id: '{n5}', owner: '{owner}', private: false, title: 'five' }}
+    if (payload.tx) await db.transaction(async (tx) => {{ await tx.create('notes/notes', row) }})
+    else await db.create('notes/notes', row)
+    return 'ok'
+}})
+"
+    ));
+    assert_eq!(server.run("shape", "{\"tx\":false}"), Ok("\"ok\"".to_string()));
+    let events = collect_events();
+    match server.run_logged(&events, "shape", "{\"tx\":true}") {
+        Err(CallError::Thrown { code, .. }) => assert_eq!(code.as_deref(), Some("conflict")),
+        other => panic!("the transaction did not run as a new write: {other:?}"),
+    }
+    assert_eq!(events.named("job_replay_diverged").len(), 1, "{:?}", events.all());
+    assert_eq!(server.job_keys().len(), 1);
+}
+
+/// P7 (the ruling after Task 3, and the create-as-update ruling of 2026-12-10): run 2 creates a note with no id and
+/// other values than run 1 at write 0: the write diverges; its id is the id of the run, whose row run 1 made, so the
+/// create becomes an update of that row (no `conflict`, one note, with the values of run 2); a later `newId()` is
+/// random (its time part is not the one of the job id). Mutation: the ids stay fixed after a divergence and the create
+/// stays a create → run 2 throws `conflict`.
+#[test]
+fn after_a_divergence_the_ids_of_the_run_are_random() {
+    let (owner, first) = (id("alice"), ferrobase_data::job_ulid(JOB, "w:0:0").unwrap());
+    let server = server(&format!(
+        "import {{ newId }} from 'ferrobase:server'
+jobs.define('one', async ({{ payload }}) => {{
+    const note = await db.create('notes/notes', {{ owner: '{owner}', private: false, title: payload.title }})
+    return [note.id, newId()]
+}})
+"
+    ));
+    let ids = |result: Result<String, CallError>| -> Vec<String> { serde_json::from_str(&result.unwrap()).unwrap() };
+    let run1 = ids(server.run("one", "{\"title\":\"a\"}"));
+    assert_eq!(run1[0], first);
+    let run2 = ids(server.run("one", "{\"title\":\"b\"}"));
+    assert_eq!(server.count(&notes()), 1);
+    assert_eq!(run2[0], first, "the create of the run became an update of the row of run 1");
+    let later = &run2[1];
+    assert!(ferrobase_data::is_ulid(later) && later[..10] != JOB[..10], "a newId() after the divergence is fixed: {run2:?}");
+}

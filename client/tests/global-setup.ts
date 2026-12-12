@@ -7,7 +7,10 @@ import { nodeVersionProblem } from './node-version.ts'
 const repo = resolve(import.meta.dirname, '../..')
 const example = join(repo, 'example')
 const binary = join(repo, 'target/release/ferrobase')
-const LEFT_OUT = new Set(['node_modules', 'dist'])
+// vite.config.ts is for One's own tools; Ferrobase never reads it, and each build of an app that has it gives the
+// warning `vite_config_ignored`. Each server that a test starts builds the copy, so with the file in the copy the log
+// gets one such warning for each server start.
+const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts'])
 
 /** The copy of the example app and its built web app, below a directory of its own that `remove` removes. */
 export interface ExampleCopy {
@@ -56,6 +59,9 @@ function fill(ferrobase: string, copyRoot: string, remove: () => void): ExampleC
         cpSync(join(import.meta.dirname, 'fixtures', name, 'schema.ts'), join(target, 'schema.ts'))
         execFileSync(ferrobase, ['migrate', 'generate', '--app', app, '--package', name, '--name', 'init'], { stdio: ['ignore', 'ignore', 'inherit'] })
     }
+    // The new packages change the generated types that the example's server code imports: `build` writes nothing in
+    // the app and refuses a stale `server/ferrobase-fields.ts`, so the copy gets them first, as an app developer would.
+    execFileSync(ferrobase, ['types', '--app', app], { stdio: ['ignore', 'ignore', 'inherit'] })
     // The web app is built once for the run: each test server serves this directory (`serve --prebuilt`) and builds
     // only its schemas and server code at a start.
     const web = join(copyRoot, 'web')

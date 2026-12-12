@@ -60,6 +60,10 @@ export interface RefusedWrite {
     ops: WriteOp[]
     code: string
     message: string
+    /** The field at fault, when the server named one (`invalid_row`, `rejected`, `conflict` of a unique index on one field): a form shows the error at that field. */
+    field?: string
+    /** The app's code of a `rejected` write (`reject(code, ...)` of server code). */
+    reason?: string
     createdAt: number
     refusedAt: number
 }

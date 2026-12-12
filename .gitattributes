@@ -1,6 +1,9 @@
 # Migration checksums are over exact bytes, and core's migration is embedded with include_str!: keep LF on every checkout.
 *.sql text eol=lf
 *.compiled.json text eol=lf
+# The files that `ferrobase types` writes have LF line ends.
+example/server/ferrobase-* text eol=lf
+client/tests/fixtures/server/server/ferrobase-* text eol=lf
 # vendor/ is hashed over its exact bytes (vendor/oxc_react_compiler/VENDORED.md): no conversion on checkout.
 vendor/** -text
 # The version tests of the React Compiler cache hash these files over their exact bytes

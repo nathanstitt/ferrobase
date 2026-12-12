@@ -3,7 +3,7 @@ import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { latestOnly } from '../lib/latest-load'
-import { createSettle, type Settleable } from '../lib/settle'
+import { createSettle, type Outcome, type Settleable } from '../lib/settle'
 import { authorsCollection, connection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db'
 
 /** The message of a failure, for the page. */
@@ -86,6 +86,19 @@ function SignedOut({ isVisible }: SignedOutProps) {
     return <Text testID="signed-out">signed out</Text>
 }
 
+/**
+ * The message of the newest write of `refused` whose field at fault is `field` and that the device made at `since` or
+ * later: with the queue, the server's refusal of a form's write comes through the refused list, and a newer write of
+ * the form (`since`) clears it from the field. Empty when there is none.
+ */
+function fieldErrorOf(refused: RefusedWrite[], field: string, since: number): string {
+    let newest: RefusedWrite | undefined
+    for (const write of refused) {
+        if (write.field === field && write.createdAt >= since && (newest === undefined || write.createdAt >= newest.createdAt)) newest = write
+    }
+    return newest?.message ?? ''
+}
+
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
     const { data: users } = useLiveQuery((query) => query.from({ user: usersCollection }).where(({ user }) => eq(user.id, userId)))
@@ -101,6 +114,8 @@ type ListedNote = Note & { authorName: string | undefined }
 function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
     const { data: authors, isReady } = useLiveQuery((query) => query.from({ author: authorsCollection }).where(({ author }) => eq(author.id, userId)))
     const hasAuthor = authors.length > 0
+    // The server code keeps the count (its `beforeCommit` hook on notes); the page only reads it.
+    const noteCount = authors[0]?.note_count ?? 0
     const [name, setName] = useState('')
 
     const saveName = () => {
@@ -116,21 +131,27 @@ function useAuthor(settle: (transaction: Settleable) => Promise<void>) {
     // Deleting the author row takes the name off every note that showed it: the server sets their `author` to null.
     const deleteName = () => settle(authorsCollection.delete(userId))
 
-    return { isReady, hasAuthor, name, setName, saveName, deleteName }
+    return { isReady, hasAuthor, noteCount, name, setName, saveName, deleteName }
 }
 
 function useNotes() {
     const { isAdmin } = useCurrentUser()
-    const [error, setError] = useState('')
+    const [outcome, setOutcome] = useState<Outcome>({ message: '' })
+    // A rejection that names the title shows under the title input; each other one shows on the error line.
+    const localTitleError = outcome.field === 'title' ? outcome.message : ''
+    const error = outcome.field === 'title' ? '' : outcome.message
     const hasError = error !== ''
+    // When the user last added a note (the device's clock): a refusal of the server of an older add leaves the field.
+    const [lastAdd, setLastAdd] = useState(0)
 
     // With the offline queue, a write's transaction settles when the write is stored on the device. It rejects only when
     // the queue does not take the write (a full queue, a storage error, a write the client refuses), and then the change
-    // reverts; that rejection is the message to show. A refusal of the server is in the refused list (`useQueue`). A late
-    // success of an older write does not clear a newer rejection (see `createSettle`).
+    // reverts; that rejection is the message to show. A refusal of the server is in the refused list (`useQueue`); one
+    // that names the title shows under the title input too. A late success of an older write does not clear a newer
+    // rejection (see `createSettle`).
     // `saving`: the changes on the screen whose store step has not ended (a reload now would lose them).
     const [saving, setSaving] = useState(0)
-    const settle = useMemo(() => createSettle(setError, (delta) => setSaving((count) => count + delta)), [])
+    const settle = useMemo(() => createSettle(setOutcome, (delta) => setSaving((count) => count + delta)), [])
     const author = useAuthor(settle)
 
     // The view asks the server for the author of each note with the notes (`expand`, a prefetch). The client keeps the
@@ -150,6 +171,7 @@ function useNotes() {
     // A new note shows the user's name when the user has an author row.
     const addNote = async () => {
         const noteAuthor = author.hasAuthor ? userId : null
+        setLastAdd(Date.now())
         const transaction = notesCollection.insert({ id: newId(), title, private: isPrivate, owner: userId, author: noteAuthor })
         setTitle('')
         setIsPrivate(false)
@@ -189,6 +211,8 @@ function useNotes() {
         setIsPrivate,
         error,
         hasError,
+        localTitleError,
+        lastAdd,
         saving,
         addNote,
         deleteNote,
@@ -375,6 +399,7 @@ function DeleteButton({ isVisible, id, onPress }: DeleteButtonProps) {
 interface AuthorFormProps {
     isVisible: boolean
     hasAuthor: boolean
+    noteCount: number
     name: string
     onChangeName: (name: string) => void
     onSave: () => void
@@ -382,7 +407,7 @@ interface AuthorFormProps {
 }
 
 // "Your name": saves the user's author row (an insert the first time, then an update), or deletes it.
-function AuthorForm({ isVisible, hasAuthor, name, onChangeName, onSave, onDelete }: AuthorFormProps) {
+function AuthorForm({ isVisible, hasAuthor, noteCount, name, onChangeName, onSave, onDelete }: AuthorFormProps) {
     if (!isVisible) return null
     return (
         <View style={styles.form}>
@@ -391,7 +416,38 @@ function AuthorForm({ isVisible, hasAuthor, name, onChangeName, onSave, onDelete
                 <Text>Save name</Text>
             </Pressable>
             <DeleteNameButton isVisible={hasAuthor} onPress={onDelete} />
+            <AuthorNoteCount isVisible={hasAuthor} count={noteCount} />
         </View>
+    )
+}
+
+interface AuthorNoteCountProps {
+    isVisible: boolean
+    count: number
+}
+
+// The notes that show the user's name.
+function AuthorNoteCount({ isVisible, count }: AuthorNoteCountProps) {
+    if (!isVisible) return null
+    return (
+        <Text>
+            Notes: <Text testID="author-note-count">{count}</Text>
+        </Text>
+    )
+}
+
+interface FieldErrorProps {
+    message: string
+    testID: string
+}
+
+// The server's message for one field of the form, under its input.
+function FieldError({ message, testID }: FieldErrorProps) {
+    if (message === '') return null
+    return (
+        <Text style={styles.error} role="alert" testID={testID}>
+            {message}
+        </Text>
     )
 }
 
@@ -525,6 +581,8 @@ export default function NotesScreen() {
         setIsPrivate,
         error,
         hasError,
+        localTitleError,
+        lastAdd,
         saving,
         addNote,
         deleteNote,
@@ -539,6 +597,9 @@ export default function NotesScreen() {
     const countProblem = useCountProblem()
     const searchProblem = useSearchProblem()
     const queue = useQueue()
+    // The server's refusal of the newest add that names the title (server code's `reject(..., { field: 'title' })`), or a
+    // rejection of the queue that names it.
+    const titleError = localTitleError || fieldErrorOf(queue.refused, 'title', lastAdd)
     const refusedRows = queue.refused.map((write) => <RefusedRow key={write.key} write={write} onDismiss={queue.dismiss} />)
     const rows = notes.map((note) => (
         <NoteRow
@@ -559,19 +620,29 @@ export default function NotesScreen() {
             <AuthorForm
                 isVisible={author.isReady}
                 hasAuthor={author.hasAuthor}
+                noteCount={author.noteCount}
                 name={author.name}
                 onChangeName={author.setName}
                 onSave={author.saveName}
                 onDelete={author.deleteName}
             />
             <View style={styles.form}>
-                <TextInput style={styles.input} value={title} onChangeText={setTitle} placeholder="Title" testID="note-title-input" />
+                <TextInput
+                    style={styles.input}
+                    value={title}
+                    onChangeText={setTitle}
+                    placeholder="Title"
+                    aria-label="Title"
+                    aria-invalid={titleError !== ''}
+                    testID="note-title-input"
+                />
                 <Text>Private</Text>
                 <Switch value={isPrivate} onValueChange={setIsPrivate} testID="note-private-switch" />
                 <Pressable style={styles.button} onPress={addNote} testID="note-add">
                     <Text>Add</Text>
                 </Pressable>
             </View>
+            <FieldError message={titleError} testID="note-title-error" />
             <TextInput style={styles.input} value={search.text} onChangeText={search.changeSearch} placeholder="Search titles" testID="search-box" />
             <SearchResults hits={search.hits} />
             <SearchRefusal message={search.refusal} />

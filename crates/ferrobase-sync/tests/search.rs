@@ -3,7 +3,7 @@
 //!
 //! The tests run on tokio's current-thread runtime. `TestServer::write_as` blocks that thread until the commit; each test
 //! then reads the frames up to the `commit` of the write.
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     test_support::{Client, SEARCH_SCHEMA, TestServer, start, start_with_config, test_id},
@@ -19,22 +19,18 @@ const TASKS: &str = "notes/tasks";
 /// The search text of the refusal tests: no error message may hold it.
 const TEXT: &str = "secretword";
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn bob() -> User {
     User { id: test_id("bob").into(), role: "member".into() }
 }
 
 /// A server with the projects `p1` and `p2`.
 async fn serve() -> TestServer {
-    with_projects(start(SCHEMA, no_hooks()).await)
+    with_projects(start(SCHEMA).await)
 }
 
 /// A server with `limits` and the projects `p1` and `p2`.
 async fn serve_with(limits: Limits) -> TestServer {
-    with_projects(start_with_config(SCHEMA, no_hooks(), HubConfig { limits, ..HubConfig::default() }).await)
+    with_projects(start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await)
 }
 
 fn with_projects(server: TestServer) -> TestServer {

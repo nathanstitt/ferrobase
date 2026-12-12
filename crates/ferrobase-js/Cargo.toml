@@ -5,17 +5,39 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `RuntimeThread::eval_for_tests` and the other test functions of a runtime thread, for the tests of this crate.
+test-support = ["ferrobase-data/test-support"]
+
 [dependencies]
 tracing.workspace = true
 thiserror.workspace = true
 rquickjs.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The current-thread runtime of each runtime thread (it drives the QuickJS job queue) and its mailbox.
+tokio.workspace = true
+# `crypto.getRandomValues` and `crypto.randomUUID` of server code. Cargo.lock pins the version.
+getrandom = { version = "0.3.4", features = ["std"] }
+# The source map of the server bundle, for the stack traces of server code (spec 12.3). The build already brings it.
+oxc_sourcemap.workspace = true
 
 [dev-dependencies]
+ferrobase-js = { path = ".", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
+# The tests of the jobs read the job table directly.
+rusqlite.workspace = true
+# The capture of the log events of the tests, with their fields and their spans.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
+
+# The cost of a runtime for each call on a shared thread (spec 21, risk 10). It measures; no test asserts it. It uses
+# the test functions of a runtime thread, so it needs the feature `test-support`.
+[[example]]
+name = "call_load"
+path = "examples/call_load.rs"
+required-features = ["test-support"]
 
 [lints]
 workspace = true

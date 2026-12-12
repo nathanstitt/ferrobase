@@ -1,6 +1,7 @@
-//! The static files of the web app. The server holds an index of exactly the files that the build manifest
-//! lists; a request path is looked up in the index and is never joined to a directory, so no path can
-//! reach a file that the manifest does not list (`build.json` itself is not listed).
+//! The static files of the web app. The server holds an index of exactly the files that `files` of the build
+//! manifest lists; a request path is looked up in the index and is never joined to a directory, so no path can
+//! reach a file that `files` does not list. `build.json` itself is not listed, and neither is the server bundle
+//! (`server/index.js` and its map are in `server.files`), so a client never gets server code.
 //!
 //! Files are held in memory when their total size is at most [`MEMORY_LIMIT`]: serving then does not
 //! depend on the directory after the start. Above the limit, each request reads the file and checks its
@@ -11,6 +12,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use axum::{
@@ -99,9 +101,49 @@ struct Entry {
     cache_control: &'static str,
 }
 
+/// The web files that `serve` serves now. A reload on `SIGHUP` replaces them in the last step of the swap of the
+/// server code (spec 7.6); a request takes the files of one build for its whole answer.
+pub struct Site {
+    current: std::sync::RwLock<std::sync::Arc<StaticSite>>,
+}
+
+impl Site {
+    /// The site of the files `site`.
+    #[must_use]
+    pub fn new(site: std::sync::Arc<StaticSite>) -> Site {
+        Site { current: std::sync::RwLock::new(site) }
+    }
+
+    /// The files that serve now.
+    #[must_use]
+    pub fn current(&self) -> std::sync::Arc<StaticSite> {
+        self.current.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Serves `site` from now on.
+    pub fn replace(&self, site: std::sync::Arc<StaticSite>) {
+        *self.current.write().unwrap_or_else(std::sync::PoisonError::into_inner) = site;
+    }
+}
+
 /// The files of one build, by their manifest path, ready to serve.
 pub struct StaticSite {
     entries: HashMap<String, Entry>,
+    /// The directory of a reload build that this site owns: its drop deletes it (`own_dir`).
+    owned_dir: Mutex<Option<PathBuf>>,
+}
+
+impl Drop for StaticSite {
+    /// Deletes the directory that the site owns. The last holder of the site drops it: after a reload replaced it, the
+    /// last request that served from it. A failure is a `warn` event.
+    fn drop(&mut self) {
+        let Some(dir) = self.owned_dir.get_mut().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        if let Err(error) = std::fs::remove_dir_all(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %dir.display(), error = %error, "the directory of an old reload build was not deleted");
+        }
+    }
 }
 
 impl StaticSite {
@@ -138,7 +180,19 @@ impl StaticSite {
                 Entry { content, bytes: file.bytes, sha256: file.sha256.clone(), etag, content_type: content_type(path), cache_control },
             );
         }
-        Ok(Self { entries })
+        Ok(Self { entries, owned_dir: Mutex::new(None) })
+    }
+
+    /// A site with no file.
+    #[cfg(test)]
+    pub(crate) fn empty() -> StaticSite {
+        StaticSite { entries: HashMap::new(), owned_dir: Mutex::new(None) }
+    }
+
+    /// Makes the site the owner of the directory `dir` of its build: the drop of the site (the last request that holds
+    /// it, after a reload replaced it) deletes the directory (review 7 of 3a, item 4).
+    pub(crate) fn own_dir(&self, dir: PathBuf) {
+        *self.owned_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
     /// The number of files.

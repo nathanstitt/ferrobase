@@ -1,0 +1,1168 @@
+//! The calls of a runtime thread, their runtimes, the resume rule and the drop of a runtime
+//! (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1 to 7.4; facts file, sections 12 and 13).
+//!
+//! One call runs at a time on a thread. A write thread has one runtime that serves each call; a shared thread gives
+//! each call a runtime of its own, with its own heap, memory limit, job queue and interrupt handler. A primitive of a
+//! call is a promise whose resolve and reject functions the engine holds; the thread runs the JS of a call only in a
+//! turn: the start of the call, or the answer to one of its requests. A turn runs the job queue of the runtime to its
+//! end.
+//!
+//! The drop of a runtime that still has a JS value held by Rust aborts the process (`quickjs.c`, `JS_FreeRuntime`).
+//! So each runtime of the engine is dropped through [`release`], which reads the object count of the runtime first and
+//! keeps the runtime aside, never dropped, when a value is left. A runtime is never dropped in another way: its fields
+//! are `ManuallyDrop`, so a `Unit` that is dropped by an unwind or forgotten leaks its runtime.
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem::ManuallyDrop;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use ferrobase_data::HookTimer;
+use rquickjs::{AsyncContext, AsyncRuntime, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState};
+
+use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
+use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
+use crate::runtime::{Budget, Control, JS_STACK_BYTES, Message, Start, State, load_error, note_kept, rejection_tracker, set_natives};
+use crate::table::MAX_REGISTRATIONS;
+use crate::{LoadError, RawRegistration, RegistrationKind, TraceContext};
+
+/// The name of the entry module in each message and stack frame. It is never a path of the host.
+pub(crate) const ENTRY: &str = "server/index.js";
+
+/// The name of the module that Rust declares.
+const MODULE: &str = "ferrobase:server";
+
+/// The JS half of `ferrobase:server`.
+const SERVER_MODULE: &str = include_str!("server_module.js");
+
+/// The call id that `RuntimeThread::running` gives while a write runtime that is made again loads the bundle. The pool
+/// gives its calls ids from 1.
+pub(crate) const LOAD_CALL: u64 = 0;
+
+/// The message of a load whose entry module waits for a promise that nothing can resolve (spec 7.2).
+const NEVER_RESOLVES: &str = "the entry module awaits a promise that nothing resolves";
+
+/// What stopped the JS of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fired {
+    /// The deadline of the call (on a write runtime: of the call or of a parent).
+    Call,
+    /// The turn limit of a shared thread.
+    Turn,
+    /// The load limit.
+    Load,
+    /// The owner cut the call.
+    Cut,
+    /// The answers of the call that wait in the mailbox went over its memory limit (the M5 ruling).
+    Memory,
+    /// The owner is dropped.
+    Stop,
+}
+
+/// The ends that the interrupt handler of one runtime reads.
+#[derive(Default)]
+struct Ends {
+    call: Option<Instant>,
+    turn: Option<Instant>,
+    load: Option<Instant>,
+    /// True when the ends are on the real clock (the load at the start of a thread and of a recreation, and
+    /// `eval_for_tests`); else they are on the clock of the thread's `HookTimer`.
+    real_clock: bool,
+    /// What stopped the JS since the last `take_fired`. The handler stops each later poll too.
+    fired: Option<Fired>,
+}
+
+impl Ends {
+    fn earliest(&self) -> Option<Instant> {
+        [self.call, self.turn, self.load].into_iter().flatten().min()
+    }
+
+    /// The end that is past at `now`; the earliest when more than one is past, and the call's deadline on a tie.
+    fn past(&self, now: Instant) -> Option<Fired> {
+        let mut first: Option<(Instant, Fired)> = None;
+        for (end, fired) in [(self.call, Fired::Call), (self.turn, Fired::Turn), (self.load, Fired::Load)] {
+            if let Some(end) = end
+                && end <= now
+                && first.is_none_or(|(earliest, _)| end < earliest)
+            {
+                first = Some((end, fired));
+            }
+        }
+        first.map(|(_, fired)| fired)
+    }
+}
+
+/// The interrupt handler of one runtime: true (stop) when the stop flag is set, when the owner cut the call that runs,
+/// or when one end of the runtime is past. It reads only the ends of its own runtime.
+fn interrupt(ends: &Mutex<Ends>, control: &Control, timer: &dyn HookTimer) -> bool {
+    let mut ends = ends.lock().unwrap_or_else(PoisonError::into_inner);
+    if ends.fired.is_some() {
+        return true;
+    }
+    if let Some(halt) = control.halt() {
+        ends.fired = Some(halt);
+        return true;
+    }
+    if ends.earliest().is_none() {
+        return false;
+    }
+    let now = if ends.real_clock { Instant::now() } else { timer.now() };
+    ends.fired = ends.past(now);
+    ends.fired.is_some()
+}
+
+/// The two module promises of a load.
+struct Loading {
+    module: Persistent<Promise<'static>>,
+    entry: Persistent<Promise<'static>>,
+}
+
+/// What a turn runs first.
+enum Action {
+    /// Calls the function of the target with the input.
+    Enter { target: CallTarget, input: String },
+    /// Resolves the promise of a request with the text of its answer.
+    Resolve { resolve: Persistent<Function<'static>>, text: String },
+}
+
+/// What a turn did.
+struct Ran {
+    /// The promise of the call, for `Action::Enter`.
+    promise: Option<Persistent<Promise<'static>>>,
+    /// The end of the call when the first step threw an error that JS cannot catch.
+    failed: Option<CallEnd>,
+    /// The first error of a job of the turn.
+    job_error: Option<CallEnd>,
+}
+
+/// The state of the promise of a call.
+enum Judged {
+    Pending,
+    Settled(CallEnd),
+}
+
+/// One QuickJS runtime of the engine, with its one context.
+pub(crate) struct Unit {
+    runtime: ManuallyDrop<AsyncRuntime>,
+    context: ManuallyDrop<AsyncContext>,
+    state: Rc<State>,
+    ends: Arc<Mutex<Ends>>,
+    /// True when a job of this runtime failed: `rquickjs` then holds the exception, and the exception holds the
+    /// context, so the object count of the runtime cannot tell a leftover (facts file, section 13.1, J10).
+    job_failed: Cell<bool>,
+    /// The memory limit, in bytes.
+    memory: usize,
+}
+
+impl Unit {
+    /// A new runtime with the memory limit `memory`, the JS stack limit, its own interrupt handler and rejection
+    /// tracker, and one `AsyncContext::full` (so it has `DOMException`: facts file, section 12, fact 1b).
+    async fn create(memory: usize, control: &Arc<Control>, timer: &Arc<dyn HookTimer>) -> Result<Unit, LoadError> {
+        let runtime = AsyncRuntime::new()?;
+        runtime.set_memory_limit(memory).await;
+        runtime.set_max_stack_size(JS_STACK_BYTES).await;
+        let ends = Arc::new(Mutex::new(Ends::default()));
+        let (handler_ends, handler_control, handler_timer) = (ends.clone(), control.clone(), timer.clone());
+        runtime.set_interrupt_handler(Some(Box::new(move || interrupt(&handler_ends, &handler_control, handler_timer.as_ref())))).await;
+        let state = Rc::new(State::new(control.clone()));
+        runtime.set_host_promise_rejection_tracker(Some(rejection_tracker(&state))).await;
+        let context = AsyncContext::full(&runtime).await?;
+        Ok(Unit {
+            runtime: ManuallyDrop::new(runtime),
+            context: ManuallyDrop::new(context),
+            state,
+            ends,
+            job_failed: Cell::new(false),
+            memory,
+        })
+    }
+
+    fn ends(&self) -> MutexGuard<'_, Ends> {
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the ends of the next JS of this runtime.
+    fn arm(&self, call: Option<Instant>, turn: Option<Instant>, load: Option<Instant>, real_clock: bool) {
+        *self.ends() = Ends { call, turn, load, real_clock, fired: None };
+    }
+
+    /// What stopped the JS since the last arm, and no end after it.
+    fn take_fired(&self) -> Option<Fired> {
+        std::mem::take(&mut *self.ends()).fired
+    }
+
+    fn fired(&self) -> bool {
+        self.ends().fired.is_some()
+    }
+
+    /// Loads `code` in this runtime under `limit`: the module `ferrobase:server` and the entry module, then the jobs.
+    /// With no `deadline` the ends are on the real clock (the start of a thread and a recreation); with one they are on
+    /// the clock of `timer` (the load of a call runtime, inside the time of the call). After the evaluation and after
+    /// the job drain, a load that `timer` gives as past the limit fails (a long native call does not stop at the
+    /// interrupt). Gives the raw registration table.
+    async fn load(
+        &self,
+        code: &str,
+        limit: Duration,
+        timer: &dyn HookTimer,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<RawRegistration>, LoadError> {
+        let started = timer.now();
+        let past = || timer.now().saturating_duration_since(started) >= limit;
+        match deadline {
+            None => self.arm(None, None, Instant::now().checked_add(limit), true),
+            Some(deadline) => self.arm(Some(deadline), None, started.checked_add(limit), false),
+        }
+        self.state.open.set(true);
+        self.state.reset_rejections();
+        let result = async {
+            let loading = self.start_modules(code).await;
+            // A native call does not stop at the interrupt; it can end after the deadline.
+            if past() {
+                return Err(LoadError::Timeout(limit));
+            }
+            let settled = self.settle(loading?).await;
+            if past() {
+                return Err(LoadError::Timeout(limit));
+            }
+            settled
+        }
+        .await;
+        self.state.open.set(false);
+        if self.fired() || matches!(result, Err(LoadError::Timeout(_))) {
+            return Err(LoadError::Timeout(limit));
+        }
+        if let Some(position) = self.state.too_many.take() {
+            return Err(LoadError::Registration {
+                message: format!("the bundle makes more than {MAX_REGISTRATIONS} registrations"),
+                position,
+            });
+        }
+        result?;
+        if self.state.entry().is_none() {
+            return Err(LoadError::Glue("the module ferrobase:server gave no entry function".to_string()));
+        }
+        Ok(self.state.raw.take())
+    }
+
+    /// Evaluates `ferrobase:server` and the entry module (their synchronous parts).
+    async fn start_modules(&self, code: &str) -> Result<Loading, LoadError> {
+        let memory = self.memory;
+        self.context
+            .with(|ctx| -> Result<Loading, LoadError> {
+                set_natives(&ctx, &self.state)?;
+                let (_, module) = Module::declare(ctx.clone(), MODULE, SERVER_MODULE)
+                    .and_then(Module::eval)
+                    .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
+                let module = Persistent::save(&ctx, module);
+                let (_, entry) = Module::declare(ctx.clone(), ENTRY, code)
+                    .and_then(Module::eval)
+                    .map_err(|error| load_error(Thrown::with_stack(&ctx, error), memory))?;
+                Ok(Loading { module, entry: Persistent::save(&ctx, entry) })
+            })
+            .await
+    }
+
+    /// Runs the jobs until none is left, and reads the end of the two modules, then the rejections that nothing
+    /// handled.
+    async fn settle(&self, loading: Loading) -> Result<(), LoadError> {
+        let idle = self.runtime.idle().await;
+        if idle.is_err() {
+            self.job_failed.set(true);
+        }
+        let memory = self.memory;
+        self.context
+            .with(|ctx| -> Result<(), LoadError> {
+                let module = loading.module.restore(&ctx)?;
+                let entry = loading.entry.restore(&ctx)?;
+                if let Err(job) = idle {
+                    let thrown =
+                        job.into_value(&ctx).map_or_else(|error| Thrown::Message(error.to_string()), |value| Thrown::read(value, true));
+                    return Err(load_error(thrown, memory));
+                }
+                match module.state() {
+                    PromiseState::Resolved => {}
+                    PromiseState::Rejected | PromiseState::Pending => {
+                        return Err(LoadError::Glue("the module ferrobase:server did not load".to_string()));
+                    }
+                }
+                match entry.state() {
+                    PromiseState::Resolved => {}
+                    PromiseState::Pending => return Err(LoadError::Bundle(NEVER_RESOLVES.to_string())),
+                    PromiseState::Rejected => {
+                        return match entry.result::<Value>() {
+                            Some(Err(error)) => Err(load_error(Thrown::with_stack(&ctx, error), memory)),
+                            _ => Err(LoadError::Bundle("the entry module was rejected with no reason".to_string())),
+                        };
+                    }
+                }
+                if self.state.out_of_memory.get() {
+                    return Err(LoadError::MemoryLimit { bytes: memory });
+                }
+                if self.state.unhandled.get() > 0 {
+                    let reason = self.state.rejection.borrow().clone().unwrap_or_else(|| "no reason".to_string());
+                    return Err(LoadError::Bundle(format!("a promise rejection was not handled during the load: {reason}")));
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Runs `action`, then the job queue until it is empty or the interrupt fired. `idle()` returns at the first job
+    /// that throws and leaves the later jobs (facts file, section 13.1, J9), so it is called again; the first job
+    /// error is kept. After an interrupt no more JS runs: a job of the queue could run thousands of steps before its
+    /// first poll of the handler.
+    async fn run(&self, action: Action) -> Ran {
+        let (promise, failed) = self
+            .context
+            .with(|ctx| match action {
+                Action::Enter { target, input } => {
+                    let Some(entry) = self.state.entry() else {
+                        return (None, Some(CallEnd::LoadFailed("the runtime has no entry function".to_string())));
+                    };
+                    let (kind, index) = target.parts();
+                    let called = entry.restore(&ctx).and_then(|entry| entry.call::<_, Promise>((kind, index, input)));
+                    match called {
+                        Ok(promise) => (Some(Persistent::save(&ctx, promise)), None),
+                        Err(error) => (None, Some(call_end_of_error(&ctx, error))),
+                    }
+                }
+                Action::Resolve { resolve, text } => match resolve.restore(&ctx).and_then(|resolve| resolve.call::<_, ()>((text,))) {
+                    Ok(()) => (None, None),
+                    Err(error) => (None, Some(call_end_of_error(&ctx, error))),
+                },
+            })
+            .await;
+        let mut job_error = None;
+        while !self.fired() {
+            let Err(job) = self.runtime.idle().await else {
+                break;
+            };
+            self.job_failed.set(true);
+            if job_error.is_none() && !self.fired() {
+                let end =
+                    self.context.with(|ctx| job.into_value(&ctx).map_or_else(|error| call_end_of_error(&ctx, error), call_end_of)).await;
+                job_error = Some(end);
+            }
+        }
+        Ran { promise, failed, job_error }
+    }
+
+    /// The state of the promise of a call, and its end when it settled.
+    async fn judge(&self, promise: &Persistent<Promise<'static>>) -> Judged {
+        self.context
+            .with(|ctx| {
+                let promise = match promise.clone().restore(&ctx) {
+                    Ok(promise) => promise,
+                    Err(error) => return Judged::Settled(call_end_of_error(&ctx, error)),
+                };
+                match promise.state() {
+                    PromiseState::Pending => Judged::Pending,
+                    PromiseState::Resolved => Judged::Settled(match promise.result::<Object>() {
+                        Some(Ok(done)) => match (done.get::<_, String>("result"), done.get::<_, Option<String>>("record")) {
+                            (Ok(result), Ok(record)) => CallEnd::Done { result, record },
+                            (Err(error), _) | (_, Err(error)) => call_end_of_error(&ctx, error),
+                        },
+                        Some(Err(error)) => call_end_of_error(&ctx, error),
+                        None => return Judged::Pending,
+                    }),
+                    PromiseState::Rejected => Judged::Settled(match promise.result::<Value>() {
+                        Some(Err(error)) => call_end_of_error(&ctx, error),
+                        _ => call_end_of(Value::new_undefined(ctx.clone())),
+                    }),
+                }
+            })
+            .await
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn eval(&self, script: &str, limit: Duration) -> Result<String, String> {
+        use crate::runtime::{text_of, thrown_text};
+        self.arm(Instant::now().checked_add(limit), None, None, true);
+        let saved = self
+            .context
+            .with(|ctx| -> Result<Persistent<Value<'static>>, String> {
+                let value: Value = ctx.eval(script).map_err(|error| thrown_text(Thrown::with_stack(&ctx, error)))?;
+                Ok(Persistent::save(&ctx, value))
+            })
+            .await;
+        let idle = match saved {
+            Ok(_) => self.runtime.idle().await,
+            Err(_) => Ok(()),
+        };
+        if idle.is_err() {
+            self.job_failed.set(true);
+        }
+        let result = self
+            .context
+            .with(|ctx| -> Result<String, String> {
+                let value = saved?.restore(&ctx).map_err(|error| error.to_string())?;
+                if let Err(job) = idle {
+                    let thrown =
+                        job.into_value(&ctx).map_or_else(|error| Thrown::Message(error.to_string()), |value| Thrown::read(value, true));
+                    return Err(thrown_text(thrown));
+                }
+                let Some(promise) = value.as_promise() else {
+                    return text_of(value);
+                };
+                match promise.result::<Value>() {
+                    None => Err(NEVER_RESOLVES.to_string()),
+                    Some(Ok(value)) => text_of(value),
+                    Some(Err(error)) => Err(thrown_text(Thrown::with_stack(&ctx, error))),
+                }
+            })
+            .await;
+        if self.take_fired().is_some() {
+            return Err("the script ran past its time limit".to_string());
+        }
+        result
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn panic_in_host(&self) -> Result<String, String> {
+        self.context
+            .with(|ctx| -> Result<String, String> {
+                let host = Function::new(ctx.clone(), || -> rquickjs::Result<()> { panic!("a host function panicked in a test") })
+                    .map_err(|error| error.to_string())?;
+                let call: Function = ctx
+                    .eval("(host) => { try { host(); return 'returned' } catch (error) { return 'caught: ' + error } }")
+                    .map_err(|error| error.to_string())?;
+                call.call::<_, String>((host,)).map_err(|error| error.to_string())
+            })
+            .await
+    }
+}
+
+/// The drop of a runtime (spec 7.4; facts file, section 13.6), the one way that the engine drops a runtime: (1) drop
+/// each JS value that the engine holds of the runtime; (2) drop the context; (3) when no job is pending, run the GC
+/// and read the object count; (4) drop the runtime when the count is 0 or a job is pending; (5) else keep the runtime
+/// aside and never drop it.
+///
+/// A runtime with a failed job is dropped with no read too: `rquickjs` keeps the exception of the job, and with it the
+/// context, so the count is above 0 for that cause (facts file, section 13.1, J10); the drop frees those exceptions
+/// before the runtime. In both cases the count cannot tell a leftover value, so the engine itself must leave none.
+///
+/// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop (step 1 removes each one that it
+/// holds: the open requests, the entry function, the promise of each call). A value that is left beside a pending or
+/// a failed job is not seen, and the drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
+pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
+    let Unit { runtime, context, state, ends: _, job_failed, memory: _ } = unit;
+    state.clear_values();
+    drop(state);
+    drop(ManuallyDrop::into_inner(context));
+    let runtime = ManuallyDrop::into_inner(runtime);
+    if job_failed.get() || runtime.is_job_pending().await {
+        drop(runtime);
+        return;
+    }
+    runtime.run_gc().await;
+    let objects = runtime.memory_usage().await.obj_count;
+    if objects == 0 {
+        drop(runtime);
+    } else {
+        std::mem::forget(runtime);
+        note_kept(control, kind, objects);
+    }
+}
+
+/// The count and a hash of a raw registration table: two loads of one bundle must give the same (spec 7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TableKey {
+    count: usize,
+    hash: u64,
+}
+
+impl TableKey {
+    fn of(raw: &[RawRegistration]) -> TableKey {
+        let mut hasher = DefaultHasher::new();
+        for registration in raw {
+            canonical(registration).hash(&mut hasher);
+        }
+        TableKey { count: raw.len(), hash: hasher.finish() }
+    }
+}
+
+/// A canonical text of a registration. Its `Debug` text is not canonical for NaN, so `attempts` is its bit pattern;
+/// each text has its length first.
+fn canonical(registration: &RawRegistration) -> String {
+    let kind = match registration.kind {
+        RegistrationKind::Guard => "guard",
+        RegistrationKind::Before => "before",
+        RegistrationKind::BeforeCommit => "beforeCommit",
+        RegistrationKind::After => "after",
+        RegistrationKind::Job => "job",
+    };
+    let text = |text: Option<&str>| text.map_or_else(|| "-".to_string(), |text| format!("{}:{text}", text.len()));
+    let attempts = registration.attempts.map_or_else(|| "-".to_string(), |attempts| format!("{:016x}", attempts.to_bits()));
+    format!(
+        "{kind}|{}|{}|{}|{attempts}|{}|{}|{}",
+        text(registration.collection.as_deref()),
+        text(registration.operation.as_deref()),
+        text(registration.job.as_deref()),
+        u8::from(registration.function),
+        text(Some(&registration.position)),
+        text(registration.too_long),
+    )
+}
+
+/// A call that sent `Started`.
+struct Call {
+    begun: Begun,
+    /// On a shared thread: the runtime of the call.
+    unit: Option<Unit>,
+    /// The promise of the function of the call.
+    promise: Option<Persistent<Promise<'static>>>,
+    /// The log budget of the call, when it is a top-level call.
+    budget: Budget,
+    /// The first error of a job of the call.
+    job_error: Option<CallEnd>,
+}
+
+/// Go on, or stop the thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Go,
+    Stop,
+}
+
+/// The calls of one runtime thread and their runtimes.
+pub(crate) struct Engine {
+    start: Start,
+    control: Arc<Control>,
+    /// The table of the first load.
+    table: TableKey,
+    /// The runtime of a write thread; `None` after a recreation whose load failed.
+    write: Option<Unit>,
+    /// A write runtime that must be made again when its last call ends: the reason and the calls that caused it.
+    dirty: Option<(&'static str, u64)>,
+    /// The runtimes of shared calls that ended clean.
+    idle: Vec<Unit>,
+    /// The calls that sent `Started` and did not end.
+    calls: HashMap<u64, Call>,
+    /// The calls that wait for their start, in arrival order.
+    waiting: VecDeque<Begun>,
+}
+
+impl Engine {
+    /// The first load of the thread. A write thread keeps its runtime; a shared thread drops it through the rule of
+    /// the drop: the load gives the table of the thread and proves that the bundle loads there.
+    pub(crate) async fn start(start: &Start, control: Arc<Control>) -> Result<(Engine, Vec<RawRegistration>), LoadError> {
+        let memory = match start.kind {
+            RuntimeKind::Write => start.settings.memory_bytes,
+            RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
+        };
+        let unit = Unit::create(memory, &control, &start.timer).await?;
+        control.loads.fetch_add(1, Ordering::SeqCst);
+        let loaded = unit.load(&start.code, start.settings.load_limit, start.timer.as_ref(), None).await;
+        let raw = match loaded {
+            Ok(raw) => raw,
+            Err(error) => {
+                release(unit, kind_name(start.kind), &control).await;
+                return Err(error);
+            }
+        };
+        let mut engine = Engine {
+            start: start.clone(),
+            control,
+            table: TableKey::of(&raw),
+            write: None,
+            dirty: None,
+            idle: Vec::new(),
+            calls: HashMap::new(),
+            waiting: VecDeque::new(),
+        };
+        match start.kind {
+            RuntimeKind::Write => engine.write = Some(unit),
+            RuntimeKind::Shared { .. } => release(unit, "shared", &engine.control).await,
+        }
+        Ok((engine, raw))
+    }
+
+    /// Serves one message of the mailbox, and starts the calls that can start; false when the thread must end.
+    pub(crate) async fn handle(&mut self, message: Message) -> bool {
+        let flow = match message {
+            Message::Stop => return false,
+            Message::Begin(begun) => self.begin(begun).await,
+            // Each turn of a call runs in the `TraceContext` of the call (spec 12.2, item 4).
+            Message::Answer { call, request, text } => self.trace_of(call).instrument(self.answer(call, request, text)).await,
+            Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
+            #[cfg(feature = "test-support")]
+            Message::Eval { script, limit, reply } => {
+                let answer = match &self.write {
+                    Some(unit) => unit.eval(&script, limit).await,
+                    None => Err("the thread has no write runtime".to_string()),
+                };
+                let _ = reply.send(answer);
+                Flow::Go
+            }
+            #[cfg(feature = "test-support")]
+            Message::CallMemory { call, reply } => {
+                let size = match self.unit_of(call) {
+                    Some(unit) => Some(unit.runtime.memory_usage().await.malloc_size),
+                    None => None,
+                };
+                let _ = reply.send(size);
+                Flow::Go
+            }
+            #[cfg(feature = "test-support")]
+            Message::PanicInHost { reply } => {
+                let answer = match &self.write {
+                    Some(unit) => unit.panic_in_host().await,
+                    None => Err("the thread has no write runtime".to_string()),
+                };
+                let _ = reply.send(answer);
+                Flow::Go
+            }
+        };
+        if flow == Flow::Stop || self.control.stopping() {
+            return false;
+        }
+        self.schedule().await == Flow::Go && !self.control.stopping()
+    }
+
+    /// Takes a call. A nested call of a write runtime starts at once; each other call waits in arrival order until
+    /// `schedule` starts it.
+    async fn begin(&mut self, begun: Begun) -> Flow {
+        let nested = self.start.kind == RuntimeKind::Write && begun.parent.is_some_and(|parent| self.calls.contains_key(&parent));
+        if nested {
+            let trace = begun.trace.clone();
+            return trace.instrument(self.start_write(begun)).await;
+        }
+        self.waiting.push_back(begun);
+        Flow::Go
+    }
+
+    /// The `TraceContext` of the call `id`, which started or waits; none for a call that the thread does not hold.
+    fn trace_of(&self, id: u64) -> TraceContext {
+        let begun = self.calls.get(&id).map(|call| &call.begun).or_else(|| self.waiting.iter().find(|begun| begun.id == id));
+        begun.map_or_else(TraceContext::none, |begun| begun.trace.clone())
+    }
+
+    /// The runtimes of a shared thread: its started calls, its idle runtimes and the runtimes that it kept.
+    fn places_taken(&self) -> usize {
+        self.calls.len() + self.idle.len() + self.control.kept.load(Ordering::SeqCst)
+    }
+
+    /// Starts the calls that wait, in arrival order, while the thread has room: a write runtime with no call, or a
+    /// free place (or an idle runtime) of a shared thread.
+    async fn schedule(&mut self) -> Flow {
+        loop {
+            if self.control.stopping() {
+                return Flow::Stop;
+            }
+            let room = match self.start.kind {
+                RuntimeKind::Write => self.calls.is_empty(),
+                RuntimeKind::Shared { calls, .. } => !self.idle.is_empty() || self.places_taken() < calls,
+            };
+            if !room {
+                return Flow::Go;
+            }
+            let Some(begun) = self.waiting.pop_front() else {
+                return Flow::Go;
+            };
+            let trace = begun.trace.clone();
+            let flow = match self.start.kind {
+                RuntimeKind::Write => trace.instrument(self.start_write(begun)).await,
+                RuntimeKind::Shared { .. } => trace.instrument(self.start_shared(begun)).await,
+            };
+            if flow == Flow::Stop {
+                return Flow::Stop;
+            }
+        }
+    }
+
+    async fn start_write(&mut self, begun: Begun) -> Flow {
+        let id = begun.id;
+        self.control.send(id, CallEvent::Started);
+        if self.write.is_none()
+            && let Err(end) = self.reload_write().await
+        {
+            self.control.end(id, end);
+            return Flow::Go;
+        }
+        // A top-level call starts with no out-of-memory rejection of an earlier call of the runtime.
+        if begun.parent.is_none()
+            && let Some(unit) = &self.write
+        {
+            unit.state.reset_rejections();
+        }
+        let action = Action::Enter { target: begun.target, input: begun.input.clone() };
+        self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
+        self.turn(id, action).await
+    }
+
+    async fn start_shared(&mut self, begun: Begun) -> Flow {
+        let id = begun.id;
+        self.control.send(id, CallEvent::Started);
+        let action = Action::Enter { target: begun.target, input: begun.input.clone() };
+        let idle = self.idle.pop();
+        if let Some(unit) = &idle {
+            unit.state.reset_rejections();
+        }
+        self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
+        let unit = match idle {
+            Some(unit) => unit,
+            None => match self.load_call(id).await {
+                Ok(unit) => unit,
+                Err(None) => return Flow::Stop,
+                Err(Some(end)) => {
+                    self.calls.remove(&id);
+                    self.control.end(id, end);
+                    return Flow::Go;
+                }
+            },
+        };
+        if let Some(call) = self.calls.get_mut(&id) {
+            call.unit = Some(unit);
+        }
+        self.turn(id, action).await
+    }
+
+    /// A new runtime for the call `id` of a shared thread, with the load of the bundle inside the time of the call and
+    /// under the load limit. `Err(None)`: the thread stops. A load that fails ends only its call.
+    async fn load_call(&mut self, id: u64) -> Result<Unit, Option<CallEnd>> {
+        let RuntimeKind::Shared { call_memory_bytes, .. } = self.start.kind else {
+            return Err(Some(CallEnd::LoadFailed("a write thread has no call runtime".to_string())));
+        };
+        let (deadline, budget) = match self.calls.get(&id) {
+            Some(call) => (call.begun.deadline, call.budget),
+            None => return Err(None),
+        };
+        let unit = match Unit::create(call_memory_bytes, &self.control, &self.start.timer).await {
+            Ok(unit) => unit,
+            Err(error) => return Err(Some(self.call_load_failed(id, &error))),
+        };
+        self.control.loads.fetch_add(1, Ordering::SeqCst);
+        unit.state.call.set(Some(id));
+        unit.state.budget.set(budget);
+        let end = self.start.timer.now().checked_add(self.start.settings.load_limit).map_or(deadline, |load| load.min(deadline));
+        self.control.set_running(Some((id, end)));
+        let loaded = unit.load(&self.start.code, self.start.settings.load_limit, self.start.timer.as_ref(), Some(deadline)).await;
+        self.control.set_running(None);
+        unit.state.call.set(None);
+        if let Some(call) = self.calls.get_mut(&id) {
+            call.budget = unit.state.budget.get();
+        }
+        let fired = unit.take_fired();
+        let end = match (fired, loaded) {
+            (Some(Fired::Stop), _) => None,
+            (Some(Fired::Memory), _) => Some(CallEnd::OutOfMemory),
+            (Some(Fired::Call | Fired::Cut), _) => Some(CallEnd::Timeout(TimeoutOf::Call)),
+            (Some(Fired::Load | Fired::Turn), _) | (None, Err(LoadError::Timeout(_))) => Some(CallEnd::Timeout(TimeoutOf::Load)),
+            (None, Err(LoadError::MemoryLimit { .. })) => Some(CallEnd::OutOfMemory),
+            (None, Err(error)) => Some(self.call_load_failed(id, &error)),
+            (None, Ok(raw)) if TableKey::of(&raw) != self.table => {
+                tracing::error!(
+                    call = id,
+                    "registration_differs: the runtime of a call registered a table that differs from the table of the thread; the load must register the same hooks and jobs each time"
+                );
+                Some(CallEnd::LoadFailed("registration_differs".to_string()))
+            }
+            (None, Ok(_)) => return Ok(unit),
+        };
+        release(unit, "shared", &self.control).await;
+        Err(end)
+    }
+
+    fn call_load_failed(&self, id: u64, error: &LoadError) -> CallEnd {
+        match crate::stack::load_stack(self.start.stacks.as_deref(), error) {
+            Some(stack) => tracing::warn!(
+                call = id,
+                code = error.code(),
+                stack = %stack,
+                "call_load_failed: the load of the runtime of a call failed: {}",
+                LoadError::Bundle(stack.clone())
+            ),
+            None => tracing::warn!(call = id, code = error.code(), "call_load_failed: the load of the runtime of a call failed: {error}"),
+        }
+        CallEnd::LoadFailed(error.to_string())
+    }
+
+    /// Makes the runtime of a write thread with a new load (on the real clock, under the load limit).
+    async fn reload_write(&mut self) -> Result<(), CallEnd> {
+        let unit = Unit::create(self.start.settings.memory_bytes, &self.control, &self.start.timer)
+            .await
+            .map_err(|error| CallEnd::LoadFailed(error.to_string()))?;
+        self.control.loads.fetch_add(1, Ordering::SeqCst);
+        // The load runs bundle JS: `running()` shows it (call 0, the load) with the end of the load limit, so that the
+        // watchdog sees a native loop in it.
+        let end = self.start.timer.now().checked_add(self.start.settings.load_limit);
+        self.control.set_running(end.map(|end| (LOAD_CALL, end)));
+        // The test event of the start of a reload: its end is set, so a test can move its clock past the load limit.
+        #[cfg(feature = "test-support")]
+        self.control.reload_starts.note();
+        let loaded = unit.load(&self.start.code, self.start.settings.load_limit, self.start.timer.as_ref(), None).await;
+        self.control.set_running(None);
+        unit.take_fired();
+        let failed = match loaded {
+            Ok(raw) if TableKey::of(&raw) == self.table => {
+                self.write = Some(unit);
+                return Ok(());
+            }
+            Ok(_) => {
+                tracing::error!(
+                    "registration_differs: the runtime made again registered a table that differs from the table of the thread; the load must register the same hooks and jobs each time"
+                );
+                CallEnd::LoadFailed("registration_differs".to_string())
+            }
+            Err(LoadError::MemoryLimit { .. }) => CallEnd::OutOfMemory,
+            Err(LoadError::Timeout(_)) => CallEnd::Timeout(TimeoutOf::Load),
+            Err(error) => {
+                match crate::stack::load_stack(self.start.stacks.as_deref(), &error) {
+                    Some(stack) => tracing::warn!(
+                        code = error.code(),
+                        stack = %stack,
+                        "runtime_load_failed: the load of the write runtime made again failed: {}",
+                        LoadError::Bundle(stack.clone())
+                    ),
+                    None => {
+                        tracing::warn!(
+                            code = error.code(),
+                            "runtime_load_failed: the load of the write runtime made again failed: {error}"
+                        );
+                    }
+                }
+                CallEnd::LoadFailed(error.to_string())
+            }
+        };
+        release(unit, "write", &self.control).await;
+        Err(failed)
+    }
+
+    /// The runtime of the call `id`.
+    fn unit_of(&self, id: u64) -> Option<&Unit> {
+        match self.start.kind {
+            RuntimeKind::Write => self.write.as_ref(),
+            RuntimeKind::Shared { .. } => self.calls.get(&id).and_then(|call| call.unit.as_ref()),
+        }
+    }
+
+    /// The call `id` and its parents that live, from the call up (a write runtime; on a shared thread the call alone).
+    fn chain(&self, id: u64) -> Vec<u64> {
+        let mut chain = vec![id];
+        if self.start.kind != RuntimeKind::Write {
+            return chain;
+        }
+        let mut next = self.calls.get(&id).and_then(|call| call.begun.parent);
+        while let Some(parent) = next {
+            if chain.contains(&parent) || !self.calls.contains_key(&parent) {
+                break;
+            }
+            chain.push(parent);
+            next = self.calls.get(&parent).and_then(|call| call.begun.parent);
+        }
+        chain
+    }
+
+    /// One turn of the call `id`: `action`, then the job queue to its end; then the state of each call of the runtime.
+    ///
+    /// The reading of the state of the calls is a part of the turn: it can run JS of the call (a `toString` or a
+    /// getter of a thrown value), so the limits of the turn stay armed and `running()` names the call until it ends.
+    /// When the interrupt fired, the call ends by its limit. On a write runtime, a call that the interrupt stopped
+    /// can leave jobs in the one job queue of the runtime; each other call of the runtime then ends too, and the
+    /// runtime is made again before any JS runs on it (spec 7.3).
+    ///
+    /// The primitive requests of the turn go to their callers after it, each only while its call lives and its request
+    /// is open: a call that ended in the turn dropped its requests, so the request of a promise that it did not await
+    /// is never served, and nothing of it is written (spec 7.3).
+    async fn turn(&mut self, id: u64, action: Action) -> Flow {
+        let flow = self.run_turn(id, action).await;
+        // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
+        self.control.set_running(None);
+        for (call, request, text) in self.control.take_outbox() {
+            let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
+            // The requests of a call that went over its memory limit are dropped (final review of 3a, item 3).
+            if open && !self.control.is_over(call) {
+                self.control.send(call, CallEvent::Request { request, text });
+            }
+        }
+        if flow == Flow::Stop {
+            return flow;
+        }
+        // A call that went over its memory limit in the turn, and that the interrupt handler did not stop before its JS
+        // ended, ends `OutOfMemory` now.
+        let mut over: Vec<u64> = self.calls.keys().copied().filter(|call| self.control.is_over(*call)).collect();
+        over.sort_unstable();
+        for call in over {
+            if self.finish(call, CallEnd::OutOfMemory).await == Flow::Stop {
+                return Flow::Stop;
+            }
+        }
+        flow
+    }
+
+    /// The body of `turn`.
+    async fn run_turn(&mut self, id: u64, action: Action) -> Flow {
+        let chain = self.chain(id);
+        let top = chain.last().copied().unwrap_or(id);
+        let Some(deadline) = chain.iter().filter_map(|call| self.calls.get(call)).map(|call| call.begun.deadline).min() else {
+            return Flow::Go;
+        };
+        let budget = self.calls.get(&top).map(|call| call.budget).unwrap_or_default();
+        let turn_end = match self.start.kind {
+            RuntimeKind::Shared { turn_limit, .. } => self.start.timer.now().checked_add(turn_limit),
+            RuntimeKind::Write => None,
+        };
+        let Some(unit) = self.unit_of(id) else {
+            return Flow::Go;
+        };
+        unit.arm(Some(deadline), turn_end, None, false);
+        unit.state.call.set(Some(id));
+        unit.state.budget.set(budget);
+        self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
+        let ran = unit.run(action).await;
+        let stopped = unit.fired();
+        if let Some(call) = self.calls.get_mut(&id) {
+            if ran.promise.is_some() {
+                call.promise = ran.promise;
+            }
+            if call.job_error.is_none() {
+                call.job_error = ran.job_error;
+            }
+        }
+        let mut ids: Vec<u64> = match self.start.kind {
+            RuntimeKind::Write => self.calls.keys().copied().collect(),
+            RuntimeKind::Shared { .. } => vec![id],
+        };
+        ids.sort_unstable();
+        // The state of the calls is read while the limits of the turn are armed.
+        let mut judged = Vec::new();
+        if !stopped && ran.failed.is_none() {
+            for call in ids {
+                judged.push((call, self.judge(call).await));
+            }
+        }
+        let Some(unit) = self.unit_of(id) else {
+            return Flow::Go;
+        };
+        self.control.set_running(None);
+        unit.state.call.set(None);
+        let budget = unit.state.budget.get();
+        let fired = unit.take_fired();
+        if let Some(call) = self.calls.get_mut(&top) {
+            call.budget = budget;
+        }
+        if let Some(fired) = fired {
+            let of = match fired {
+                Fired::Stop => return Flow::Stop,
+                // The answers of the call went over its memory limit while it ran (the M5 ruling).
+                Fired::Memory => return self.finish(id, CallEnd::OutOfMemory).await,
+                Fired::Turn => TimeoutOf::Turn,
+                Fired::Load => TimeoutOf::Load,
+                Fired::Call | Fired::Cut => TimeoutOf::Call,
+            };
+            // On a write runtime this ends each other call of the runtime too (`finish`).
+            return self.finish(id, CallEnd::Timeout(of)).await;
+        }
+        if let Some(end) = ran.failed {
+            return self.finish(id, end).await;
+        }
+        for (call, end) in judged {
+            if let Some(end) = end
+                && self.finish(call, end).await == Flow::Stop
+            {
+                return Flow::Stop;
+            }
+        }
+        Flow::Go
+    }
+
+    /// The end of the call `id` after a turn, or `None` while it waits. Settled with no request open: its result or
+    /// its throw. Settled with a request open: `Floating`. Pending with no request open: `NeverEnds`. A job of the call
+    /// that threw ends it with that error when the queue is empty.
+    async fn judge(&self, id: u64) -> Option<CallEnd> {
+        let call = self.calls.get(&id)?;
+        let unit = self.unit_of(id)?;
+        let open = unit.state.has_requests(id);
+        let judged = match &call.promise {
+            Some(promise) => unit.judge(promise).await,
+            None => Judged::Pending,
+        };
+        let floating = |end: CallEnd| if open { CallEnd::Floating(Box::new(end)) } else { end };
+        let end = match (call.job_error.clone(), judged) {
+            (Some(error), Judged::Pending) => Some(error),
+            (Some(error), Judged::Settled(_)) => Some(floating(error)),
+            (None, Judged::Pending) => (!open).then_some(CallEnd::NeverEnds),
+            (None, Judged::Settled(end)) => Some(floating(end)),
+        };
+        // An out-of-memory error that rejected a promise that nothing handles (a promise reaction at the limit) ends
+        // the call as out of memory. A call that caught the `null` form itself handled it, and keeps its own end.
+        // A call whose bytes in Rust went over its memory limit (its answers or its request texts) ends as out of
+        // memory too, also when it ended by the error of its last request.
+        end.map(|end| if unit.state.out_of_memory_unhandled() || self.control.is_over(id) { CallEnd::OutOfMemory } else { end })
+    }
+
+    /// Ends the call `id` with `end` (`finish_one`). On a write runtime, an end that makes the runtime again (a
+    /// time-out, also a cut; out of memory; a call that can never end; work left behind) ends each other call of the
+    /// runtime too, the nested calls first, with `Timeout(Call)`: the JS that the call left (a job, or a reaction on a
+    /// promise of module state) would run in the turn of another call of the runtime, filed under that call. The last
+    /// end makes the runtime again before any JS runs on it (spec 7.3).
+    async fn finish(&mut self, id: u64, end: CallEnd) -> Flow {
+        let ends_all = self.start.kind == RuntimeKind::Write && recreation_reason(&end).is_some() && self.calls.contains_key(&id);
+        let flow = self.finish_one(id, end).await;
+        if ends_all {
+            let mut others: Vec<u64> = self.calls.keys().copied().collect();
+            others.sort_unstable_by(|left, right| right.cmp(left));
+            for other in others {
+                self.finish_one(other, CallEnd::Timeout(TimeoutOf::Call)).await;
+            }
+        }
+        flow
+    }
+
+    /// Ends the call `id` with `end`: its open requests are dropped, so no JS of it runs again; its runtime goes
+    /// through the rule of the drop (or to the idle list after a clean end); a write runtime is made again when the
+    /// end needs it and the runtime has no other call. Then `Ended` goes to the caller.
+    async fn finish_one(&mut self, id: u64, end: CallEnd) -> Flow {
+        let Some(mut call) = self.calls.remove(&id) else {
+            return Flow::Go;
+        };
+        self.control.forget_answers(id);
+        let promise = call.promise.take();
+        drop(promise);
+        if let Some(unit) = call.unit.as_ref().or(self.write.as_ref()) {
+            unit.state.drop_requests(id);
+        }
+        if matches!(end, CallEnd::Floating(_)) {
+            tracing::warn!(call = id, "floating_promise: the call ended and left work behind; that work is cancelled");
+        }
+        match self.start.kind {
+            RuntimeKind::Shared { idle_runtimes, .. } => {
+                if let Some(unit) = call.unit.take() {
+                    // A runtime goes to the idle list only with at most half of its memory limit in use, so that the
+                    // next call does not start near the limit (a call that caught the `null` form of the limit ends
+                    // with its heap full).
+                    let clean = matches!(end, CallEnd::Done { .. })
+                        && !unit.job_failed.get()
+                        && self.idle.len() < idle_runtimes
+                        && !unit.runtime.is_job_pending().await
+                        && usize::try_from(unit.runtime.memory_usage().await.malloc_size).is_ok_and(|used| used <= unit.memory / 2);
+                    if clean {
+                        self.idle.push(unit);
+                    } else {
+                        release(unit, "shared", &self.control).await;
+                    }
+                }
+            }
+            RuntimeKind::Write => {
+                if let Some(reason) = recreation_reason(&end) {
+                    let (first, calls) = self.dirty.unwrap_or((reason, 0));
+                    self.dirty = Some((first, calls + 1));
+                }
+                if self.calls.is_empty()
+                    && let Some((reason, calls)) = self.dirty.take()
+                {
+                    self.recreate(reason, calls).await;
+                }
+            }
+        }
+        self.control.end(id, end);
+        if self.start.kind == RuntimeKind::Write && self.write.is_none() && self.calls.is_empty() && !self.control.stopping() {
+            // The next call finds the runtime ready; a load that fails is tried again at the next call.
+            let _ = self.reload_write().await;
+        }
+        Flow::Go
+    }
+
+    /// Throws the write runtime away (through the rule of the drop) and counts it. The new load comes after the end of
+    /// the call is sent.
+    async fn recreate(&mut self, reason: &'static str, calls: u64) {
+        if let Some(unit) = self.write.take() {
+            release(unit, "write", &self.control).await;
+        }
+        self.control.recreations.fetch_add(1, Ordering::SeqCst);
+        tracing::warn!(kind = "write", reason, calls, "runtime_recreated: the runtime is made again with a new load");
+    }
+
+    /// The answer to a request: its promise is resolved in the runtime of its call, in a turn of the call. An answer
+    /// for a call that ended, or for a request that is not open, is dropped.
+    async fn answer(&mut self, id: u64, request: u64, text: String) -> Flow {
+        self.control.took_answer(id, text.len());
+        // The answers of the call went over its memory limit while they waited (the M5 ruling): it ends `OutOfMemory`,
+        // and its other answers are dropped.
+        if self.control.is_over(id) && self.calls.contains_key(&id) {
+            return self.finish(id, CallEnd::OutOfMemory).await;
+        }
+        let Some(unit) = self.unit_of(id).filter(|_| self.calls.contains_key(&id)) else {
+            return Flow::Go;
+        };
+        let Some((resolve, reject)) = unit.state.take_request(id, request) else {
+            return Flow::Go;
+        };
+        drop(reject);
+        self.turn(id, Action::Resolve { resolve, text }).await
+    }
+
+    /// A cut: a call that waits for its start ends with no `Started`; a call that started ends at once.
+    async fn cut(&mut self, id: u64) -> Flow {
+        self.control.take_cut(id);
+        if let Some(place) = self.waiting.iter().position(|begun| begun.id == id) {
+            self.waiting.remove(place);
+            self.control.end(id, CallEnd::Timeout(TimeoutOf::Call));
+            return Flow::Go;
+        }
+        self.finish(id, CallEnd::Timeout(TimeoutOf::Call)).await
+    }
+
+    /// The end of the thread: each call that started ends (its channel drops), each call that waits drops, and each
+    /// runtime goes through the rule of the drop.
+    pub(crate) async fn stop(mut self) {
+        let mut units = Vec::new();
+        for (id, mut call) in std::mem::take(&mut self.calls) {
+            drop(call.promise.take());
+            if let Some(unit) = call.unit.take() {
+                unit.state.drop_requests(id);
+                units.push(unit);
+            } else if let Some(unit) = &self.write {
+                unit.state.drop_requests(id);
+            }
+            self.control.forget(id);
+        }
+        for begun in std::mem::take(&mut self.waiting) {
+            self.control.forget(begun.id);
+        }
+        for unit in units {
+            release(unit, "shared", &self.control).await;
+        }
+        for unit in std::mem::take(&mut self.idle) {
+            release(unit, "shared", &self.control).await;
+        }
+        if let Some(unit) = self.write.take() {
+            release(unit, "write", &self.control).await;
+        }
+    }
+
+    /// After a panic: each call that started ends with `Recreated("panic")`. No JS runs, and no runtime is dropped.
+    /// The channels stay until the thread dropped its mailbox, so that a caller that sees the disconnect gets
+    /// `ThreadGone` from its next `begin`.
+    pub(crate) fn after_panic(&self) {
+        let mut ids: Vec<u64> = self.calls.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.control.send(id, CallEvent::Ended(CallEnd::Recreated("panic")));
+        }
+    }
+}
+
+/// The name of a kind for the log.
+fn kind_name(kind: RuntimeKind) -> &'static str {
+    match kind {
+        RuntimeKind::Write => "write",
+        RuntimeKind::Shared { .. } => "shared",
+    }
+}
+
+/// The reason to make a write runtime again after a call that ended with `end`; `None` for an end that leaves the
+/// runtime as it is (a result, a throw).
+fn recreation_reason(end: &CallEnd) -> Option<&'static str> {
+    match end {
+        CallEnd::Timeout(_) => Some("timeout"),
+        CallEnd::OutOfMemory => Some("out_of_memory"),
+        CallEnd::NeverEnds => Some("never_ends"),
+        CallEnd::Floating(_) => Some("floating_promise"),
+        CallEnd::Done { .. } | CallEnd::Thrown { .. } | CallEnd::LoadFailed(_) | CallEnd::Recreated(_) => None,
+    }
+}

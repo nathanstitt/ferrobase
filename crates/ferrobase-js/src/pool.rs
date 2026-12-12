@@ -1,0 +1,1329 @@
+//! The runtime pool of the server code (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1, 7.4, 7.5, 8.3 and
+//! 9.1). The write runtimes run the sessions of client batches, one at a time, with the guards and the hooks of one
+//! batch or one transaction. The shared threads run each other top-level call (`after` runs, job steps), each call in a
+//! runtime of its own, on a place of a thread (`shared.rs`). A watchdog abandons a thread that is stuck in a native loop
+//! (`watchdog.rs`).
+use std::num::NonZero;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{
+    Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
+    Limit, Op, Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
+};
+
+use crate::after::{self, Backlog};
+use crate::lease::{Lease, NoRuntime};
+use crate::queue::{Changes, Grant, Kind, Queue};
+use crate::shared::{self, ThreadStart, Threads};
+#[cfg(feature = "test-support")]
+use crate::shared::{CallError, SharedTestCounts, TopCall};
+use crate::watchdog;
+use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread, StackMap};
+use crate::{Class, Place};
+
+/// One MiB.
+const MIB: usize = 1024 * 1024;
+
+/// The longest wait of `Pool::wait_for_counts` and `Pool::wait_for_request_for_tests`: a hang guard of the tests.
+pub const WAIT_GUARD: Duration = Duration::from_secs(60);
+
+/// The default number of server sessions for `write_runtimes` write runtimes: half of them, at least 1, and always
+/// below `write_runtimes` (0 for one write runtime; the ruling of review 7 of 3a, item 6).
+#[must_use]
+pub fn default_server_sessions(write_runtimes: usize) -> usize {
+    (write_runtimes / 2).max(1).min(write_runtimes.saturating_sub(1))
+}
+
+/// The settings of a pool (spec section 13).
+#[derive(Debug, Clone)]
+pub struct PoolSettings {
+    /// The write runtimes: the CPU cores less `shared_threads`, at least 2.
+    pub write_runtimes: usize,
+    /// The shared threads: a quarter of the CPU cores, at least 1.
+    pub shared_threads: usize,
+    /// The limits of a write runtime (128 MiB), and the load limit of each runtime, also of a call runtime (5 s).
+    pub runtime: RuntimeSettings,
+    /// The memory limit of the runtime of one call on a shared thread: 16 MiB.
+    pub shared_call_memory_bytes: usize,
+    /// The total of the call runtimes of one shared thread: 2 GiB.
+    pub shared_thread_memory_bytes: usize,
+    /// The longest time that the JS of one call on a shared thread runs with no wait: 1 s.
+    pub turn_limit: Duration,
+    /// The runtimes of calls that ended clean that a shared thread keeps for the next calls: 0.
+    pub idle_runtimes: usize,
+    /// The limit of an `after` hook and of a job step: 10 s.
+    pub call_limit: Duration,
+    /// The client sessions that can wait for a write runtime: 1,000.
+    pub queue_limit: usize,
+    /// The longest wait of a client session for a write runtime, in wall time: 5 s.
+    pub queue_wait: Duration,
+    /// The write runtimes that server sessions hold at one time: half of `write_runtimes`, at least 1.
+    pub server_sessions: usize,
+    /// The `after` runs that wait: 10,000.
+    pub after_backlog: usize,
+    /// The `after` runs at one time: half of the places of the shared threads, at least 1.
+    pub after_calls: usize,
+    /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
+    pub guard_limits: HookLimits,
+}
+
+impl Default for PoolSettings {
+    fn default() -> PoolSettings {
+        let cores = std::thread::available_parallelism().map_or(2, NonZero::get);
+        let shared_threads = (cores / 4).max(1);
+        let write_runtimes = cores.saturating_sub(shared_threads).max(2);
+        let mut settings = PoolSettings {
+            write_runtimes,
+            shared_threads,
+            runtime: RuntimeSettings::default(),
+            shared_call_memory_bytes: 16 * MIB,
+            shared_thread_memory_bytes: 2048 * MIB,
+            turn_limit: Duration::from_secs(1),
+            idle_runtimes: 0,
+            call_limit: Duration::from_secs(10),
+            queue_limit: 1000,
+            queue_wait: Duration::from_secs(5),
+            server_sessions: default_server_sessions(write_runtimes),
+            after_backlog: 10_000,
+            after_calls: 1,
+            guard_limits: HookLimits::default(),
+        };
+        settings.after_calls = (shared_threads.saturating_mul(settings.places_of_a_thread()) / 2).max(1);
+        settings
+    }
+}
+
+impl PoolSettings {
+    /// The calls at one time on one shared thread: `shared_thread_memory_bytes / shared_call_memory_bytes`
+    /// (128 with the defaults). 0 when the total is below the memory of one call: `Pool::start` refuses that.
+    #[must_use]
+    pub fn places_of_a_thread(&self) -> usize {
+        self.shared_thread_memory_bytes.checked_div(self.shared_call_memory_bytes).unwrap_or(0)
+    }
+
+    /// The settings that cannot work, as the text of `PoolError::Settings`.
+    fn refusal(&self) -> Option<String> {
+        if self.write_runtimes == 0 {
+            return Some("write_runtimes is 0: the sessions of client batches need at least one write runtime".to_string());
+        }
+        // One write runtime always stays free of server sessions, for the sessions of client batches. 0 server sessions
+        // is allowed: a write with hooks of a call on a shared thread then gets `server_busy` (the ruling of review 7
+        // of 3a, item 6).
+        if self.server_sessions >= self.write_runtimes {
+            return Some(format!(
+                "server_sessions ({}) is not below write_runtimes ({}): one write runtime must stay free for the writes of clients",
+                self.server_sessions, self.write_runtimes
+            ));
+        }
+        if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
+            return Some(format!(
+                "shared_thread_memory_bytes ({}) is below shared_call_memory_bytes ({}): a shared thread has no place for a call",
+                self.shared_thread_memory_bytes, self.shared_call_memory_bytes
+            ));
+        }
+        None
+    }
+}
+
+/// Why a pool did not start.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PoolError {
+    /// The load of the bundle failed, or its table is refused.
+    #[error(transparent)]
+    Load(#[from] LoadError),
+    /// A thread of the pool did not start.
+    #[error("a thread of the pool did not start: {0}")]
+    Spawn(std::io::Error),
+    /// Settings that cannot work; the text names them.
+    #[error("the settings of the pool cannot work: {0}")]
+    Settings(String),
+}
+
+impl PoolError {
+    /// The stable code of the error, for the log and for a test: the code of a load error, `spawn` or `settings`.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            PoolError::Load(error) => error.code(),
+            PoolError::Spawn(_) => "spawn",
+            PoolError::Settings(_) => "settings",
+        }
+    }
+}
+
+/// The state of the pool, for tests and for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PoolCounts {
+    /// The write runtimes that no session holds.
+    pub free_write: usize,
+    /// The client sessions in the queue.
+    pub waiting_sessions: usize,
+    /// The write runtimes that server sessions hold (Task 12D).
+    pub server_sessions: usize,
+    /// The server sessions that wait (Task 12D).
+    pub waiting_server_sessions: usize,
+    /// The calls that hold a place (Task 12C).
+    pub shared_calls: usize,
+    /// The calls that wait for a place (Task 12C).
+    pub waiting_calls: usize,
+    /// The `after` runs that run (plan 2, Task 1).
+    pub after_running: usize,
+    /// The `after` runs that wait (plan 2, Task 1).
+    pub after_queued: usize,
+    /// The recreations of the write runtimes, with the new threads of slots whose thread ended.
+    pub write_recreations: u64,
+    /// The shared threads that were started again (Task 12C).
+    pub shared_recreations: u64,
+    /// The threads that this pool ever abandoned (Task 12C). A thread that ends later by itself stays counted.
+    pub abandoned: usize,
+    /// The write runtimes of old generations that live: a lease holds each one (plan 2, Task 7).
+    pub old_write: usize,
+    /// The shared threads of old generations that live: each one has a call that did not end (plan 2, Task 7).
+    pub old_shared: usize,
+}
+
+/// One generation of the server code (spec 7.6): a bundle, its table and its source map. The slots of the write
+/// runtimes and of the shared threads that loaded it name it; a call uses the generation of its runtime.
+pub(crate) struct Generation {
+    /// 0 at the start of the pool; one more at each swap.
+    pub(crate) number: u64,
+    /// The bundle, for the start of a new thread in a dead slot of this generation.
+    pub(crate) bundle: Bundle,
+    /// The raw table of the first load: each new thread of the generation must give the same.
+    pub(crate) table: Vec<RawRegistration>,
+    /// The source map of the bundle, read one time; `None` for a bundle with no map.
+    pub(crate) stacks: Option<Arc<StackMap>>,
+    /// The checked table.
+    pub(crate) registrations: Arc<Registrations>,
+    /// The holds on the generation: each write lease of it and each of its `after` runs that waits in the backlog. An
+    /// old shared thread of the generation ends only when it has no call and the generation has no hold: a commit of an
+    /// old lease, and a run that waits, run the `after` hooks of their generation on it (the ruling after review 6 of
+    /// 3a).
+    pub(crate) holds: AtomicUsize,
+}
+
+impl Generation {
+    /// `stack` mapped through the source map of the bundle (spec 12.3).
+    pub(crate) fn map_stack(&self, stack: &str) -> String {
+        crate::stack::map_stack(self.stacks.as_deref(), stack)
+    }
+
+    /// The build id of the bundle, for the spans of the calls.
+    pub(crate) fn build_id(&self) -> &str {
+        &self.bundle.build_id
+    }
+}
+
+/// What a write of server code needs a session for.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionFor<'a> {
+    /// One record write: a session only when a client batch of these ops gets one.
+    Write(&'a [Op]),
+    /// An explicit transaction: a session when the bundle has a guard, a `before` hook or a `beforeCommit` hook.
+    Transaction,
+}
+
+/// What the pool and its leases share.
+pub(crate) struct Shared {
+    /// The slots of the write runtimes and the sessions that wait.
+    pub(crate) queue: Queue,
+    /// The clock of the deadlines of the calls.
+    pub(crate) timer: Arc<dyn HookTimer>,
+    /// The id of the next call; an id is not used again in the pool.
+    next_call: AtomicU64,
+    /// The current generation: each new lease, place and `after` run takes it. Its lock is held while a swap installs
+    /// a new generation (the last step of `Pool::swap_then`).
+    current: Mutex<Arc<Generation>>,
+    /// Each generation that was loaded, as a weak reference: the listener of the commits finds the generation of a
+    /// commit here (`Commit::generation`). A swap drops the entries of generations that are gone.
+    generations: Mutex<Vec<Weak<Generation>>>,
+    /// The limits of a write runtime.
+    runtime: RuntimeSettings,
+    /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
+    pub(crate) dispatch: tracing::Dispatch,
+    /// The client sessions that can wait.
+    pub(crate) queue_limit: usize,
+    /// The longest wait of a client session.
+    queue_wait: Duration,
+    /// The shared threads.
+    pub(crate) threads: Threads,
+    /// The changes of the state of the pool, for `wait_for_counts`.
+    pub(crate) changes: Arc<Changes>,
+    /// Wakes the watchdog: at each start of a turn of a thread of the pool, at a new thread, and at the drop.
+    pub(crate) watch: Arc<tokio::sync::Notify>,
+    /// True after the drop of the pool: the watchdog ends.
+    pub(crate) stopped: AtomicBool,
+    /// The pool, for the primitives of the calls on the shared threads (the server sessions, the guards and the
+    /// database). Weak: a call does not keep the pool alive.
+    pub(crate) pool: OnceLock<Weak<Pool>>,
+    /// The `after` runs that wait or run.
+    pub(crate) after: Backlog,
+}
+
+/// A failed load with the stack of its throw mapped through `map`.
+fn mapped_load_error(error: LoadError, map: Option<&StackMap>) -> LoadError {
+    match error {
+        LoadError::Bundle(text) => LoadError::Bundle(crate::stack::map_stack(map, &text)),
+        other => other,
+    }
+}
+
+impl Shared {
+    /// A new call id.
+    pub(crate) fn call_id(&self) -> u64 {
+        self.next_call.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The current generation.
+    pub(crate) fn current(&self) -> Arc<Generation> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The lock of the current generation: while it is held no swap installs a new one.
+    pub(crate) fn current_locked(&self) -> MutexGuard<'_, Arc<Generation>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The generation with the number `number`, while something still holds it.
+    pub(crate) fn generation_of(&self, number: u64) -> Option<Arc<Generation>> {
+        let generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
+        generations.iter().filter_map(Weak::upgrade).find(|generation| generation.number == number)
+    }
+
+    /// Adds `generation` to the generations that the listener can find, and drops the entries of those that are gone.
+    fn register(&self, generation: &Arc<Generation>) {
+        let mut generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
+        generations.retain(|weak| weak.strong_count() > 0);
+        generations.push(Arc::downgrade(generation));
+    }
+
+    /// Counts one hold on `generation` (`Generation::holds`).
+    pub(crate) fn hold(generation: &Generation) {
+        generation.holds.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Ends one hold on `generation`. The last hold of an old generation ends each of its shared threads that has no
+    /// call (on a helper thread).
+    pub(crate) fn release(&self, generation: &Generation) {
+        if generation.holds.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        // Read after the count: a swap that makes the generation old after this read sees the count at 0 itself.
+        if self.current().number == generation.number {
+            return;
+        }
+        for thread in self.threads.end_idle(generation.number) {
+            shared::drop_later(self, thread);
+        }
+        self.changes.bump();
+    }
+
+    /// Starts a new write thread of `generation` for a dead slot. Its table must be the table of the generation.
+    fn restart(&self, generation: &Generation) -> Result<RuntimeThread, LoadError> {
+        let (thread, raw) = tracing::dispatcher::with_default(&self.dispatch, || {
+            RuntimeThread::start_mapped(
+                &generation.bundle,
+                &self.runtime,
+                RuntimeKind::Write,
+                self.timer.clone(),
+                generation.stacks.clone(),
+            )
+        })?;
+        if !same_table(&raw, &generation.table) {
+            return Err(LoadError::RegistrationDiffers);
+        }
+        thread.on_turn(self.watch.clone());
+        Ok(thread)
+    }
+}
+
+/// The threads of a new generation and the generation, before they serve a call.
+struct Loaded {
+    write: Vec<RuntimeThread>,
+    shared: Vec<RuntimeThread>,
+    generation: Arc<Generation>,
+}
+
+/// The first load of a shared thread runs under the limit of a call.
+fn shared_start(settings: &PoolSettings) -> ThreadStart {
+    ThreadStart {
+        settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
+        kind: RuntimeKind::Shared {
+            calls: settings.places_of_a_thread(),
+            call_memory_bytes: settings.shared_call_memory_bytes,
+            turn_limit: settings.turn_limit,
+            idle_runtimes: settings.idle_runtimes,
+        },
+    }
+}
+
+/// Loads `bundle` into the write runtimes and the shared threads of `settings`, as the generation `number`, and checks
+/// its table against `schema`. Each load must give the same table. A refused bundle drops each thread that it started.
+fn load(
+    bundle: Bundle,
+    schema: &Schema,
+    settings: &PoolSettings,
+    timer: &Arc<dyn HookTimer>,
+    dispatch: &tracing::Dispatch,
+    number: u64,
+) -> Result<Loaded, PoolError> {
+    // The map is read one time for the generation; a bundle with no map (a test) or a map that is too large maps
+    // nothing.
+    let stacks = tracing::dispatcher::with_default(dispatch, || StackMap::of_bundle(&bundle))?.map(Arc::new);
+    let shared_start = shared_start(settings);
+    let kinds: Vec<(RuntimeSettings, RuntimeKind)> = std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
+        .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
+        .collect();
+    let started: Vec<Result<(RuntimeThread, Vec<RawRegistration>), LoadError>> = std::thread::scope(|scope| {
+        let loads: Vec<_> = kinds
+            .iter()
+            .map(|(runtime, kind)| {
+                let (bundle, timer, kind, stacks) = (&bundle, timer.clone(), *kind, stacks.clone());
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_mapped(bundle, runtime, kind, timer, stacks))
+                })
+            })
+            .collect();
+        loads
+            .into_iter()
+            .map(|load| load.join().unwrap_or_else(|_| Err(LoadError::Thread("the start of a runtime thread panicked".to_string()))))
+            .collect()
+    });
+    let mut threads = Vec::with_capacity(started.len());
+    let mut tables = Vec::with_capacity(started.len());
+    for result in started {
+        let (thread, raw) = result.map_err(|error| mapped_load_error(error, stacks.as_deref()))?;
+        threads.push(thread);
+        tables.push(raw);
+    }
+    let Some(table) = tables.first().cloned() else {
+        return Err(PoolError::Settings("write_runtimes is 0".to_string()));
+    };
+    if tables.iter().any(|raw| !same_table(raw, &table)) {
+        return Err(LoadError::RegistrationDiffers.into());
+    }
+    let registrations = Arc::new(Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?);
+    if let Some(refusal) = sessions_refusal(settings, &registrations) {
+        return Err(PoolError::Settings(refusal));
+    }
+    let shared = threads.split_off(settings.write_runtimes);
+    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, holds: AtomicUsize::new(0) });
+    Ok(Loaded { write: threads, shared, generation })
+}
+
+/// The refusal of a bundle with a job or an `after` hook when the pool has no server session (review 8 of 3a, item 3):
+/// each write with hooks of such a call would get `server_busy` at once. 0 server sessions is allowed for a bundle
+/// with neither.
+fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> Option<String> {
+    let needs = !registrations.jobs.is_empty() || !registrations.hooks.after.is_empty();
+    (needs && settings.server_sessions == 0).then(|| {
+        format!(
+            "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs or after hooks, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
+            settings.write_runtimes
+        )
+    })
+}
+
+/// The server code of an app: its registration table and its runtimes.
+pub struct Pool {
+    shared: Arc<Shared>,
+    /// The schema that each generation's table is checked against.
+    schema: Arc<Schema>,
+    /// The settings of each generation's threads.
+    settings: PoolSettings,
+    /// Held by a swap from its load to its end: one swap at a time.
+    swapping: Mutex<()>,
+    guard_limits: HookLimits,
+    call_limit: Duration,
+    database: Mutex<Option<Arc<Database>>>,
+    /// Gets the name of the thread of the drop of the pool (`drop_thread_for_tests`).
+    #[cfg(feature = "test-support")]
+    drop_thread: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+}
+
+impl Pool {
+    /// Loads `bundle` into the write runtimes and the shared threads (a shared thread loads it one time, under the
+    /// memory limit of a call), checks the table against `schema`, and starts the watchdog. Each load must give the
+    /// same table. `PoolError::Settings` when `shared_threads` is above 0 and
+    /// `places_of_a_thread()` is 0, and when `write_runtimes` is 0.
+    ///
+    /// # Errors
+    ///
+    /// The settings cannot work; a load fails (`LoadError`); two loads give different tables
+    /// (`LoadError::RegistrationDiffers`); the table is refused (`LoadError::Registration`).
+    pub fn start(bundle: Bundle, schema: Arc<Schema>, settings: PoolSettings) -> Result<Arc<Pool>, PoolError> {
+        Pool::start_with_timer(bundle, schema, settings, Arc::new(SystemTimer))
+    }
+
+    /// As `start`, with the clock of the deadlines and of the turns.
+    ///
+    /// # Errors
+    ///
+    /// As for `start`.
+    pub fn start_with_timer(
+        bundle: Bundle,
+        schema: Arc<Schema>,
+        settings: PoolSettings,
+        timer: Arc<dyn HookTimer>,
+    ) -> Result<Arc<Pool>, PoolError> {
+        if let Some(refusal) = settings.refusal() {
+            return Err(PoolError::Settings(refusal));
+        }
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let Loaded { write, shared: shared_threads, generation } = load(bundle, &schema, &settings, &timer, &dispatch, 0)?;
+        let watch = Arc::new(tokio::sync::Notify::new());
+        for thread in write.iter().chain(&shared_threads) {
+            thread.on_turn(watch.clone());
+        }
+        let changes = Arc::new(Changes::default());
+        let shared = Arc::new(Shared {
+            queue: Queue::new(write, &generation, settings.server_sessions, changes.clone(), watch.clone()),
+            timer,
+            next_call: AtomicU64::new(1),
+            threads: Threads::new(
+                shared_threads,
+                &generation,
+                settings.places_of_a_thread(),
+                settings.after_calls,
+                shared_start(&settings),
+            ),
+            generations: Mutex::new(vec![Arc::downgrade(&generation)]),
+            current: Mutex::new(generation),
+            runtime: settings.runtime,
+            dispatch,
+            queue_limit: settings.queue_limit,
+            queue_wait: settings.queue_wait,
+            changes,
+            watch,
+            stopped: AtomicBool::new(false),
+            pool: OnceLock::new(),
+            after: Backlog::new(settings.after_backlog, settings.call_limit),
+        });
+        watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
+        let pool = Arc::new(Pool {
+            shared,
+            schema,
+            settings: settings.clone(),
+            swapping: Mutex::new(()),
+            guard_limits: settings.guard_limits,
+            call_limit: settings.call_limit,
+            database: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            drop_thread: Mutex::new(None),
+        });
+        // Set one time, here: a new `OnceLock` has no value.
+        let _ = pool.shared.pool.set(Arc::downgrade(&pool));
+        Ok(pool)
+    }
+
+    /// The listener for `Options::on_commit`. It puts the runs of a commit in the backlog and returns; it never waits.
+    /// For each change of the commit that a record write made (or a foreign-key action of one), and each `after` hook
+    /// of its collection and operation, one run. A commit at or above the hook depth limit (`guard_limits.depth`)
+    /// makes no run and logs `after_hook_depth`; a run beyond `after_backlog` is dropped and logs `after_hook_dropped`.
+    /// The listener holds no `Arc` of the pool: after the drop of the pool it does nothing.
+    pub fn after_listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
+        let (shared, depth) = (self.shared.clone(), self.guard_limits.depth);
+        move |commit: Arc<Commit>| {
+            tracing::dispatcher::with_default(&shared.dispatch, || {
+                // The runs keep the generation of the commit to their end (the ruling after review 6 of 3a): the
+                // generation of the session of the write, which the writer holds until this listener returns; with no
+                // session, the current one. The lock of the current generation is held while the runs are queued, so a
+                // swap cannot end the shared threads of their generation before their holds count.
+                let current = shared.current_locked();
+                let generation = commit.generation.and_then(|number| shared.generation_of(number)).unwrap_or_else(|| current.clone());
+                after::listen(&shared, &generation, depth, &commit);
+                drop(current);
+            });
+        }
+    }
+
+    /// Loads `bundle` into a new generation (its write runtimes and its shared threads), checks its table, and makes it
+    /// the current one (spec 7.6). New calls go to it, and so does each call that waits; the calls of the old
+    /// generation end there, and each old runtime ends with its last call. A refused bundle changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As for `start`: a load fails, two loads give different tables, or the table is refused.
+    pub fn swap(&self, bundle: Bundle) -> Result<(), PoolError> {
+        self.swap_then(bundle, || ())
+    }
+
+    /// As `swap`; `last` runs while the swap holds the lock of the current generation, after the new generation is
+    /// current and before any new call can take it: the caller replaces what must change at the same moment (the web
+    /// files and the build id of the hub). Nothing runs when the bundle is refused.
+    ///
+    /// # Errors
+    ///
+    /// As for `swap`.
+    pub fn swap_then(&self, bundle: Bundle, last: impl FnOnce()) -> Result<(), PoolError> {
+        let _one_at_a_time = self.swapping.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = &self.shared;
+        let number = shared.current().number + 1;
+        // The load holds no lock of the queue or of the shared threads: calls go on while it runs.
+        let Loaded { write, shared: shared_threads, generation } =
+            load(bundle, &self.schema, &self.settings, &shared.timer, &shared.dispatch, number)?;
+        for thread in write.iter().chain(&shared_threads) {
+            thread.on_turn(shared.watch.clone());
+        }
+        shared.register(&generation);
+        let (old_write, old_shared) = {
+            let mut current = shared.current.lock().unwrap_or_else(PoisonError::into_inner);
+            let old_write = shared.queue.retire_and_add(write, &generation);
+            let old_shared = shared.threads.retire_and_add(shared_threads, &generation);
+            *current = generation;
+            last();
+            (old_write, old_shared)
+        };
+        tracing::dispatcher::with_default(&shared.dispatch, || {
+            tracing::info!(generation = number, build_id = %shared.current().build_id(), "server_code_swapped: a new generation of the server code serves the new calls");
+        });
+        // The old runtimes that no call holds end now, on helper threads: a drop joins its thread.
+        for thread in old_write {
+            shared::drop_later(shared, thread);
+        }
+        for thread in old_shared {
+            shared::drop_later(shared, thread);
+        }
+        shared.threads.wake();
+        shared.changes.bump();
+        shared.watch.notify_one();
+        Ok(())
+    }
+
+    /// The generations that something of the pool still holds (a slot, a lease, a place, a run, or the current one),
+    /// and the slots of the write runtimes and of the shared threads that the pool keeps.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn kept_for_tests(&self) -> (usize, usize, usize) {
+        let generations = self.shared.generations.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = generations.iter().filter(|weak| weak.strong_count() > 0).count();
+        drop(generations);
+        (live, self.shared.queue.slots_for_tests(), self.shared.threads.slots_for_tests())
+    }
+
+    /// The number of the current generation.
+    pub(crate) fn current_generation(&self) -> u64 {
+        self.shared.current().number
+    }
+
+    /// The number of the current generation (0 at the start) and its build id.
+    #[must_use]
+    pub fn generation(&self) -> (u64, String) {
+        let current = self.shared.current();
+        (current.number, current.build_id().to_string())
+    }
+
+    /// Resolves when no `after` run is queued or running.
+    pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.shared.after.settled()
+    }
+
+    /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
+    /// 0, or each slot empty) it waits. The limit of the call that `Place::run` runs on the place starts at the
+    /// start of `run`, not at this request.
+    pub async fn place(self: &Arc<Self>, class: Class) -> Option<Place> {
+        shared::place(&self.shared, class).await
+    }
+
+    /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
+    /// The function gets `{ payload: <input>, job: { id: null, name: <job>, attempt: 1 }, db }`; `input` is JSON text.
+    /// The call is not a job run: it has no job id, and its writes have no key. A name that is not a registered job
+    /// gives `CallError::UnknownJob`.
+    ///
+    /// # Errors
+    ///
+    /// As for `Place::run`; `CallError::Recreated("thread_ended")` when the pool ends before the call gets a place.
+    #[cfg(feature = "test-support")]
+    pub async fn run_for_tests(self: &Arc<Self>, job: &str, input: &str) -> Result<String, CallError> {
+        self.run_test_call(None, job, input).await
+    }
+
+    /// `run_for_tests` as a run of the job with the id `id`: each write of the run has a key from the id and its order
+    /// number (plan 2, Task 2B), and the function gets `job.id`. Task 3's runner makes such calls for the claimed jobs.
+    ///
+    /// # Errors
+    ///
+    /// As for `run_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub async fn run_job_for_tests(self: &Arc<Self>, id: &str, job: &str, input: &str) -> Result<String, CallError> {
+        self.run_test_call(Some(id), job, input).await
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_test_call(self: &Arc<Self>, id: Option<&str>, job: &str, input: &str) -> Result<String, CallError> {
+        let Some(place) = self.place(Class::Job).await else { return Err(CallError::Recreated("thread_ended")) };
+        let name = serde_json::to_string(job).unwrap_or_else(|_| "null".to_string());
+        let id_text = id.map_or_else(|| "null".to_string(), |id| serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()));
+        let call = TopCall {
+            target: crate::TopTarget::Job { name: job.to_string() },
+            input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
+            origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new() },
+            limit: self.call_limit,
+            job: id.map(str::to_string),
+        };
+        place.run(call).await
+    }
+
+    /// The number of calls on each shared thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn calls_of_shared_for_tests(&self) -> Vec<usize> {
+        self.shared.threads.calls()
+    }
+
+    /// Opens the gate `name` of the test server of the shared calls: each request `wait:<name>` gets its answer, now
+    /// and later.
+    #[cfg(feature = "test-support")]
+    pub fn open_for_tests(&self, name: &str) {
+        self.shared.threads.open(name);
+        self.shared.changes.bump();
+    }
+
+    /// Makes each request `wait:<name>` of a hook on a write runtime wait in the lease loop of its session until
+    /// `open_for_tests(name)`: the hook then holds its write runtime, and the writer when it runs in a write. The
+    /// request is recorded in `requests_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn gate_hooks_for_tests(&self, name: &str) {
+        self.shared.threads.gate_hooks(name);
+    }
+
+    /// Records `text` with the requests of the calls: a step of the pool that a test waits for.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_for_tests(&self, text: &str) {
+        self.shared.threads.note_for_tests(text, &self.shared.changes);
+    }
+
+    /// The text of each request of the shared calls so far.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn requests_for_tests(&self) -> Vec<String> {
+        self.shared.threads.seen()
+    }
+
+    /// Blocks until a shared call made the request `text`.
+    ///
+    /// # Panics
+    ///
+    /// No call made it in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_request_for_tests(&self, text: &str) {
+        self.wait_for_requests_for_tests(text, 1);
+    }
+
+    /// Blocks until the pool logged `count` events `runtime_queue_full` in all.
+    ///
+    /// # Panics
+    ///
+    /// The events did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_queue_full_logs_for_tests(&self, count: u64) {
+        let reached = self.shared.changes.wait_until(|| self.shared.queue.full_events() >= count, WAIT_GUARD);
+        assert!(reached, "wait_for_queue_full_logs_for_tests: {} events, not {count}, in {WAIT_GUARD:?}", self.shared.queue.full_events());
+    }
+
+    /// Blocks until the shared calls made the request `text` at least `count` times in all.
+    ///
+    /// # Panics
+    ///
+    /// The requests did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_requests_for_tests(&self, text: &str, count: usize) {
+        let made = || self.shared.threads.seen().iter().filter(|seen| *seen == text).count();
+        let reached = self.shared.changes.wait_until(|| made() >= count, WAIT_GUARD);
+        assert!(
+            reached,
+            "wait_for_requests_for_tests: the shared calls made the request {text} {} times, not {count}, in {WAIT_GUARD:?}",
+            made()
+        );
+    }
+
+    /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn shared_gate_for_tests(&self, slot: usize, name: &str) -> std::sync::mpsc::Sender<()> {
+        match self.shared.threads.gate(slot, name) {
+            Some(gate) => gate,
+            None => panic!("the shared slot {slot} has no thread"),
+        }
+    }
+
+    /// Makes each restart helper of a shared slot wait for `step_restarts_for_tests` in place of the load limit
+    /// between two loads.
+    #[cfg(feature = "test-support")]
+    pub fn pace_restarts_for_tests(&self) {
+        self.shared.threads.pace_restarts();
+    }
+
+    /// One step for the restart helpers that `pace_restarts_for_tests` paces: one waiting helper loads again.
+    #[cfg(feature = "test-support")]
+    pub fn step_restarts_for_tests(&self) {
+        self.shared.threads.step_restarts();
+    }
+
+    /// The test counts of the shared threads now.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn shared_counts_for_tests(&self) -> SharedTestCounts {
+        self.shared.threads.test_counts()
+    }
+
+    /// Blocks until `done` is true for the test counts of the shared threads.
+    ///
+    /// # Panics
+    ///
+    /// The counts did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_shared_counts_for_tests(&self, done: impl Fn(&SharedTestCounts) -> bool) {
+        let reached = self.shared.changes.wait_until(|| done(&self.shared.threads.test_counts()), WAIT_GUARD);
+        assert!(
+            reached,
+            "wait_for_shared_counts_for_tests: the counts did not come in {WAIT_GUARD:?}; now {:?}",
+            self.shared_counts_for_tests()
+        );
+    }
+
+    /// Sets or clears a hold of the calls that a thread ended before it started them: such a call stops after the
+    /// drop of its place, before its wait for a new place, until the hold is cleared.
+    #[cfg(feature = "test-support")]
+    pub fn hold_requeue_for_tests(&self, on: bool) {
+        self.shared.threads.set_hold_requeue(on);
+    }
+
+    /// The receiver of the name of the thread on which the pool drops.
+    #[cfg(feature = "test-support")]
+    pub fn drop_thread_for_tests(&self) -> std::sync::mpsc::Receiver<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// What the dispatcher of the `after` runs does for one run, and then the drop of the task before its first poll: the
+    /// run of the label collection `label` must be lost with its event and leave the counts (Task 1 review, item 2).
+    /// `false` when the pool ended.
+    #[cfg(feature = "test-support")]
+    pub async fn drop_an_after_run_unpolled_for_tests(&self, label: ferrobase_data::CollectionName) -> bool {
+        after::drop_a_run_unpolled_for_tests(&self.shared, label).await
+    }
+
+    /// Sets or clears a hold of the attempts of the shared calls before they handle the end of their thread (the events
+    /// of the call closed): a step of a test that forces the order of a thread end and the restart of its slot.
+    #[cfg(feature = "test-support")]
+    pub fn hold_ends_for_tests(&self, on: bool) {
+        self.shared.threads.set_hold_ends(on);
+    }
+
+    /// Makes the limit of each later call end only at `end_limits_for_tests`, or at `wake_limits_for_tests` when the
+    /// pool's timer is past its end; not by wall time.
+    #[cfg(feature = "test-support")]
+    pub fn hold_limits_for_tests(&self) {
+        self.shared.threads.hold_limits();
+    }
+
+    /// Ends each held limit whose end, on the clock of the pool's timer, is past: the test moves the timer, then wakes
+    /// the limits.
+    #[cfg(feature = "test-support")]
+    pub fn wake_limits_for_tests(&self) {
+        self.shared.threads.wake_limits();
+        self.shared.queue.wake_for_tests();
+        // The watchdog reads the timer again too: a turn or a load past its end and its grace is abandoned now.
+        self.shared.watch.notify_one();
+    }
+
+    /// Blocks until the thread of the write runtime `slot` started `count` reloads of its runtime (the test event of
+    /// `Engine::reload_write`): the end of the load is set, so the test can move the timer past the load limit.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the reloads did not start in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_write_reloads_for_tests(&self, slot: usize, count: u64) {
+        let thread = self.shared.queue.threads().into_iter().find(|(at, _)| *at == slot).map(|(_, thread)| thread);
+        let Some(thread) = thread else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        assert!(
+            control.reload_starts.wait_for(count, WAIT_GUARD),
+            "{count} reloads of the write slot {slot} did not start in {WAIT_GUARD:?}"
+        );
+    }
+
+    /// The receiver of the name of the thread on which the runtime thread of the write slot `slot` is dropped.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn write_drop_witness_for_tests(&self, slot: usize) -> std::sync::mpsc::Receiver<String> {
+        let Some(thread) = self.shared.queue.thread(slot) else { panic!("the write slot {slot} has no thread") };
+        let control = thread.lock().unwrap_or_else(PoisonError::into_inner).control();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *control.drop_witness.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        receiver
+    }
+
+    /// Ends the limit of each call whose limit started before now.
+    #[cfg(feature = "test-support")]
+    pub fn end_limits_for_tests(&self) {
+        self.shared.threads.end_limits();
+    }
+
+    /// Sets or clears the flag `name` of `__test.flag(name)` for each runtime thread of the process, also for a thread
+    /// that starts later.
+    #[cfg(feature = "test-support")]
+    pub fn set_flag_for_tests(&self, name: &str, on: bool) {
+        crate::runtime::set_process_flag_for_tests(name, on);
+    }
+
+    /// Gives the pool the database that its primitives use outside a transaction, and that `guard` reads.
+    pub fn attach(&self, database: Arc<Database>) {
+        *self.database.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
+    }
+
+    /// The registration table of the current generation. A call that starts later can run on a later generation: it
+    /// takes the table of its own runtime (`Place::registrations`).
+    #[must_use]
+    pub fn registrations(&self) -> Arc<Registrations> {
+        self.shared.current().registrations.clone()
+    }
+
+    /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.
+    #[must_use]
+    pub fn call_limit(&self) -> Duration {
+        self.call_limit
+    }
+
+    /// Takes a write runtime for the session of a client batch. It waits at most `queue_wait`; `Busy` beyond the
+    /// queue limit or the wait.
+    ///
+    /// # Errors
+    ///
+    /// `Busy`: the queue is full, the wait ended, the pool is dropped, or the new thread of a slot whose thread ended
+    /// did not start.
+    pub fn lease(self: &Arc<Self>) -> Result<Lease, Busy> {
+        self.take_lease(Kind::Client, self.shared.queue_wait)
+    }
+
+    /// A write runtime for the guards and hooks of a write or a transaction that a call on a shared thread makes (spec
+    /// sections 7.5, 8.4 and 8.5). `Ok(None)`: no hook can run, so no runtime is taken. It waits until `until` at
+    /// most (on the clock of the pool's timer), and `queue_wait` at most. At most `server_sessions` such leases are
+    /// held at one time; one beyond that number waits, also when a write runtime is free, and it joins the arrival
+    /// order of the queue when one of its kind ends. A waiting server session does not count in `queue_limit`.
+    ///
+    /// The wait is a future on an event of the queue: it holds no thread (spec 7.5). Only the start of a new thread for
+    /// a slot whose thread ended runs on tokio's blocking pool, as it loads the bundle. A caller takes its server session
+    /// before its command goes to the writer, and never while its command holds the writer (the lock order of spec
+    /// 8.2). A drop of the future while it waits takes its place in the line away.
+    ///
+    /// # Errors
+    ///
+    /// `Busy`: `until` is past, the wait ended, the pool is dropped, or the new thread of a slot whose thread ended
+    /// did not start.
+    pub async fn server_session(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
+        // The hooks of the current generation, whatever the generation of the call (spec 7.6; spec 18.1, Q25).
+        let needed = {
+            let current = self.shared.current();
+            let hooks = &current.registrations.hooks;
+            match what {
+                SessionFor::Write(ops) => needs_session(hooks, ops),
+                SessionFor::Transaction => transaction_needs_session(hooks),
+            }
+        };
+        if !needed {
+            return Ok(None);
+        }
+        // The end of the call is on the timer's clock; the wait of the queue is wall time (or the timer's clock when it
+        // is held), so the rest is read once.
+        let rest = until.saturating_duration_since(self.shared.timer.now());
+        if rest.is_zero() {
+            return Err(Busy);
+        }
+        let shared = self.shared.clone();
+        let grant = shared.queue.take_async(Kind::Server, shared.queue_limit, rest.min(shared.queue_wait), shared.timer.as_ref()).await?;
+        match grant {
+            Grant::Live { .. } => Pool::lease_of(&shared, grant, Kind::Server).map(Some),
+            // A panic of the start is `Busy`, as a start that failed.
+            Grant::Dead { .. } => {
+                tokio::task::spawn_blocking(move || Pool::lease_of(&shared, grant, Kind::Server)).await.map_err(|_| Busy)?.map(Some)
+            }
+        }
+    }
+
+    /// `server_session` for a caller with no async context: it blocks the thread on a runtime of its own. For tests.
+    ///
+    /// # Errors
+    ///
+    /// As `server_session`; also `Busy` when the runtime does not start.
+    #[cfg(feature = "test-support")]
+    pub fn server_session_blocking(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Busy)?;
+        runtime.block_on(self.server_session(what, until))
+    }
+
+    /// A session with the table of the pool and no runtime, for a transaction when `server_session` gave `None`: the
+    /// table has no guard, no `before` hook and no `beforeCommit` hook, so the writer never calls it. Its `call`
+    /// returns `HookError::Failed`.
+    #[must_use]
+    pub fn no_hooks_session(&self) -> Box<dyn HookSession> {
+        let current = self.shared.current();
+        debug_assert!(
+            !transaction_needs_session(&current.registrations.hooks) || current.number > 0,
+            "no_hooks_session is only for a table with no guard, no before hook and no beforeCommit hook"
+        );
+        // A swap between `server_session` and here can give a table with hooks: the transaction runs none, as it
+        // would have a moment before, so the writer never calls the session.
+        let mut table = current.registrations.hooks.clone();
+        table.guard.clear();
+        table.before.clear();
+        table.before_commit.clear();
+        Box::new(NoRuntime { table })
+    }
+
+    /// A lease for a session of `kind`, which waits at most `wait`; it needs no `Arc` of the pool, so that a lease does
+    /// not keep the pool alive.
+    fn take_lease(&self, kind: Kind, wait: Duration) -> Result<Lease, Busy> {
+        let shared = &self.shared;
+        let grant = shared.queue.take(kind, shared.queue_limit, wait, shared.timer.as_ref())?;
+        Pool::lease_of(shared, grant, kind)
+    }
+
+    /// The lease of `grant` for a session of `kind`. A slot whose thread ended gets a new thread first: a load of the
+    /// bundle, which blocks.
+    fn lease_of(shared: &Arc<Shared>, grant: Grant, kind: Kind) -> Result<Lease, Busy> {
+        let (slot, thread, generation) = match grant {
+            Grant::Live { slot, thread, generation } => (slot, thread, generation),
+            Grant::Dead { slot, generation } => match shared.restart(&generation) {
+                Ok(thread) => match shared.queue.install(slot, thread) {
+                    Ok(thread) => {
+                        tracing::warn!(
+                            kind = "write",
+                            reason = "thread_ended",
+                            calls = 0,
+                            slot,
+                            "runtime_recreated: the thread of a write runtime ended; a new thread loaded the bundle"
+                        );
+                        (slot, thread, generation)
+                    }
+                    Err(thread) => {
+                        drop(thread);
+                        shared.queue.give_back(slot, kind, false);
+                        shared.release(&generation);
+                        return Err(Busy);
+                    }
+                },
+                Err(error) => {
+                    tracing::error!(
+                        slot,
+                        code = error.code(),
+                        "runtime_start_failed: the new thread of a write runtime did not start; the next lease tries again: {error}"
+                    );
+                    shared.queue.give_back(slot, kind, false);
+                    shared.release(&generation);
+                    return Err(Busy);
+                }
+            },
+        };
+        Ok(Lease::new(shared.clone(), slot, kind, thread, generation))
+    }
+
+    /// The counts of the pool now.
+    #[must_use]
+    pub fn counts(&self) -> PoolCounts {
+        let queue = self.shared.queue.counts();
+        let threads = self.shared.threads.counts();
+        let (after_running, after_queued) = self.shared.after.counts();
+        PoolCounts {
+            free_write: queue.free,
+            waiting_sessions: queue.waiting,
+            server_sessions: queue.server_held,
+            waiting_server_sessions: queue.server_waiting,
+            shared_calls: threads.calls,
+            waiting_calls: threads.waiting,
+            write_recreations: queue.recreations,
+            shared_recreations: threads.recreations,
+            abandoned: threads.abandoned,
+            after_running,
+            after_queued,
+            old_write: queue.old,
+            old_shared: threads.old,
+        }
+    }
+
+    /// Blocks until `done` is true for the counts. It waits on the condition variable of the pool, which each change
+    /// of the queue and of the shared threads wakes. For tests.
+    ///
+    /// # Panics
+    ///
+    /// The counts did not come in [`WAIT_GUARD`] (a hang guard: no passing test reaches it).
+    pub fn wait_for_counts(&self, done: impl Fn(&PoolCounts) -> bool) {
+        let reached = self.shared.changes.wait_until(|| done(&self.counts()), WAIT_GUARD);
+        assert!(reached, "wait_for_counts: the counts did not come in {WAIT_GUARD:?}; now {:?}", self.counts());
+    }
+
+    /// Makes the thread of the write runtime `slot` end by a panic in a native function, and waits for the end of
+    /// the thread.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread, or the thread did not end in 60 s.
+    #[cfg(feature = "test-support")]
+    pub fn panic_runtime_for_tests(&self, slot: usize) {
+        let Some(thread) = self.shared.queue.thread(slot) else {
+            panic!("the slot {slot} has no thread");
+        };
+        let thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
+        let ended = thread.ended_for_tests();
+        let _ = thread.panic_in_host_for_tests();
+        if let Some(ended) = ended {
+            assert!(
+                matches!(ended.recv_timeout(Duration::from_secs(60)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
+                "the thread of the slot {slot} did not end after its panic"
+            );
+        }
+    }
+
+    /// The attached database.
+    pub(crate) fn database(&self) -> Option<Arc<Database>> {
+        self.database.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl Drop for Pool {
+    /// Drops each thread of the pool: the stop flag of a thread stops a call that runs before the join. A lease that
+    /// still exists keeps its place in the queue until its own drop, and its calls fail. The `after` runs that wait in
+    /// the backlog are lost (spec 9.4), each with the `error` event `after_hook_lost`; the dispatcher ends, and with it
+    /// each run that runs.
+    fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = sender.send(std::thread::current().name().unwrap_or("").to_string());
+        }
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        self.shared.watch.notify_one();
+        let lost = self.shared.after.close();
+        tracing::dispatcher::with_default(&self.shared.dispatch, || {
+            after::log_lost_at_stop(&lost);
+            // The count of refusals of a full queue whose period has not ended (review 5 of 3a, item 7).
+            self.shared.queue.log_full_when_due(self.shared.queue_limit, self.shared.timer.now(), true);
+        });
+        let write = self.shared.queue.close();
+        let shared = self.shared.threads.close();
+        drop(write);
+        drop(shared);
+        self.shared.changes.bump();
+    }
+}
+
+/// True when the client batch `ops` can need a session: a collection and operation of `ops` has a guard or a `before`
+/// hook, or the bundle has a `beforeCommit` hook (a foreign-key action can change another collection).
+pub(crate) fn needs_session(table: &HookTable, ops: &[Op]) -> bool {
+    !table.before_commit.is_empty()
+        || ops.iter().any(|op| {
+            let key = (collection_of(op).clone(), Operation::of(op));
+            table.guard.contains_key(&key) || table.before.contains_key(&key)
+        })
+}
+
+/// True when an explicit transaction can need a session: the bundle has a guard, a `before` hook or a `beforeCommit`
+/// hook (spec section 8.5). An `after` hook runs after the commit, with no session.
+pub(crate) fn transaction_needs_session(table: &HookTable) -> bool {
+    !table.guard.is_empty() || !table.before.is_empty() || !table.before_commit.is_empty()
+}
+
+fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
+    match op {
+        Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection,
+    }
+}
+
+impl ServerCode for Pool {
+    fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        if !needs_session(&self.shared.current().registrations.hooks, ops) {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
+    }
+
+    /// Runs the guards of each op, in order, before the transaction (spec section 9.1). The guards of one op have
+    /// `guard_limits.guard` together; the guards of the batch have `guard_limits.transaction` together, with their own
+    /// count. A guard reads through the attached database as `user`, and cannot write.
+    fn guard(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
+        self.guard_ending(session, user, request_id, (ops, old), None)
+    }
+}
+
+impl Pool {
+    /// `ServerCode::guard` for a `db.as(user)` write of a call on a shared thread: the guards also end at the end of
+    /// the call, `until` on the clock of the pool's timer (part 1 fixes, M6), so that a guard does not hold its write
+    /// runtime after the call ended.
+    ///
+    /// # Errors
+    ///
+    /// As `ServerCode::guard`; a guard that the end of the call stops is `hook_timeout` (limit `guard_batch`).
+    pub(crate) fn guard_until(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+        until: Instant,
+    ) -> Result<(), WriteError> {
+        // The deadlines of the guards are on the clock of the session (`session_now`); the rest of the call is read once
+        // from the pool's timer. With a held timer the two clocks are one.
+        if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) {
+            return self.guard_ending(session, user, request_id, (ops, old), Some(until));
+        }
+        let rest = until.saturating_duration_since(self.shared.timer.now());
+        self.guard_ending(session, user, request_id, (ops, old), Instant::now().checked_add(rest))
+    }
+
+    /// The clock of the deadlines that a session gets: the real clock, or the pool's timer when it is held
+    /// (`HookTimer::held`).
+    fn session_now(&self) -> Instant {
+        if ferrobase_data::timer_is_held(self.shared.timer.as_ref()) { self.shared.timer.now() } else { Instant::now() }
+    }
+
+    /// The guards of `ServerCode::guard`; `call_end` (on the clock of `session_now`) also ends the guards of the batch.
+    fn guard_ending(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        (ops, old): (&[Op], &[Option<Row>]),
+        call_end: Option<Instant>,
+    ) -> Result<(), WriteError> {
+        let batch_end = match (self.session_now().checked_add(self.guard_limits.transaction), call_end) {
+            (Some(batch_end), Some(call_end)) => Some(batch_end.min(call_end)),
+            (batch_end, None) => batch_end,
+            (None, call_end) => call_end,
+        };
+        let mut reader = Reader { database: self.database(), user };
+        let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
+        for (place, op) in ops.iter().enumerate() {
+            let collection = collection_of(op);
+            let operation = Operation::of(op);
+            let Some(indexes) = session.table().guard.get(&(collection.clone(), operation)).cloned() else {
+                continue;
+            };
+            let op_end = self.session_now().checked_add(self.guard_limits.guard);
+            let (deadline, limit) = match (op_end, batch_end) {
+                (Some(op_end), Some(batch_end)) if batch_end < op_end => (Some(batch_end), Limit::GuardBatch),
+                (Some(op_end), _) => (Some(op_end), Limit::Guard),
+                (None, batch_end) => (batch_end, Limit::GuardBatch),
+            };
+            // A limit too long for an `Instant` is a limit that never comes.
+            let deadline = deadline.unwrap_or_else(|| self.session_now() + Duration::from_secs(365 * 24 * 3600));
+            let values = match op {
+                Op::Insert { row, .. } => Some(row.clone()),
+                Op::Update { set, .. } => Some(set.clone()),
+                Op::Delete { .. } => None,
+            };
+            let stored = old.get(place).cloned().flatten();
+            for index in indexes {
+                if self.session_now() >= deadline {
+                    tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "the time of the guards was used up before a guard; the batch fails");
+                    return Err(WriteError::HookTimeout { limit });
+                }
+                let call = HookCall {
+                    kind: HookKind::Guard,
+                    index,
+                    collection: collection.clone(),
+                    operation: Some(operation),
+                    input: HookInput::Guard { user: user.clone(), values: values.clone(), old: stored.clone() },
+                    origin: origin.clone(),
+                };
+                match session.call(call, &mut reader, deadline) {
+                    Ok(HookReply::Done) => {}
+                    Ok(HookReply::Record(_)) => {
+                        tracing::error!(collection = %collection, operation = operation.as_str(), "a guard returned a record");
+                        return Err(WriteError::ServerError(format!(
+                            "collection \"{collection}\", {}: a guard returned a value; it can only reject",
+                            operation.as_str()
+                        )));
+                    }
+                    Err(error) => {
+                        let thrown = error.thrown();
+                        let error = write_error(error, limit, collection);
+                        match (&error, thrown) {
+                            (WriteError::HookTimeout { limit }, _) => {
+                                tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");
+                            }
+                            (WriteError::ServerError(_), Some((message, stack))) => {
+                                tracing::error!(event = "hook_failed", collection = %collection, kind = "guard", detail = %message, stack = %stack, "a guard failed; the batch fails");
+                            }
+                            (WriteError::ServerError(detail), None) => {
+                                tracing::error!(event = "hook_failed", collection = %collection, kind = "guard", detail = %detail, "a guard failed; the batch fails");
+                            }
+                            _ => {}
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The database of a guard: `get` and `find` as the user of the write, on the attached database; each other request
+/// gets `unavailable_here` (spec section 9.1).
+struct Reader<'a> {
+    database: Option<Arc<Database>>,
+    user: &'a User,
+}
+
+fn unavailable(message: &str) -> TxReply {
+    TxReply::Failed(DbError { code: "unavailable_here", message: message.to_string(), field: None, reason: None })
+}
+
+impl TxServer for Reader<'_> {
+    fn serve(&mut self, request: TxRequest, _session: &mut dyn HookSession) -> TxReply {
+        let Some(database) = &self.database else {
+            return unavailable("the database of a guard is not attached to the pool");
+        };
+        // The guard reads as the user of the write, whatever authority the request names.
+        let authority = Authority::User(self.user.clone());
+        match request {
+            TxRequest::Get { collection, id, .. } => match database.get_record(&authority, &collection, &id) {
+                Ok(record) => TxReply::Record(record),
+                Err(error) => TxReply::Failed(DbError::from(&error)),
+            },
+            TxRequest::Find { collection, filter, order, limit, .. } => {
+                match database.find_records(&authority, &collection, filter.as_ref(), &order, limit) {
+                    Ok(records) => TxReply::Records(records),
+                    Err(error) => TxReply::Failed(DbError::from(&error)),
+                }
+            }
+            _ => unavailable("a guard reads as the user of the write and cannot write"),
+        }
+    }
+}
+
+/// True when two raw tables are the same. `attempts` is compared by its bits, so that two NaN values are the same.
+pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(left, right)| {
+            left.kind == right.kind
+                && left.collection == right.collection
+                && left.operation == right.operation
+                && left.job == right.job
+                && left.attempts.map(f64::to_bits) == right.attempts.map(f64::to_bits)
+                && left.function == right.function
+                && left.position == right.position
+                && left.too_long == right.too_long
+        })
+}

@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, Held, SEARCH_SCHEMA, TestServer, start, test_id};
 use proptest::{
     prelude::*,
@@ -574,12 +574,8 @@ async fn check(server: &TestServer, connections: &mut [Connection], subs: &[Sub]
     }
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn run(case: Case, coverage: &Coverage) {
-    let server = start(SEARCH_SCHEMA, no_hooks()).await;
+    let server = start(SEARCH_SCHEMA).await;
     server.add_users(&[user_id(2)]);
     let users: Vec<User> = (0..USERS.len()).map(|user| User { id: user_id(user).into(), role: "member".into() }).collect();
     let mut fresh = Fresh::default();
@@ -595,7 +591,7 @@ async fn run(case: Case, coverage: &Coverage) {
     }));
     let now = Stored { notes: Vec::new(), texts: BTreeMap::new(), tasks: Vec::new(), projects: (0..PROJECTS).collect(), members };
     first.extend(case.notes.iter().chain(&case.tasks).filter_map(|write| op(write, &now, &mut fresh)));
-    server.write_as(&users[0], Value::Array(first)).unwrap();
+    let mut last = server.write_as(&users[0], Value::Array(first)).unwrap();
     let mut connections: Vec<Connection> = Vec::new();
     for (index, sub) in case.subs.iter().enumerate() {
         let position = match connections.iter().position(|connection| connection.user.id.as_str() == user_id(sub.user)) {
@@ -628,8 +624,12 @@ async fn run(case: Case, coverage: &Coverage) {
         }
         let now = stored(&server);
         let ops: Vec<Value> = batch.writes.iter().filter_map(|write| op(write, &now, &mut fresh)).collect();
-        let seq = if ops.is_empty() { None } else { server.write_as(&users[batch.user], Value::Array(ops)).ok() };
-        if seq.is_some() {
+        let written = if ops.is_empty() { None } else { server.write_as(&users[batch.user], Value::Array(ops)).ok() };
+        // A batch whose changes cancel out (an update to the stored value) makes no commit, and the write gives the
+        // current sequence number (part 3a): no client gets a commit frame for it.
+        let seq = written.filter(|seq| *seq > last);
+        if let Some(seq) = seq {
+            last = seq;
             add(&coverage.commits, 1);
             let members = batch.writes.iter().any(|write| matches!(write, Write::MemberInsert { .. } | Write::MemberDelete { .. }));
             if members && tasks_live {

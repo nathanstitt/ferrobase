@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, FerrobaseError, type Row } from '../src/index.ts'
-import { MAX_WRITE_WAIT_MS, newWriteKey } from '../src/connection.ts'
+import { MAX_WRITE_WAIT_MS, newWriteKey, RATE_RETRY_MS } from '../src/connection.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
 import { note, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -373,13 +373,76 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         at(0).fireOpen()
         at(0).receive(ready())
         const pending = connection.write(insert('n1'))
-        const rejection = expect(pending).rejects.toSatisfy(failure('hook_rejected'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('rejected'))
         at(0).fireClose()
         vi.advanceTimersByTime(FIRST_BACKOFF_MS)
         at(1).fireOpen()
         at(1).receive(ready())
         const [again] = writeFrames(at(1))
-        at(1).receive({ t: 'writeResult', id: again?.id, ok: false, error: { code: 'hook_rejected', message: 'no' } })
+        at(1).receive({ t: 'writeResult', id: again?.id, ok: false, error: { code: 'rejected', message: 'no' } })
         await rejection
+    })
+
+    it('a write refused with server_error is not sent again: a hook that throws throws again, and the app gets the error at once', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('server_error'))
+        const [first] = writeFrames(at(0))
+        at(0).receive({ t: 'writeResult', id: first?.id, ok: false, error: { code: 'server_error', message: 'the server could not do this write' } })
+        await rejection
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
+    })
+
+    for (const code of ['server_busy', 'hook_timeout']) {
+        it(`a write refused with ${code} (not stored with its key) is sent again with the same key, and resolves`, async () => {
+            const { connection, at } = openFake()
+            at(0).fireOpen()
+            at(0).receive(ready())
+            const pending = connection.write(insert('n1'))
+            const [first] = writeFrames(at(0))
+            at(0).receive({ t: 'writeResult', id: first?.id, ok: false, error: { code, message: 'not now' } })
+            vi.advanceTimersByTime(RATE_RETRY_MS - 1)
+            expect(writeFrames(at(0))).toHaveLength(1)
+            vi.advanceTimersByTime(1)
+            const [, again] = writeFrames(at(0))
+            expect(again?.key).toBe(first?.key)
+            at(0).receive({ t: 'writeResult', id: again?.id, ok: true, seq: 1 })
+            at(0).receive({ t: 'commit', seq: 1 })
+            await expect(pending).resolves.toBeUndefined()
+        })
+    }
+
+    it('a write refused with server_busy 5 times in a row is sent 5 times again, and the sixth refusal goes to the app', async () => {
+        const { connection, at } = openFake(120_000)
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('server_busy'))
+        for (let attempt = 0; attempt < 6; attempt++) {
+            const frames = writeFrames(at(0))
+            expect(frames).toHaveLength(attempt + 1)
+            at(0).receive({ t: 'writeResult', id: frames.at(-1)?.id, ok: false, error: { code: 'server_busy', message: 'busy' } })
+            vi.advanceTimersByTime(RATE_RETRY_MS * 2 ** attempt)
+        }
+        await rejection
+        expect(writeFrames(at(0))).toHaveLength(6)
+    })
+
+    it('a write refused with rejected is not sent again: the app gets the error with its field and reason', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'rejected' && error.field === 'title' && error.reason === 'empty'
+        )
+        const [first] = writeFrames(at(0))
+        at(0).receive({ t: 'writeResult', id: first?.id, ok: false, error: { code: 'rejected', message: 'no', field: 'title', reason: 'empty' } })
+        await rejection
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
     })
 })

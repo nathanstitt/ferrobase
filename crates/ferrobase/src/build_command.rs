@@ -1,10 +1,12 @@
 //! `ferrobase build`: builds the web app into a directory, builds and checks the schemas and the server
 //! code, and reports in a form that a script or an agent can read.
 //!
-//! What `build` produces: the web output in `--out` (`index.html`, `assets/`, the files of `public/`, and
-//! `build.json`), and, with `--source-maps <dir>`, the source maps in that directory. The schemas and the
-//! server code of the packages are built and loaded to check them; they are not written (`serve` builds
-//! its own).
+//! What `build` produces: the output in `--out` (`index.html`, `assets/`, the files of `public/`, the server
+//! bundle `server/index.js` with its map `server/index.js.map`, and `build.json`), and, with
+//! `--source-maps <dir>`, the source maps of the web files in that directory. The schemas and the server code are
+//! built and loaded in a pool to check them (each runtime must register the same hooks and jobs). The build writes
+//! nothing in the app: it checks the generated files of `ferrobase types` (the warning `server_types_stale`, the error
+//! `server_fields_stale`).
 //!
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.
 //! Exit 0 for a build, 1 for a failure; the exit code 2 is for a usage error and comes from the argument
@@ -195,6 +197,18 @@ fn current_step(step: &Step) -> &'static str {
 /// `Duration` cannot hold (an infinite or a huge number is no limit that can pass).
 pub(crate) fn time_limit(seconds: Option<f64>) -> Option<Duration> {
     seconds.filter(|s| *s > 0.0).and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
+/// The seconds of a time limit for a message, to the millisecond and with no trailing zeros: the number that the
+/// user gave (`3.744`), not the nearest binary value of `as_secs_f64` (`3.7439999999999998`). `0` for no limit.
+fn seconds_text(limit: Option<Duration>) -> String {
+    let millis = limit.map_or(0, |limit| (limit.as_nanos() + 500_000) / 1_000_000);
+    let (whole, part) = (millis / 1000, millis % 1000);
+    if part == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{part:03}");
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
 }
 
 /// The limits of a build command.
@@ -431,7 +445,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
             "time_limit",
             format!(
                 "the build was stopped while {step_name}: it ran longer than the time limit of {} s (--time-limit); the output is as it was{compiling}",
-                time_limit.map_or(0.0, |l| l.as_secs_f64())
+                seconds_text(time_limit)
             ),
         )),
     })
@@ -441,27 +455,54 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
     let app = App::load(&args.app).await.map_err(|e| failure_of(&e, "app_invalid"))?;
-    set_step(&step, "building the server code");
-    tracing::info!("building the server code");
-    // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
-    crate::backend::build_server(&app, &mut std::collections::BTreeSet::new()).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
+    // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
+    // of the server module build (it is code of the bundle).
+    let generated = crate::types_command::generated_types(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
+    set_step(&step, "loading the server code");
+    tracing::info!("loading the server code");
+    let server_module = check_server_code(&app, &generated.fields, &args.app).await?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
+    let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env, &args.app);
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
+        server_fields_module: Some(generated.fields),
+        app_argument: args.app.to_string_lossy().into_owned(),
+        // The one build of the server module: the output gets the module that the check loaded.
+        server_module: Some(server_module),
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
         watch,
     };
-    ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)
+    let mut output = ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)?;
+    output.warnings.extend(stale_types);
+    Ok(output)
 }
 
 /// The React Compiler option of a build command: the app's setting, or off (`--no-react-compiler`).
 pub(crate) fn react_compiler_option(on: bool) -> ferrobase_build::ReactCompiler {
     if on { ferrobase_build::ReactCompiler::FromApp } else { ferrobase_build::ReactCompiler::Off }
+}
+
+/// Builds the server module and loads it one time, before the web build writes the output, so that a throw at load, a
+/// registration for a collection that the schema does not have, or two loads that differ fail the build and leave the
+/// output as it was. It loads with one write runtime and one shared thread: two loads, so that `registration_differs`
+/// has two tables to compare. The pool is dropped after the check. This is the one build of the server module: the web
+/// build writes the module that this returns. A module that does not build stops the build here with its errors (the
+/// errors of the web bundle then come at the next build).
+async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Path) -> Result<ferrobase_build::ServerModule, BuildFailure> {
+    let app_argument = app_argument.to_string_lossy();
+    let inputs = ferrobase_build::ServerModuleInputs { fields_module: Some(fields), app_argument: &app_argument };
+    let module = ferrobase_build::build_server_module_with(&app.dir, inputs)
+        .await
+        .map_err(|error| BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() })?;
+    let bundle = ferrobase_js::Bundle { code: module.code.clone(), map: Some(module.map.clone()), build_id: "build-check".to_string() };
+    crate::backend::check_load(app, bundle).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    Ok(module)
 }
 
 /// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
@@ -546,6 +587,14 @@ pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_limit_in_a_message_is_the_number_that_was_given() {
+        for (given, text) in [(3.744, "3.744"), (5.0, "5"), (0.02, "0.02"), (1.5, "1.5"), (0.001, "0.001")] {
+            assert_eq!(seconds_text(time_limit(Some(given))), text, "{given}");
+        }
+        assert_eq!(seconds_text(None), "0");
+    }
 
     fn failure(count: usize) -> BuildFailure {
         BuildFailure {

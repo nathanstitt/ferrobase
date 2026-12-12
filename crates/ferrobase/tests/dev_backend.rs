@@ -18,11 +18,14 @@ use ferrobase_data::test_id;
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
 
-const SERVER: &str = "packages/notes/server.ts";
+/// The server code of the example (part 3a: one server directory).
+const SERVER: &str = "server/index.ts";
 const SCHEMA: &str = "packages/notes/schema.ts";
 const PRIVATE: &str = "private: bool({ required: true }),";
-/// The return of the hook of the example; the tests change it.
-const HOOK_RETURN: &str = "return { ...row, title }";
+/// The line of the `before` hook of a note of the example that sets the title; the tests change it.
+const HOOK_RETURN: &str = "record.title = record.title.trim()";
+/// [`HOOK_RETURN`] that puts `NEW:` before the title.
+const HOOK_NEW: &str = "record.title = 'NEW:' + record.title.trim()";
 
 fn example() -> PathBuf {
     repo().join("example")
@@ -121,7 +124,7 @@ async fn a_server_file_change_restarts_and_a_client_resumes() {
     let mut h = start().await;
     let mut page = page(&mut h).await;
     let (mut client, ready) = alice(&h).await;
-    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     // The batch's `built` (a Server path only: no page update), then its `backend`.
     assert_eq!(built(&mut h).await.1, ferrobase::dev::rules::Action::None);
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
@@ -153,7 +156,7 @@ async fn a_server_file_that_throws_then_its_fix() {
     // The old backend runs, with the old hook: a title of spaces is refused by it.
     let refused = client.write("w1", note("n1", "   ")).await;
     assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("A note needs a title")), "{refused}");
-    h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, "return { ...row, title: 'NEW:' + title }")));
+    h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, HOOK_NEW)));
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
     let (clear, _) = page.next_of("clear").await;
     assert_eq!(clear["kind"], "backend", "{clear}");
@@ -172,12 +175,38 @@ async fn a_rule_change_gives_a_new_schema_version_and_reload() {
     assert_eq!(frame["reason"], "schema version", "{frame}");
 }
 
+/// `ferrobase types --app <app>` on the copy: dev mode writes nothing in the app (spec 5d), so after a change of the
+/// fields of a schema the user runs the command, and the server code of the example imports its field module.
+async fn types(h: &Harness) {
+    let outcome = ferrobase::types_command::run(&h.app).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+}
+
+/// The merge of 3a and 5d: dev mode writes nothing in the app, so after a change of the fields of a schema, server code
+/// that imports the field module of `ferrobase types` fails to load with `server_fields_stale`, and the running backend
+/// stays. After the command, the next batch loads.
+#[tokio::test]
+async fn a_field_change_needs_ferrobase_types_and_the_old_backend_runs_until_then() {
+    let mut h = start().await;
+    let (mut client, _) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    assert!(message.as_deref().is_some_and(|m| m.contains("ferrobase types")), "{message:?}");
+    assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true, "the old backend runs");
+    types(&h).await;
+    h.send_one(FileChange { path: h.path("server/ferrobase-fields.ts"), kind: ChangeKind::Update });
+    assert_eq!(backend(&mut h).await.0, BackendState::Pending);
+}
+
 #[tokio::test]
 async fn a_new_field_with_no_migration_is_pending() {
     let mut h = start().await;
     let mut page = page(&mut h).await;
     let (mut client, _) = alice(&h).await;
-    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),")));
+    let change = replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),"));
+    types(&h).await;
+    h.send_one(change);
     // The web build imports the schema: the batch's `built`, then its `backend`.
     let (build, _) = built(&mut h).await;
     let (state, _, message) = backend(&mut h).await;
@@ -194,7 +223,7 @@ async fn a_new_field_with_no_migration_is_pending() {
     assert_eq!(titles(&h).await.len(), 1);
     let outcome = ferrobase::migrate::generate(&generate_args(&h, "notes", "add_pinned")).await.unwrap();
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    h.send_one(FileChange { path: h.path("packages/notes/migrations/0005_add_pinned.sql"), kind: ChangeKind::Create });
+    h.send_one(FileChange { path: h.path("packages/notes/migrations/0006_add_pinned.sql"), kind: ChangeKind::Create });
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
     let (frame, _) = page.next_of("reload").await;
     assert_eq!(frame["reason"], "schema version", "{frame}");
@@ -227,7 +256,7 @@ async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers(
     let mut h = start().await;
     let mut page = page(&mut h).await;
     let migration = h.write(
-        "packages/notes/migrations/0005_tag.sql",
+        "packages/notes/migrations/0006_tag.sql",
         "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
     );
     h.send_one(migration);
@@ -237,7 +266,9 @@ async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers(
     assert_eq!(frame["kind"], "backend", "{frame}");
     assert_eq!(ws_refusal(&h).await, Some(503));
     // An applied migration cannot go back: the schema declares the column.
-    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let change = replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),"));
+    types(&h).await;
+    h.send_one(change);
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Restarted, "{message:?}");
     let _client = Client::connect(h.port, &test_id("alice")).await;
@@ -255,6 +286,8 @@ async fn a_package_directory_that_is_added_restarts_and_reloads() {
     let outcome = ferrobase::migrate::generate(&generate_args(&h, "tags", "init")).await.unwrap();
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     let migration = FileChange { path: h.path("packages/tags/migrations/0001_init.sql"), kind: ChangeKind::Create };
+    // A new package changes the field module that the server code imports.
+    types(&h).await;
     // The watcher names the files of a new directory, not the directory.
     h.send(vec![vec![schema, migration]]);
     let build = built(&mut h).await.0;
@@ -269,12 +302,12 @@ async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, miss
     let mut h = start().await;
     let mut changes = Vec::new();
     if tsconfig_alias {
-        changes.push(replace(&h, "tsconfig.json", "\"~/*\": [\"./*\"],", "\"~/*\": [\"./*\"], \"@h/*\": [\"./packages/notes/h/*\"],"));
+        changes.push(replace(&h, "tsconfig.json", "\"~/*\": [\"./*\"],", "\"~/*\": [\"./*\"], \"@h/*\": [\"./server/h/*\"],"));
     }
     let server = h.read(SERVER);
     changes.push(h.write(
         SERVER,
-        &format!("import {{ prefix }} from '{import}'\n{}", server.replace(HOOK_RETURN, "return { ...row, title: prefix + title }")),
+        &format!("import {{ prefix }} from '{import}'\n{}", server.replace(HOOK_RETURN, "record.title = prefix + record.title.trim()")),
     ));
     h.send(vec![changes]);
     let (state, _, message) = backend(&mut h).await;
@@ -295,12 +328,12 @@ async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, miss
 
 #[tokio::test]
 async fn a_failed_load_then_a_create_of_the_missing_file_restarts() {
-    a_missing_file_then_its_create("./helpers", false, "packages/notes/helpers.ts").await;
+    a_missing_file_then_its_create("./helpers", false, "server/helpers.ts").await;
 }
 
 #[tokio::test]
 async fn a_failed_load_then_a_create_of_the_file_of_an_alias_restarts() {
-    a_missing_file_then_its_create("@h/a", true, "packages/notes/h/a.ts").await;
+    a_missing_file_then_its_create("@h/a", true, "server/h/a.ts").await;
 }
 
 /// Review of Task 19: the files of a package that a failed load did not reach stay in the Server list.
@@ -328,7 +361,7 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
     h.hooks.take_stop_limit();
     let held = h.hooks.hold_write();
     // A new migration file: the procedure goes to the stop (step 3, a read on the writer, is for no new file).
-    h.send_one(h.write("packages/notes/migrations/0005_x.sql", "SELECT 1;\n"));
+    h.send_one(h.write("packages/notes/migrations/0006_x.sql", "SELECT 1;\n"));
     // The stop closed the sync socket and waits for the held write. No lock of the hub slot is held while it waits:
     // an upgrade gets 503 at once.
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
@@ -342,7 +375,7 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
     assert_eq!(frame["kind"], "backend", "{frame}");
     assert_eq!(ws_refusal(&h).await, Some(503));
     drop(held);
-    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     let (state, _, again) = backend(&mut h).await;
     assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
     assert_eq!(ws_refusal(&h).await, Some(503));
@@ -351,7 +384,7 @@ async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
 /// A new migration file that adds a column that `schema.ts` does not declare: step 6 fails, and no backend runs.
 async fn a_shape_failure(h: &mut Harness, page: &mut DevSocket) {
     let migration = h.write(
-        "packages/notes/migrations/0005_tag.sql",
+        "packages/notes/migrations/0006_tag.sql",
         "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
     );
     h.send_one(migration);
@@ -370,7 +403,9 @@ async fn the_fix_of_a_shape_failure_reloads_for_the_schema_version() {
     let mut page = page(&mut h).await;
     let (_client, ready) = alice(&h).await;
     a_shape_failure(&mut h, &mut page).await;
-    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let change = replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),"));
+    types(&h).await;
+    h.send_one(change);
     let (build, _) = built(&mut h).await;
     let (state, version, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Restarted, "{message:?}");
@@ -388,7 +423,7 @@ async fn a_restart_whose_last_backend_does_not_start_again_reports_both_errors()
     let mut h = start().await;
     h.hooks.fail_start();
     h.hooks.fail_start();
-    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Failed, "{message:?}");
     let message = message.unwrap();
@@ -406,7 +441,7 @@ async fn a_restart_whose_last_backend_does_not_start_again_reports_both_errors()
 async fn a_start_that_panics_is_failed_with_its_message() {
     let mut h = start().await;
     h.hooks.panic_start();
-    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Failed, "{message:?}");
     assert!(message.as_deref().is_some_and(|m| m.contains("test hook: the start panicked")), "{message:?}");
@@ -419,7 +454,7 @@ async fn a_start_that_panics_is_failed_with_its_message() {
 async fn a_start_that_panics_opens_nothing_again() {
     let mut h = start().await;
     h.hooks.panic_start();
-    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Failed, "{message:?}");
     let message = message.unwrap();
@@ -437,7 +472,7 @@ async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
     let mut h = start().await;
     let (entered, release) = h.hooks.hold_start();
     let migration = "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_notes\" SET \"title\" = \"title\";\n-- down\nSELECT 1;\n";
-    h.send_one(h.write("packages/notes/migrations/0005_probe.sql", migration));
+    h.send_one(h.write("packages/notes/migrations/0006_probe.sql", migration));
     tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
     let mut run = h.signal();
     h.until_listener_closed().await;
@@ -458,7 +493,7 @@ async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
     lock.try_lock().expect("the lock of the data directory is free after the loop");
     let db =
         ferrobase_data::connection::open_with_flags(h.data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name LIKE '0005_probe%'", [], |row| row.get(0)).unwrap();
+    let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name LIKE '0006_probe%'", [], |row| row.get(0)).unwrap();
     assert_eq!(applied, 1, "the migration of the cancelled start is committed");
 }
 
@@ -562,7 +597,7 @@ async fn a_signal_during_the_stop_of_a_restart_waits_for_the_stop_with_the_lock_
     h.hooks.take_stop_limit();
     let held = h.hooks.hold_write();
     let migration = "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_notes\" SET \"title\" = \"title\";\n-- down\nSELECT 1;\n";
-    h.send_one(h.write("packages/notes/migrations/0005_probe.sql", migration));
+    h.send_one(h.write("packages/notes/migrations/0006_probe.sql", migration));
     tokio::time::timeout(HANG_GUARD, h.hooks.until_stop_started()).await.expect("the stop of the restart did not start");
     let mut run = h.signal();
     h.until_listener_closed().await;
@@ -591,7 +626,7 @@ async fn the_check_of_the_tables_does_not_hold_the_loop() {
     h.hooks.take_stop_limit();
     let held = h.hooks.hold_write();
     // A server file only: no new migration file, so step 3 reads the running database.
-    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, HOOK_NEW));
     tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.hooks.until_check_started())
         .await
         .expect("the check of the tables did not start");

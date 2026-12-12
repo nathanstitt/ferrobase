@@ -29,6 +29,9 @@ const PUBLIC: &[(&str, &[u8], &str)] = &[
     ("blob.unknown", b"abc", "application/octet-stream"),
 ];
 
+/// The server code of the prebuilt app: its marker must never reach a client.
+const SERVER_CODE: &str = "export const marker = 'MARKER_SERVER_ONLY'\n";
+
 /// The prebuilt directory of the example with the public files, made once by `ferrobase build`.
 fn prebuilt() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -41,6 +44,9 @@ fn prebuilt() -> &'static Path {
         for (name, bytes, _) in PUBLIC {
             std::fs::write(public.join(name), bytes).unwrap();
         }
+        // The example has `server/` with the generated type files of `ferrobase types`.
+        assert!(app.path().join("server").is_dir());
+        std::fs::write(app.path().join("server/index.ts"), SERVER_CODE).unwrap();
         let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static-files-prebuilt");
         let _ = std::fs::remove_dir_all(&out);
         let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.to_str().unwrap()]).output().unwrap();
@@ -138,6 +144,29 @@ fn hashed_script(dir: &Path) -> String {
 }
 
 #[test]
+fn the_server_bundle_and_its_map_are_never_served() {
+    let dir = prebuilt();
+    let manifest = manifest_of(dir);
+    for name in ["server/index.js", "server/index.js.map"] {
+        assert!(dir.join(name).is_file(), "{name} is not in the prebuilt directory");
+        assert!(manifest.server.files.contains_key(name) && !manifest.files.contains_key(name), "{name}");
+    }
+    assert!(std::fs::read_to_string(dir.join("server/index.js")).unwrap().contains("MARKER_SERVER_ONLY"));
+    let started = start_prebuilt(dir);
+    for send in [get, navigate] {
+        let unknown = send(&started.server, "/no/such/file.js");
+        assert_eq!(unknown.status, 404);
+        for path in ["/server/index.js", "/server/index.js.map", "/Server/index.js", "/server%2Findex.js", "/server/", "/server"] {
+            let reply = send(&started.server, path);
+            assert!(!reply.text().contains("MARKER_SERVER_ONLY"), "{path}");
+            if path.ends_with(".js") || path.ends_with(".map") {
+                assert_eq!((reply.status, &reply.body), (unknown.status, &unknown.body), "{path}");
+            }
+        }
+    }
+}
+
+#[test]
 fn prebuilt_serves_with_a_web_source_that_does_not_build() {
     let app = example_copy();
     std::fs::write(app.path().join("app/index.tsx"), "this is not { valid typescript").unwrap();
@@ -153,7 +182,7 @@ fn the_ready_line_has_the_build_id() {
 
 /// The build id of a prebuilt directory is text of `build.json`, which the check of the directory does not compute
 /// again. The ready line and the log escape the characters that move the cursor or hide text: the ready line as JSON
-/// escapes (a parser reads the same value), the log line as Rust writes them.
+/// escapes (a parser reads the same value), the log line as a quoted field with the escapes that Rust writes.
 #[test]
 fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log() {
     let dir = prebuilt_copy();
@@ -174,7 +203,8 @@ fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log
     }
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
     assert_eq!(ready["buildId"], hostile);
-    assert!(stderr.contains(r"build_id=id\u{1b}[31m\u{202e}\u{9b}"), "{stderr}");
+    // The text log format of part 3a quotes and escapes each text field one time (`log_format.rs`).
+    assert!(stderr.contains(r#"build_id="id\u{1b}[31m\u{202e}\u{9b}""#), "{stderr}");
 }
 
 #[test]
@@ -364,7 +394,7 @@ fn refused(dir: &Path, needles: &[&str]) {
     for needle in needles {
         assert!(stderr.contains(needle), "{needle:?} is not in: {stderr}");
     }
-    assert!(!data.path().join("web").exists(), "nothing is built");
+    assert!(!data.path().join("build").exists(), "nothing is built");
 }
 
 fn rewrite_manifest(dir: &Path, change: impl FnOnce(&mut serde_json::Value)) {
@@ -381,9 +411,18 @@ fn a_directory_that_does_not_verify_stops_the_start_and_names_the_directory_and_
     let empty = tempfile::tempdir().unwrap();
     refused(empty.path(), &[&name(&empty), "build.json"]);
 
-    let version = prebuilt_copy();
-    rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(2));
-    refused(version.path(), &[&name(&version), "formatVersion"]);
+    for value in [3, 1] {
+        let version = prebuilt_copy();
+        rewrite_manifest(version.path(), |m| m["formatVersion"] = serde_json::json!(value));
+        refused(version.path(), &[&name(&version), "formatVersion"]);
+    }
+
+    // A changed server bundle stops the start as a changed web file does.
+    let server = prebuilt_copy();
+    let mut code = std::fs::read(server.path().join("server/index.js")).unwrap();
+    code.push(b' ');
+    std::fs::write(server.path().join("server/index.js"), code).unwrap();
+    refused(server.path(), &[&name(&server), "server/index.js", "does not match"]);
 
     let changed = prebuilt_copy();
     let entry = hashed_script(changed.path());
@@ -455,7 +494,7 @@ fn a_build_at_start_is_served_by_the_same_handler() {
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
     let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
-    let manifest = manifest_of(&data.path().join("web"));
+    let manifest = manifest_of(&data.path().join("build"));
     let map = manifest.files.keys().find(|p| p.ends_with(".map")).expect("a source map is served at start").clone();
     let reply = get(&server, &format!("/{map}"));
     assert_eq!(reply.status, 200);
@@ -473,7 +512,7 @@ fn a_build_at_start_is_served_by_the_same_handler() {
 fn a_build_at_start_lists_no_source_map_and_serves_none_by_default() {
     let data = tempfile::tempdir().unwrap();
     let server = start_app(Path::new(EXAMPLE), data.path());
-    let manifest = manifest_of(&data.path().join("web"));
+    let manifest = manifest_of(&data.path().join("build"));
     assert!(manifest.files.keys().all(|p| !p.ends_with(".map")));
     let script = &manifest.entry;
     assert_eq!(get(&server, &format!("/{script}.map")).status, 404);

@@ -6,8 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# A WebSocket test client and a test server, for the tests of this crate and of the crates that serve it.
-test-support = ["dep:tempfile", "dep:ferrobase-migrate", "ferrobase-data/test-support"]
+# A WebSocket test client and a test server, for the tests of this crate and of the crates that serve it. The test
+# server can run a pool of server code (`start_with_pool`).
+test-support = ["dep:tempfile", "dep:ferrobase-migrate", "dep:ferrobase-js", "ferrobase-data/test-support"]
 
 [dependencies]
 tracing.workspace = true
@@ -24,11 +25,17 @@ hyper.workspace = true
 hyper-util.workspace = true
 tempfile = { workspace = true, optional = true }
 ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
+ferrobase-js = { path = "../ferrobase-js", optional = true }
+# The random part of the request id of a write (a ULID). Cargo.lock pins the version.
+getrandom = { version = "0.3.4", features = ["std"] }
 
 [dev-dependencies]
 ferrobase-sync = { path = ".", features = ["test-support"] }
-ferrobase-js = { path = "../ferrobase-js" }
+# The gates of the pool's test server (`__test.wait`) in the tests of hooks.
+ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
 proptest.workspace = true
+# The capture of the log events of a write, with their spans (`tests/logging.rs`).
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 
 [lints]
 workspace = true

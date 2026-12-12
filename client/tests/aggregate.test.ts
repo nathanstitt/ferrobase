@@ -24,6 +24,7 @@ import {
     ferrobaseAggregate,
     ferrobaseCollection,
     FerrobaseError,
+    RATE_RETRY_MS,
     RECONNECT_DELAYS_MS,
 } from '../src/index.ts'
 import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
@@ -246,6 +247,46 @@ describe('ferrobaseAggregate on a fake socket', () => {
         // A row is its key, its group fields and its measures, with the wire types.
         expect(plain(collection.get(`["${ALICE}"]`))).toEqual({ key: `["${ALICE}"]`, owner: ALICE, notes: 3, last: 'c' })
         expect(plain(collection.get(`["${BOB}"]`))).toEqual({ key: `["${BOB}"]`, owner: BOB, notes: 1, last: null })
+    })
+
+    it('an agg that the server stopped goes out again and its load ends well', async () => {
+        const { socket, collection, preloaded } = byOwner()
+        await flush()
+        const first = aggs(socket(0))[0]
+        socket(0).receive({ t: 'error', code: 'server_busy', message: 'the server stopped this read; send it again', id: first?.id })
+        await flush()
+        expect(collection.status).toBe('loading')
+        vi.advanceTimersByTime(RATE_RETRY_MS - 1)
+        expect(aggs(socket(0))).toHaveLength(1)
+        vi.advanceTimersByTime(1)
+        const again = aggs(socket(0))[1]
+        expect(again?.id).not.toBe(first?.id)
+        socket(0).receive({ t: 'aggSnapshot', agg: again?.id, seq: 4, groups: [group([ALICE], { notes: 3, last: 'c' })] })
+        await preloaded
+        expect(collection.status).toBe('ready')
+        expect(plain(collection.get(`["${ALICE}"]`))).toEqual({ key: `["${ALICE}"]`, owner: ALICE, notes: 3, last: 'c' })
+        expect(reports).toEqual([])
+    })
+
+    it('after six server_busy answers in a row for an agg the app gets the error', async () => {
+        const { socket, preloaded } = byOwner()
+        const outcome = preloaded.then(
+            () => 'resolved',
+            (error: FerrobaseError) => error.code
+        )
+        await flush()
+        for (let retry = 0; retry < 5; retry += 1) {
+            socket(0).receive({ t: 'error', code: 'server_busy', message: 'stopped', id: aggs(socket(0))[retry]?.id })
+            const wait = RATE_RETRY_MS * 2 ** retry
+            vi.advanceTimersByTime(wait - 1)
+            expect(aggs(socket(0))).toHaveLength(retry + 1)
+            vi.advanceTimersByTime(1)
+            expect(aggs(socket(0))).toHaveLength(retry + 2)
+        }
+        socket(0).receive({ t: 'error', code: 'server_busy', message: 'stopped', id: aggs(socket(0))[5]?.id })
+        expect(await outcome).toBe('server_busy')
+        vi.advanceTimersByTime(RATE_RETRY_MS * 2 ** 6)
+        expect(aggs(socket(0))).toHaveLength(6)
     })
 
     it('a snapshot with no group makes the collection ready with no row', async () => {

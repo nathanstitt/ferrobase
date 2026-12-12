@@ -27,8 +27,10 @@
 //! **Build id.** SHA-256 over the pipeline version, the version of this crate, the options that change the
 //! output (`minify`, the source map mode but not the directory), the React Compiler field (`no react compiler`,
 //! or the compiler's name, version and options: an app in which the compiler changes no file still gets another
-//! id when the compiler is turned on or off, or changes), the public env pairs, and the sorted list
-//! of the path and SHA-256 of every output file except `build.json`. The id follows the content of the
+//! id when the compiler is turned on or off, or changes), the public env pairs, the sorted list of the path and
+//! SHA-256 of every file of `files`, the text `server`, and the same list for the files of the server bundle
+//! (`server.files`). So a change of server code alone changes the id: one id names the client code and the server
+//! code that go together (spec 5.4). The id follows the content of the
 //! output, which is exact by construction: a list of input files would have to name every file that a
 //! build reads (a source, a lock file, a package of `node_modules`, a `.env`, a font) and one that it
 //! misses would give two different builds one id. Equal outputs have equal ids; the id depends on no
@@ -55,8 +57,18 @@ use crate::{
 /// the output for the same input must change this number.
 pub const PIPELINE_VERSION: u32 = 2;
 
-/// The `formatVersion` that this crate writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
+/// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4).
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
+/// of `files` is under it.
+pub(crate) const SERVER_DIR: &str = "server";
+
+/// The server module in the output.
+pub(crate) const SERVER_ENTRY: &str = "server/index.js";
+
+/// The source map of the server module in the output.
+pub(crate) const SERVER_MAP: &str = "server/index.js.map";
 
 /// The size above which a `build.json` is no manifest: 16 MiB (the 300-route output has about 100 KB).
 pub(crate) const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
@@ -179,6 +191,14 @@ pub struct BuildOptions {
     pub env: BuildEnv,
     /// Stops the build before it changes the output (see [`Cancel`]). The default token is never cancelled.
     pub cancel: Cancel,
+    /// The text that `server/ferrobase-fields.ts` must have when server code imports it (see
+    /// [`crate::ServerModuleInputs`]); `None`: no check.
+    pub server_fields_module: Option<String>,
+    /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale`.
+    pub app_argument: String,
+    /// The server module of the app when the caller built it already (with the same `server_fields_module` and
+    /// `app_argument`): the build writes it as it is and does not build it again. `None`: the build builds it.
+    pub server_module: Option<crate::ServerModule>,
     /// Whether the build runs React Compiler on app and package source.
     pub react_compiler: ReactCompiler,
     /// The directory of the React Compiler cache, or none (no cache). The build reads the compiler's result of a
@@ -216,23 +236,57 @@ pub struct FileEntry {
     pub sha256: String,
 }
 
+/// The server bundle of an output directory (spec 5.4): the server module and its source map, under `server/`.
+/// These files are never served: the static handler serves only [`BuildManifest::files`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerFiles {
+    /// The server module, relative to the output: `server/index.js`.
+    pub entry: String,
+    /// Every file under `server/`, by relative path with `/`: the module and its map.
+    pub files: BTreeMap<String, FileEntry>,
+    /// The source map of the module, relative to the output: `server/index.js.map`.
+    pub map: String,
+}
+
 /// The manifest of an output directory: `build.json`. The fields are in the order of the file, which is
 /// the order of their names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildManifest {
-    /// A hash of the build pipeline, the options and the content of the output.
+    /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
     /// The entry chunk, relative to the output.
     pub entry: String,
-    /// Every file of the output except `build.json`, by relative path with `/`.
+    /// Every file of the output that a client can get, by relative path with `/`: all files except
+    /// `build.json` and the server bundle.
     pub files: BTreeMap<String, FileEntry>,
     /// The version of this format: [`FORMAT_VERSION`].
     pub format_version: u32,
     /// One's route key (`/(tabs)/home`, `/notes/[id]`) to the chunk of the route, layouts included.
     pub routes: BTreeMap<String, String>,
+    /// The server bundle, which is never served.
+    pub server: ServerFiles,
     /// The stylesheets in link order.
     pub styles: Vec<String>,
+}
+
+/// Whether `path` (relative, with `/`) is under the server directory, in any letter case (see [`fold_case`]): on a
+/// file system that ignores case, `Server/x` and `ſerver/x` (U+017F, long s) are files of `server/`.
+pub(crate) fn is_server_path(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(first, _)| fold_case(first) == SERVER_DIR)
+}
+
+/// `name` with its letter case removed, as a case-insensitive file system compares names: each character to its
+/// upper case, then that to its lower case (`char::to_uppercase`, `char::to_lowercase`; Unicode's full mappings).
+/// Thus `S`, `s` and `ſ` (U+017F) all give `s`, `K` (U+212A, Kelvin) gives `k`, and `ß` gives `ss`.
+///
+/// The limit: this is close to Unicode case folding, not equal to it for every character, and it does no Unicode
+/// normalization (a letter with a combining mark stays two characters). APFS and NTFS also compare case only, by
+/// their own tables, so a name that this function keeps apart can still be one name on such a system. A name
+/// that it folds together is one name on both.
+pub(crate) fn fold_case(name: &str) -> String {
+    name.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -262,8 +316,9 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
     hasher.update(field.as_bytes());
 }
 
-/// The build id: see the module documentation.
-fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> String {
+/// The build id: see the module documentation. The files of `files` come first, then the text `server`, then the
+/// files of `server`: one id names the client code and the server code that go together.
+fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>, server: &BTreeMap<String, FileEntry>) -> String {
     let ManifestParts { options, public_env, react_compiler, .. } = *parts;
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase build id");
@@ -289,6 +344,12 @@ fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> S
         put(&mut hasher, path);
         put(&mut hasher, &entry.sha256);
     }
+    put(&mut hasher, SERVER_DIR);
+    put(&mut hasher, &server.len().to_string());
+    for (path, entry) in server {
+        put(&mut hasher, path);
+        put(&mut hasher, &entry.sha256);
+    }
     hex(&hasher.finalize())
 }
 
@@ -303,15 +364,17 @@ pub(crate) struct ManifestParts<'a> {
     pub(crate) react_compiler: &'a str,
 }
 
-/// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last.
+/// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last. The files under
+/// `server/` go to `server.files`, and every other file to `files`.
 pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
-    let files = digest_tree(dir)?;
+    let (server, files): (BTreeMap<_, _>, BTreeMap<_, _>) = digest_tree(dir)?.into_iter().partition(|(path, _)| is_server_path(path));
     let manifest = BuildManifest {
-        build_id: build_id(&parts, &files),
+        build_id: build_id(&parts, &files, &server),
         entry: parts.entry,
         files,
         format_version: FORMAT_VERSION,
         routes: parts.routes,
+        server: ServerFiles { entry: SERVER_ENTRY.to_string(), files: server, map: SERVER_MAP.to_string() },
         styles: parts.styles,
     };
     write_json(&dir.join(MANIFEST_NAME), &manifest)?;
@@ -468,6 +531,14 @@ impl Destination {
                 ));
             }
             if let Some(unexpected) = first_unexpected(&destination.path, kind)? {
+                if let Some(found) = kind.older_format(&destination.path) {
+                    return Err(BuildError::OutputOlderFormat {
+                        path: destination.path.clone(),
+                        manifest: kind.manifest_name(),
+                        found,
+                        current: kind.format_version(),
+                    });
+                }
                 return Err(BuildError::OutputNotABuild { path: destination.path.clone(), unexpected });
             }
         } else if app.starts_with(&destination.path) {
@@ -653,10 +724,33 @@ impl OutputKind {
         }
     }
 
+    /// The `formatVersion` that this crate writes into the manifest of this kind.
+    fn format_version(self) -> u32 {
+        match self {
+            OutputKind::Web => FORMAT_VERSION,
+            OutputKind::Native => crate::native::output::NATIVE_FORMAT_VERSION,
+        }
+    }
+
+    /// The `formatVersion` of the manifest of `dir`, when the manifest is one of an older Ferrobase: it has a
+    /// `buildId` and a whole `formatVersion` from 1 to below the one that this crate writes. A manifest of another
+    /// tool, with no such fields, is not one.
+    fn older_format(self, dir: &Path) -> Option<u64> {
+        let path = dir.join(self.manifest_name());
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        value.get("buildId")?.as_str()?;
+        let found = value.get("formatVersion")?.as_u64()?;
+        (1..u64::from(self.format_version())).contains(&found).then_some(found)
+    }
+
     /// The files that the manifest of `dir` lists, when `dir` has a manifest of this kind that this crate reads.
     fn listed_files(self, dir: &Path) -> Option<Vec<String>> {
         match self {
-            OutputKind::Web => known_manifest(dir).map(|m| m.files.into_keys().collect()),
+            OutputKind::Web => known_manifest(dir).map(|m| m.files.into_keys().chain(m.server.files.into_keys()).collect()),
             OutputKind::Native => crate::native::output::known_native_manifest(dir).map(|m| m.files.into_keys().collect()),
         }
     }
@@ -762,14 +856,15 @@ pub enum ManifestError {
         reason: String,
     },
     /// A path that the manifest names in a role (the entry, a style, a route, the index, the launch
-    /// file) is not in `files`.
+    /// file, the server entry, the server map) is not in its list of files (`files`, or `server.files` for the
+    /// server bundle).
     #[error("{manifest} names {path} as {role}, but does not list it under files")]
     NotListed {
         /// The manifest.
         manifest: &'static str,
         /// The path.
         path: String,
-        /// `the entry`, `a style`, `a route`, `the index` or `the launch file`.
+        /// `the entry`, `a style`, `a route`, `the index`, `the launch file`, `the server entry` or `the server map`.
         role: String,
     },
     /// A listed file does not exist.
@@ -920,11 +1015,13 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 /// Reads `<dir>/build.json` and verifies the directory against it.
 ///
 /// The checks: the manifest has the keys of [`BuildManifest`] and no other, and a `formatVersion` that
-/// this version reads; every path is a clean relative path below the directory (no `..`, no leading `/`,
-/// no backslash); `entry`, each style and each route are listed files, and `index.html` is listed; every
-/// listed file exists, is a regular file with no symlink above it, and has the listed size and SHA-256;
-/// and no other file is in the directory (a directory of the build is replaced as a whole, so a file that
-/// the build did not write was added after it). Every error names the file.
+/// this version reads (a manifest of version 1 has no server bundle and is refused); every path is a clean
+/// relative path below the directory (no `..`, no leading `/`, no backslash); no path of `files` is under
+/// `server/` (in any letter case), and every path of `server.files` is; `entry`, each style and each route are
+/// listed files, `index.html` is listed, and `server.entry` and `server.map` are listed server files; every
+/// listed file (of `files` and of `server.files`) exists, is a regular file with no symlink above it, and has
+/// the listed size and SHA-256; and no other file is in the directory (a directory of the build is replaced as
+/// a whole, so a file that the build did not write was added after it). Every error names the file.
 ///
 /// The cost is one read and one SHA-256 of every file of the output.
 ///
@@ -934,7 +1031,16 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     let reader = ManifestReader { dir, name: MANIFEST_NAME };
     let manifest: BuildManifest = reader.parse(FORMAT_VERSION)?;
-    reader.check_files(&manifest.files)?;
+    let all: BTreeMap<String, FileEntry> =
+        manifest.files.iter().chain(&manifest.server.files).map(|(p, e)| (p.clone(), e.clone())).collect();
+    reader.check_files(&all)?;
+    let bad = |path: &str, reason: &str| ManifestError::BadPath { manifest: MANIFEST_NAME, path: path.to_string(), reason: reason.into() };
+    if let Some(path) = manifest.files.keys().find(|path| is_server_path(path)) {
+        return Err(bad(path, "it is under server/, which holds the server bundle; a file under server/ is never served"));
+    }
+    if let Some(path) = manifest.server.files.keys().find(|path| !path.starts_with("server/")) {
+        return Err(bad(path, "it is listed as a file of the server bundle, but it is not under server/"));
+    }
     reader.listed(&manifest.files, &manifest.entry, "the entry")?;
     for style in &manifest.styles {
         reader.listed(&manifest.files, style, "a style")?;
@@ -945,7 +1051,9 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     if !manifest.files.contains_key("index.html") {
         return Err(ManifestError::NotListed { manifest: MANIFEST_NAME, path: "index.html".into(), role: "the index".into() });
     }
-    reader.verify(&manifest.files, &[])?;
+    reader.listed(&manifest.server.files, &manifest.server.entry, "the server entry")?;
+    reader.listed(&manifest.server.files, &manifest.server.map, "the server map")?;
+    reader.verify(&all, &[])?;
     Ok(manifest)
 }
 
@@ -984,12 +1092,12 @@ impl ManifestReader<'_> {
         serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
     }
 
-    /// Checks the list of files: clean paths, no two that differ only by letter case, hashes of 64
+    /// Checks the list of files: clean paths, no two that differ only by letter case ([`fold_case`]), hashes of 64
     /// lower-case hex characters.
     pub(crate) fn check_files(&self, files: &BTreeMap<String, FileEntry>) -> Result<(), ManifestError> {
         let mut lower: BTreeMap<String, &str> = BTreeMap::new();
         for path in files.keys() {
-            if let Some(other) = lower.insert(path.to_ascii_lowercase(), path) {
+            if let Some(other) = lower.insert(fold_case(path), path) {
                 return Err(ManifestError::BadPath {
                     manifest: self.name,
                     path: path.clone(),
@@ -1102,6 +1210,24 @@ fn verify_file(manifest: &'static str, dir: &Path, path: &str, entry: &FileEntry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_case_removes_ascii_and_unicode_case_and_nothing_else() {
+        for (name, folded) in [
+            ("Server", "server"),
+            ("SERVER", "server"),
+            ("\u{17f}erver", "server"),
+            ("\u{212a}ey", "key"),
+            ("Stra\u{df}e", "strasse"),
+            ("\u{c9}t\u{e9}", "\u{e9}t\u{e9}"),
+            ("\u{ff53}erver", "\u{ff53}erver"),
+        ] {
+            assert_eq!(fold_case(name), folded, "{name}");
+        }
+        assert!(is_server_path("\u{17f}ERVER/index.js"));
+        assert!(!is_server_path("\u{ff53}erver/index.js"));
+        assert!(!is_server_path("servers/index.js"));
+    }
 
     #[test]
     fn a_token_is_won_by_one_side_only() {

@@ -1,11 +1,16 @@
 //! Idempotent writes over the protocol (spec section 9): the key of a `write` makes a repeat apply once.
 use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, User, Value};
-use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
+use std::time::Instant;
+
+use ferrobase_data::{
+    Busy, CollectionName, Database, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Row, ServerCode,
+    TxServer, User, Value, WriteError, WriteKey,
+};
+use ferrobase_sync::test_support::{Client, TestServer, start_with_server_code, test_id};
 use serde_json::{Value as Json, json};
 
 const SCHEMA: &str = r#"{
@@ -29,28 +34,48 @@ const SCHEMA: &str = r#"{
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 
-/// Counts its calls; refuses the title "reject".
+/// Scripted server code with no JS: one `before` hook on the creates of `notes/notes` that counts its calls and refuses
+/// the title "reject".
 struct Counting(Arc<AtomicUsize>);
 
-impl Hooks for Counting {
-    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        match row.get("title") {
-            Some(Value::Text(title)) if title == "reject" => Err(HookError::Rejected("not this one".into())),
-            _ => Ok(row),
-        }
+/// The session of a batch of `Counting`.
+struct CountingSession {
+    calls: Arc<AtomicUsize>,
+    table: HookTable,
+}
+
+impl ServerCode for Counting {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        let mut table = HookTable::default();
+        table.before.insert((CollectionName::parse("notes/notes").unwrap(), Operation::Create), vec![0]);
+        Ok(Some(Box::new(CountingSession { calls: self.0.clone(), table })))
     }
 
-    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-        Ok(new)
+    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _id: &str, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+impl HookSession for CountingSession {
+    fn table(&self) -> &HookTable {
+        &self.table
+    }
+
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let HookInput::Before { record, .. } = call.input else { return Ok(HookReply::Done) };
+        match record.get("title") {
+            Some(Value::Text(title)) if title == "reject" => {
+                Err(HookError::Rejected { reason: "no".into(), message: "not this one".into(), field: None })
+            }
+            _ => Ok(HookReply::Record(record)),
+        }
     }
 }
 
 async fn serve() -> (TestServer, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
-    let hooks: HooksFactory = Box::new(move || Box::new(Counting(counter)));
-    (start(SCHEMA, hooks).await, calls)
+    (start_with_server_code(SCHEMA, Arc::new(Counting(calls.clone()))).await, calls)
 }
 
 fn insert(id: &str, title: &str, owner: &str) -> Json {
@@ -146,12 +171,38 @@ async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
     let (server, calls) = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
-    assert_eq!(first["error"]["code"], "hook_rejected", "{first}");
+    assert_eq!(first["error"]["code"], "rejected", "{first}");
+    assert_eq!((first["error"]["reason"].as_str(), first["error"]["message"].as_str()), (Some("no"), Some("not this one")), "{first}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let again = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
     assert_eq!(again["error"], first["error"]);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the hook did not run for the repeat");
     assert_eq!(server.database.seq().unwrap(), 0);
+}
+
+/// A batch whose changes cancel out (an insert, then a delete of the row) has no change: its `writeResult` has the
+/// current number, and no `commit` frame comes for it. The next write gets the next number, and its `commit` is the
+/// next frame after the `commit` of the first write.
+#[tokio::test]
+async fn a_batch_whose_changes_cancel_out_answers_the_current_seq_and_sends_no_commit() {
+    let (server, _calls) = serve().await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
+    let mut gone = insert(&test_id("n2"), "b", &test_id("alice"));
+    gone.as_array_mut().unwrap().push(json!({"op": "delete", "collection": "notes/notes", "id": test_id("n2")}));
+    let result = alice.write_keyed("w2", KEY, gone.clone()).await;
+    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(1)), "{result}");
+    assert_eq!(server.database.seq().unwrap(), 1);
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    // A marker commit: its frame is the next one, so no frame came for the batch with no change.
+    assert_eq!(alice.write("w3", insert(&test_id("n3"), "c", &test_id("alice"))).await["seq"], 2);
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
+    // The key holds the first answer: a resend gets it, and the key with another payload is `key_reused`.
+    let again = alice.write_keyed("w4", KEY, gone).await;
+    assert_eq!((again["ok"].as_bool(), again["seq"].as_u64()), (Some(true), Some(1)), "{again}");
+    let other = alice.write_keyed("w5", KEY, insert(&test_id("n4"), "d", &test_id("alice"))).await;
+    assert_eq!(other["error"]["code"], "key_reused", "{other}");
+    assert_eq!(rows(&server), 2);
 }
 
 #[tokio::test]
@@ -168,4 +219,73 @@ async fn a_key_that_does_not_fit_or_is_missing_is_invalid_message() {
     let missing = result_of(&mut alice, "nokey").await;
     assert_eq!(missing["error"]["code"], "invalid_message", "{missing}");
     assert_eq!((rows(&server), calls.load(Ordering::SeqCst)), (0, 0));
+}
+
+/// Scripted server code whose pool can be full (`busy`: each session is `Busy`), and whose guard can lose a race: with
+/// `racer` set, the guard first commits the same key itself (another connection of the user that was faster), then
+/// fails with an error that is not a decision (`server_error`).
+#[derive(Default)]
+struct Racing {
+    busy: AtomicBool,
+    racer: Mutex<Option<Arc<Database>>>,
+}
+
+/// A session of `Racing`: no hook.
+struct EmptySession(HookTable);
+
+impl HookSession for EmptySession {
+    fn table(&self) -> &HookTable {
+        &self.0
+    }
+
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        Ok(HookReply::Done)
+    }
+}
+
+impl ServerCode for Racing {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        if self.busy.load(Ordering::SeqCst) {
+            return Err(Busy);
+        }
+        Ok(Some(Box::new(EmptySession(HookTable::default()))))
+    }
+
+    fn guard(&self, _session: &mut dyn HookSession, user: &User, _id: &str, ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+        let racer = self.racer.lock().unwrap().take();
+        if let Some(database) = racer {
+            database.write_keyed(user, &WriteKey::parse(KEY).unwrap(), ops.to_vec()).unwrap();
+            return Err(WriteError::ServerError("the guard failed after the twin committed".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Final review of 3a, item 1: the resend of a committed write gets its stored answer also when no write runtime is
+/// free. The stored answer is read before the session; a full pool used to answer `server_busy` first.
+#[tokio::test]
+async fn the_resend_of_a_committed_write_gets_its_answer_when_the_pool_is_full() {
+    let code = Arc::new(Racing::default());
+    let server = start_with_server_code(SCHEMA, code.clone()).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
+    assert_eq!(first["seq"], 1, "{first}");
+    code.busy.store(true, Ordering::SeqCst);
+    let repeat = alice.write_keyed("w2", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
+    assert_eq!((repeat["ok"].as_bool(), repeat["seq"].as_u64()), (Some(true), Some(1)), "{repeat}");
+    assert_eq!(rows(&server), 1);
+}
+
+/// Final review of 3a, item 6: a guard error that is not a decision, after a twin of the write committed the same key,
+/// is not the answer: the key is read again, and the committed write gets its stored answer. A committed write is
+/// never refused.
+#[tokio::test]
+async fn a_guard_error_after_the_twin_committed_gives_the_stored_answer() {
+    let code = Arc::new(Racing::default());
+    let server = start_with_server_code(SCHEMA, code.clone()).await;
+    *code.racer.lock().unwrap() = Some(server.database.clone());
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let result = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "a", &test_id("alice"))).await;
+    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(1)), "{result}");
+    assert_eq!(rows(&server), 1);
 }

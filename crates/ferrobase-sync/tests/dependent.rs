@@ -3,13 +3,9 @@
 //! The tests run on tokio's current-thread runtime. `TestServer::write_as` blocks that thread until the
 //! commit, so several commits made one after the other wait in each connection's channel before any
 //! connection task runs: the query of the first commit then reads the state after the last.
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, HANG_GUARD, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits, test_id};
 use serde_json::{Value, json};
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn user(id: &str, role: &str) -> User {
     User { id: id.into(), role: role.into() }
@@ -58,7 +54,7 @@ fn commit(server: &TestServer, user: &User, ops: Value) -> u64 {
 /// A server with the admin `carol`, the projects `p1` and `p2`, carol in both and alice in `p1`, the notes
 /// `n1` and `n2` in `p1` and `n3` in `p2`. Bob is in no project.
 async fn serve() -> TestServer {
-    fill(start(PROJECTS_SCHEMA, no_hooks()).await)
+    fill(start(PROJECTS_SCHEMA).await)
 }
 
 /// Gives `server` the rows that `serve` describes.
@@ -571,8 +567,9 @@ async fn a_storage_failure_of_a_feed_query_closes_the_connection() {
     let row = BTreeMap::from([("id".to_string(), Data::Text("x".into())), ("_version".to_string(), Data::Int(1))]);
     let seq = server.database.seq().unwrap() + 1;
     let on_commit = server.hub.on_commit();
-    let change = Change { collection: CollectionName::parse(MEMBERS).unwrap(), old: OldRow::Absent, new: Some(row) };
-    on_commit(Arc::new(Commit { seq, changes: vec![change] }));
+    let change = Change { collection: CollectionName::parse(MEMBERS).unwrap(), old: OldRow::Absent, new: Some(row), by_record: true };
+    let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() };
+    on_commit(Arc::new(Commit { seq, changes: vec![change], origin, generation: None }));
     assert_eq!(client.read_until_closed().await, 0, "no frame of the commit, no error frame");
     assert_eq!(server.hub.connection_count(), 0);
 }
@@ -707,6 +704,25 @@ async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
 }
 
+/// The hold of the feed permits takes every permit, also one that is in use: a second hold waits for the first. Taking
+/// only the free permits made a hold that holds nothing while a feed query ran (`keys_property.rs`, the mode with no free
+/// feed permit: a change with `expanded` came while the test held the permits). The same for the aggregate permits.
+#[tokio::test]
+async fn a_hold_of_the_permits_takes_each_permit_also_one_in_use() {
+    let server = serve().await;
+    let first = server.hub.hold_feed_permits().await;
+    let mut second = Box::pin(server.hub.hold_feed_permits());
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(second.as_mut().poll(&mut context).is_pending(), "a second hold of the feed permits took none");
+    drop(first);
+    drop(tokio::time::timeout(HANG_GUARD, second).await.expect("the second hold of the feed permits after the first"));
+    let first = server.hub.hold_aggregate_permits().await;
+    let mut second = Box::pin(server.hub.hold_aggregate_permits());
+    assert!(second.as_mut().poll(&mut context).is_pending(), "a second hold of the aggregate permits took none");
+    drop(first);
+    drop(tokio::time::timeout(HANG_GUARD, second).await.expect("the second hold of the aggregate permits after the first"));
+}
+
 /// A commit whose feed query waits for a permit does not stop its connection from reading (spec section 15,
 /// rule 1): a `ping` gets its `pong` while the commit waits, the frames of the client wait behind the commit,
 /// and the commit's frames come once a permit is free.
@@ -758,7 +774,7 @@ async fn a_commit_whose_feed_query_waits_for_a_permit_does_not_stop_the_connecti
 /// connection, a `hello` and the snapshot of a `sub` do not.
 #[tokio::test]
 async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_permit() {
-    let server = fill(start_with_feed_permits(PROJECTS_SCHEMA, no_hooks(), 2).await);
+    let server = fill(start_with_feed_permits(PROJECTS_SCHEMA, 2).await);
     let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut alice_client, &mut held, "a", NOTES, &Value::Null).await;

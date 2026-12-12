@@ -1479,7 +1479,7 @@
         {
             "kind": "compiled",
             "function": [
-                90,
+                103,
                 1
             ],
             "name": "useCurrentUser",
@@ -1488,25 +1488,25 @@
         {
             "kind": "compiled",
             "function": [
-                101,
+                114,
                 1
             ],
             "name": "useAuthor",
-            "memoSlots": 12
+            "memoSlots": 13
         },
         {
             "kind": "compiled",
             "function": [
-                122,
+                137,
                 1
             ],
             "name": "useNotes",
-            "memoSlots": 22
+            "memoSlots": 25
         },
         {
             "kind": "compiled",
             "function": [
-                204,
+                228,
                 1
             ],
             "name": "useSearch",
@@ -1515,7 +1515,7 @@
         {
             "kind": "compiled",
             "function": [
-                234,
+                258,
                 1
             ],
             "name": "SearchRefusal",
@@ -1524,7 +1524,7 @@
         {
             "kind": "compiled",
             "function": [
-                247,
+                271,
                 1
             ],
             "name": "SearchResults",
@@ -1533,7 +1533,7 @@
         {
             "kind": "compiled",
             "function": [
-                257,
+                281,
                 1
             ],
             "name": "useFirstFive",
@@ -1542,7 +1542,7 @@
         {
             "kind": "compiled",
             "function": [
-                271,
+                295,
                 1
             ],
             "name": "FirstFive",
@@ -1551,7 +1551,7 @@
         {
             "kind": "compiled",
             "function": [
-                296,
+                320,
                 1
             ],
             "name": "NoteRow",
@@ -1560,7 +1560,7 @@
         {
             "kind": "compiled",
             "function": [
-                322,
+                346,
                 1
             ],
             "name": "AuthorName",
@@ -1569,7 +1569,7 @@
         {
             "kind": "compiled",
             "function": [
-                335,
+                359,
                 1
             ],
             "name": "ToggleButton",
@@ -1578,7 +1578,7 @@
         {
             "kind": "compiled",
             "function": [
-                351,
+                375,
                 1
             ],
             "name": "RenameButton",
@@ -1587,7 +1587,7 @@
         {
             "kind": "compiled",
             "function": [
-                366,
+                390,
                 1
             ],
             "name": "DeleteButton",
@@ -1596,16 +1596,34 @@
         {
             "kind": "compiled",
             "function": [
-                385,
+                410,
                 1
             ],
             "name": "AuthorForm",
-            "memoSlots": 13
+            "memoSlots": 17
         },
         {
             "kind": "compiled",
             "function": [
-                403,
+                430,
+                1
+            ],
+            "name": "AuthorNoteCount",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                445,
+                1
+            ],
+            "name": "FieldError",
+            "memoSlots": 3
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                459,
                 1
             ],
             "name": "DeleteNameButton",
@@ -1614,7 +1632,7 @@
         {
             "kind": "compiled",
             "function": [
-                417,
+                473,
                 1
             ],
             "name": "ErrorLine",
@@ -1623,7 +1641,7 @@
         {
             "kind": "compiled",
             "function": [
-                429,
+                485,
                 1
             ],
             "name": "useSyncProblem",
@@ -1632,7 +1650,7 @@
         {
             "kind": "compiled",
             "function": [
-                442,
+                498,
                 1
             ],
             "name": "useSearchProblem",
@@ -1641,7 +1659,7 @@
         {
             "kind": "compiled",
             "function": [
-                457,
+                513,
                 1
             ],
             "name": "SyncProblem",
@@ -1650,7 +1668,7 @@
         {
             "kind": "compiled",
             "function": [
-                472,
+                528,
                 1
             ],
             "name": "NotesCount",
@@ -1659,7 +1677,7 @@
         {
             "kind": "compiled",
             "function": [
-                479,
+                535,
                 1
             ],
             "name": "usePublicCount",
@@ -1668,7 +1686,7 @@
         {
             "kind": "compiled",
             "function": [
-                487,
+                543,
                 1
             ],
             "name": "useCountProblem",
@@ -1677,7 +1695,7 @@
         {
             "kind": "compiled",
             "function": [
-                511,
+                567,
                 1
             ],
             "name": "PublicCount",
@@ -1686,11 +1704,11 @@
         {
             "kind": "compiled",
             "function": [
-                516,
+                572,
                 16
             ],
             "name": "NotesScreen",
-            "memoSlots": 104
+            "memoSlots": 113
         }
     ],
     "example/app/memo.tsx": [

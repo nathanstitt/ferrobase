@@ -1,0 +1,440 @@
+//! A lease: one write runtime, held for the session of one transaction (docs/specs/2026-12-06-js-runtime-3-design.md,
+//! sections 8.3 and 8.4). Its hook calls run on the runtime thread of its slot; the lease loops on the events of each
+//! call and gives each database request of the hook to the transaction server of the writer.
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+#[cfg(not(feature = "test-support"))]
+use ferrobase_data::DbError;
+
+/// The hang guard of a held wait of a lease (tests only, `HookTimer::held`): a failure path, which no passing test
+/// reaches. The wait then ends as at its deadline, so the test fails at its assertion and does not hang.
+const HELD_HANG_GUARD: Duration = Duration::from_secs(60);
+#[cfg(feature = "test-support")]
+use ferrobase_data::TxRequest;
+use ferrobase_data::{
+    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, Row, TxServer, User, Value as RowValue,
+};
+use serde_json::{Map, Value, json};
+
+use crate::pool::{Generation, Shared};
+#[cfg(not(feature = "test-support"))]
+use crate::primitives::error_text;
+use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
+use crate::queue::Kind;
+use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
+
+/// One write runtime, held for one transaction: the session of a client batch, or a server session (the write or the
+/// transaction of a call on a shared thread). Dropping it frees the runtime, and for a server session one server
+/// session of the cap.
+///
+/// A lease does not keep the pool alive: after the drop of the pool, its calls fail.
+pub struct Lease {
+    shared: Arc<Shared>,
+    slot: usize,
+    /// The kind of the session, which its drop gives back to the queue.
+    kind: Kind,
+    thread: Weak<Mutex<RuntimeThread>>,
+    /// The generation of the runtime of the slot: its table, its source map and its build id.
+    generation: Arc<Generation>,
+    /// The calls of this lease that wait for their end, the outermost first: a call that a hook makes through a write
+    /// is nested in the last one.
+    active: Vec<u64>,
+    /// True when the thread of the slot ended: the slot becomes dead at the drop.
+    gone: bool,
+}
+
+impl Lease {
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        slot: usize,
+        kind: Kind,
+        thread: Weak<Mutex<RuntimeThread>>,
+        generation: Arc<Generation>,
+    ) -> Lease {
+        Lease { shared, slot, kind, thread, generation, active: Vec::new(), gone: false }
+    }
+
+    /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
+    fn on_thread(&mut self, work: impl FnOnce(&RuntimeThread) -> Result<(), ThreadGone>) -> Result<(), ThreadGone> {
+        let result = match self.thread.upgrade() {
+            Some(thread) => work(&thread.lock().unwrap_or_else(PoisonError::into_inner)),
+            None => Err(ThreadGone),
+        };
+        if result.is_err() {
+            self.gone = true;
+        }
+        result
+    }
+
+    /// True when the answers of the call `id` went over its memory limit.
+    fn over(&self, id: u64) -> bool {
+        self.thread.upgrade().is_some_and(|thread| thread.lock().unwrap_or_else(PoisonError::into_inner).call_over(id))
+    }
+
+    /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
+    /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
+    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope) -> String {
+        let request = if is_primitive(text) {
+            hook_request(scope, text)
+        } else {
+            // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
+            // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,
+            // only the primitive makes requests.
+            #[cfg(feature = "test-support")]
+            {
+                if self.shared.threads.hook_test_request(text, &self.shared.changes) {
+                    return "null".to_string();
+                }
+                Ok(TxRequest::Sql { text: text.to_string(), params: Vec::new() })
+            }
+            #[cfg(not(feature = "test-support"))]
+            Err(error_text(&DbError {
+                code: "server_error",
+                message: "a request of a hook is not a request of the database primitive".to_string(),
+                field: None,
+                reason: None,
+            }))
+        };
+        match request {
+            Ok(request) => reply_text(&tx.serve(request, self)),
+            Err(answer) => answer,
+        }
+    }
+
+    /// Waits for the end of the call `id`, and serves its requests, until `deadline` on the real clock.
+    fn run(
+        &mut self,
+        id: u64,
+        events: &std::sync::mpsc::Receiver<CallEvent>,
+        tx: &mut dyn TxServer,
+        deadline: Instant,
+        scope: &CallScope,
+    ) -> Waited {
+        // With a held timer (`HookTimer::held`, tests only) the deadline is on the timer's clock: the engine ends the call
+        // there, and the wait ends on the real clock only at the hang guard of the tests, a failure path.
+        let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
+        loop {
+            let event = if held {
+                events.recv_timeout(HELD_HANG_GUARD)
+            } else {
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    return Waited::Deadline;
+                }
+                events.recv_timeout(rest)
+            };
+            match event {
+                Ok(CallEvent::Started) => {}
+                Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
+                    // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
+                    // no more of its requests is served.
+                }
+                Ok(CallEvent::Request { request, text }) => {
+                    let reply = self.serve(&text, tx, scope);
+                    // A thread that ended disconnects the events too: the next wait sees it.
+                    let _ = self.on_thread(|thread| thread.answer(id, request, reply));
+                }
+                Ok(CallEvent::Ended(end)) => return Waited::Ended(end),
+                Err(RecvTimeoutError::Timeout) => return Waited::Deadline,
+                Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
+            }
+        }
+    }
+}
+
+/// How the wait for a call ended.
+enum Waited {
+    Ended(CallEnd),
+    Deadline,
+    Gone,
+}
+
+impl HookSession for Lease {
+    fn table(&self) -> &HookTable {
+        &self.generation.registrations.hooks
+    }
+
+    /// Runs one hook on the runtime of the lease. The deadline is on the real clock (the writer gives `Deadline::real`);
+    /// the call gets the same instant on the clock of the pool's timer. At the deadline the call is cut, and `call`
+    /// returns `HookError::Timeout` with no wait for the JS to stop. With a held timer (`HookTimer::held`) the deadline
+    /// is on the timer's clock, and the call gets it as it is.
+    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError> {
+        let span = self.span_of(&call);
+        let started = Instant::now();
+        let (result, outcome) = span.in_scope(|| self.call_in_span(call, tx, deadline));
+        record_end(&span, started, outcome);
+        result
+    }
+
+    fn generation(&self) -> Option<u64> {
+        Some(self.generation.number)
+    }
+}
+
+impl Lease {
+    /// The span of a hook call (spec 12.2, item 2): `debug`, with the fields of the call; `duration_us`, `outcome` and
+    /// `reason` are recorded at its end. Its parent is the current span: the `write` of the batch.
+    fn span_of(&self, call: &HookCall) -> tracing::Span {
+        let user = match &call.input {
+            HookInput::Guard { user, .. } => Some(user),
+            _ => call.origin.caller.as_ref(),
+        };
+        let user = user.map(|user| user.id.as_str());
+        let (collection, operation) = (&call.collection, call.operation.map(Operation::as_str));
+        let (request_id, depth, build_id) = (call.origin.request_id.as_str(), call.origin.depth, self.generation.build_id());
+        macro_rules! hook_span {
+            ($name:literal, $kind:literal) => {
+                tracing::debug_span!(
+                    $name,
+                    package = PACKAGE,
+                    kind = $kind,
+                    collection = %collection,
+                    operation,
+                    request_id,
+                    user.id = user,
+                    depth,
+                    build_id,
+                    duration_us = tracing::field::Empty,
+                    outcome = tracing::field::Empty,
+                    reason = tracing::field::Empty,
+                )
+            };
+        }
+        match call.kind {
+            HookKind::Guard => hook_span!("ferrobase.guard", "guard"),
+            HookKind::Before => hook_span!("ferrobase.before", "before"),
+            HookKind::BeforeCommit => hook_span!("ferrobase.before_commit", "before_commit"),
+        }
+    }
+
+    /// The body of `HookSession::call`, in the span of the call: the result and the outcome of the span. A rejection
+    /// is a normal answer: a `debug` event (spec 12.2, item 5).
+    fn call_in_span(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Outcome) {
+        let (result, outcome) = self.call_now(call, tx, deadline);
+        let outcome = match (&result, outcome) {
+            (_, Some(outcome)) => outcome,
+            (Ok(_), None) => Outcome::OK,
+            (Err(HookError::Rejected { reason, .. }), None) => {
+                tracing::debug!(reason = %reason, "rejected_by_hook: the hook rejected the write");
+                Outcome::REJECTED
+            }
+            // A refusal of a rule or of a value that the hook did not catch: a normal answer to the client too.
+            (Err(HookError::Denied | HookError::InvalidRow { .. }), None) => Outcome::REJECTED,
+            (Err(HookError::OutOfMemory), None) => Outcome { outcome: "out_of_memory", reason: None },
+            (Err(HookError::Timeout), None) => Outcome { outcome: "timeout", reason: Some("call") },
+            (Err(HookError::Failed(_) | HookError::Threw { .. }), None) => Outcome::ERROR,
+        };
+        (result, outcome)
+    }
+
+    /// The call, and the outcome of its span when the result alone does not give it (a time-out of a turn or a load, a
+    /// thread that ended).
+    fn call_now(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> (Result<HookReply, HookError>, Option<Outcome>) {
+        let held = ferrobase_data::timer_is_held(self.shared.timer.as_ref());
+        let now = if held { self.shared.timer.now() } else { Instant::now() };
+        if now >= deadline {
+            return (Err(HookError::Timeout), None);
+        }
+        let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
+        let input = match input_text(&call) {
+            Ok(input) => input,
+            Err(error) => return (Err(HookError::Failed(format!("the input of the hook cannot be sent: {error}"))), None),
+        };
+        let id = self.shared.call_id();
+        let (sender, events) = std::sync::mpsc::channel();
+        let start = CallStart {
+            id,
+            parent: self.active.last().copied(),
+            target: CallTarget::Hook { kind: call.kind, index: call.index },
+            input,
+            origin: call.origin.clone(),
+            deadline: call_deadline,
+            events: EventSink::Std(sender),
+            trace: TraceContext::capture(),
+        };
+        let thread_ended = Some(Outcome { outcome: "recreated", reason: Some("thread_ended") });
+        if self.on_thread(|thread| thread.begin(start)).is_err() {
+            return (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended);
+        }
+        self.active.push(id);
+        // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
+        // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
+        // cuts the call, and the lease forgets it, before the panic goes on.
+        // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it.
+        let scope = match &call.input {
+            HookInput::Guard { user, .. } => CallScope::Guard { user: user.clone() },
+            _ => CallScope::Hook,
+        };
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, &scope)));
+        self.active.pop();
+        let waited = match waited {
+            Ok(waited) => waited,
+            Err(panic) => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                std::panic::resume_unwind(panic);
+            }
+        };
+        match waited {
+            Waited::Ended(end) => {
+                let outcome = match end_of(&end) {
+                    CallEnd::Recreated(reason) => {
+                        self.gone = true;
+                        Some(Outcome { outcome: "recreated", reason: Some(reason) })
+                    }
+                    CallEnd::Timeout(of) => Some(Outcome { outcome: "timeout", reason: Some(timeout_reason(*of)) }),
+                    _ => None,
+                };
+                (result_of(call.kind, call.operation, end, &self.generation), outcome)
+            }
+            Waited::Deadline => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                (Err(HookError::Timeout), None)
+            }
+            Waited::Gone => {
+                self.gone = true;
+                (Err(HookError::Failed("the runtime thread of the session ended".to_string())), thread_ended)
+            }
+        }
+    }
+}
+
+/// The end inside a `Floating` end.
+fn end_of(end: &CallEnd) -> &CallEnd {
+    match end {
+        CallEnd::Floating(inner) => end_of(inner),
+        other => other,
+    }
+}
+
+/// The `reason` of a time-out in the span of a call.
+pub(crate) fn timeout_reason(of: TimeoutOf) -> &'static str {
+    match of {
+        TimeoutOf::Call => "call",
+        TimeoutOf::Turn => "turn",
+        TimeoutOf::Load => "load",
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // The thread of an old slot, or of a slot whose thread ended, leaves the queue here. Its drop joins it: it goes
+        // to a helper thread, as for a place (`Place::drop`), never on the thread that ends the lease (the writer, for a
+        // client batch; review 7 of 3a, item 3).
+        if let Some(thread) = self.shared.queue.give_back(self.slot, self.kind, self.gone) {
+            crate::shared::drop_later(&self.shared, thread);
+        }
+        self.shared.release(&self.generation);
+    }
+}
+
+/// The message of `NoRuntime::call`.
+const NO_RUNTIME: &str = "a session with no runtime got a hook call";
+
+/// The session of a transaction that no hook can need (spec section 8.5): the table of the pool, and no runtime.
+pub(crate) struct NoRuntime {
+    /// The table with no guard, no `before` hook and no `beforeCommit` hook.
+    pub(crate) table: HookTable,
+}
+
+impl HookSession for NoRuntime {
+    fn table(&self) -> &HookTable {
+        &self.table
+    }
+
+    /// Never reached: the session is made only for a table with no guard, no `before` hook and no `beforeCommit` hook
+    /// (`Pool::no_hooks_session` asserts it), so the writer has no hook to call.
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        Err(HookError::Failed(NO_RUNTIME.to_string()))
+    }
+}
+
+/// The result of a hook call that ended with `end` (spec sections 9.1 and 9.2). The stack of a throw is mapped through
+/// the source map of `shared`'s bundle (spec 12.3).
+fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd, generation: &Generation) -> Result<HookReply, HookError> {
+    match end {
+        CallEnd::Done { result, record } => match kind {
+            HookKind::Guard if result != "null" => Err(HookError::Failed("a guard returned a value; it can only reject".to_string())),
+            HookKind::Before if result != "null" => {
+                Err(HookError::Failed("a before hook must change record in place and return nothing".to_string()))
+            }
+            HookKind::Before if matches!(operation, Some(Operation::Create | Operation::Update)) => match record {
+                Some(text) => parse_row(&text).map(HookReply::Record).map_err(HookError::Failed),
+                None => Err(HookError::Failed("the record of a create or update hook is not a JSON object".to_string())),
+            },
+            HookKind::Guard | HookKind::Before | HookKind::BeforeCommit => Ok(HookReply::Done),
+        },
+        CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
+            (Some("rejected"), Some(reason)) => Err(HookError::Rejected { reason, message, field }),
+            (Some("rule_denied"), _) => Err(HookError::Denied),
+            (Some("invalid_row"), _) => Err(HookError::InvalidRow { field, message }),
+            _ if stack.is_empty() => Err(HookError::Failed(message)),
+            _ => Err(HookError::Threw { message, stack: generation.map_stack(&stack) }),
+        },
+        CallEnd::OutOfMemory => Err(HookError::OutOfMemory),
+        CallEnd::Timeout(_) => Err(HookError::Timeout),
+        CallEnd::NeverEnds => Err(HookError::Failed("the call awaits a promise that nothing resolves".to_string())),
+        CallEnd::Floating(inner) => result_of(kind, operation, *inner, generation),
+        CallEnd::LoadFailed(reason) => Err(HookError::Failed(format!("the load of the runtime failed: {reason}"))),
+        CallEnd::Recreated(reason) => Err(HookError::Failed(format!("the runtime thread of the session ended: {reason}"))),
+    }
+}
+
+/// A row from the JSON text of a record. Each value is read as `Value::from_json` reads it; the write path then checks
+/// it against its field.
+fn parse_row(text: &str) -> Result<Row, String> {
+    let fields: Map<String, Value> =
+        serde_json::from_str(text).map_err(|error| format!("the record of the hook is not a JSON object: {error}"))?;
+    Ok(fields.into_iter().map(|(name, value)| (name, RowValue::from_json(value))).collect())
+}
+
+fn user_value(user: &User) -> Value {
+    json!({ "id": user.id.as_str(), "role": user.role })
+}
+
+fn row_value(row: Option<&Row>) -> Result<Value, serde_json::Error> {
+    row.map_or(Ok(Value::Null), serde_json::to_value)
+}
+
+/// The context object of a hook call as JSON text (spec sections 9.1 to 9.3; `client/src/server.d.ts`). `db` is added
+/// in the runtime.
+fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
+    let caller = call.origin.caller.as_ref().map_or(Value::Null, user_value);
+    let mut context = Map::new();
+    match &call.input {
+        HookInput::Guard { user, values, old } => {
+            context.insert("user".to_string(), user_value(user));
+            if let Some(values) = values {
+                context.insert("values".to_string(), serde_json::to_value(values)?);
+            }
+            if call.operation != Some(Operation::Create) {
+                context.insert("old".to_string(), row_value(old.as_ref())?);
+            }
+        }
+        HookInput::Before { record, old } => {
+            context.insert("record".to_string(), serde_json::to_value(record)?);
+            if call.operation == Some(Operation::Update) {
+                context.insert("old".to_string(), row_value(old.as_ref())?);
+            }
+            context.insert("user".to_string(), caller);
+        }
+        HookInput::BeforeCommit { changes } => {
+            let changes = changes
+                .iter()
+                .map(|change| -> Result<Value, serde_json::Error> {
+                    Ok(json!({
+                        "operation": change.operation.as_str(),
+                        "id": change.id.as_str(),
+                        "record": row_value(change.record.as_ref())?,
+                        "old": row_value(change.old.as_ref())?,
+                    }))
+                })
+                .collect::<Result<Vec<Value>, serde_json::Error>>()?;
+            context.insert("changes".to_string(), Value::Array(changes));
+            context.insert("user".to_string(), caller);
+        }
+    }
+    serde_json::to_string(&Value::Object(context))
+}

@@ -174,7 +174,7 @@ The function is conservative: a missed build shows old code, and an extra build 
 | Config | `package.json`, `pnpm-lock.yaml`, each `tsconfig*.json`, each `.env*` file in the app root | A new web engine (section 8), then `reload` |
 | Routes | A create or a delete of a `.ts` or `.tsx` file under `app/` (also in a dot directory), each delete under `app/` (it can be of a directory, also one with a dot in its name) | A full build in the same engine, then `reload` |
 | Public | A file under `public/` | The site reads `public/` again, then `reload` |
-| Server | `packages/<p>/schema.ts`, `packages/<p>/server.ts`, each file that the last schema bundles or the last server bundle read (also a bundle that failed; with the governing `tsconfig` and its `extends` chain, and the nearest `package.json` of each file), each path that a relative import of them that found no file would have read, each file of `packages/<p>/migrations/`, a create or a delete of a package directory, a `package.json` or `tsconfig*.json` of the app root or of a package. While the last load of the backend failed: also each create under `packages/` or beside a file that the bundles read | Section 15 |
+| Server | `packages/<p>/schema.ts`, each file under `server/` (part 3a; `packages/<p>/server.ts` before it), each file that the last schema bundles or the last server bundle read (also a bundle that failed; with the governing `tsconfig` and its `extends` chain, and the nearest `package.json` of each file), each path that a relative import of them that found no file would have read, each file of `packages/<p>/migrations/`, a create or a delete of a package directory, a `package.json` or `tsconfig*.json` of the app root or of a package. While the last load of the backend failed: also each create under `packages/` or beside a file that the bundles read | Section 15 |
 | Web | Each other file under the watched roots that is not ignored (below), a file under `public/` too | The web engine gets the path; it ignores a path that is no module |
 | Style | A file under the class-scan directories of Tailwind (5a spec, section 5), a file that the last stylesheet read (`@import` and `url()` targets too, also under `public/`) | Section 12 |
 
@@ -405,6 +405,8 @@ What the developer sees:
 
 The backend is one value: the compiled schemas, the server bundle, the `Database`, the `Hub` and the schema version. `serve` and `dev` make it with the same function, which is the start sequence of `serve` without the web build and without the listener. The HTTP router of `dev` reads the current backend through one shared pointer, so the listener and the port never change.
 
+**With part 3a (the merge of 2026-12-11).** The server code is `server/index.ts` and what it imports (spec 5.1 of part 3), not `packages/<p>/server.ts`: the class Server has each file under `server/` in place of `packages/<p>/server.ts`, and a `server.ts` of a package is a plain file of the package. The backend also holds the pool of the server code and its job runner (spec 7 and 11 of part 3): the "new hooks" of step 4 are a new pool, which loads the new server module before the database opens; a stop stops the runner first, and the next start recovers a run that the stop cut (spec 11.5 of part 3). The load of step 1 checks the generated types of `ferrobase types` and loads the module in a scratch pool, as `build` does; as `build`, it writes nothing in the app (no file appears in the app directory of `dev`), so a stale `server/ferrobase-fields.ts` that server code imports is the error `server_fields_stale` of a failed load. `dev` uses the defaults of the server-code settings, and the `SIGHUP` reload of part 3a is not part of `dev` (it ignores the signal with `sighup_ignored`; a change of a file starts the backend again).
+
 A batch with a Server path runs this procedure after its web task:
 
 1. Evaluate the schemas of core and each package, and build and load the server bundle once in a scratch runtime (the checks of `serve`). A failure: `backend failed`, an `error` of the kind `backend` to each page; the running backend stays.
@@ -419,7 +421,7 @@ What starts again, and what does not:
 
 | Change | Web engine | Backend | Page |
 |---|---|---|---|
-| `packages/<p>/server.ts` or a file that it imports | No (the web build never reads server code) | Starts again | Stays; the sync socket connects again |
+| `server/index.ts` (part 3a) or a file that it imports | No (the web build never reads server code) | Starts again | Stays; the sync socket connects again |
 | A rule in `schema.ts` | A hot update of the modules that import the schema | Starts again; the schema version changes | Reload |
 | A field or a collection in `schema.ts`, no migration | A hot update | Stays, with the old schema; `pending` | Stays; a bar names the command |
 | A new migration file | No | Starts again and applies it | Reload when the schema version changed |

@@ -1,0 +1,493 @@
+//! `Authority` on the write path: the rule steps of `apply` are the three `authorize_*` functions, `can`
+//! (`Database::check`) runs the same functions, and full authority skips each rule but no validation.
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use ferrobase_data::{
+    Authority, CheckOperation, CollectionName, Commit, Database, Op, Options, PackageName, Resume, Row, Schema, User, Value, WriteError,
+    test_id,
+};
+
+#[path = "support/scan.rs"]
+mod scan;
+mod support;
+
+/// `notes`: each rule is "the row's owner is the user"; `pinned` is writable by an admin only. `tags`
+/// has a relation to `notes`, for the relation check.
+const SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "notes": {
+            "fields": {
+                "owner": { "type": "text", "required": true },
+                "title": { "type": "text", "required": true },
+                "pinned": { "type": "bool", "required": true, "default": false, "write": { "_user": { "role": { "_eq": "admin" } } } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "owner": { "_eq": { "_user": "id" } } },
+                "create": { "owner": { "_eq": { "_user": "id" } } },
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
+        "tags": {
+            "fields": {
+                "note": { "type": "relation", "target": "notes", "required": true, "onDelete": "cascade" }
+            },
+            "indexes": [],
+            "rules": {}
+        }
+    }
+}"#;
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+}
+
+fn notes() -> CollectionName {
+    CollectionName::parse("app/notes").unwrap()
+}
+
+fn tags() -> CollectionName {
+    CollectionName::parse("app/tags").unwrap()
+}
+
+fn member(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
+}
+
+fn open_with(dir: &Path, options: Options) -> Database {
+    let db = Database::open(&dir.join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db
+}
+
+fn open(dir: &Path) -> Database {
+    open_with(dir, Options::default())
+}
+
+fn row(pairs: &[(&str, Value)]) -> Row {
+    pairs.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn note(id: &str, owner: &User) -> Row {
+    row(&[("id", text(&test_id(id))), ("owner", text(owner.id.as_str())), ("title", text("a"))])
+}
+
+fn seed(db: &Database, owner: &User, id: &str) {
+    db.write(owner, vec![Op::Insert { collection: notes(), row: note(id, owner) }]).unwrap();
+}
+
+/// The stored row, read with full authority.
+fn stored(db: &Database, id: &str) -> Option<Row> {
+    db.get_record(&Authority::Full, &notes(), &test_id(id).into()).unwrap()
+}
+
+fn op_of(operation: CheckOperation, record: &Row, set: Option<&Row>) -> Op {
+    let id = match record.get("id") {
+        Some(Value::Text(id)) => id.as_str().into(),
+        other => panic!("a record has no id: {other:?}"),
+    };
+    match operation {
+        CheckOperation::Create => Op::Insert { collection: notes(), row: record.clone() },
+        CheckOperation::Update => Op::Update { collection: notes(), id, set: set.cloned().unwrap_or_default() },
+        CheckOperation::Delete => Op::Delete { collection: notes(), id },
+        CheckOperation::Read => panic!("a read has no write"),
+    }
+}
+
+/// What a case checks: a new record, or the stored row of `n1` at the time of the case.
+enum Record {
+    New(Row),
+    Stored,
+}
+
+/// The fixed table: the user, the operation, the record, the changed fields, and the answer.
+fn cases(alice: &User, bob: &User) -> Vec<(User, CheckOperation, Record, Option<Row>, bool)> {
+    let pinned = |flag: bool| {
+        let mut record = note("n3", alice);
+        record.insert("pinned".into(), Value::Bool(flag));
+        record
+    };
+    let set = |pairs: &[(&str, Value)]| Some(row(pairs));
+    vec![
+        (alice.clone(), CheckOperation::Create, Record::New(note("n2", alice)), None, true),
+        (bob.clone(), CheckOperation::Create, Record::New(note("n4", alice)), None, false),
+        (alice.clone(), CheckOperation::Create, Record::New(pinned(true)), None, false),
+        (bob.clone(), CheckOperation::Update, Record::Stored, set(&[("title", text("b"))]), false),
+        // bob cannot read alice's row: the write is `not_found` before the update rule runs (the merged row would pass,
+        // bob would own it). `can` says no.
+        (bob.clone(), CheckOperation::Update, Record::Stored, set(&[("owner", text(bob.id.as_str()))]), false),
+        (alice.clone(), CheckOperation::Update, Record::Stored, set(&[("owner", text(bob.id.as_str()))]), false),
+        (alice.clone(), CheckOperation::Update, Record::Stored, set(&[("pinned", Value::Bool(true))]), false),
+        (alice.clone(), CheckOperation::Update, Record::Stored, set(&[("title", text("c"))]), true),
+        (bob.clone(), CheckOperation::Delete, Record::Stored, None, false),
+        (alice.clone(), CheckOperation::Delete, Record::Stored, None, true),
+    ]
+}
+
+/// `can` gives the answer that the write then proves, and the answer of the table, for each case.
+#[test]
+fn check_agrees_with_the_write_for_each_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (alice, bob) = (member("alice"), member("bob"));
+    seed(&db, &alice, "n1");
+    let mut seen = 0;
+    for (user, operation, record, set, expected) in cases(&alice, &bob) {
+        let record = match record {
+            Record::New(row) => row,
+            Record::Stored => stored(&db, "n1").expect("n1 is stored"),
+        };
+        let answer = db.check(&user, operation, &notes(), &record, set.as_ref()).unwrap();
+        assert_eq!(answer, expected, "{operation:?} {set:?}: can");
+        let written = db.write(&user, vec![op_of(operation, &record, set.as_ref())]);
+        // A row that the user cannot read is `not_found` (no existence oracle); a row that the user can read and
+        // may not write is `rule_denied`.
+        let readable = db.check(&user, CheckOperation::Read, &notes(), &record, None).unwrap();
+        match written {
+            Ok(_) => assert!(answer, "{operation:?} passed but can said no"),
+            Err(error) if error.code() == "rule_denied" => {
+                assert!(!answer, "{operation:?} was denied but can said yes");
+                assert!(readable || operation == CheckOperation::Create, "{operation:?}: rule_denied for a row that the user cannot read");
+            }
+            Err(error) if error.code() == "not_found" => {
+                assert!(!answer, "{operation:?} was not found but can said yes");
+                assert!(!readable && operation != CheckOperation::Create, "{operation:?}: not_found for a row that the user can read");
+            }
+            Err(other) => panic!("{other}"),
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 10, "each case ran");
+}
+
+#[test]
+fn check_of_a_read_runs_the_read_rule_and_a_missing_rule_is_no() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (alice, bob) = (member("alice"), member("bob"));
+    seed(&db, &alice, "n1");
+    let record = note("n1", &alice);
+    assert!(db.check(&alice, CheckOperation::Read, &notes(), &record, None).unwrap());
+    assert!(!db.check(&bob, CheckOperation::Read, &notes(), &record, None).unwrap());
+    // `tags` has no rule: each operation is no, also on a stored row.
+    let tag = row(&[("id", text(&test_id("t1"))), ("note", text(&test_id("n1")))]);
+    db.write_as(&Authority::Full, vec![Op::Insert { collection: tags(), row: tag.clone() }]).unwrap();
+    for operation in [CheckOperation::Read, CheckOperation::Create, CheckOperation::Update, CheckOperation::Delete] {
+        assert!(!db.check(&alice, operation, &tags(), &tag, None).unwrap(), "{operation:?}");
+    }
+}
+
+#[test]
+fn check_of_an_update_without_set_runs_the_rule_on_the_stored_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (alice, bob) = (member("alice"), member("bob"));
+    seed(&db, &alice, "n1");
+    let record = note("n1", &alice);
+    assert!(db.check(&alice, CheckOperation::Update, &notes(), &record, None).unwrap());
+    assert!(!db.check(&bob, CheckOperation::Update, &notes(), &record, None).unwrap());
+}
+
+#[test]
+fn check_of_an_unknown_collection_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let other = CollectionName::parse("app/other").unwrap();
+    let error = db.check(&member("alice"), CheckOperation::Read, &other, &note("n1", &member("alice")), None).unwrap_err();
+    assert_eq!(error.code(), "unknown_collection");
+}
+
+#[test]
+fn full_authority_skips_the_row_rule_and_the_field_write_rules_and_keeps_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (alice, bob) = (member("alice"), member("bob"));
+    // The create rule refuses each row for the system (it is no user), and `pinned` needs an admin.
+    let mut first = note("n1", &bob);
+    first.insert("pinned".into(), Value::Bool(true));
+    db.write_as(&Authority::Full, vec![Op::Insert { collection: notes(), row: first }]).unwrap();
+    let n1 = stored(&db, "n1").unwrap();
+    assert_eq!((n1["owner"].clone(), n1["pinned"].clone()), (text(bob.id.as_str()), Value::Bool(true)));
+    // The update and delete rules: alice is not the owner.
+    let set = row(&[("owner", text(alice.id.as_str())), ("pinned", Value::Bool(false))]);
+    db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: test_id("n1").into(), set }]).unwrap();
+    assert_eq!(stored(&db, "n1").unwrap()["owner"], text(alice.id.as_str()));
+    // A collection with no rule at all.
+    let tag = row(&[("id", text(&test_id("t1"))), ("note", text(&test_id("n1")))]);
+    db.write_as(&Authority::Full, vec![Op::Insert { collection: tags(), row: tag }]).unwrap();
+    db.write_as(&Authority::Full, vec![Op::Delete { collection: notes(), id: test_id("n1").into() }]).unwrap();
+    assert_eq!(stored(&db, "n1"), None);
+
+    // Validation stays: a wrong type, a change of id.
+    let mut wrong = note("n2", &bob);
+    wrong.insert("title".into(), Value::Int(5));
+    let error = db.write_as(&Authority::Full, vec![Op::Insert { collection: notes(), row: wrong }]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row", "{error}");
+    seed(&db, &alice, "n3");
+    let set = row(&[("id", text(&test_id("n9")))]);
+    let error = db.write_as(&Authority::Full, vec![Op::Update { collection: notes(), id: test_id("n3").into(), set }]).unwrap_err();
+    assert_eq!(error.code(), "invalid_row", "{error}");
+}
+
+/// Full authority skips the rules only: a missing required field, an unknown field, a relation to no
+/// row, an id that is taken, an unknown collection and a missing row are refused as for a user.
+#[test]
+fn full_authority_keeps_each_check_of_the_schema_and_of_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let alice = member("alice");
+    seed(&db, &alice, "n1");
+    let full = |op: Op| db.write_as(&Authority::Full, vec![op]).unwrap_err();
+    let missing = row(&[("id", text(&test_id("n2"))), ("owner", text(alice.id.as_str()))]);
+    assert_eq!(full(Op::Insert { collection: notes(), row: missing }).code(), "invalid_row");
+    let mut unknown_field = note("n2", &alice);
+    unknown_field.insert("colour".into(), text("red"));
+    assert_eq!(full(Op::Insert { collection: notes(), row: unknown_field }).code(), "invalid_row");
+    let dangling = row(&[("id", text(&test_id("t1"))), ("note", text(&test_id("n9")))]);
+    let error = full(Op::Insert { collection: tags(), row: dangling });
+    // The relation check names the field; the foreign key of SQLite behind it does not.
+    assert_eq!(error.code(), "invalid_row");
+    assert!(error.to_string().contains("field \"note\""), "{error}");
+    assert_eq!(full(Op::Insert { collection: notes(), row: note("n1", &alice) }).code(), "conflict");
+    let other = CollectionName::parse("app/other").unwrap();
+    assert_eq!(full(Op::Insert { collection: other, row: note("n2", &alice) }).code(), "unknown_collection");
+    assert_eq!(full(Op::Delete { collection: notes(), id: test_id("n9").into() }).code(), "not_found");
+    let bad_id = row(&[("id", text("not-a-ulid")), ("owner", text(alice.id.as_str())), ("title", text("a"))]);
+    assert_eq!(full(Op::Insert { collection: notes(), row: bad_id }).code(), "invalid_row");
+}
+
+/// A write with full authority is a commit as a client's write is: `on_commit` gets its change, and a
+/// client's delta after the earlier number has the row.
+#[test]
+fn a_full_authority_write_is_a_commit_that_clients_see() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits: Arc<Mutex<Vec<Arc<Commit>>>> = Arc::default();
+    let sink = commits.clone();
+    let on_commit = Box::new(move |commit: Arc<Commit>| sink.lock().unwrap().push(commit));
+    let db = open_with(dir.path(), Options { on_commit, ..Options::default() });
+    let alice = member("alice");
+    let before = db.seq().unwrap();
+    let seq = db.write_as(&Authority::Full, vec![Op::Insert { collection: notes(), row: note("n1", &alice) }]).unwrap();
+    assert_eq!(seq, before + 1);
+    let commits = commits.lock().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].seq, seq);
+    assert_eq!(commits[0].changes.len(), 1);
+    assert_eq!(commits[0].changes[0].new.as_ref().map(|row| row["id"].clone()), Some(text(&test_id("n1"))));
+    let Resume::Delta(delta) = db.query_delta(&alice, &notes(), None, before).unwrap() else { panic!("a delta") };
+    assert_eq!(delta.rows.len(), 1);
+    assert_eq!(delta.seq, seq);
+}
+
+#[test]
+fn a_user_authority_write_is_the_write_of_that_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let (alice, bob) = (member("alice"), member("bob"));
+    let error = db.write_as(&Authority::User(bob.clone()), vec![Op::Insert { collection: notes(), row: note("n1", &alice) }]).unwrap_err();
+    assert_eq!(error, WriteError::RuleDenied { collection: notes(), op: "create" });
+    db.write_as(&Authority::User(alice.clone()), vec![Op::Insert { collection: notes(), row: note("n1", &alice) }]).unwrap();
+    assert_eq!(Authority::User(alice.clone()).user(), Some(&alice));
+    assert_eq!(Authority::Full.user(), None);
+}
+
+/// The text of the top-level function `name` in `source` (private or `pub(crate)`): from `fn name(` to the first
+/// line that is `}`.
+fn function_text<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = [format!("\nfn {name}("), format!("\npub(crate) fn {name}(")]
+        .iter()
+        .find_map(|head| source.find(head.as_str()))
+        .unwrap_or_else(|| panic!("no fn {name}"));
+    let end = source[start..].find("\n}\n").unwrap_or_else(|| panic!("fn {name} has no end"));
+    &source[start..start + end]
+}
+
+/// A source test: `apply` calls the three `authorize_*` functions and no rule check of its own.
+#[test]
+fn apply_has_no_rule_call_of_its_own() {
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/database.rs")).unwrap();
+    let apply = function_text(&source, "apply");
+    assert!(apply.len() > 500, "the text of apply is found: {} bytes", apply.len());
+    for call in ["authorize_insert(", "authorize_update(", "authorize_delete("] {
+        assert!(apply.contains(call), "apply calls {call}");
+    }
+    for call in ["allow(", "check_field_writes(", "rule_passes(", "update_changes(", "insert_changes("] {
+        assert!(!apply.contains(call), "apply has its own {call}");
+    }
+}
+
+/// How a public entry of the crate that can reach rows is bound to the rules.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Bound {
+    /// It takes `&Authority`.
+    Authority,
+    /// It takes `user: &User`, and the rules of that user apply (decision D4).
+    User,
+    /// It reads or writes with no rule, by design; the text says why.
+    Unruled(&'static str),
+    /// It reads no row of a collection.
+    NoRows,
+    /// It opens a transaction and returns its handle: each request on the handle carries its own authority
+    /// (`TxRequest`), as a request of a hook does.
+    Requests,
+}
+
+/// Each public entry that the scan finds (`support/scan.rs`), by module path and name, with how it is bound
+/// to the rules. A new entry fails `each_public_row_access_takes_an_authority` until it is in this table.
+const ENTRIES: &[(&str, Bound)] = &[
+    ("database::Database::open", Bound::NoRows),
+    (
+        "database::Database::with_writer",
+        Bound::Unruled("the migration runner and set-up: the raw writer connection, with capture off; not for serving clients"),
+    ),
+    ("database::Database::query", Bound::User),
+    ("database::Database::query_window", Bound::User),
+    ("database::Database::query_ordered", Bound::User),
+    ("database::Database::query_aggregate", Bound::User),
+    ("database::Database::query_ids", Bound::User),
+    ("database::Database::query_window_ids", Bound::User),
+    ("database::Database::query_expanded", Bound::User),
+    ("database::Database::expand_rows", Bound::User),
+    ("database::Database::query_keys", Bound::User),
+    ("database::Database::query_keys_expanded", Bound::User),
+    ("database::Database::query_delta", Bound::User),
+    ("database::Database::query_window_delta", Bound::User),
+    ("database::Database::query_delta_expanded", Bound::User),
+    ("database::Database::query_keys_delta", Bound::User),
+    ("database::Database::query_keys_delta_expanded", Bound::User),
+    ("database::Database::write", Bound::User),
+    ("database::Database::write_keyed", Bound::User),
+    (
+        "database::Database::stored_answer",
+        Bound::Unruled("reads `_writes` only (the stored answer of the user's own write key), a table of the server"),
+    ),
+    (
+        "database::Database::store_refusal_for",
+        Bound::Unruled("writes `_writes` only (a refusal under the user's own write key), a table of the server"),
+    ),
+    ("database::Database::write_as", Bound::Authority),
+    ("database::Database::write_unless_gone", Bound::Authority),
+    // A run again of a job write gets the answer that its key stores: the records as the first run got them (plan 2, 2B).
+    ("database::Database::write_job_unless_gone", Bound::Authority),
+    (
+        "database::Database::job_answers_hold",
+        Bound::Unruled(
+            "reads `_writes` only (the stored answers of the job keys of one job, for the ids of their records), a table of the server",
+        ),
+    ),
+    (
+        "database::Database::stored_job_answer",
+        Bound::Unruled(
+            "reads `_writes` only (the stored answer of a job key; the authority is part of the key's hash), a table of the server",
+        ),
+    ),
+    (
+        "database::Database::stored_job_transaction",
+        Bound::Unruled("reads `_writes` only (the stored result of a `db.transaction` of a job run), a table of the server"),
+    ),
+    (
+        "database::Database::store_job_refusal",
+        Bound::Unruled("writes `_writes` only (a refusal of a guard under a job key), a table of the server"),
+    ),
+    ("database::Database::write_keyed_with", Bound::Authority),
+    (
+        "database::Database::sql",
+        Bound::Unruled("raw SQL of server code: full authority only (spec 6.5), under the authorizer; `db.as(user).sql` does not exist"),
+    ),
+    (
+        "database::Database::sql_unless_gone",
+        Bound::Unruled("`sql` with the claim of a call (spec 8.9): full authority only, under the authorizer"),
+    ),
+    ("tx::Database::transaction", Bound::Requests),
+    ("authority::Database::check", Bound::User),
+    ("server_read::Database::get_record", Bound::Authority),
+    ("server_read::Database::find_records", Bound::Authority),
+    ("server_read::Database::stored_rows", Bound::User),
+    ("database::Database::schema", Bound::NoRows),
+    ("database::Database::close", Bound::NoRows),
+    ("database::Database::wait_for_writer_end", Bound::NoRows),
+    // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
+    ("database::Database::enqueue_job", Bound::NoRows),
+    ("database::Database::job_wake", Bound::NoRows),
+    // The commands of the job runner read and write `_jobs` only (plan 2, Task 3).
+    ("database::Database::claim_job", Bound::NoRows),
+    ("database::Database::end_job", Bound::NoRows),
+    ("database::Database::recover_jobs", Bound::NoRows),
+    ("database::Database::next_job_at", Bound::NoRows),
+    ("database::Database::clock", Bound::NoRows),
+    ("database::Database::kill_writer_for_tests", Bound::NoRows),
+    ("database::Database::stop_unclean_for_tests", Bound::NoRows),
+    ("database::Database::script_reads_for_tests", Bound::NoRows),
+    (
+        "database::Database::read_for_tests",
+        Bound::Unruled("test support only (feature `test-support`): a raw read on a reader connection, as each read runs"),
+    ),
+    ("database::Database::seq", Bound::NoRows),
+    ("database::Database::database_id", Bound::NoRows),
+    ("database::Database::horizon", Bound::NoRows),
+    ("database::Database::raise_horizon", Bound::NoRows),
+    ("database::Database::drop", Bound::NoRows),
+    ("database::Database::trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
+    ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
+    // Part 1d (the merge of 2026-12-11): the search reads take the user, as the other reads of a client do.
+    ("database::search_read::Database::search", Bound::User),
+    ("database::search_read::Database::search_window", Bound::User),
+    ("database::search_read::Database::search_window_ids", Bound::User),
+    ("database::Database::writer_watch", Bound::NoRows),
+    ("database::Database::now_ms", Bound::NoRows),
+    ("database::Database::open_connections", Bound::NoRows),
+    ("database::Database::shutdown", Bound::NoRows),
+    (
+        "connection::open",
+        Bound::Unruled("opens a raw connection for the migration commands and the writer and readers; not for serving clients"),
+    ),
+    ("connection::open_with_flags", Bound::Unruled("opens a raw connection (read only for the shape checks); not for serving clients")),
+    ("connection::open_in_memory", Bound::Unruled("opens a scratch connection that holds no row of the app")),
+    (
+        "authorizer::install",
+        Bound::Unruled("sets the layers of the authorizer chain of a connection: it reads and writes no row, it can only refuse more"),
+    ),
+    ("search::indexed_tables", Bound::NoRows),
+    (
+        "search::rebuild_index",
+        Bound::Unruled("`ferrobase data reindex` and migrations: fills an index from its own table, on a raw connection"),
+    ),
+    ("search::index_is_intact", Bound::Unruled("the integrity check of an index, on a raw connection; it returns no row")),
+];
+
+/// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an
+/// authority or a user, except the entries that the table names and justifies. A signature test over the
+/// scan of `support/scan.rs` (each `src` file, sub-directories too): each method of `Database` (any
+/// qualifier, any impl header, trait impls too) and each other public function whose signature names
+/// `Database`, `Connection`, `Transaction` or `Collection` must be in `ENTRIES` under its module path and
+/// name, and its signature must hold what the table says.
+#[test]
+fn each_public_row_access_takes_an_authority() {
+    let found = scan::scan_crate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let unlisted: Vec<&scan::Entry> = found.iter().filter(|entry| !ENTRIES.iter().any(|(key, _)| *key == entry.key)).collect();
+    assert!(unlisted.is_empty(), "public entries that are not in ENTRIES:\n{unlisted:#?}");
+    for entry in &found {
+        let Some((_, bound)) = ENTRIES.iter().find(|(key, _)| *key == entry.key) else { continue };
+        let signature = &entry.signature;
+        match bound {
+            Bound::Authority => assert!(signature.contains("authority: &Authority"), "{}: {signature}", entry.key),
+            Bound::User => assert!(signature.contains("user: &User"), "{}: {signature}", entry.key),
+            Bound::Unruled(why) => assert!(!why.is_empty()),
+            Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{}: {signature}", entry.key),
+            Bound::Requests => {
+                assert!(signature.contains("-> Result<TxHandle,") && !signature.contains("Vec<Op>"), "{}: {signature}", entry.key);
+            }
+        }
+    }
+    for (listed, _) in ENTRIES {
+        assert!(found.iter().any(|entry| entry.key == *listed), "{listed} is in ENTRIES and not in the crate");
+    }
+}

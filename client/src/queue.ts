@@ -105,6 +105,14 @@ export interface QueueEntry {
 
 export type AnswerKind = 'refusal' | 'transient' | 'rate'
 
+/** The refusal of a queued write: the code and message, and the field and the app's reason when the server gave them. */
+export interface Refusal {
+    code: string
+    message: string
+    field?: string
+    reason?: string
+}
+
 /** `rate_limited` is `rate`; the codes of `TRANSIENT_CODES` are `transient`; every other code is a refusal. */
 export function answerKind(code: string): AnswerKind {
     if (code === 'rate_limited') return 'rate'
@@ -172,7 +180,7 @@ export interface QueueCore {
      */
     clearOlder(entry: QueueEntry, adopted: (entries: QueueEntry[]) => void): Promise<void>
     /** Removes the entry from the store; with `refusal`, adds the refused write and calls `onRefused` after the store has it, then `onRefusedDropped` for each write that the store deleted. Never rejects: a failure is reported one time as `queue_storage`, and the entry leaves the status (the store keeps it for the next start). */
-    settle(entry: QueueEntry, refusal: { code: string; message: string } | null): Promise<void>
+    settle(entry: QueueEntry, refusal: Refusal | null): Promise<void>
     /** Stores the limits of a `ready` when they differ from the stored ones. */
     limitsFromReady(limits: StoredLimits): void
     setStalled(stalled: QueueStatus['stalled']): void
@@ -318,7 +326,7 @@ export function createQueue(deps: QueueDeps): QueueCore {
         return undefined
     }
 
-    function refusalFor(entry: QueueEntry, refusal: { code: string; message: string }): RefusedWrite {
+    function refusalFor(entry: QueueEntry, refusal: Refusal): RefusedWrite {
         let ops: RefusedWrite['ops'] = []
         try {
             const parsed: unknown = JSON.parse(entry.ops)
@@ -326,7 +334,10 @@ export function createQueue(deps: QueueDeps): QueueCore {
         } catch {
             ops = []
         }
-        return { key: entry.key, ops, code: refusal.code, message: refusal.message, createdAt: entry.createdAt, refusedAt: now() }
+        const refused: RefusedWrite = { key: entry.key, ops, code: refusal.code, message: refusal.message, createdAt: entry.createdAt, refusedAt: now() }
+        if (refusal.field !== undefined) refused.field = refusal.field
+        if (refusal.reason !== undefined) refused.reason = refusal.reason
+        return refused
     }
 
     const api: WriteQueue = {

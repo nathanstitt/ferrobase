@@ -7,7 +7,9 @@ use rquickjs::{
     context::intrinsic::{Eval, Json, MapSet, Promise, Proxy, RegExp, RegExpCompiler},
 };
 
-use crate::{LoadError, Thrown, describe, limited_runtime};
+use crate::LoadError;
+use crate::error::{Thrown, describe};
+use crate::runtime::limited_runtime;
 
 /// The largest JSON text that `evaluate_pure` returns: 8 MiB.
 pub const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;

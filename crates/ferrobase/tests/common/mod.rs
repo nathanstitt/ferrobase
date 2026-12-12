@@ -3,15 +3,16 @@
 use std::{
     io::{BufRead, BufReader, Read},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::OnceLock,
 };
 
-use ferrobase_sync::test_support::test_id;
+use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 
 pub const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
-/// A running server; dropping it stops the process.
+/// A running server; dropping it stops the process in order (SIGTERM), as an operator does, so that the next
+/// start keeps the database id. A test that needs a stop that is not clean kills `child` itself.
 pub struct Server {
     pub child: Child,
     pub url: String,
@@ -25,9 +26,80 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // A child that a test has waited for already: its pid can belong to another process now.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let sent = i32::try_from(self.child.id())
+                .ok()
+                .map(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM));
+            if !matches!(sent, Some(Ok(()))) {
+                let _ = self.child.kill();
+            }
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(message) = wait_guarded(&mut self.child)
+            && !std::thread::panicking()
+        {
+            panic!("{message}");
+        }
     }
+}
+
+/// Waits for the end of `child`. A child that has not ended after `HANG_GUARD` (the guard of the tests of this
+/// workspace) is killed, and the result is an error that says so: a change that stops SIGTERM from ending `serve`
+/// fails the test run with its cause, and does not hang it. The guard is no bound on the time of a stop: a child that
+/// ends, ends the wait at once, and no test asserts how long a stop took.
+///
+/// # Errors
+///
+/// The child did not end within the guard, or the wait failed.
+pub fn wait_guarded(child: &mut Child) -> Result<ExitStatus, String> {
+    let pid = child.id();
+    let (sent, ended) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = sent.send(child.wait());
+        });
+        match ended.recv_timeout(HANG_GUARD) {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(error)) => Err(format!("the wait for the server failed: {error}")),
+            Err(_) => {
+                // The stacks of each thread, before the kill: they name the step of the stop that waits.
+                let stacks = thread_stacks(pid);
+                // The waiting thread has not reaped the child, so the pid is still the child's. The kill ends the wait
+                // of that thread, and the scope joins it.
+                #[cfg(unix)]
+                if let Ok(pid) = i32::try_from(pid) {
+                    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+                }
+                Err(format!("the server (pid {pid}) did not end within {HANG_GUARD:?} after its stop; it was killed\nstacks:\n{stacks}"))
+            }
+        }
+    })
+}
+
+/// The stacks of each thread of the process `pid`: `sample` on macOS; `eu-stack`, else `gdb`, on Linux. The text says
+/// so when no tool ran.
+fn thread_stacks(pid: u32) -> String {
+    let pid = pid.to_string();
+    let tools: Vec<(&str, Vec<&str>)> = if cfg!(target_os = "macos") {
+        vec![("sample", vec![pid.as_str(), "1"])]
+    } else {
+        vec![("eu-stack", vec!["-p", pid.as_str()]), ("gdb", vec!["-batch", "-ex", "thread apply all bt", "-p", pid.as_str()])]
+    };
+    let mut tried = Vec::new();
+    for (tool, args) in tools {
+        match Command::new(tool).args(&args).stdin(Stdio::null()).output() {
+            Ok(output) if output.status.success() => return String::from_utf8_lossy(&output.stdout).into_owned(),
+            Ok(output) => tried.push(format!("{tool}: {}: {}", output.status, String::from_utf8_lossy(&output.stderr))),
+            Err(error) => tried.push(format!("{tool}: {error}")),
+        }
+    }
+    format!("no stacks: {}", tried.join("; "))
 }
 
 /// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no
@@ -52,10 +124,21 @@ pub fn dev_users() -> [String; 4] {
     ["--dev-user".into(), test_id("alice"), "--dev-user".into(), test_id("bob")]
 }
 
-/// `serve` of `app` on `data`, port 0, with the insecure flag and the dev users.
+/// `serve` of `app` on `data`, port 0, with the insecure flag, the dev users, and `--test-held-limits`: no limit of a
+/// hook, a call or the queue comes by real time, so that a test does not depend on the load of the machine (a `before`
+/// hook of the example app has the record limit of 100 ms).
 pub fn serve_command(app: &Path, data: &Path) -> Command {
-    let mut command =
-        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
+    let mut command = ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        "0",
+        "--insecure-dev-auth",
+        "--test-held-limits",
+    ]);
     command.args(dev_users());
     command
 }
@@ -111,13 +194,15 @@ pub fn start_app_with(app: &Path, data: &Path, more: &[&str]) -> Server {
     Server { child, url: ready["url"].as_str().unwrap().to_string() }
 }
 
-/// A copy of the whole example app but its `node_modules` and build output, for a test that changes a file.
+/// A copy of the whole example app but its `node_modules`, its build output and its `vite.config.ts`, for a test
+/// that changes a file. Ferrobase does not read `vite.config.ts`, and with it each build of the copy (and each
+/// start of a server on it) gives the warning `vite_config_ignored`.
 pub fn example_copy() -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == "node_modules" || name == "dist" {
+        if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
             continue;
         }
         if entry.path().is_dir() {

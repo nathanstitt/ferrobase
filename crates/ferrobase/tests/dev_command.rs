@@ -335,7 +335,8 @@ async fn a_route_that_does_not_compile_gives_the_failed_event_and_an_error_line(
     };
     assert_eq!(failed["changed"], json!([]), "{failed}");
     assert_eq!(failed["errors"][0]["file"], "app/about.tsx", "{failed}");
-    server.wait_stderr(|line| line.contains("error: app/about.tsx:") && line.contains("code=syntax_error"));
+    // The text log format quotes each text field (`log_format.rs`).
+    server.wait_stderr(|line| line.contains("error: app/about.tsx:") && line.contains("code=\"syntax_error\""));
 }
 
 #[test]

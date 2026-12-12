@@ -2,7 +2,7 @@
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
 //! builds, migrates and serves it; `dev` serves it for development and builds it again when a file
 //! changes; `migrate` writes, checks, lists and reverses migrations; `schema print`
-//! prints a compiled schema.
+//! prints a compiled schema; `types` writes the generated type files of the server code.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
 //! (`migrate generate`). `build` and `build-native` print their result, also a failure, by their own
@@ -24,7 +24,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app into a directory, and build and check the schemas and the server code.
+    /// Build the web app and the server bundle (server/index.js, never served) into a directory, and build and
+    /// check the schemas and the server code.
     ///
     /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
     /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`, `reactCompiler`). Progress, warnings,
@@ -167,9 +168,11 @@ enum Command {
         /// (the maps of a prebuilt directory are those that its build.json lists).
         #[arg(long, conflicts_with = "prebuilt")]
         source_maps: bool,
-        /// Serve the web app from this directory (made by `ferrobase build`) and build none. It covers the web
-        /// output only: --app is still read for the schema and the server code. The directory must match
-        /// its build.json exactly, or the server does not start. The server writes nothing there.
+        /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`) and build
+        /// none into it. --app is still read for the schema and the migrations.
+        /// The directory must match its
+        /// build.json exactly, or the server does not start. The server writes nothing there. Without it, the
+        /// build goes to <data>/build.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
         /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer
@@ -208,6 +211,39 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
+        /// The ceiling of the WAL file of the database, in MiB (at least 1). While a long read holds the WAL and the
+        /// file grows above it, the server stops the reads that run (a client sends them again), and SQLite cuts the
+        /// file back to it.
+        #[arg(long, value_name = "MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
+        wal_ceiling_mb: u64,
+        /// The limits of server code: the runtimes, the hooks and the jobs. Boxed: 25 options in place make the other
+        /// commands as large.
+        #[command(flatten)]
+        server_code: Box<ferrobase::ServerCodeFlags>,
+        /// The format of the log on stderr: text (one line for each event) or json (one object for each event, with
+        /// the current span and the span list). The ready line on stdout does not change.
+        #[arg(long, value_enum, default_value_t = ferrobase::LogFormat::Text)]
+        log_format: ferrobase::LogFormat,
+        /// A test setting (feature `test-support`): after the database opened, the start waits for a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_start: bool,
+        /// A test setting (feature `test-support`): after the ready line, a line on stdin makes the writer panic.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_kill_writer: bool,
+        /// A test setting (feature `test-support`): no limit of a hook, a call or the queue comes by real time.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
+        /// A test setting (feature `test-support`): each job run waits before the end of its row, until a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_job_ends: bool,
+        /// A test setting (feature `test-support`): the main thread panics at the stop signal.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_panic_at_stop: bool,
         /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
         /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
         /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
@@ -265,6 +301,18 @@ enum Command {
     Migrate {
         #[command(subcommand)]
         command: MigrateCommand,
+    },
+    /// Write the generated type files of the server code: server/ferrobase-env.d.ts (the schemas for the
+    /// declarations of `ferrobase:server`) and server/ferrobase-fields.ts (the field references of each
+    /// collection). Run it after a change of a schema.ts.
+    ///
+    /// The command writes only a file whose content differs, and makes the directory server/ when it is absent.
+    /// Stdout holds each path that it wrote, one on each line; nothing when the files were current. Exit 0: done.
+    /// Exit 1: the app does not load, or a file cannot be written. Exit 2: a usage error.
+    Types {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
     },
     /// Print a compiled schema.
     Schema {
@@ -566,26 +614,73 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } | Command::Ota { .. } => {
-                "warn"
-            }
+            Command::Migrate { .. }
+            | Command::Schema { .. }
+            | Command::Data { .. }
+            | Command::Fingerprint { .. }
+            | Command::Types { .. }
+            | Command::Ota { .. } => "warn",
+        }
+    }
+
+    /// The log format: `serve --log-format`; text for the other commands.
+    fn log_format(&self) -> ferrobase::LogFormat {
+        match self {
+            Command::Serve { log_format, .. } => *log_format,
+            _ => ferrobase::LogFormat::Text,
         }
     }
 }
 
 /// Logs go to stderr: stdout carries only the JSON ready line of `serve`, or the result of a command.
 /// `RUST_LOG` sets the filter (for example `RUST_LOG=debug`); the default is `default` (see
-/// `Command::default_log_filter`). A span's fields (a build's duration, a write's result) show on the
-/// line that closes it.
-fn init_tracing(default: &str) {
+/// `Command::default_log_filter`).
+///
+/// Text: one line for each event; a span's fields (a build's duration, a write's result) show on the line that closes
+/// it. JSON (spec 12.2 item 7): one object for each event, with the current span and the span list, and one object at
+/// the end of each span with its fields. Each span of Ferrobase passes the filter, so that an event has the fields of
+/// its spans also when `RUST_LOG` names only the target of the event.
+///
+/// A write to stderr that fails (a log pipe whose reader ended) loses its line and nothing else: the subscriber's own
+/// report of the failure (`log_internal_errors`) is off, because it is an `eprintln!` into the same broken stderr,
+/// which panics on the thread that logged (the open failure of Task 8: the line of the stop panicked on the main thread).
+fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     use std::io::IsTerminal;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::{Layer, filter::FilterExt};
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default));
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(filter)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .init();
+    match format {
+        ferrobase::LogFormat::Text => tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .log_internal_errors(false)
+            .with_ansi(std::io::stderr().is_terminal())
+            // The message of server code is a quoted field, never the bare message of a line (`log_format`).
+            .fmt_fields(ferrobase::log_format::LogFields)
+            .with_env_filter(filter)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .init(),
+        ferrobase::LogFormat::Json => {
+            let spans = tracing_subscriber::filter::filter_fn(is_span);
+            let layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_current_span(true)
+                .with_span_list(true)
+                // The same span events as the text format: the end of a span is an object with its fields
+                // (`duration_us`, `outcome`), which the span records at its end (review 6 of 3a, item 1).
+                .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+                .with_writer(std::io::stderr)
+                .log_internal_errors(false)
+                .with_filter(filter.or(spans));
+            tracing_subscriber::registry().with(layer).init();
+        }
+    }
+}
+
+/// The filter that lets each span of Ferrobase pass, in the JSON format. The spans of other crates (the trace spans of
+/// the bundler) stay under `RUST_LOG`: each span that passes writes one object at its end.
+fn is_span(meta: &tracing::Metadata<'_>) -> bool {
+    meta.is_span() && meta.target().starts_with("ferrobase")
 }
 
 /// Why `serve` and `dev` refuse to start with no `--insecure-dev-auth`.
@@ -645,7 +740,35 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
+/// The storage settings of `--wal-ceiling-mb`.
+fn storage_settings(wal_ceiling_mb: u64) -> ferrobase::StorageSettings {
+    ferrobase::StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
+}
+
+/// A test step at the first step of `main` (feature `test-support`): with `FERROBASE_TEST_HOLD_MAIN` set, the process
+/// writes one line to stderr and waits for a line on stdin, so that a test can send a signal there.
+#[cfg(feature = "test-support")]
+fn hold_at_the_first_step() {
+    if std::env::var_os("FERROBASE_TEST_HOLD_MAIN").is_some() {
+        eprintln!("held at the first step of main");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
 fn main() -> ExitCode {
+    // The first step: the runtime and the handler of SIGHUP, before the arguments and the log (review 7 of 3a, item
+    // 7). From here on a SIGHUP never ends the process: `serve` reloads after it is ready, each other command ignores
+    // it with a log line.
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: the async runtime did not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let caught = runtime.block_on(async { ferrobase::catch_hangups() });
+    #[cfg(feature = "test-support")]
+    hold_at_the_first_step();
     let cli = Cli::parse();
     if let Some((false, dev_user)) = cli.command.dev_auth()
         && !dev_user.is_empty()
@@ -663,22 +786,32 @@ fn main() -> ExitCode {
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
     }
-    // Before the runtime starts: a platform to build needs the compiler, as `build-native` does.
+    // Before the command runs: a platform to build needs the compiler, as `build-native` does.
     if let Command::Serve { native, prebuilt_native, .. } = &cli.command
         && let Some(text) = ferrobase::ota::compiler_refusal(native, prebuilt_native, ferrobase::hermesc::embedded().is_some())
     {
         eprintln!("error: {text}");
         return ExitCode::from(2);
     }
-    init_tracing(cli.command.default_log_filter());
+    init_tracing(cli.command.default_log_filter(), cli.command.log_format());
+    if let Err(error) = caught {
+        // `serve` tries again at its start, and fails there when it cannot catch the signal.
+        tracing::warn!(error = %error, "the first step could not catch SIGHUP");
+    }
+    if !matches!(cli.command, Command::Serve { .. }) {
+        runtime.spawn(ferrobase::ignore_hangups());
+    }
     let json = cli.command.json();
-    let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
-        let result = runtime.block_on(run(cli.command));
-        // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
-        // this gives it a short time and then ends the process.
-        runtime.shutdown_timeout(std::time::Duration::from_millis(200));
-        result
-    });
+    // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop
+    // waits with no limit for each blocking task, and `serve` has one (the wait on the end of the writer) that only a
+    // closed database ends. The runtime then ends as after a command, below.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command))));
+    // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
+    // it a short time and then ends the process.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    let Ok(result) = result else {
+        return ExitCode::FAILURE;
+    };
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);
@@ -792,6 +925,19 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
+            wal_ceiling_mb,
+            server_code,
+            log_format: _,
+            #[cfg(feature = "test-support")]
+            test_hold_start,
+            #[cfg(feature = "test-support")]
+            test_kill_writer,
+            #[cfg(feature = "test-support")]
+            test_held_limits,
+            #[cfg(feature = "test-support")]
+            test_hold_job_ends,
+            #[cfg(feature = "test-support")]
+            test_panic_at_stop,
             native,
             native_channel,
             prebuilt_native,
@@ -821,7 +967,22 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 prebuilt: prebuilt_native,
                 allow_plain_js: ota_allow_plain_js,
             };
-            let settings = ferrobase::Settings { retention, sync, native };
+            let settings = ferrobase::Settings {
+                retention,
+                sync,
+                storage: storage_settings(wal_ceiling_mb),
+                server_code: server_code.settings()?,
+                native,
+                #[cfg(feature = "test-support")]
+                test: ferrobase::TestSeams {
+                    hold_start: test_hold_start,
+                    kill_writer: test_kill_writer,
+                    held_limits: test_held_limits,
+                    timer: None,
+                    hold_job_ends: test_hold_job_ends,
+                    panic_at_stop: test_panic_at_stop,
+                },
+            };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
@@ -857,9 +1018,40 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
+        Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec!["ferrobase", "serve", "--app", "app", "--data", "data", "--insecure-dev-auth"];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args)
+    }
+
+    fn storage_of(cli: Cli) -> ferrobase::StorageSettings {
+        match cli.command {
+            Command::Serve { wal_ceiling_mb, .. } => storage_settings(wal_ceiling_mb),
+            _ => panic!("a serve command"),
+        }
+    }
+
+    #[test]
+    fn the_wal_ceiling_flag_sets_the_storage_setting() {
+        assert_eq!(storage_of(serve_args(&["--wal-ceiling-mb", "64"]).unwrap()).wal_ceiling, 64 * 1024 * 1024);
+        assert_eq!(storage_of(serve_args(&[]).unwrap()).wal_ceiling, ferrobase_data::DEFAULT_WAL_CEILING);
+    }
+
+    #[test]
+    fn a_wal_ceiling_of_zero_is_refused() {
+        let Err(error) = serve_args(&["--wal-ceiling-mb", "0"]) else { panic!("0 is refused") };
+        assert!(error.to_string().contains("--wal-ceiling-mb"), "{error}");
     }
 }

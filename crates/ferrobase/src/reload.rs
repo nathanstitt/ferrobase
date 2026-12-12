@@ -1,0 +1,393 @@
+//! The reload of `serve` on `SIGHUP` (docs/specs/2026-12-06-js-runtime-3-design.md, section 7.6; plan 2, Task 7 and
+//! decision E6): the next build (a build of the app again, or the prebuilt directory read again), its schema version,
+//! the swap of the pool, and the web files, which the last step of the swap replaces.
+//!
+//! One reload runs at a time. A request while a reload runs is kept as one pending reload; more requests in that time
+//! join it. So a burst of signals costs at most two builds, and the last one reads the app as it is at its start.
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_js::{Bundle, Pool};
+
+use crate::app::App;
+use crate::static_files::{Site, StaticSite};
+
+/// A future of a reload step.
+pub(crate) type StepFuture = Pin<Box<dyn Future<Output = Result<Candidate, Refusal>> + Send>>;
+
+/// A verified build that can replace the running one.
+pub(crate) struct Candidate {
+    /// The build id of its manifest.
+    pub(crate) build_id: String,
+    /// The schema version of the app of the build (the function of the start).
+    pub(crate) schema_version: String,
+    /// Its web files.
+    pub(crate) site: Arc<StaticSite>,
+    /// Its server bundle.
+    pub(crate) server: Bundle,
+    /// The directory of a build of a reload. The reloader gives it to the site (`StaticSite::own_dir`): the drop of
+    /// the site deletes it.
+    pub(crate) dir: Option<PathBuf>,
+}
+
+/// Why a reload changed nothing: a stable code and a text.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub(crate) code: &'static str,
+    pub(crate) detail: String,
+}
+
+impl Refusal {
+    fn new(code: &'static str, error: &anyhow::Error) -> Refusal {
+        Refusal { code, detail: format!("{error:#}") }
+    }
+}
+
+/// How the reloader gets the next build.
+pub(crate) trait Source: Send + Sync {
+    /// The next build, verified.
+    fn next(&self) -> StepFuture;
+}
+
+/// What a reload replaces: the pool, and with its last step the web files.
+pub(crate) trait Target: Send + Sync {
+    /// Makes `candidate` serve. It blocks (the loads of the runtimes). Nothing changes when it fails.
+    ///
+    /// # Errors
+    ///
+    /// The bundle of the candidate is refused.
+    fn install(&self, candidate: Candidate) -> Result<(), Refusal>;
+}
+
+/// The result of one reload.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ReloadOutcome {
+    /// The build serves now.
+    Reloaded { build_id: String },
+    /// Nothing changed; the code of the refusal.
+    Refused { code: &'static str },
+}
+
+/// The requests of the reloader, behind its lock.
+#[derive(Default)]
+struct Requests {
+    running: bool,
+    pending: bool,
+}
+
+/// What a reload needs: how to get the next build, and what to replace.
+pub(crate) struct Reloader {
+    source: Box<dyn Source>,
+    target: Arc<dyn Target>,
+    /// The schema version of the running server: a build with another one is refused (`schema_changed`).
+    schema_version: String,
+    requests: Mutex<Requests>,
+    /// True while no reload runs or waits, for a test.
+    idle: tokio::sync::watch::Sender<bool>,
+    /// One counter for the start and the end of each reload: the log shows that no two reloads overlap.
+    seq: AtomicU64,
+}
+
+impl Reloader {
+    pub(crate) fn new(source: Box<dyn Source>, target: Arc<dyn Target>, schema_version: String) -> Reloader {
+        Reloader {
+            source,
+            target,
+            schema_version,
+            requests: Mutex::new(Requests::default()),
+            idle: tokio::sync::watch::Sender::new(true),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Runs one reload: build or read, verify, compare the schema version, load, replace. Logs `reloaded` (info),
+    /// `reload_failed` (error) or `schema_changed` (error), each with `started_seq` and `ended_seq`.
+    pub(crate) async fn reload(&self) -> ReloadOutcome {
+        let started_seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let result = match self.source.next().await {
+            Err(refusal) => Err(refusal),
+            Ok(mut candidate) => {
+                // The site of the build owns its directory: the directory goes with the last holder of the site — the
+                // candidate when the reload is refused, or the last request that serves from it after a later reload
+                // replaced it (review 7 of 3a, item 4).
+                if let Some(dir) = candidate.dir.take() {
+                    candidate.site.own_dir(dir);
+                }
+                if candidate.schema_version == self.schema_version {
+                    let build_id = candidate.build_id.clone();
+                    let target = self.target.clone();
+                    match tokio::task::spawn_blocking(move || target.install(candidate)).await {
+                        Ok(installed) => installed.map(|()| build_id),
+                        Err(error) => Err(Refusal { code: "install", detail: format!("the swap did not end: {error}") }),
+                    }
+                } else {
+                    let detail = format!(
+                        "the build has the schema version {}, and the running server has {}: a schema change needs a start with its migrations",
+                        candidate.schema_version, self.schema_version
+                    );
+                    Err(Refusal { code: "schema_changed", detail })
+                }
+            }
+        };
+        let ended_seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        match result {
+            Ok(build_id) => {
+                tracing::info!(event = "reloaded", build_id = %build_id, started_seq, ended_seq, "reloaded: a new build serves");
+                ReloadOutcome::Reloaded { build_id }
+            }
+            Err(Refusal { code: "schema_changed", detail }) => {
+                tracing::error!(event = "schema_changed", code = "schema_changed", detail = %detail, started_seq, ended_seq, "schema_changed: the reload is refused; the running build serves");
+                ReloadOutcome::Refused { code: "schema_changed" }
+            }
+            Err(Refusal { code, detail }) => {
+                tracing::error!(event = "reload_failed", code, detail = %detail, started_seq, ended_seq, "reload_failed: the running build serves");
+                ReloadOutcome::Refused { code }
+            }
+        }
+    }
+
+    /// Asks for a reload. While one runs, at most one more is kept (E6); it runs when the running one ends.
+    pub(crate) fn request(self: &Arc<Self>) {
+        let start = {
+            let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+            if requests.running {
+                requests.pending = true;
+                false
+            } else {
+                requests.running = true;
+                self.idle.send_replace(false);
+                true
+            }
+        };
+        tracing::info!(event = "reload_requested", joined = !start, "reload_requested: SIGHUP");
+        if !start {
+            return;
+        }
+        let this = self.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::spawn(tracing::instrument::WithSubscriber::with_subscriber(
+            async move {
+                loop {
+                    this.reload().await;
+                    let mut requests = this.requests.lock().unwrap_or_else(PoisonError::into_inner);
+                    if requests.pending {
+                        requests.pending = false;
+                        continue;
+                    }
+                    requests.running = false;
+                    this.idle.send_replace(true);
+                    break;
+                }
+            },
+            dispatch,
+        ));
+    }
+
+    /// Resolves when no reload runs or waits.
+    #[cfg(test)]
+    async fn idle(&self) {
+        let mut idle = self.idle.subscribe();
+        let _ = idle.wait_for(|idle| *idle).await;
+    }
+}
+
+/// Deletes the directory of a reload build that no longer serves. A failure is a `warn` event.
+fn remove_dir(dir: Option<&PathBuf>) {
+    if let Some(dir) = dir
+        && let Err(error) = std::fs::remove_dir_all(dir)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(dir = %dir.display(), error = %error, "the directory of an old reload build was not deleted");
+    }
+}
+
+/// The next build of `serve`: the app built again into a new directory under `<data>/build/reloads`, or the prebuilt
+/// directory read again.
+pub(crate) struct ServeSource {
+    pub(crate) app_dir: PathBuf,
+    pub(crate) data: PathBuf,
+    pub(crate) prebuilt: Option<PathBuf>,
+    pub(crate) source_maps: bool,
+    /// The migration ledger at the start: no migration runs after it.
+    pub(crate) ledger: Vec<(String, String, String)>,
+    /// The number of the last reload build.
+    pub(crate) builds: AtomicU64,
+}
+
+impl ServeSource {
+    async fn candidate(&self) -> Result<Candidate, Refusal> {
+        let app = App::load(&self.app_dir).await.map_err(|error| Refusal::new("app", &error))?;
+        let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);
+        let (loaded, dir) = match &self.prebuilt {
+            Some(dir) => (crate::load_build(dir).await.map_err(|error| Refusal::new("verify", &error))?, None),
+            None => {
+                if let crate::types_command::ServeTypes::NotWritten(error) = crate::types_command::write_types_for_serve(&app) {
+                    tracing::warn!("the generated types of the server code could not be written ({error:#})");
+                }
+                let number = self.builds.fetch_add(1, Ordering::SeqCst) + 1;
+                let out = self.data.join("build").join("reloads").join(number.to_string());
+                let maps = if self.source_maps { ferrobase_build::SourceMaps::Served } else { ferrobase_build::SourceMaps::None };
+                let fields = crate::types_command::generated_types(&app).map_err(|error| Refusal::new("app", &error))?.fields;
+                // The cache of the start: the reload build reads and writes it, as the build of the start does.
+                let cache = self.data.join("cache");
+                if let Err(error) = crate::build_web(&app.dir, Some(fields), &out, false, maps, cache).await {
+                    remove_dir(Some(&out));
+                    return Err(Refusal::new("build", &error));
+                }
+                match crate::load_build(&out).await {
+                    Ok(loaded) => (loaded, Some(out)),
+                    Err(error) => {
+                        remove_dir(Some(&out));
+                        return Err(Refusal::new("verify", &error));
+                    }
+                }
+            }
+        };
+        let crate::LoadedBuild { site, build_id, server } = loaded;
+        Ok(Candidate { build_id, schema_version, site, server, dir })
+    }
+}
+
+impl Source for Arc<ServeSource> {
+    fn next(&self) -> StepFuture {
+        let this = self.clone();
+        Box::pin(async move { this.candidate().await })
+    }
+}
+
+/// The pool and the web files of `serve`.
+pub(crate) struct ServeTarget {
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) site: Arc<Site>,
+}
+
+impl Target for ServeTarget {
+    fn install(&self, candidate: Candidate) -> Result<(), Refusal> {
+        let Candidate { site, server, .. } = candidate;
+        // The web files change in the last step of the swap, under the lock of the current generation: no new call
+        // runs the new code while the old files serve, and the reverse.
+        self.pool
+            .swap_then(server, || self.site.replace(site))
+            .map_err(|error| Refusal { code: error.code(), detail: format!("the server code of the build was refused: {error}") })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    /// A source whose first call waits at a gate; each call is counted and refused with the code `test`.
+    struct Gated {
+        calls: Arc<AtomicUsize>,
+        entered: std::sync::mpsc::Sender<usize>,
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Source for Gated {
+        fn next(&self) -> StepFuture {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let (entered, gate) = (self.entered.clone(), self.gate.clone());
+            Box::pin(async move {
+                let _ = entered.send(call);
+                if call == 1 {
+                    let _ = gate.acquire().await;
+                }
+                Err(Refusal { code: "test", detail: String::new() })
+            })
+        }
+    }
+
+    struct NoTarget;
+
+    impl Target for NoTarget {
+        fn install(&self, _candidate: Candidate) -> Result<(), Refusal> {
+            Err(Refusal { code: "test", detail: String::new() })
+        }
+    }
+
+    /// Each call gives a build in a new directory `<root>/<n>`, with no files.
+    struct Dirs {
+        root: PathBuf,
+        calls: AtomicUsize,
+    }
+
+    impl Source for Arc<Dirs> {
+        fn next(&self) -> StepFuture {
+            let number = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let dir = self.root.join(number.to_string());
+            Box::pin(async move {
+                std::fs::create_dir_all(&dir).unwrap();
+                let server = Bundle { code: String::new(), map: None, build_id: number.to_string() };
+                Ok(Candidate {
+                    build_id: number.to_string(),
+                    schema_version: "v".to_string(),
+                    site: Arc::new(StaticSite::empty()),
+                    server,
+                    dir: Some(dir),
+                })
+            })
+        }
+    }
+
+    /// The web files of a reload, with no pool.
+    struct SiteOnly(Arc<Site>);
+
+    impl Target for SiteOnly {
+        fn install(&self, candidate: Candidate) -> Result<(), Refusal> {
+            self.0.replace(candidate.site);
+            Ok(())
+        }
+    }
+
+    /// Review 7 of 3a, item 4: the directory of a reload build that no longer serves is deleted only when no request
+    /// holds its site. Red before the fix: the second reload deleted the first directory while a request held its
+    /// site. Mutation: the reloader deletes the directory of the build before at once → the same red.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_directory_stays_while_a_request_holds_its_site() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Arc::new(Dirs { root: root.path().to_path_buf(), calls: AtomicUsize::new(0) });
+        let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
+        let reloader = Reloader::new(Box::new(source), Arc::new(SiteOnly(site.clone())), "v".to_string());
+        assert_eq!(reloader.reload().await, ReloadOutcome::Reloaded { build_id: "1".to_string() });
+        let request = site.current();
+        assert_eq!(reloader.reload().await, ReloadOutcome::Reloaded { build_id: "2".to_string() });
+        assert!(root.path().join("1").is_dir(), "the directory of the site that a request holds was deleted");
+        drop(request);
+        assert!(!root.path().join("1").exists(), "the directory of a site that nothing holds was kept");
+        assert!(root.path().join("2").is_dir(), "the directory of the build that serves was deleted");
+    }
+
+    /// E6 with no build: five requests while the first reload is held run exactly two reloads, one after the other.
+    /// Mutation: each request while a reload runs starts its own reload → 5 calls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn five_requests_while_a_reload_is_held_run_exactly_two_reloads() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered, enters) = std::sync::mpsc::channel();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let source = Gated { calls: calls.clone(), entered, gate: gate.clone() };
+        let reloader = Arc::new(Reloader::new(Box::new(source), Arc::new(NoTarget), "v".to_string()));
+        reloader.request();
+        let first = tokio::task::spawn_blocking(move || {
+            let first = enters.recv_timeout(ferrobase_sync::test_support::HANG_GUARD);
+            (first, enters)
+        })
+        .await
+        .unwrap();
+        let (first, enters) = first;
+        assert_eq!(first, Ok(1));
+        for _ in 0..4 {
+            reloader.request();
+        }
+        gate.add_permits(1);
+        if tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, reloader.idle()).await.is_err() {
+            panic!("the reloads did not end");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(enters.try_iter().collect::<Vec<_>>(), [2]);
+    }
+}

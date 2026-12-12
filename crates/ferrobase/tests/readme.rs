@@ -385,3 +385,214 @@ fn no_list_of_in_or_nin_in_the_readme_holds_null() {
         }
     }
 }
+
+/// The heading of the README section about server code.
+const SERVER_CODE_PART: &str = "\n## Server code\n";
+
+/// The text of the section "Server code" of README.md, up to the next heading of the same level.
+fn server_code_part() -> String {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, part) = readme.split_once(SERVER_CODE_PART).unwrap_or_else(|| panic!("README.md has no section \"Server code\""));
+    part.split("\n## ").next().unwrap().to_string()
+}
+
+/// The 25 flags of the server code settings (spec section 13, task 6), the flag of the log, and the flag of the WAL.
+const SERVER_CODE_FLAGS: [&str; 27] = [
+    "--write-runtimes",
+    "--shared-threads",
+    "--runtime-memory-mb",
+    "--shared-call-memory-mb",
+    "--shared-thread-memory-mb",
+    "--shared-turn-limit-ms",
+    "--shared-idle-runtimes",
+    "--server-sessions",
+    "--after-hook-concurrency",
+    "--runtime-load-limit-ms",
+    "--hook-limit-ms",
+    "--before-commit-limit-ms",
+    "--transaction-hook-limit-ms",
+    "--guard-limit-ms",
+    "--call-limit-ms",
+    "--transaction-limit-ms",
+    "--hook-depth",
+    "--runtime-queue-limit",
+    "--runtime-queue-wait-ms",
+    "--after-hook-backlog",
+    "--job-concurrency",
+    "--job-attempts",
+    "--job-retry-base-ms",
+    "--job-retry-max-ms",
+    "--failed-job-retention-days",
+    "--log-format",
+    "--wal-ceiling-mb",
+];
+
+#[test]
+fn the_readme_names_each_flag_of_the_server_code_settings() {
+    let part = server_code_part();
+    let help = Command::new(env!("CARGO_BIN_EXE_ferrobase")).args(["serve", "--help"]).output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    for flag in SERVER_CODE_FLAGS {
+        assert!(help.contains(flag), "`serve --help` has no flag {flag}: the list of this test is wrong");
+        assert!(part.contains(&format!("`{flag}")), "the section \"Server code\" does not name {flag}");
+    }
+}
+
+/// The subjects of the table of spec section 7.3, one for each row.
+const RUNTIME_SUBJECTS: [&str; 9] = [
+    "Module state",
+    "Cost of a call",
+    "A loop of other code",
+    "The memory limit",
+    "JS with no `await`",
+    "A record write with hooks",
+    "The hooks of that write",
+    "`db.transaction`",
+    "`fetch`, timers (3b)",
+];
+
+#[test]
+fn the_readme_has_the_table_of_the_two_kinds_of_runtime() {
+    let part = server_code_part();
+    let (_, table) = part.split_once("### Where code runs").unwrap_or_else(|| panic!("the section has no part \"Where code runs\""));
+    let table = table.split("\n### ").next().unwrap();
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .filter(|line| line.starts_with('|'))
+        .map(|line| line.trim().trim_matches('|').split(" | ").map(str::trim).collect())
+        .collect();
+    assert_eq!(rows[0].len(), 3, "the table has three columns: {:?}", rows[0]);
+    for subject in RUNTIME_SUBJECTS {
+        let row = rows.iter().find(|row| row[0] == subject).unwrap_or_else(|| panic!("the table has no row {subject:?}"));
+        assert_eq!(row.len(), 3, "the row {subject:?} has three cells: {row:?}");
+        assert!(row.iter().all(|cell| !cell.is_empty()), "a cell of the row {subject:?} is empty");
+    }
+    assert_eq!(rows.len(), RUNTIME_SUBJECTS.len() + 2, "the table has the header, the rule line and one row for each subject");
+}
+
+#[test]
+fn the_readme_names_each_export_of_ferrobase_server() {
+    let part = server_code_part();
+    for name in ["hooks", "jobs", "db", "can", "authorize", "reject", "log", "newId"] {
+        let import = format!("{name},");
+        let alone = format!("{{ {name} }}");
+        let in_import = part.lines().any(|line| {
+            line.contains("from 'ferrobase:server'")
+                && (line.contains(&import) || line.contains(&alone) || line.contains(&format!(" {name} ")))
+        });
+        assert!(in_import, "no example of the section imports {name} from 'ferrobase:server'");
+        assert!(part.contains(&format!("`{name}")), "the section does not describe `{name}`");
+    }
+}
+
+#[test]
+fn the_readme_names_each_error_code_of_server_code() {
+    let part = server_code_part();
+    for code in [
+        "rejected",
+        "server_error",
+        "hook_timeout",
+        "server_busy",
+        "unavailable_here",
+        "forbidden_sql",
+        "unknown_job",
+        "transaction_closed",
+    ] {
+        assert!(part.contains(&format!("`{code}`")), "the section does not name the code {code}");
+    }
+}
+
+/// The blocks of code marked `ts` in `part`.
+fn ts_blocks(part: &str) -> Vec<String> {
+    part.split("```ts\n").skip(1).map(|rest| rest.split("```").next().unwrap().to_string()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_code_blocks_of_the_server_code_section_compile() {
+    let blocks = ts_blocks(&server_code_part());
+    assert!(blocks.len() > 5, "the section has {} blocks of code", blocks.len());
+    let client = Path::new(ROOT).join("client");
+    let fixture = client.join("tests/fixtures/server");
+    let app = tempfile::tempdir().unwrap();
+    copy_tree(&fixture, app.path());
+    std::fs::create_dir_all(app.path().join("node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(client.canonicalize().unwrap(), app.path().join("node_modules/@ferrobase/client")).unwrap();
+    let mut files = vec!["server/ferrobase-env.d.ts", "server/ferrobase-fields.ts", "packages/notes/schema.ts"]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for (index, block) in blocks.iter().enumerate() {
+        let name = format!("server/readme-{index}.ts");
+        std::fs::write(app.path().join(&name), block).unwrap();
+        files.push(name);
+    }
+    let config = app.path().join("readme.tsconfig.json");
+    std::fs::write(&config, json!({ "extends": "./tsconfig.json", "files": files }).to_string()).unwrap();
+    let tsc = client.join("node_modules/.bin/tsc");
+    let output = Command::new(tsc).args(["--noEmit", "--pretty", "false", "-p"]).arg(&config).current_dir(&client).output().unwrap();
+    assert!(
+        output.status.success(),
+        "a block of the section does not compile:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The documents of the repository: each `.md` file outside the plans and the specs (which keep their history), and
+/// outside build output, installed packages and the directories whose name starts with `.` (the tools of a working
+/// copy and of an editor, not documents of the product). A walk of the tree, not `git ls-files`: a copy of the
+/// repository with no `.git` (the build machine of the lanes) is checked too.
+fn documents() -> Vec<String> {
+    let root = Path::new(ROOT).canonicalize().unwrap();
+    walkdir::WalkDir::new(&root)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            let relative = entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
+            let hidden = entry.depth() > 0 && entry.file_type().is_dir() && name.starts_with('.');
+            !hidden && !matches!(name.as_ref(), "target" | "node_modules") && !matches!(relative.as_str(), "docs/plans" | "docs/specs")
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && entry.path().extension().is_some_and(|ext| ext == "md"))
+        .map(|entry| entry.path().strip_prefix(&root).unwrap_or(entry.path()).to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn no_document_names_the_thin_slices_hooks() {
+    // Made at run time, so that this file does not hold the names (`the_thin_slices_hook_path_is_gone` of the sync
+    // crate reads each source file).
+    let words: Vec<String> = [
+        ["define", "Hooks"],
+        ["packages/<name>/", "server.ts"],
+        ["packages/*/", "server.ts"],
+        ["hook_", "rejected"],
+        ["example/packages/notes/", "server.ts"],
+    ]
+    .iter()
+    .map(|parts| parts.concat())
+    .collect();
+    let mut seen = 0;
+    for file in documents() {
+        let text = std::fs::read_to_string(Path::new(ROOT).join(&file)).unwrap();
+        seen += 1;
+        for word in &words {
+            assert!(!text.contains(word.as_str()), "{file} names {word}, which the thin slice had and part 3a removed");
+        }
+    }
+    assert!(seen > 0, "the repository has no document");
+}

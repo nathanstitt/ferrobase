@@ -3,12 +3,13 @@
 //! nothing to a subscriber who cannot read it.
 use std::collections::BTreeSet;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value, json};
 
 /// `staff`: every row is readable and writable. `salary` is readable by the row's owner; `grade` by an
-/// admin. `docs` is dependent: a doc is readable by a member of its project, and its `secret` by its owner.
+/// admin. `docs` is dependent: a doc is readable by a member of its project and by an admin (who writes the
+/// docs of the tests: a user updates only a row that the user can read), and its `secret` by its owner.
 const SCHEMA: &str = r#"{
     "formatVersion": 5,
     "collections": {
@@ -35,16 +36,15 @@ const SCHEMA: &str = r#"{
             },
             "indexes": [],
             "rules": {
-                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "read": { "_or": [
+                    { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                    { "_user": { "role": { "_eq": "admin" } } }
+                ] },
                 "create": {}, "update": {}, "delete": {}
             }
         }
     }
 }"#;
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn carol() -> User {
     User { id: test_id("carol").into(), role: "admin".into() }
@@ -52,7 +52,7 @@ fn carol() -> User {
 
 /// A server with the admin `carol`, and the staff rows `s1` (alice, salary 10) and `s2` (bob, salary 100).
 async fn serve() -> TestServer {
-    let server = start(SCHEMA, no_hooks()).await;
+    let server = start(SCHEMA).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     server
         .write_as(&carol(), json!([person(&test_id("s1"), &test_id("alice"), 10), person(&test_id("s2"), &test_id("bob"), 100)]))

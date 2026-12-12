@@ -427,13 +427,15 @@ test('10 the lab page of React Compiler', async ({ page }) => {
     expect(errors).toEqual([])
 })
 
-test('11 a change of server.ts', async ({ page }) => {
+test('11 a change of the server code', async ({ page }) => {
     const errors = collectErrors(page)
     await open(page, server, '/notes')
     await expect(page.getByTestId('notes-ready')).toHaveText('ready')
     await stay(page)
     const restarted = server.nextEvent('backend')
-    edit(server, 'packages/notes/server.ts', (text) => text.replace('return { ...row, title }', "return { ...row, title: 'NEW:' + title }"))
+    edit(server, 'server/index.ts', (text) =>
+        text.replace('record.title = record.title.trim()', "record.title = 'NEW:' + record.title.trim()"),
+    )
     expect((await restarted).state).toBe('restarted')
     const title = `dev-11-${token()}`
     await page.getByTestId('note-title').fill(title)

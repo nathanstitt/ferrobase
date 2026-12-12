@@ -1,0 +1,671 @@
+//! The settings of server code of `serve` and the JSON log format (docs/specs/2026-12-06-js-runtime-3-design.md,
+//! sections 13 and 12.2 item 7; plan 2, Task 6).
+//!
+//! Test rules: no sleep, no poll with a deadline, no bound on elapsed time. A test of the binary waits on its ready
+//! line, on a frame, or on a line of its stderr; `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Stdio};
+use std::time::Duration;
+
+use clap::Parser;
+use common::{Server, dev_users, example_copy, ferrobase};
+use ferrobase::{ServerCodeFlags, ServerCodeSettings};
+use ferrobase_js::{PoolSettings, RuntimeSettings};
+use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
+use serde_json::json;
+
+const MIB: usize = 1024 * 1024;
+
+/// The flags of server code of `serve`, in the order of the table of spec section 13.
+const FLAGS: [&str; 25] = [
+    "--write-runtimes",
+    "--shared-threads",
+    "--runtime-memory-mb",
+    "--shared-call-memory-mb",
+    "--shared-thread-memory-mb",
+    "--shared-turn-limit-ms",
+    "--shared-idle-runtimes",
+    "--server-sessions",
+    "--after-hook-concurrency",
+    "--runtime-load-limit-ms",
+    "--hook-limit-ms",
+    "--before-commit-limit-ms",
+    "--transaction-hook-limit-ms",
+    "--guard-limit-ms",
+    "--call-limit-ms",
+    "--transaction-limit-ms",
+    "--hook-depth",
+    "--runtime-queue-limit",
+    "--runtime-queue-wait-ms",
+    "--after-hook-backlog",
+    "--job-concurrency",
+    "--job-attempts",
+    "--job-retry-base-ms",
+    "--job-retry-max-ms",
+    "--failed-job-retention-days",
+];
+
+/// A command line of the flags of server code alone.
+#[derive(Parser)]
+struct Line {
+    #[command(flatten)]
+    flags: ServerCodeFlags,
+}
+
+fn parse(args: &[&str]) -> Result<ServerCodeFlags, clap::Error> {
+    Line::try_parse_from(std::iter::once("serve").chain(args.iter().copied())).map(|line| line.flags)
+}
+
+/// The settings of the command line `args`.
+fn settings_of(args: &[&str]) -> ServerCodeSettings {
+    parse(args).unwrap_or_else(|error| panic!("{error}")).settings().unwrap_or_else(|error| panic!("{error:#}"))
+}
+
+fn ms(count: u64) -> Duration {
+    Duration::from_millis(count)
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(2, std::num::NonZero::get)
+}
+
+#[test]
+fn the_defaults_are_those_of_the_spec() {
+    let settings = ServerCodeSettings::default();
+    let n = cores();
+    let shared_threads = (n / 4).max(1);
+    let write_runtimes = n.saturating_sub(shared_threads).max(2);
+    let day = Duration::from_secs(24 * 3600);
+    let ServerCodeSettings {
+        write_runtimes: got_write_runtimes,
+        shared_threads: got_shared_threads,
+        runtime_memory_mb,
+        shared_call_memory_mb,
+        shared_thread_memory_mb,
+        shared_turn_limit,
+        shared_idle_runtimes,
+        server_sessions,
+        after_hook_concurrency,
+        runtime_load_limit,
+        hook_limit,
+        before_commit_limit,
+        transaction_hook_limit,
+        guard_limit,
+        call_limit,
+        transaction_limit,
+        hook_depth,
+        runtime_queue_limit,
+        runtime_queue_wait,
+        after_hook_backlog,
+        job_concurrency,
+        job_attempts,
+        job_retry_base,
+        job_retry_max,
+        failed_job_retention,
+    } = settings.clone();
+    assert_eq!(got_write_runtimes, write_runtimes);
+    assert_eq!(got_shared_threads, shared_threads);
+    assert_eq!(runtime_memory_mb, 128);
+    assert_eq!(shared_call_memory_mb, 16);
+    assert_eq!(shared_thread_memory_mb, 2048);
+    assert_eq!(shared_turn_limit, ms(1000));
+    assert_eq!(shared_idle_runtimes, 0);
+    assert_eq!(server_sessions, (write_runtimes / 2).max(1));
+    assert_eq!(after_hook_concurrency, (shared_threads * 128 / 2).max(1));
+    assert_eq!(runtime_load_limit, ms(5000));
+    assert_eq!(hook_limit, ms(100));
+    assert_eq!(before_commit_limit, ms(100));
+    assert_eq!(transaction_hook_limit, ms(5000));
+    assert_eq!(guard_limit, ms(100));
+    assert_eq!(call_limit, ms(10_000));
+    assert_eq!(transaction_limit, ms(1000));
+    assert_eq!(hook_depth, 8);
+    assert_eq!(runtime_queue_limit, 1000);
+    assert_eq!(runtime_queue_wait, ms(5000));
+    assert_eq!(after_hook_backlog, 10_000);
+    assert_eq!(job_concurrency, 4 * shared_threads);
+    assert_eq!(job_attempts, 5);
+    assert_eq!(job_retry_base, ms(10_000));
+    assert_eq!(job_retry_max, ms(3_600_000));
+    assert_eq!(failed_job_retention, 7 * day);
+    assert_eq!(settings.pool().places_of_a_thread(), 128);
+    assert!(write_runtimes + shared_threads >= 3);
+    // No flag gives the defaults.
+    assert_eq!(settings_of(&[]), settings);
+}
+
+#[test]
+fn a_default_follows_the_flags_that_are_given() {
+    let four = settings_of(&["--shared-threads", "4"]);
+    assert_eq!(four.job_concurrency, 16);
+    assert_eq!(four.after_hook_concurrency, 4 * 128 / 2);
+    assert_eq!(four.write_runtimes, cores().saturating_sub(4).max(2));
+    assert_eq!(settings_of(&["--shared-threads", "4", "--job-concurrency", "3"]).job_concurrency, 3);
+    assert_eq!(settings_of(&["--shared-threads", "4", "--shared-thread-memory-mb", "64"]).after_hook_concurrency, 4 * 4 / 2);
+    assert_eq!(settings_of(&["--write-runtimes", "9"]).server_sessions, 4);
+}
+
+#[test]
+fn a_thread_total_below_the_memory_of_a_call_is_refused() {
+    let flags = parse(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "8"]).unwrap();
+    let error = format!("{:#}", flags.settings().unwrap_err());
+    assert!(error.contains("--shared-thread-memory-mb") && error.contains("--shared-call-memory-mb"), "{error}");
+    let one_place = settings_of(&["--shared-call-memory-mb", "16", "--shared-thread-memory-mb", "16"]);
+    assert_eq!(one_place.pool().places_of_a_thread(), 1);
+}
+
+/// The ruling after review 5 of 3a: a first retry delay above the largest is refused at start, with a message that
+/// names the two flags. The twins: equal values pass, and a base above the default largest delay is refused too.
+#[test]
+fn a_retry_base_above_the_retry_max_is_refused() {
+    let flags = parse(&["--job-retry-base-ms", "5000", "--job-retry-max-ms", "4000"]).unwrap();
+    let error = format!("{:#}", flags.settings().unwrap_err());
+    assert!(error.contains("--job-retry-base-ms (5000)") && error.contains("--job-retry-max-ms (4000)"), "{error}");
+    let above_default = parse(&["--job-retry-base-ms", "3600001"]).unwrap();
+    assert!(above_default.settings().is_err(), "a base above the default largest delay passed");
+    let equal = settings_of(&["--job-retry-base-ms", "4000", "--job-retry-max-ms", "4000"]);
+    assert_eq!((equal.job_retry_base, equal.job_retry_max), (ms(4000), ms(4000)));
+}
+
+/// Review 6 of 3a, item 2: each count has a largest value (spec 13), and a value above it is refused at start with a
+/// message that names the flag; also a derived default (the job concurrency of many shared threads). A large job
+/// concurrency panicked in the semaphore of tokio before. The twins: each largest value passes.
+#[test]
+fn a_count_above_its_largest_value_is_refused_with_its_name() {
+    let largest: [(&str, usize, &[&str]); 8] = [
+        ("--write-runtimes", ferrobase::MAX_WRITE_RUNTIMES, &[]),
+        ("--shared-threads", ferrobase::MAX_SHARED_THREADS, &[]),
+        ("--shared-idle-runtimes", ferrobase::MAX_IDLE_RUNTIMES, &[]),
+        ("--after-hook-concurrency", ferrobase::MAX_AFTER_HOOK_CONCURRENCY, &[]),
+        ("--runtime-queue-limit", ferrobase::MAX_RUNTIME_QUEUE_LIMIT, &[]),
+        ("--after-hook-backlog", ferrobase::MAX_AFTER_HOOK_BACKLOG, &[]),
+        ("--job-concurrency", ferrobase::MAX_JOB_CONCURRENCY, &[]),
+        ("--server-sessions", ferrobase::MAX_WRITE_RUNTIMES - 1, &["--write-runtimes", "1024"]),
+    ];
+    for (flag, max, more) in largest {
+        let (at, above) = (max.to_string(), (max + 1).to_string());
+        let passes = parse(&[&[flag, at.as_str()], more].concat()).unwrap().settings();
+        assert!(passes.is_ok(), "{flag} {at}: {passes:?}");
+        let refused = parse(&[&[flag, above.as_str()], more].concat()).map(|flags| flags.settings());
+        let error = match refused {
+            Ok(Err(error)) => format!("{error:#}"),
+            Ok(Ok(settings)) => panic!("{flag} {above} passed: {settings:?}"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains(flag), "{flag} {above}: {error}");
+    }
+    let huge = parse(&["--job-concurrency", &usize::MAX.to_string()]).unwrap().settings();
+    assert!(huge.is_err(), "{huge:?}");
+    let attempts = parse(&["--job-attempts", "101"]).map(|flags| flags.settings().is_err());
+    assert!(!matches!(attempts, Ok(false)), "--job-attempts 101 passed");
+}
+
+/// Review 7 of 3a, item 5: a derived default above its largest value is clamped to it, not refused (only a value that
+/// is given is refused): 256 threads of 1,048,576 places give a default of 134,217,728 `after` runs at one time, and
+/// 256 threads a job concurrency of 1,024. Red before the fix: the derived default was refused. Mutation: the clamp of
+/// a derived default is removed → refused again.
+#[test]
+fn a_derived_default_above_its_largest_value_is_clamped() {
+    let derived = settings_of(&["--shared-threads", "256", "--shared-call-memory-mb", "1", "--shared-thread-memory-mb", "1048576"]);
+    assert_eq!(derived.after_hook_concurrency, ferrobase::MAX_AFTER_HOOK_CONCURRENCY);
+    assert_eq!(derived.job_concurrency, 1024);
+    // The twin: the same value given is refused with the name of its flag.
+    let given = (ferrobase::MAX_AFTER_HOOK_CONCURRENCY + 1).to_string();
+    let error = format!("{:#}", parse(&["--after-hook-concurrency", &given]).unwrap().settings().unwrap_err());
+    assert!(error.contains("--after-hook-concurrency"), "{error}");
+}
+
+/// Review 6 of 3a, item 4: one write runtime always stays free of server sessions. The twin: one less passes.
+#[test]
+fn server_sessions_at_or_above_the_write_runtimes_are_refused() {
+    for sessions in ["4", "5"] {
+        let flags = parse(&["--write-runtimes", "4", "--server-sessions", sessions]).unwrap();
+        let error = format!("{:#}", flags.settings().unwrap_err());
+        assert!(error.contains("--server-sessions") && error.contains("--write-runtimes"), "{error}");
+    }
+    assert_eq!(settings_of(&["--write-runtimes", "4", "--server-sessions", "3"]).server_sessions, 3);
+    assert_eq!(settings_of(&["--write-runtimes", "2"]).server_sessions, 1);
+    // The ruling of review 7 of 3a: one write runtime gives a default of 0 server sessions; only a given value at or
+    // above it is refused.
+    assert_eq!(settings_of(&["--write-runtimes", "1"]).server_sessions, 0);
+    let error = format!("{:#}", parse(&["--write-runtimes", "1", "--server-sessions", "1"]).unwrap().settings().unwrap_err());
+    assert!(error.contains("--server-sessions") && error.contains("--write-runtimes"), "{error}");
+}
+
+/// The ruling of review 7 of 3a, item 6: `serve --write-runtimes 1` starts, with 0 server sessions. Red before the
+/// ruling: the start was refused. Mutation: `PoolSettings::refusal` refuses 0 server sessions again → no
+/// `server_code_settings` line (the start fails).
+#[test]
+fn one_write_runtime_starts_with_no_server_session() {
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--write-runtimes", "1", "--log-format", "json"], "ferrobase=info");
+    let started = line_where(stderr, |line| line.contains("server_code_settings"));
+    let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
+    assert_eq!(
+        (started["fields"]["write_runtimes"].as_u64(), started["fields"]["server_sessions"].as_u64()),
+        (Some(1), Some(0)),
+        "{started}"
+    );
+}
+
+/// Review 8 of 3a, item 3 (ruling): an app whose server code has jobs or `after` hooks (the example has both) does not
+/// start with 0 server sessions; the error names `--write-runtimes` and `--server-sessions`. The twin is
+/// `one_write_runtime_starts_with_no_server_session` (hooks only). Red before the ruling: the example started.
+#[test]
+fn jobs_with_no_server_session_refuse_the_start() {
+    let data = tempfile::tempdir().unwrap();
+    let output = ferrobase(&[
+        "serve",
+        "--app",
+        common::EXAMPLE,
+        "--data",
+        data.path().to_str().unwrap(),
+        "--port",
+        "0",
+        "--insecure-dev-auth",
+        "--write-runtimes",
+        "1",
+    ])
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the example started with 0 server sessions: {stderr}");
+    assert!(stderr.contains("--server-sessions") && stderr.contains("--write-runtimes"), "{stderr}");
+    assert!(stderr.contains("jobs or after hooks"), "{stderr}");
+}
+
+#[test]
+fn each_flag_sets_its_field() {
+    let values = [
+        "47", "5", "7", "9", "99", "11", "2", "13", "15", "17", "19", "21", "23", "25", "27", "29", "4", "31", "33", "35", "37", "39",
+        "41", "43", "45",
+    ];
+    let args: Vec<&str> = FLAGS.iter().zip(values).flat_map(|(flag, value)| [*flag, value]).collect();
+    let settings = settings_of(&args);
+    let day = Duration::from_secs(24 * 3600);
+    let expected = ServerCodeSettings {
+        write_runtimes: 47,
+        shared_threads: 5,
+        runtime_memory_mb: 7,
+        shared_call_memory_mb: 9,
+        shared_thread_memory_mb: 99,
+        shared_turn_limit: ms(11),
+        shared_idle_runtimes: 2,
+        server_sessions: 13,
+        after_hook_concurrency: 15,
+        runtime_load_limit: ms(17),
+        hook_limit: ms(19),
+        before_commit_limit: ms(21),
+        transaction_hook_limit: ms(23),
+        guard_limit: ms(25),
+        call_limit: ms(27),
+        transaction_limit: ms(29),
+        hook_depth: 4,
+        runtime_queue_limit: 31,
+        runtime_queue_wait: ms(33),
+        after_hook_backlog: 35,
+        job_concurrency: 37,
+        job_attempts: 39,
+        job_retry_base: ms(41),
+        job_retry_max: ms(43),
+        failed_job_retention: 45 * day,
+    };
+    assert_eq!(settings, expected);
+    // Each value differs from its default.
+    let defaults = ServerCodeSettings::default();
+    for (flag, value) in FLAGS.iter().zip(values) {
+        // A largest retry delay of 43 ms needs a first delay that is not above it; 13 server sessions need more write
+        // runtimes than the default of a small machine.
+        let base: &[&str] = match *flag {
+            "--job-retry-max-ms" => &["--job-retry-base-ms", "41"],
+            "--server-sessions" => &["--write-runtimes", "47"],
+            _ => &[],
+        };
+        let alone = settings_of(&[&[*flag, value], base].concat());
+        assert_ne!(alone, defaults, "{flag} {value} changes nothing");
+    }
+
+    // The list of the test is the list that `serve --help` prints.
+    let help = ferrobase(&["serve", "--help"]).output().unwrap();
+    let text = String::from_utf8_lossy(&help.stdout);
+    let prefixes = [
+        "--write-runtimes",
+        "--shared",
+        "--server",
+        "--runtime",
+        "--hook",
+        "--before-commit",
+        "--transaction",
+        "--guard",
+        "--call",
+        "--after-hook",
+        "--job",
+        "--failed-job",
+    ];
+    let printed: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim_start().split([' ', '=']).next())
+        .filter(|flag| prefixes.iter().any(|prefix| flag.starts_with(prefix)))
+        .collect();
+    assert_eq!(printed, FLAGS, "{text}");
+}
+
+#[test]
+fn zero_is_refused_for_a_limit() {
+    for flag in FLAGS {
+        let parsed = parse(&[flag, "0"]);
+        if flag == "--shared-idle-runtimes" {
+            // Spec 13: its default is 0.
+            assert_eq!(parsed.unwrap().settings().unwrap().shared_idle_runtimes, 0);
+            continue;
+        }
+        let Err(error) = parsed else { panic!("{flag} 0 is taken") };
+        assert!(error.to_string().contains(flag), "{flag}: {error}");
+    }
+}
+
+#[test]
+fn the_pool_settings_come_from_the_server_code_settings() {
+    let settings = ServerCodeSettings {
+        write_runtimes: 3,
+        shared_threads: 2,
+        runtime_memory_mb: 5,
+        shared_call_memory_mb: 9,
+        shared_thread_memory_mb: 63,
+        shared_turn_limit: ms(11),
+        shared_idle_runtimes: 4,
+        server_sessions: 1,
+        after_hook_concurrency: 6,
+        runtime_load_limit: ms(13),
+        hook_limit: ms(15),
+        before_commit_limit: ms(17),
+        transaction_hook_limit: ms(19),
+        guard_limit: ms(21),
+        call_limit: ms(23),
+        transaction_limit: ms(25),
+        hook_depth: 3,
+        runtime_queue_limit: 27,
+        runtime_queue_wait: ms(29),
+        after_hook_backlog: 31,
+        ..ServerCodeSettings::default()
+    };
+    let pool = settings.pool();
+    assert_eq!(pool.places_of_a_thread(), 7);
+    let PoolSettings {
+        write_runtimes,
+        shared_threads,
+        runtime,
+        shared_call_memory_bytes,
+        shared_thread_memory_bytes,
+        turn_limit,
+        idle_runtimes,
+        call_limit,
+        queue_limit,
+        queue_wait,
+        server_sessions,
+        after_backlog,
+        after_calls,
+        guard_limits,
+    } = pool;
+    assert_eq!(write_runtimes, 3);
+    assert_eq!(shared_threads, 2);
+    assert_eq!(runtime, RuntimeSettings { memory_bytes: 5 * MIB, load_limit: ms(13) });
+    assert_eq!(shared_call_memory_bytes, 9 * MIB);
+    assert_eq!(shared_thread_memory_bytes, 63 * MIB);
+    assert_eq!(turn_limit, ms(11));
+    assert_eq!(idle_runtimes, 4);
+    assert_eq!(call_limit, ms(23));
+    assert_eq!(queue_limit, 27);
+    assert_eq!(queue_wait, ms(29));
+    assert_eq!(server_sessions, 1);
+    assert_eq!(after_backlog, 31);
+    assert_eq!(after_calls, 6);
+    assert_eq!(guard_limits, settings.hooks());
+    let hooks = settings.hooks();
+    assert_eq!(
+        (hooks.record, hooks.commit, hooks.transaction, hooks.db_transaction, hooks.guard, hooks.depth),
+        (ms(15), ms(17), ms(19), ms(25), ms(21), 3)
+    );
+    let jobs = settings.jobs();
+    assert_eq!(
+        (jobs.concurrency, jobs.attempts, jobs.retry_base, jobs.retry_max, jobs.failed_retention),
+        (settings.job_concurrency, settings.job_attempts, settings.job_retry_base, settings.job_retry_max, settings.failed_job_retention)
+    );
+}
+
+/// A copy of the example app whose server code has one `before` hook on `notes/notes` create: it logs one line, and it
+/// never ends for the title `loop`.
+fn example_with_looping_hook() -> tempfile::TempDir {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join("server/index.ts"),
+        "import { hooks, log } from 'ferrobase:server'\n\n\
+         hooks.before('notes/notes', 'create', ({ record }) => {\n\
+         \x20   log.info('notes.create', 'the hook of the settings test', { n: 1 })\n\
+         \x20   if (record.title === 'loop') for (;;) {}\n\
+         })\n",
+    )
+    .unwrap();
+    app
+}
+
+/// `serve` of `app` on `data` with stderr piped and `more` arguments: no `--test-held-limits` unless `more` has it.
+fn spawn_serve(app: &Path, data: &Path, more: &[&str], rust_log: &str) -> (Server, BufReader<std::process::ChildStderr>) {
+    let mut command =
+        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
+    command.args(dev_users()).args(more).env("RUST_LOG", rust_log);
+    let mut child: Child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    assert_eq!(ready["event"], "ready");
+    (Server { child, url: ready["url"].as_str().unwrap().to_string() }, stderr)
+}
+
+/// Reads lines of `stderr` on a thread until `found` holds for one; that line. The thread then reads the rest of
+/// stderr, so that a full pipe never holds the server. `HANG_GUARD` is a failure path only.
+fn line_where(stderr: BufReader<std::process::ChildStderr>, found: impl Fn(&str) -> bool + Send + 'static) -> String {
+    let (sent, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut read = Vec::new();
+        let mut lines = stderr.lines();
+        while let Some(Ok(line)) = lines.next() {
+            if found(&line) {
+                let _ = sent.send(Ok(line));
+                lines.for_each(drop);
+                return;
+            }
+            read.push(line);
+        }
+        let _ = sent.send(Err(read.join("\n")));
+    });
+    match got.recv_timeout(HANG_GUARD) {
+        Ok(Ok(line)) => line,
+        Ok(Err(read)) => panic!("stderr ended with no such line:\n{read}"),
+        Err(_) => panic!("no such line on stderr in {HANG_GUARD:?}"),
+    }
+}
+
+fn note(id: &str, title: &str) -> serde_json::Value {
+    json!([{ "op": "insert", "collection": "notes/notes", "row": { "id": test_id(id), "title": title, "private": false, "owner": test_id("alice") } }])
+}
+
+/// The start logs the hook limit of the flag. The behaviour (a hook ends at the limit of the flag and not at the
+/// default) is `the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer`: a write here would run on the real
+/// clock, and a hook that never ends also ends at the default limit (review 6 of 3a, item 7).
+#[test]
+fn the_start_logs_the_hook_limit_of_the_flag() {
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let (_server, stderr) = spawn_serve(app.path(), data.path(), &["--hook-limit-ms", "20", "--log-format", "json"], "ferrobase=info");
+    let started = line_where(stderr, |line| line.contains("server_code_settings"));
+    let started: serde_json::Value = serde_json::from_str(&started).unwrap_or_else(|error| panic!("{error}: {started}"));
+    assert_eq!(started["fields"]["hook_limit_ms"], 20, "{started}");
+}
+
+#[tokio::test]
+async fn log_format_json_writes_one_object_for_each_event_with_its_spans() {
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let (server, stderr) =
+        spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let written = tokio::time::timeout(HANG_GUARD, alice.write("w1", note("n1", "a note"))).await.expect("no write result");
+    assert_eq!(written["ok"], true, "{written}");
+    let line = line_where(stderr, |line| line.contains("the hook of the settings test"));
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
+    assert_eq!(event["fields"]["message"], "the hook of the settings test", "{event}");
+    assert_eq!(event["fields"]["context"], "notes.create", "{event}");
+    let spans: Vec<&str> =
+        event["spans"].as_array().unwrap_or_else(|| panic!("{event}")).iter().filter_map(|span| span["name"].as_str()).collect();
+    for name in ["connection", "write", "ferrobase.before"] {
+        assert!(spans.contains(&name), "{name} is not in {spans:?}: {event}");
+    }
+    assert_eq!(event["span"]["name"], "ferrobase.before", "{event}");
+}
+
+/// Review 6 of 3a, item 1: the JSON format has the span events of the text format. The end of the span of a hook is
+/// one object with the fields that the span records at its end, `outcome` and `duration_us`. Mutation: the JSON layer
+/// has no `with_span_events(FmtSpan::CLOSE)` (the code before the fix) → no such object comes.
+#[tokio::test]
+async fn log_format_json_has_the_end_of_a_span_with_its_outcome_and_duration() {
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let (server, stderr) =
+        spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let written = tokio::time::timeout(HANG_GUARD, alice.write("w1", note("n1", "a note"))).await.expect("no write result");
+    assert_eq!(written["ok"], true, "{written}");
+    let line = line_where(stderr, |line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|event| event["span"]["name"] == "ferrobase.before" && event["fields"]["message"] == "close")
+    });
+    let event: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
+    assert_eq!(event["span"]["outcome"], "ok", "{event}");
+    assert!(event["span"]["duration_us"].as_u64().is_some(), "{event}");
+}
+
+/// A held timer that only the test moves.
+struct MovedTimer {
+    base: std::time::Instant,
+    offset: std::sync::Mutex<Duration>,
+}
+
+impl ferrobase_data::HookTimer for MovedTimer {
+    fn now(&self) -> std::time::Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+
+    fn held(&self) -> bool {
+        true
+    }
+}
+
+/// A layer of the log that sends one message when an event with the field `context` = `notes.create` comes: the
+/// `before` hook of `example_with_looping_hook` runs.
+struct HookRuns(std::sync::Mutex<std::sync::mpsc::Sender<()>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for HookRuns {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Context(bool);
+        impl tracing::field::Visit for Context {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0 |= field.name() == "context" && value == "notes.create";
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut context = Context(false);
+        event.record(&mut context);
+        if context.0 {
+            let _ = self.0.lock().unwrap().send(());
+        }
+    }
+}
+
+/// The ruling after review 5 of 3a: a behaviour test proves that the writer gets `--hook-limit-ms`. The server runs in
+/// this process on a held timer that the test moves: after the hook started its endless loop, the test moves the
+/// timer by the limit of the flag (20 ms), and the write ends with `hook_timeout`. The default limit (100 ms) is not
+/// reached by that move, so no time-out could come from it.
+///
+/// Mutation: `Options::hook_limits` gets `HookLimits::default()` in place of `server_code.hooks()` → the hook is not
+/// ended by the move, and the test fails at its hang guard.
+#[cfg(unix)]
+#[test]
+fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let app = example_with_looping_hook();
+    let data = tempfile::tempdir().unwrap();
+    let timer = std::sync::Arc::new(MovedTimer { base: std::time::Instant::now(), offset: std::sync::Mutex::new(Duration::ZERO) });
+    let (runs, hook_ran) = std::sync::mpsc::channel();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(HookRuns(std::sync::Mutex::new(runs))));
+    // Each thread of the runtime (also its blocking threads, where the pool starts) logs to the layer of the test: the
+    // threads of the pool take the dispatcher of the thread that starts them.
+    let thread_dispatch = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&thread_dispatch)))
+        .build()
+        .unwrap();
+    let (sent, url) = tokio::sync::oneshot::channel::<String>();
+    let settings = ferrobase::Settings {
+        server_code: settings_of(&["--hook-limit-ms", "20"]),
+        test: ferrobase::TestSeams { timer: Some(timer.clone()), ..ferrobase::TestSeams::default() },
+        ..ferrobase::Settings::default()
+    };
+    let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = runtime.spawn(async move {
+        let users: Vec<ferrobase::dev_users::DevUser> =
+            ["alice", "bob"].iter().map(|name| ferrobase::dev_users::DevUser::parse(&test_id(name)).unwrap()).collect();
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            dev_users: &users,
+            source_maps: false,
+            prebuilt: None,
+            settings,
+        };
+        let ends = ferrobase::Ends {
+            stop: async move {
+                let _ = stopped.await;
+                "SIGTERM"
+            },
+            kept: std::future::pending::<()>(),
+            ready: Box::new(move |line: &serde_json::Value| {
+                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    let looped = runtime.block_on(async {
+        let url = tokio::time::timeout(HANG_GUARD, url).await.expect("the server is ready").unwrap();
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        let mut alice = Client::connect(port, &test_id("alice")).await;
+        let write = tokio::spawn(async move { alice.write("w1", note("n1", "loop")).await });
+        // The hook logs before its loop: the writer has set the deadline of the hook from the timer.
+        let ran = tokio::task::spawn_blocking(move || hook_ran.recv_timeout(HANG_GUARD)).await.unwrap();
+        assert!(ran.is_ok(), "the hook did not run in {HANG_GUARD:?}");
+        *timer.offset.lock().unwrap() += Duration::from_millis(20);
+        let ended = tokio::time::timeout(HANG_GUARD, write).await;
+        if ended.is_err() {
+            // The failure path: the hook still loops. The timer moves past each limit so that the server can stop.
+            *timer.offset.lock().unwrap() += Duration::from_secs(3600);
+        }
+        ended.map(Result::unwrap)
+    });
+    let _ = stop.send(());
+    let ended = runtime.block_on(async { tokio::time::timeout(HANG_GUARD, server).await.expect("serve did not stop").unwrap() });
+    let Ok(looped) = looped else { panic!("the hook did not end at the limit of the flag (20 ms) after a move of the timer by 20 ms") };
+    assert_eq!(looped["error"]["code"], "hook_timeout", "{looped}");
+    assert!(ended.is_ok(), "{ended:?}");
+    drop(dispatch);
+}

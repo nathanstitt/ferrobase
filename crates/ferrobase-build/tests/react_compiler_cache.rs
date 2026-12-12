@@ -435,6 +435,9 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (12, "f1d053359e9fd014797635dfd734ec3b0038152ae8bc86c3b95e57c5b152b31e"),
     // 13: `Build::WebDev`, the dev build, with the options and the key text of the web build.
     (13, "1b3dc376b6e86dff6a5e43c3b717ae4553a4d93f9fbe8db6bc2e560e1ffd6da1"),
+    // 14: the package directories come from `crate::schema_bundle` (the merge of part 3a, which removed the thin
+    // slice's server bundle).
+    (14, "ecf69117ed3a7ae8c90da1be1dbd3a24443df0b7e7567f5b0230c9f891f27354"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

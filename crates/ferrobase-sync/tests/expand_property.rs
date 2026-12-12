@@ -33,7 +33,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, Extent, Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, Scalar, User, test_id};
+use ferrobase_data::{CollectionName, Extent, MAX_SNAPSHOT_ROWS, Scalar, User, test_id};
 use ferrobase_sync::test_support::{
     Client, ExpandModel, TEST_SCHEMA_VERSION, TestServer,
     notes_harness::{
@@ -582,12 +582,8 @@ impl Run<'_> {
     }
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn run(case: Case, counts: &Counts) {
-    let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
+    let server = start_with_back_relation_rows(SCHEMA, CAP).await;
     server.add_users(&[test_id("carol")]);
     let root = CollectionName::parse(NOTES).unwrap();
     let conns = case
@@ -876,7 +872,7 @@ fn author_row(id: &str, name: &str) -> Value {
 /// socket held.
 #[tokio::test]
 async fn a_cut_at_any_frame_of_a_commit_then_a_reconnect_snapshot_equals_a_fresh_query() {
-    let server = start_with_back_relation_rows(SCHEMA, no_hooks(), CAP).await;
+    let server = start_with_back_relation_rows(SCHEMA, CAP).await;
     let alice = User { id: test_id("alice").into(), role: "member".into() };
     server.write_as(&alice, json!([author_row("a0", "A"), author_row("a1", "B"), note_row("n1", "a0")])).unwrap();
     let paths = ["author", "comments_via_note"];

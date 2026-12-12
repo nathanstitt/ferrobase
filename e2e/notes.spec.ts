@@ -93,9 +93,12 @@ test('a note with a blank title is refused: the refusal shows and the row does n
     const before = (await alice.getByTestId('notes-count').textContent()) ?? ''
 
     await add(alice, '   ')
+    // The refusal of server code (`rejected`) is in the list of refused writes, and it names the field: the message shows
+    // under the title input too (server-code.spec.ts has the field error).
     const refused = alice.locator('[data-testid^="refused-row-"]')
     await expect(refused.locator('[data-testid^="refused-message-"]')).toHaveText('A note needs a title')
-    await expect(refused.locator('[data-testid^="refused-code-"]')).toHaveText('hook_rejected')
+    await expect(refused.locator('[data-testid^="refused-code-"]')).toHaveText('rejected')
+    await expect(alice.getByTestId('note-title-error')).toHaveText('A note needs a title')
     await expect(alice.getByTestId('note-error')).toHaveCount(0)
     await expect(alice.getByTestId('notes-count')).toHaveText(before)
     await expect.poll(async () => (await rawTitles(alice)).filter((title) => title.trim() === '')).toEqual([])

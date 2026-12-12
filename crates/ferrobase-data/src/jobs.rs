@@ -1,0 +1,309 @@
+//! The jobs table, the enqueue, and the commands of the runner (docs/specs/2026-12-06-js-runtime-3-design.md, sections
+//! 10.4 and 11.1 to 11.5).
+//!
+//! Jobs are rows of `_jobs` in the main database, so that an enqueue is part of the transaction of its write. The name
+//! starts with `_`, so the change capture ignores the table: an enqueue is counted in `Batch::jobs_added`, and
+//! `commits` makes it a change of its transaction (plan 2, E10). The statements are constants with bound values.
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::database::{Batch, Feed, WriteError, write_storage};
+use crate::session::{DbError, Origin};
+
+/// The most bytes of the payload of a job: 256 KiB.
+pub const MAX_JOB_PAYLOAD: usize = 256 * 1024;
+
+/// The table of spec 11.1, copied exactly.
+pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    key TEXT,
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'running', 'failed', 'replaced')),
+    attempts INTEGER NOT NULL,
+    run_at INTEGER NOT NULL,
+    origin TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (state, run_at);
+CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (name, key) WHERE key IS NOT NULL AND state = 'waiting';";
+
+/// A job to enqueue. `payload` is JSON text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewJob {
+    /// The name of a defined job.
+    pub name: String,
+    /// The payload as JSON text, at most [`MAX_JOB_PAYLOAD`] bytes.
+    pub payload: String,
+    /// The dedupe key: one waiting job for each name and key.
+    pub key: Option<String>,
+    /// The wait before the first run, in milliseconds.
+    pub delay_ms: i64,
+}
+
+/// What an enqueue did: the id of the job, and whether it added a row (`false`: a waiting job with the same name and
+/// key was there, and this is its id).
+pub(crate) struct Enqueued {
+    pub(crate) id: String,
+    pub(crate) added: bool,
+}
+
+fn storage(error: &rusqlite::Error) -> DbError {
+    DbError { code: "storage", message: format!("the job could not be stored: {error}"), field: None, reason: None }
+}
+
+/// Inserts the job `job` with the id `id` on `conn` (in the transaction that is open there), with `run_at` = `now_ms` +
+/// the delay. With a key, a waiting job of the same name and key is kept, and its id is the answer (spec 11.2).
+///
+/// # Errors
+///
+/// `invalid_row` for a payload above [`MAX_JOB_PAYLOAD`] bytes; `storage` for a failure of SQLite.
+pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_ms: i64, id: &str) -> Result<Enqueued, DbError> {
+    if job.payload.len() > MAX_JOB_PAYLOAD {
+        return Err(DbError {
+            code: "invalid_row",
+            message: format!("the payload of a job must be JSON of at most {MAX_JOB_PAYLOAD} bytes"),
+            field: None,
+            reason: None,
+        });
+    }
+    let run_at = now_ms.saturating_add(job.delay_ms);
+    let added = conn
+        .execute(
+            "INSERT OR IGNORE INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'waiting', 0, ?5, ?6, ?7, ?7)",
+            params![id, job.name, job.payload, job.key, run_at, origin.request_id, now_ms],
+        )
+        .map_err(|error| storage(&error))?;
+    if added > 0 {
+        return Ok(Enqueued { id: id.to_string(), added: true });
+    }
+    let waiting: Option<String> = conn
+        .query_row("SELECT id FROM _jobs WHERE name = ?1 AND key = ?2 AND state = 'waiting'", params![job.name, job.key], |row| row.get(0))
+        .optional()
+        .map_err(|error| storage(&error))?;
+    match waiting {
+        Some(id) => Ok(Enqueued { id, added: false }),
+        None => Err(DbError {
+            code: "storage",
+            message: "the job was not stored, and no waiting job has its key".into(),
+            field: None,
+            reason: None,
+        }),
+    }
+}
+
+/// The most bytes of the stored error of a job: 8 KiB (spec 11.1).
+pub const MAX_JOB_ERROR: usize = 8 * 1024;
+
+/// A job that the runner claimed: it is `running`, and `attempts` counts this run (1 for the first run).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedJob {
+    /// The id of the job.
+    pub id: String,
+    /// The name of the job.
+    pub name: String,
+    /// The payload as JSON text.
+    pub payload: String,
+    /// The runs that started, this one included.
+    pub attempts: u32,
+    /// The request id of the enqueue.
+    pub origin: Option<String>,
+}
+
+/// How a run of a job ends (spec 11.4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JobEnd {
+    /// Delete the row.
+    Done,
+    /// Back to `waiting` at `run_at_ms`, with the error of the run.
+    Retry {
+        /// The time of the next run, in ms.
+        run_at_ms: i64,
+        /// The error of the run; at most [`MAX_JOB_ERROR`] bytes are stored.
+        error: String,
+    },
+    /// Set to `failed`, with the error of the run.
+    Failed {
+        /// The error of the run; at most [`MAX_JOB_ERROR`] bytes are stored.
+        error: String,
+    },
+}
+
+/// A command of the job runner on the writer (`WriterCommand::Jobs`).
+#[derive(Debug)]
+pub(crate) enum JobCommand {
+    /// The claim of the next due job.
+    Claim,
+    /// The end of the run of the job `id`.
+    End { id: String, end: JobEnd },
+    /// The recovery after a stop: each `running` row, with true when its attempts are at its limit.
+    Recover(Vec<(String, bool)>),
+}
+
+/// The answer of a [`JobCommand`].
+#[derive(Debug)]
+pub(crate) enum JobAnswer {
+    Claimed(Option<ClaimedJob>),
+    /// The end is stored; the id of the waiting twin when the row ended `replaced`.
+    Ended(Option<String>),
+    Recovered(usize),
+}
+
+/// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
+const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
+     WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
+     RETURNING id, name, payload, attempts, origin";
+
+/// The error that a recovered row at its limit gets: the stop of the server cut its last run.
+const STOPPED_AT_LIMIT: &str = "server_stopped: the server stopped during the last attempt";
+
+/// The error of an attempt that a stop of the server cut, which a recovered row that its twin replaces keeps.
+const STOPPED: &str = "server_stopped: the server stopped during the attempt";
+
+/// Serves one command of the job runner on the writer's connection, at the writer's time `now_ms`, in its own small
+/// transaction.
+pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> Result<JobAnswer, WriteError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    let answer = match command {
+        JobCommand::Claim => {
+            let claimed = tx
+                .query_row(CLAIM, [now_ms], |row| {
+                    Ok(ClaimedJob { id: row.get(0)?, name: row.get(1)?, payload: row.get(2)?, attempts: row.get(3)?, origin: row.get(4)? })
+                })
+                .optional()
+                .map_err(write_storage)?;
+            JobAnswer::Claimed(claimed)
+        }
+        JobCommand::End { id, end } => {
+            let mut replaced_by = None;
+            match end {
+                JobEnd::Done => tx.execute("DELETE FROM _jobs WHERE id = ?1", [&id]),
+                JobEnd::Retry { run_at_ms, error } => match waiting_twin(&tx, &id).map_err(write_storage)? {
+                    Some(twin) => {
+                        let changed = replace(&tx, &id, (&error, &twin), now_ms);
+                        replaced_by = Some(twin);
+                        changed
+                    }
+                    None => tx.execute(
+                        "UPDATE _jobs SET state = 'waiting', run_at = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                        params![id, run_at_ms, capped(&error), now_ms],
+                    ),
+                },
+                JobEnd::Failed { error } => tx.execute(
+                    "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, capped(&error), now_ms],
+                ),
+            }
+            .map_err(write_storage)?;
+            JobAnswer::Ended(replaced_by)
+        }
+        JobCommand::Recover(rows) => {
+            let mut count = 0;
+            for (id, at_limit) in rows {
+                count += if at_limit {
+                    tx.execute(
+                        "UPDATE _jobs SET state = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1 AND state = 'running'",
+                        params![id, STOPPED_AT_LIMIT, now_ms],
+                    )
+                } else {
+                    match waiting_twin(&tx, &id).map_err(write_storage)? {
+                        Some(twin) => {
+                            log_replaced(&id, &twin);
+                            replace(&tx, &id, (STOPPED, &twin), now_ms)
+                        }
+                        None => tx.execute(
+                            "UPDATE _jobs SET state = 'waiting', run_at = ?2, updated_at = ?2 WHERE id = ?1 AND state = 'running'",
+                            params![id, now_ms],
+                        ),
+                    }
+                }
+                .map_err(write_storage)?;
+            }
+            JobAnswer::Recovered(count)
+        }
+    };
+    tx.commit().map_err(write_storage)?;
+    Ok(answer)
+}
+
+/// The id of the waiting twin of the row `id`: a waiting job with the same name and key (spec 11.2 makes one while the
+/// row runs). The key means "at most one job waiting", so the row cannot wait again beside it.
+fn waiting_twin(conn: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT twin.id FROM _jobs AS row JOIN _jobs AS twin \
+         ON twin.name = row.name AND twin.key = row.key AND twin.state = 'waiting' AND twin.id <> row.id \
+         WHERE row.id = ?1 AND row.key IS NOT NULL",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Ends the row `id` as `replaced` by its waiting twin `twin` (a final state). Its error is the error of its own last
+/// attempt (`own`), cut so that the whole fits [`MAX_JOB_ERROR`], and a line `replaced_by: <twin>`.
+fn replace(conn: &Connection, id: &str, (own, twin): (&str, &str), now_ms: i64) -> rusqlite::Result<usize> {
+    let by = format!("\nreplaced_by: {twin}");
+    let own = cut_to(own, MAX_JOB_ERROR.saturating_sub(by.len()));
+    conn.execute(
+        "UPDATE _jobs SET state = 'replaced', error = ?2, updated_at = ?3 WHERE id = ?1",
+        params![id, format!("{own}{by}"), now_ms],
+    )
+}
+
+/// Logs that the row `id` ended `replaced` by `twin` (in the recovery; the runner logs the end of a run itself).
+fn log_replaced(id: &str, twin: &str) {
+    tracing::warn!(job_id = %id, by = %twin, "job_replaced: a waiting job with the same name and key runs in the place of this job");
+}
+
+/// The id, the name and the attempts of each `running` row.
+pub(crate) fn running_rows(conn: &Connection) -> rusqlite::Result<Vec<(String, String, u32)>> {
+    let mut statement = conn.prepare("SELECT id, name, attempts FROM _jobs WHERE state = 'running' ORDER BY id")?;
+    statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect()
+}
+
+/// The `run_at` of the next waiting job.
+pub(crate) fn next_run_at(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row("SELECT min(run_at) FROM _jobs WHERE state = 'waiting'", [], |row| row.get(0))
+}
+
+/// Deletes each `failed` or `replaced` row (a final state) whose last change is before `before_ms` (the trim; spec
+/// 11.1). Returns the count.
+pub(crate) fn trim_failed(conn: &Connection, before_ms: i64) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM _jobs WHERE state IN ('failed', 'replaced') AND updated_at < ?1", [before_ms])
+}
+
+/// The first [`MAX_JOB_ERROR`] bytes of `error` at most, cut at a character boundary.
+fn capped(error: &str) -> &str {
+    cut_to(error, MAX_JOB_ERROR)
+}
+
+/// The first `limit` bytes of `text` at most, cut at a character boundary.
+fn cut_to(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// True when the transaction commits: it has a net change of its records, or it added a job (spec 10.4; plan 2, E10).
+pub(crate) fn commits(feed: &Feed<'_>, batch: &Batch) -> bool {
+    crate::capture::has_net_change(feed) || batch.jobs_added > 0
+}
+
+/// The id of a new job: a ULID from the time and 10 random bytes.
+pub(crate) fn new_job_id(now_ms: i64) -> String {
+    let mut random = [0_u8; 10];
+    // With no random source the id is still unique in the process: the time and a count.
+    if getrandom::fill(&mut random).is_err() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_be_bytes();
+        random[2..].copy_from_slice(&next);
+    }
+    crate::names::new_ulid(u64::try_from(now_ms).unwrap_or(0), random)
+}

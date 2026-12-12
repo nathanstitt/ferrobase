@@ -101,6 +101,12 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
+            # The server code fixtures that have a package.json (the boards fixture: the tests of ferrobase-js and
+            # crates/ferrobase/tests/boards.rs build it). The other fixtures of crates/ferrobase/tests/fixtures/ have no
+            # package.json: they read the node_modules of example/.
+            - run: pnpm install --frozen-lockfile
+              if: matrix.part == 'rest'
+              working-directory: crates/ferrobase-js/tests/fixtures/boards
             # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
             # part fails, so no part can pass with no tests.
             - name: cargo test
@@ -347,6 +353,14 @@ jobs:
             # types: the client has no `one`, so its own tsc leaves the file out.
             - run: pnpm exec tsc --noEmit -p tsconfig.updates.json
               working-directory: example
+            # The server code of the boards fixture type-checks against the types of `ferrobase:server`.
+            - run: pnpm install --frozen-lockfile
+              working-directory: crates/ferrobase-js/tests/fixtures/boards
+            - run: pnpm exec tsc --noEmit
+              working-directory: crates/ferrobase-js/tests/fixtures/boards
+            # The two generated files of the example app are current: `ferrobase types` writes nothing that changes them.
+            - run: ./target/release/ferrobase types --app example
+            - run: git diff --exit-code example/server
             - run: pnpm exec tsc --noEmit -p ../tools/dev-client
               working-directory: e2e
             - run: pnpm exec tsc --noEmit
@@ -446,6 +460,7 @@ jobs:
             - run: pnpm exec playwright install --with-deps chromium firefox webkit
               working-directory: e2e
               timeout-minutes: 10
+            # Each spec of e2e/ runs, `server-code.spec.ts` (the hooks and the job of the example app) among them.
             - run: pnpm exec playwright test
               working-directory: e2e
             # The tests of the example app again, on the `--prebuilt` path (the build in a directory, then `serve --prebuilt`).

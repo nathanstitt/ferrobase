@@ -395,7 +395,7 @@ describe('defineSchema', () => {
 type AnyRow = Record<'id' | 'title' | 'state' | 'n' | 'owner' | 'data' | 'project', FieldRef<'ordered'>>
 
 /** One collection `things` with a field of each kind, and the given rules (typed wide: the run-time checks are under test). */
-const things = (rules: Record<string, (row: AnyRow) => ReturnType<typeof eq>>) =>
+const things = (rules: Record<string, (row: AnyRow) => RuleExpr>) =>
     defineSchema({
         things: collection({
             fields: {

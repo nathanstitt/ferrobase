@@ -164,17 +164,18 @@ function toRefused(value: unknown): StoredRefusal {
     const ops = field(record, 'ops')
     if (!Array.isArray(ops)) throw new Error('the queue store has no ops in a refused write')
     const writeOps: WriteOp[] = ops
-    return {
-        refused: {
-            key: textOf(record, 'key'),
-            ops: writeOps,
-            code: textOf(record, 'code'),
-            message: textOf(record, 'message'),
-            createdAt: numberOf(record, 'createdAt'),
-            refusedAt: numberOf(record, 'refusedAt'),
-        },
-        at: numberOf(record, 'at'),
+    const refused: RefusedWrite = {
+        key: textOf(record, 'key'),
+        ops: writeOps,
+        code: textOf(record, 'code'),
+        message: textOf(record, 'message'),
+        createdAt: numberOf(record, 'createdAt'),
+        refusedAt: numberOf(record, 'refusedAt'),
     }
+    const [fieldAtFault, reason] = [field(record, 'field'), field(record, 'reason')]
+    if (typeof fieldAtFault === 'string') refused.field = fieldAtFault
+    if (typeof reason === 'string') refused.reason = reason
+    return { refused, at: numberOf(record, 'at') }
 }
 
 /** Oldest first: by `refusedAt`, then by the order of the settles. */

@@ -117,14 +117,24 @@ describe('the SQL adapter', () => {
         const directory = newDirectory()
         const first = await sqlQueue(nodeSqliteDriver(directory)).open(scope, 'a')
         const n1 = await first.add(entry('k1'))
+        const n3 = await first.add(entry('k3'))
         await first.add(entry('k2'))
         await first.settle(n1, { key: 'k1', ops: [{ op: 'delete', collection: 'notes/notes', id: 'x' }], code: 'not_found', message: 'm', createdAt: 1, refusedAt: 2 })
+        // A refusal of server code keeps its field and its reason (protocol 6, part 3a).
+        await first.settle(n3, { key: 'k3', ops: [], code: 'rejected', message: 'r', field: 'title', reason: 'title_required', createdAt: 1, refusedAt: 3 })
         await first.setLimits({ maxFrameBytes: 10, writeKeyRetentionSeconds: 20 })
         first.close()
         const second = await sqlQueue(nodeSqliteDriver(directory)).open(scope, 'b')
         const { entries, refused, limits } = await second.load()
         expect(entries.map((each) => [each.key, each.owner])).toEqual([['k2', 'b']])
-        expect(refused.map((each) => [each.key, each.code, each.ops])).toEqual([['k1', 'not_found', [{ op: 'delete', collection: 'notes/notes', id: 'x' }]]])
+        expect(refused.map((each) => [each.key, each.code, each.ops])).toEqual([
+            ['k1', 'not_found', [{ op: 'delete', collection: 'notes/notes', id: 'x' }]],
+            ['k3', 'rejected', []],
+        ])
+        expect(refused.map((each) => [each.field, each.reason])).toEqual([
+            [undefined, undefined],
+            ['title', 'title_required'],
+        ])
         expect(limits).toEqual({ maxFrameBytes: 10, writeKeyRetentionSeconds: 20 })
         second.close()
     })

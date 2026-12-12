@@ -1,0 +1,530 @@
+//! The traits between the write path and server code, and their types (spec section 8.3). This crate has no
+//! JS: `ferrobase-js` implements [`HookSession`] and [`ServerCode`]. The writer thread drives a hook: it sends
+//! the call with [`HookSession::call`] and serves the hook's database requests on the open transaction
+//! ([`TxServer`]) until the result comes. The traits say nothing about how many runtimes there are or which
+//! thread runs them.
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    authority::{Authority, CheckOperation},
+    database::{MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
+    expr::Expr,
+    names::{CollectionName, RowId},
+    order::OrderTerm,
+    raw_sql::{SqlRow, SqlValue},
+    scalar::{Row, User},
+};
+
+/// Where a write comes from: the request, the caller, and the depth of the hook chain (spec section 8.8).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    /// The id of the request (a client frame, a job run), for the log. It can be empty.
+    pub request_id: String,
+    /// The user who caused the write; `None` for server code that acts for no user.
+    pub caller: Option<User>,
+    /// 0 for a client write and a job; the depth of the hook plus 1 for a write that a hook makes.
+    pub depth: u8,
+    /// The collection of each commit of the chain of `after` hooks that led to this write, from the first; empty for a
+    /// client write and a job. An `after` run has the chain of the commit that fired it plus the collection of its
+    /// change, and its writes carry it, so the log of `after_hook_depth` names the exact chain (plan 2, E7).
+    pub chain: Vec<crate::names::CollectionName>,
+}
+
+/// The operation of a record write, as a hook registration names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Operation {
+    /// An insert.
+    Create,
+    /// An update.
+    Update,
+    /// A delete.
+    Delete,
+}
+
+impl Operation {
+    /// The name of the operation in server code: `create`, `update` or `delete`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Operation::Create => "create",
+            Operation::Update => "update",
+            Operation::Delete => "delete",
+        }
+    }
+
+    /// The operation of `op`.
+    #[must_use]
+    pub fn of(op: &Op) -> Operation {
+        match op {
+            Op::Insert { .. } => Operation::Create,
+            Op::Update { .. } => Operation::Update,
+            Op::Delete { .. } => Operation::Delete,
+        }
+    }
+}
+
+/// The kinds of hook that run inside the transaction of a write, or before it (a guard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    /// A guard (spec section 9.1).
+    Guard,
+    /// A `before` hook (spec section 9.2).
+    Before,
+    /// A `beforeCommit` hook (spec section 9.3).
+    BeforeCommit,
+}
+
+impl HookKind {
+    /// The name of the kind: `guard`, `before` or `before_commit`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookKind::Guard => "guard",
+            HookKind::Before => "before",
+            HookKind::BeforeCommit => "before_commit",
+        }
+    }
+}
+
+/// The registrations of a bundle that the write path needs: the index of each function, in registration order.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HookTable {
+    /// The guards of each collection and operation.
+    pub guard: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+    /// The `before` hooks of each collection and operation.
+    pub before: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+    /// The `beforeCommit` hooks, in registration order, each with its collection.
+    pub before_commit: Vec<(usize, CollectionName)>,
+    /// The `after` hooks of each collection and operation. The write path does not run them (they run after the commit).
+    pub after: BTreeMap<(CollectionName, Operation), Vec<usize>>,
+}
+
+/// One record that a transaction changed, as a `beforeCommit` hook gets it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordChange {
+    /// What happened to the record in the transaction as a whole.
+    pub operation: Operation,
+    /// The id of the record.
+    pub id: RowId,
+    /// The record after the transaction; `None` for a delete.
+    pub record: Option<Row>,
+    /// The record before the transaction; `None` for a create.
+    pub old: Option<Row>,
+}
+
+/// The input of one hook call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookInput {
+    /// A guard: the user, the values that the write sends (none for a delete), and the stored record.
+    Guard {
+        /// The user of the write.
+        user: User,
+        /// For a create: the record as sent; for an update: the fields to set; for a delete: `None`.
+        values: Option<Row>,
+        /// For an update and a delete: the stored record, when there is one.
+        old: Option<Row>,
+    },
+    /// A `before` hook: the record (as the hook before it left it) and the stored record of an update.
+    Before {
+        /// The record to store; for a delete, the stored record.
+        record: Row,
+        /// For an update: the stored record.
+        old: Option<Row>,
+    },
+    /// A `beforeCommit` hook: the changes of its collection so far.
+    BeforeCommit {
+        /// One entry for each changed record.
+        changes: Vec<RecordChange>,
+    },
+}
+
+/// One hook call that the writer sends to a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookCall {
+    /// The kind of the hook.
+    pub kind: HookKind,
+    /// The index of the function in the bundle's registrations.
+    pub index: usize,
+    /// The collection of the registration.
+    pub collection: CollectionName,
+    /// The operation of the registration; `None` for a `beforeCommit` hook.
+    pub operation: Option<Operation>,
+    /// The input of the call.
+    pub input: HookInput,
+    /// The origin of the write that runs the hook.
+    pub origin: Origin,
+}
+
+/// What a hook gave back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookReply {
+    /// A guard, a delete hook, a beforeCommit hook.
+    Done,
+    /// The record as a create or update hook left it.
+    Record(Row),
+}
+
+/// A limit of hook time (spec sections 8.7 and 8.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// The `before` hooks of one op, together.
+    Record,
+    /// The `beforeCommit` hooks of one collection in one transaction, together.
+    Commit,
+    /// All `before` and `beforeCommit` hooks of one transaction.
+    Transaction,
+    /// The limit of `db.transaction`.
+    DbTransaction,
+    /// The guards of one op, together.
+    Guard,
+    /// The guards of one batch, together.
+    GuardBatch,
+}
+
+impl Limit {
+    /// The name of the limit, for the log: `record`, `commit`, `transaction`, `db_transaction`, `guard` or `guard_batch`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Limit::Record => "record",
+            Limit::Commit => "commit",
+            Limit::Transaction => "transaction",
+            Limit::DbTransaction => "db_transaction",
+            Limit::Guard => "guard",
+            Limit::GuardBatch => "guard_batch",
+        }
+    }
+}
+
+/// Why a hook call failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookError {
+    /// `throw reject(code, message, { field })`: `reason` is the app's code.
+    Rejected {
+        /// The app's code, in `snake_case`.
+        reason: String,
+        /// The app's message.
+        message: String,
+        /// The field at fault, when one is.
+        field: Option<String>,
+    },
+    /// An uncaught forbidden error.
+    Denied,
+    /// An uncaught `invalid_row` error: a value of the hook that cannot cross to the data core (the strict writer of a
+    /// record), or the error of a database call that the hook did not catch.
+    InvalidRow {
+        /// The field at fault, when one is.
+        field: Option<String>,
+        /// The message.
+        message: String,
+    },
+    /// Any other throw with no stack, or a wrong return value. The text is for the log only.
+    Failed(String),
+    /// Any other throw of a value with a stack. The texts are for the log only: the log event of the failure has the
+    /// stack in its field `stack` (spec 12.3).
+    Threw {
+        /// The message of the thrown value.
+        message: String,
+        /// Its stack, mapped to the source of the server code.
+        stack: String,
+    },
+    /// The runtime reached its memory limit.
+    OutOfMemory,
+    /// The deadline of the call passed.
+    Timeout,
+}
+
+impl HookError {
+    /// The message and the stack of a `Threw`, for the log event of the failure.
+    #[must_use]
+    pub fn thrown(&self) -> Option<(String, String)> {
+        match self {
+            HookError::Threw { message, stack } => Some((message.clone(), stack.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// The time limits of hooks and the hook depth (spec section 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HookLimits {
+    /// The `before` hooks of one op, together (the record limit).
+    pub record: Duration,
+    /// The `beforeCommit` hooks of one collection in one transaction, together (the commit limit).
+    pub commit: Duration,
+    /// All `before` and `beforeCommit` hooks of one transaction (the transaction limit for hooks).
+    pub transaction: Duration,
+    /// The limit of `db.transaction`, from "begun" to the commit.
+    pub db_transaction: Duration,
+    /// The guards of one op, together.
+    pub guard: Duration,
+    /// The deepest hook chain: a write at a greater depth fails.
+    pub depth: u8,
+}
+
+impl Default for HookLimits {
+    fn default() -> Self {
+        HookLimits {
+            record: Duration::from_millis(100),
+            commit: Duration::from_millis(100),
+            transaction: Duration::from_secs(5),
+            db_transaction: Duration::from_secs(1),
+            guard: Duration::from_millis(100),
+            depth: 8,
+        }
+    }
+}
+
+/// The error of a database call of server code, as JS gets it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DbError {
+    /// The code (`WriteError::code`, `QueryError::code`).
+    pub code: &'static str,
+    /// The message. For a server error it is fixed text, with no detail of the cause.
+    pub message: String,
+    /// The field at fault, when one is.
+    pub field: Option<String>,
+    /// The app's code of a rejection.
+    pub reason: Option<String>,
+}
+
+impl From<&WriteError> for DbError {
+    /// For `hook_timeout`, `reason` is the limit that ended (`Limit::as_str`), so that server code can tell the
+    /// limit of `db.transaction` from a hook limit. A client does not get it (spec section 14.2).
+    fn from(error: &WriteError) -> DbError {
+        let reason = match error {
+            WriteError::HookTimeout { limit } => Some(limit.as_str().to_string()),
+            _ => error.reason().map(str::to_string),
+        };
+        DbError { code: error.code(), message: error.to_string(), field: error.field().map(str::to_string), reason }
+    }
+}
+
+impl From<&QueryError> for DbError {
+    fn from(error: &QueryError) -> DbError {
+        DbError { code: error.code(), message: error.to_string(), field: None, reason: None }
+    }
+}
+
+/// The commit of the transaction of a job run: its key, and the JSON text of the result of its callback, which the key
+/// stores as its answer (spec 11.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobCommit {
+    /// The key of the transaction.
+    pub key: crate::write_key::JobWriteKey,
+    /// The JSON text of the result of the callback (`null` for none).
+    pub result: String,
+}
+
+/// A database request of a hook, served on the open transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TxRequest {
+    /// `db.get`: the record, as `authority` sees it.
+    Get {
+        /// Who reads.
+        authority: Authority,
+        /// The collection.
+        collection: CollectionName,
+        /// The id of the record.
+        id: RowId,
+    },
+    /// `db.find`: the records that match, as `authority` sees them.
+    Find {
+        /// Who reads.
+        authority: Authority,
+        /// The collection.
+        collection: CollectionName,
+        /// The filter.
+        filter: Option<Expr>,
+        /// The order: 0 to 3 terms; the id comes last.
+        order: Vec<OrderTerm>,
+        /// The most records.
+        limit: Option<usize>,
+    },
+    /// A record write (`db.create`, `db.update`, `db.delete`, `db.batch`): the ops in order, all or none.
+    Write {
+        /// Who writes. With a user, the guards of each op run in the transaction, and the rules apply.
+        authority: Authority,
+        /// The ops.
+        ops: Vec<Op>,
+    },
+    /// `can` and `authorize`: whether the rules let `user` do `operation`.
+    Check {
+        /// The user.
+        user: User,
+        /// The operation.
+        operation: CheckOperation,
+        /// The collection.
+        collection: CollectionName,
+        /// The record (for `Create` the candidate; else only its id is used).
+        record: Row,
+        /// For `Update`: the changed fields.
+        set: Option<Row>,
+    },
+    /// `sql`: one raw statement of server code with full authority, under the authorizer (spec section 6.5). It runs
+    /// in a savepoint: a refused or failed statement leaves nothing, and the transaction goes on. A guard gets
+    /// `unavailable_here`.
+    Sql {
+        /// The SQL text: the constant parts of the app's template, joined with `?` markers.
+        text: String,
+        /// The value of each `?` marker, in order.
+        params: Vec<SqlValue>,
+    },
+    /// `jobs.enqueue` (spec 11.2): the job is a row of `_jobs` in the transaction, and exists exactly when it commits.
+    /// The answer is [`TxReply::Enqueued`]. A guard gets `unavailable_here`.
+    Enqueue(crate::jobs::NewJob),
+    /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
+    /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
+    /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
+    Commit {
+        /// The key of the transaction of a job run (plan 2, Task 2B), with the result of its callback: the key is looked
+        /// up at the commit too (the primitive looks it up at the begin first). A stored key rolls the transaction back
+        /// and answers `Committed` with the stored number; else the key and the result are stored with the commit.
+        /// `None` for a transaction with no key.
+        key: Option<JobCommit>,
+    },
+    /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
+    Rollback,
+}
+
+/// The answer to a [`TxRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum TxReply {
+    /// The answer of `Get`.
+    Record(Option<Row>),
+    /// The answer of `Find`.
+    Records(Vec<Row>),
+    /// The stored record of each insert and update, in op order.
+    Written(Vec<Row>),
+    /// The answer of `Check`.
+    Allowed(bool),
+    /// The answer of `Sql`: the result rows, keyed by column name (empty for a statement with no result).
+    SqlRows(Vec<SqlRow>),
+    /// A request with no result.
+    Done,
+    /// The answer of `Enqueue`: the id of the job, or of the waiting job with the same name and key.
+    Enqueued(String),
+    /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
+    /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
+    /// survives a crash of the process; a power loss can lose it (spec section 8.10).
+    Committed(u64),
+    /// The request failed.
+    Failed(DbError),
+}
+
+/// What the writer does for a database request of a hook, on the open transaction.
+pub trait TxServer {
+    /// Serves one request. `session` is the session of the hook that asks: a write of the request runs its
+    /// hooks through it, one level deeper.
+    fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply;
+}
+
+/// The runtime of one write, held for its transaction.
+pub trait HookSession: Send {
+    /// The registrations of the bundle of the session.
+    fn table(&self) -> &HookTable;
+
+    /// Runs one hook and returns its result. While the hook runs, each database request of it goes to `tx.serve(request, self)`.
+    /// At `deadline` the call returns `HookError::Timeout`; it does not wait for the hook to stop.
+    ///
+    /// # Errors
+    ///
+    /// The hook's refusal or failure, the memory limit, or the deadline.
+    fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError>;
+
+    /// The generation of the server code of the session (a number of the pool; spec 7.6), which the writer puts in the
+    /// `Commit` of its write: the `after` hooks of the commit are those of this generation. `None` when the session
+    /// belongs to no generation (a test session).
+    fn generation(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// No runtime was free in time (spec section 7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
+
+/// What the sync server and the binary hold: the server code of the app.
+pub trait ServerCode: Send + Sync {
+    /// A session for the batch when it can need one (a collection of `ops` has a guard or a `before` hook, or the
+    /// bundle has a `beforeCommit` hook); `None` when it cannot.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`] when no runtime is free in time.
+    fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy>;
+
+    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op,
+    /// from `Database::stored_rows` for `user`: `None` for a row that does not exist and for a row that `user` cannot read.
+    /// `request_id` is the id of the write: the guards are hooks of its batch (spec 12.2, item 3).
+    ///
+    /// # Errors
+    ///
+    /// The refusal of a guard, as the write's error.
+    fn guard(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        request_id: &str,
+        ops: &[Op],
+        old: &[Option<Row>],
+    ) -> Result<(), WriteError>;
+}
+
+/// No server code: no session, no guard.
+pub struct NoServerCode;
+
+impl ServerCode for NoServerCode {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        Ok(None)
+    }
+
+    fn guard(
+        &self,
+        _session: &mut dyn HookSession,
+        _user: &User,
+        _request_id: &str,
+        _ops: &[Op],
+        _old: &[Option<Row>],
+    ) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+/// The result of a write: the commit's number, and the stored record of each insert and update in op order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Written {
+    /// The sequence number of the commit (for a replayed key: the stored number).
+    pub seq: u64,
+    /// The stored record of each insert and update, in op order. For a replayed job key: the records as they were at
+    /// the commit, which the key stores. Empty for a replayed client key (the key stores only the number, so a repeat
+    /// gets the number and no records) and for an empty batch.
+    pub records: Vec<Row>,
+}
+
+/// The `WriteError` of a failed hook call of `collection`. `limit` is the limit whose deadline the call had. The write
+/// path and the guards of a client batch (`ServerCode::guard`) use this one map.
+#[must_use]
+pub fn write_error(error: HookError, limit: Limit, collection: &CollectionName) -> WriteError {
+    match error {
+        HookError::InvalidRow { field, message } => WriteError::InvalidRow {
+            collection: collection.clone(),
+            message: capped(&message, MAX_STORED_MESSAGE).to_string(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
+        // The same caps as the stored refusal, so that a repeat of a keyed write gets the same answer.
+        HookError::Rejected { reason, message, field } => WriteError::Rejected {
+            reason: capped(&reason, MAX_STORED_NAME).to_string(),
+            message: capped(&message, MAX_STORED_MESSAGE).to_string(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
+        HookError::Denied => WriteError::Forbidden,
+        HookError::Failed(text) => WriteError::ServerError(text),
+        HookError::Threw { message, stack } => WriteError::ServerError(format!("{message}\n{stack}")),
+        HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
+        HookError::Timeout => WriteError::HookTimeout { limit },
+    }
+}

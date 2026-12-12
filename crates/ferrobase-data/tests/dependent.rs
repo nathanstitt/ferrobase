@@ -8,8 +8,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    CollectionName, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema, Snapshot, User, Value,
-    test_id,
+    Authority, CollectionName, Database, Expr, MAX_SNAPSHOT_ROWS, Op, Options, PackageName, QueryError, Row, RowId, Schema, Snapshot, User,
+    Value, test_id,
 };
 use proptest::{
     prelude::*,
@@ -301,7 +301,8 @@ fn query_ids_gives_the_visible_rows_among_the_ids_once_each_in_id_order() {
     let db = open(dir.path());
     let data = sample();
     load(&db, &data);
-    let seq = db.write(&user("u1"), vec![Op::Delete { collection: name("notes"), id: test_id("n59").into() }]).unwrap();
+    // Full authority: u1 may not read n59, and a user's delete of it is `not_found`.
+    let seq = db.write_as(&Authority::Full, vec![Op::Delete { collection: name("notes"), id: test_id("n59").into() }]).unwrap();
     let u1 = user("u1");
     let n59 = test_id("n59");
     let visible: Vec<String> = model_notes(&data, &u1, None).iter().map(|row| id_of(row).to_string()).filter(|id| *id != n59).collect();

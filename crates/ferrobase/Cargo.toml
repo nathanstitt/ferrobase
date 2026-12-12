@@ -6,12 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# Test hooks of the binary, which the tests of the binary turn on by environment variables (`test_hooks`).
-test-support = ["ferrobase-build/test-support"]
+# The hidden test flags of `serve` (`--test-hold-start`, `--test-kill-writer`), and the test hooks of the binary, which
+# the tests of the binary turn on by environment variables (`test_hooks`). A release build has none of them: the tests
+# of this crate turn the feature on through the dev-dependency on the crate itself.
+test-support = ["ferrobase-data/test-support", "ferrobase-build/test-support"]
 
 [dependencies]
 tracing.workspace = true
-tracing-subscriber.workspace = true
+# `json`: `serve --log-format json` (spec 12.2 item 7).
+tracing-subscriber = { workspace = true, features = ["json"] }
 anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
@@ -58,10 +61,20 @@ ureq = { version = "2", default-features = false }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# `Pool::run_for_tests`: the proofs of `tests/authority_property.rs`, `server_sql.rs` and `server_filters.rs` run the
+# jobs of their fixture.
+ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
+# The capture of the log events of `tests/stack_traces.rs`, with their fields.
+ferrobase-testlog = { path = "../ferrobase-testlog" }
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
-# The test hooks of the binary that the tests run.
+# The hidden test flags of `serve` for `tests/serve.rs`, and the test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
+proptest.workspace = true
+
+# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["signal"] }
 
 [lints]
 workspace = true

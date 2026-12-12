@@ -52,7 +52,7 @@ const SCOPE_SETUP = [
     'PRAGMA journal_mode = WAL',
     'PRAGMA synchronous = FULL',
     'CREATE TABLE IF NOT EXISTS entries (n INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, mutations TEXT NOT NULL, created_at INTEGER NOT NULL, sent_under INTEGER, bytes INTEGER NOT NULL, held_for TEXT)',
-    'CREATE TABLE IF NOT EXISTS refused (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL, refused_at INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS refused (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL, field TEXT, reason TEXT, created_at INTEGER NOT NULL, refused_at INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
 ]
 
@@ -76,7 +76,7 @@ function heldError(location: string, detail?: string): Error {
 }
 
 const ENTRY_COLUMNS = 'n, owner, key, ops, mutations, created_at, sent_under, bytes, held_for'
-const REFUSED_COLUMNS = 'seq, key, ops, code, message, created_at, refused_at'
+const REFUSED_COLUMNS = 'seq, key, ops, code, message, field, reason, created_at, refused_at'
 
 function text(value: SqlValue | undefined, column: string): string {
     if (typeof value !== 'string') throw new Error(`the queue store has no text in the column ${column}`)
@@ -104,7 +104,7 @@ function toEntry(row: Record<string, SqlValue>): StoredEntry {
 
 function toRefused(row: Record<string, SqlValue>): RefusedWrite {
     const ops: WriteOp[] = JSON.parse(text(row.ops, 'ops'))
-    return {
+    const refused: RefusedWrite = {
         key: text(row.key, 'key'),
         ops,
         code: text(row.code, 'code'),
@@ -112,6 +112,9 @@ function toRefused(row: Record<string, SqlValue>): RefusedWrite {
         createdAt: number(row.created_at, 'created_at'),
         refusedAt: number(row.refused_at, 'refused_at'),
     }
+    if (row.field !== null && row.field !== undefined) refused.field = text(row.field, 'field')
+    if (row.reason !== null && row.reason !== undefined) refused.reason = text(row.reason, 'reason')
+    return refused
 }
 
 function toLimits(value: string): StoredLimits {
@@ -454,11 +457,13 @@ class SqlStore implements QueueStore {
                 await tx.run('DELETE FROM entries WHERE n = ?', [n])
                 if (refused === null) return []
                 await tx.run('DELETE FROM refused WHERE key = ?', [refused.key])
-                await tx.run('INSERT INTO refused (key, ops, code, message, created_at, refused_at) VALUES (?, ?, ?, ?, ?, ?)', [
+                await tx.run('INSERT INTO refused (key, ops, code, message, field, reason, created_at, refused_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [
                     refused.key,
                     JSON.stringify(refused.ops),
                     refused.code,
                     refused.message,
+                    refused.field ?? null,
+                    refused.reason ?? null,
                     refused.createdAt,
                     refused.refusedAt,
                 ])

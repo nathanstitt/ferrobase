@@ -5,35 +5,34 @@
 // The server evaluates this file in QuickJS with no clock, no random source and no I/O.
 // So this module is pure ES2023: it imports no Node module and reads no clock or random number.
 
-import { type Expr, FerrobaseError, type Scalar } from './protocol.ts'
+import { type Expr, FerrobaseError } from './protocol.ts'
 import { type ComparisonOperator, constantOf, foldComparison } from './fold.ts'
+import {
+    describeValue,
+    eq,
+    type FieldKind,
+    type FieldRef,
+    type Filter,
+    HELPERS,
+    inRule,
+    isMadeExpression,
+    made,
+    madeOperand,
+    type OtherRef,
+    type RuleExpr,
+    runRule,
+    type UserRef,
+} from './filter-core.ts'
 import { type Condition, ruleToWire, toWire } from './wire.ts'
+
+// The builder functions of a rule are those of the filter module (`@ferrobase/client/filter` exports them from the same
+// file, filter-core.ts): one implementation, and one brand set.
+export { and, eq, gt, gte, inList, isNull, lt, lte, ne, not, or } from './filter-core.ts'
+export type { FieldKind, FieldRef, Filter, Operand, OrderedOperand, OtherRef, RuleExpr, UserRef } from './filter-core.ts'
 
 // ---- The compiled schema (the JSON) ----
 
 export type OnDelete = 'restrict' | 'cascade' | 'setNull'
-
-/**
- * The client's tree of a rule: the shared `Expr` (`in` included), and `exists` with the operand `{ other }` of
- * its pairs. A field rule never has `exists`. The compiled schema holds its JSON form (`ruleToWire`, wire.ts).
- */
-export type RuleExpr =
-    | { field: string }
-    | { user: string }
-    | { value: Scalar }
-    | { other: string }
-    | { eq: [RuleExpr, RuleExpr] }
-    | { ne: [RuleExpr, RuleExpr] }
-    | { lt: [RuleExpr, RuleExpr] }
-    | { lte: [RuleExpr, RuleExpr] }
-    | { gt: [RuleExpr, RuleExpr] }
-    | { gte: [RuleExpr, RuleExpr] }
-    | { in: [RuleExpr, RuleExpr[]] }
-    | { and: RuleExpr[] }
-    | { or: RuleExpr[] }
-    | { not: RuleExpr }
-    | { isNull: RuleExpr }
-    | { exists: { collection: string; where: [RuleExpr, RuleExpr][] } }
 
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
 export type CompiledField =
@@ -83,34 +82,9 @@ export interface CompiledSchema {
 }
 
 // ---- Expressions of rules ----
+//
+// The builder functions and their brands are in filter.ts. `user` and `exists` are for rules only, so they are here.
 
-/**
- * What a rule can do with a field, by its type: `ordered` fields (text, int, real, date, id) take every
- * operator; `equality` fields (bool, enum, relation) take `eq`, `ne` and `inList` only; a `json` field takes none.
- */
-export type FieldKind = 'ordered' | 'equality' | 'json'
-
-declare const refKind: unique symbol
-declare const refValue: unique symbol
-
-/**
- * A field of the row in a rule. `K` and `V` are for the type system only: `K` keeps a field from an operator
- * that its type does not allow, and `V` (the value type) types the list of `inList`.
- */
-export type FieldRef<K extends FieldKind = FieldKind, V = unknown> = { readonly field: string; readonly [refKind]?: K; readonly [refValue]?: V }
-/** A field of the other collection, in the condition of `exists`. */
-export type OtherRef<K extends FieldKind = FieldKind> = { readonly other: string; readonly [refKind]?: K }
-export type UserRef = { readonly user: string }
-/** An operand of `eq` and `ne`: any field but a json field. */
-export type Operand = Scalar | FieldRef<'ordered' | 'equality'> | UserRef | OtherRef<'ordered' | 'equality'>
-/** An operand of `lt`, `lte`, `gt` and `gte`: no null literal, and only a field whose type has an order. */
-export type OrderedOperand = string | number | boolean | FieldRef<'ordered'> | UserRef
-
-// A field reference, the user marker and an expression are valid only when this module made them.
-// A WeakSet is the brand: it needs no property on the object, so the JSON stays the same, and a hand-written
-// `{ field: 'x' }` is refused. (A WeakSet is pure and exists in QuickJS.)
-const madeOperands = new WeakSet<object>()
-const madeExpressions = new WeakSet<object>()
 // The call of `exists` that made each `{ other }` reference, so that a pair cannot use a reference of another `exists`.
 const otherOwners = new WeakMap<object, object>()
 // The collection definition that each `exists` node names; `defineSchema` resolves it to a name.
@@ -118,134 +92,12 @@ const existsTargets = new WeakMap<object, object>()
 // The fields of each collection definition that `collection` made.
 const definitionFields = new WeakMap<object, FieldMap>()
 
-/** The rule whose function runs now, so that `inList` and `exists` can name it in an error. */
-let running: { collection: string; rule: string } | undefined
-
-function inRule(helper: string): string {
-    return running === undefined ? `${helper}: ` : `collection "${running.collection}": the ${running.rule} rule: ${helper}: `
-}
-
-function madeOperand<T extends object>(value: T): T {
-    madeOperands.add(Object.freeze(value))
-    return value
-}
-
 function fieldRef(field: string): FieldRef {
     return madeOperand({ field })
 }
 
 /** The signed-in user: `user.id` is the operand `{ user: 'id' }` and `user.role` is `{ user: 'role' }`. */
 export const user: { readonly id: UserRef; readonly role: UserRef } = Object.freeze({ id: madeOperand({ user: 'id' }), role: madeOperand({ user: 'role' }) })
-
-function describeValue(value: unknown): string {
-    return typeof value === 'object' && value !== null ? 'an object that this module did not make' : typeof value === 'number' ? String(value) : typeof value
-}
-
-function isLiteral(value: unknown): value is Scalar {
-    return value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))
-}
-
-function operand(helper: string, value: Operand | OrderedOperand): RuleExpr {
-    if (isLiteral(value)) {
-        return { value }
-    }
-    if (typeof value === 'object' && madeOperands.has(value)) {
-        return value
-    }
-    throw new Error(
-        `${helper}: an operand must be a string, a finite number, a boolean, null, a field of the row, user.id or user.role; got ${describeValue(value)}`
-    )
-}
-
-const HELPERS = 'eq, ne, lt, lte, gt, gte, inList, isNull, exists, and, or or not'
-
-function isMadeExpression(value: unknown): value is RuleExpr {
-    return typeof value === 'object' && value !== null && madeExpressions.has(value)
-}
-
-function expression(helper: string, value: RuleExpr): RuleExpr {
-    if (!isMadeExpression(value)) {
-        throw new Error(`${helper}: an argument must be an expression made by ${HELPERS}`)
-    }
-    return value
-}
-
-function made(expr: RuleExpr): RuleExpr {
-    madeExpressions.add(expr)
-    return expr
-}
-
-/**
- * The two operands of a comparison. Two literals are allowed here: a filter folds them (fold.ts), and a rule
- * refuses them in `finishRule`.
- */
-function sides(helper: string, a: Operand | OrderedOperand, b: Operand | OrderedOperand): [RuleExpr, RuleExpr] {
-    return [operand(helper, a), operand(helper, b)]
-}
-
-export function eq(a: Operand, b: Operand): RuleExpr {
-    return made({ eq: sides('eq', a, b) })
-}
-export function ne(a: Operand, b: Operand): RuleExpr {
-    return made({ ne: sides('ne', a, b) })
-}
-export function lt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ lt: sides('lt', a, b) })
-}
-export function lte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ lte: sides('lte', a, b) })
-}
-export function gt(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ gt: sides('gt', a, b) })
-}
-export function gte(a: OrderedOperand, b: OrderedOperand): RuleExpr {
-    return made({ gte: sides('gte', a, b) })
-}
-export function and(...exprs: RuleExpr[]): RuleExpr {
-    return made({ and: exprs.map((expr) => expression('and', expr)) })
-}
-export function or(...exprs: RuleExpr[]): RuleExpr {
-    return made({ or: exprs.map((expr) => expression('or', expr)) })
-}
-export function not(expr: RuleExpr): RuleExpr {
-    return made({ not: expression('not', expr) })
-}
-
-/** The most literals that one `inList` can have. */
-const IN_LIST_LIMIT = 100
-
-/**
- * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
- * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled.
- */
-export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr {
-    if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field)) {
-        throw new Error(`${inRule('inList')}the first argument must be a field of the row (not a literal, a user value or a field of the other collection of an exists)`)
-    }
-    if (!Array.isArray(values)) {
-        throw new Error(`${inRule('inList')}the second argument must be an array of literals; got ${describeValue(values)}`)
-    }
-    if (values.length > IN_LIST_LIMIT) {
-        throw new Error(`${inRule('inList')}the list has ${values.length} literals; at most ${IN_LIST_LIMIT} are allowed`)
-    }
-    // `Array.from`, not `.map`: `.map` skips a hole, which JSON would write as null.
-    const list = Array.from(values, (value: unknown): RuleExpr => {
-        if (!isLiteral(value)) {
-            throw new Error(`${inRule('inList')}a literal must be a string, a finite number, a boolean or null; got ${describeValue(value)}`)
-        }
-        return { value }
-    })
-    return made({ in: [field, list] })
-}
-
-/**
- * The operand is null. It is never unknown. This is the only test for null: a rule that compares with a null literal
- * is refused when the schema is compiled, and in a filter such a comparison matches no row. `not(isNull(x))` is
- * "x is not null".
- */
-export function isNull(x: Operand): RuleExpr {
-    return made({ isNull: operand('isNull', x) })
-}
 
 function containsExists(expr: RuleExpr): boolean {
     if ('exists' in expr) {
@@ -328,7 +180,7 @@ type OtherProxy<F extends FieldMap> = { readonly id: OtherRef<'ordered'> } & { r
  * compares a field of the other collection (the callback's argument) with a field of the row, a user value or a literal.
  * `other` is a collection definition (the value that `collection` returns), of this schema or of `core`.
  */
-export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): RuleExpr {
+export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): Filter {
     const fields = typeof other === 'object' && other !== null ? definitionFields.get(other) : undefined
     if (fields === undefined) {
         throw new Error(`${inRule('exists')}the first argument must be a collection definition (the value that collection() returns); got ${describeValue(other)}`)
@@ -722,14 +574,7 @@ function compileRule(scope: RuleScope, rule: string, fn: ((row: never) => unknow
             `collection "${scope.collection}": the ${rule} rule reads the field "${property}", which the collection does not have (fields: ${[...scope.fieldNames].join(', ')})`,
         fieldRef
     )
-    const previous = running
-    running = { collection: scope.collection, rule }
-    let result: unknown
-    try {
-        result = fn(row as never)
-    } finally {
-        running = previous
-    }
+    const result: unknown = runRule(scope.collection, rule, () => fn(row as never))
     if (!isMadeExpression(result)) {
         throw new Error(`collection "${scope.collection}": the ${rule} rule must return an expression made by ${HELPERS}`)
     }

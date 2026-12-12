@@ -1,0 +1,718 @@
+//! Test support for the call engine of a runtime thread and for the pool: a driver of the events of calls, a timer
+//! that only the test moves, the gates and flags of `__test`, the capture of the log (`ferrobase_testlog`), and a
+//! transaction server over a map of rows (`MemoryTx`).
+use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{
+    CollectionName, HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin, PackageName, Row,
+    Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
+};
+use ferrobase_js::{
+    Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, Pool, PoolCounts, PoolSettings, RuntimeKind, RuntimeSettings,
+    RuntimeThread, SharedTestCounts, TopCall, TopTarget,
+};
+
+/// The longest wait for one event. It is a failure path only: no passing test waits this long.
+pub const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// A hook timer whose time is the time of its creation plus what the test added with `advance`.
+pub struct TestTimer {
+    base: Instant,
+    offset: Mutex<Duration>,
+    held: bool,
+}
+
+impl TestTimer {
+    /// A timer at the time of now.
+    pub fn new() -> Arc<TestTimer> {
+        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: false })
+    }
+
+    /// A timer at the time of now that holds each limit (`HookTimer::held`): the hook limits, the call limits, the
+    /// turn limits and the wait of the queue end only when the test moves the timer (then `Pool::wake_limits_for_tests`
+    /// for the waits that sleep), never by real time.
+    pub fn held() -> Arc<TestTimer> {
+        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: true })
+    }
+
+    /// Moves the time forward by `by`.
+    pub fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+}
+
+impl HookTimer for TestTimer {
+    fn now(&self) -> Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+
+    fn held(&self) -> bool {
+        self.held
+    }
+}
+
+/// A bundle of the text `code`.
+pub fn bundle(code: &str) -> Bundle {
+    Bundle { code: code.to_string(), map: None, build_id: "engine-test".to_string() }
+}
+
+/// The shared kind of the tests: 8 calls, 16 MiB for each call, a turn limit of 1 h, no idle runtime. A test names
+/// the fields that it changes.
+pub fn shared() -> RuntimeKind {
+    RuntimeKind::Shared { calls: 8, call_memory_bytes: 16 * 1024 * 1024, turn_limit: Duration::from_secs(3600), idle_runtimes: 0 }
+}
+
+/// Starts a runtime thread of `kind` for `code`, with the limits of a runtime and `timer`.
+pub fn start(code: &str, kind: RuntimeKind, timer: Arc<dyn HookTimer>) -> RuntimeThread {
+    match RuntimeThread::start_kind(&bundle(code), &RuntimeSettings::default(), kind, timer) {
+        Ok((thread, _)) => thread,
+        Err(error) => panic!("the runtime thread did not start: {error}"),
+    }
+}
+
+/// The input of a call: an empty context object.
+pub const NO_INPUT: &str = "{}";
+
+/// The job function at `index` of the registrations.
+pub fn job(index: usize) -> CallTarget {
+    CallTarget::Job { index }
+}
+
+/// What the driver read, for one call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Seen {
+    /// An event of the call.
+    Event(CallEvent),
+    /// The channel of the call disconnected.
+    Gone,
+}
+
+/// The events of the calls of a test. It owns the receiver of each call, and one list of all that it read, in the
+/// order in which it read it.
+pub struct Driver {
+    timer: Arc<dyn HookTimer>,
+    receivers: HashMap<u64, Receiver<CallEvent>>,
+    seen: Vec<(u64, Seen)>,
+}
+
+impl Driver {
+    /// A driver whose `far` is one hour ahead of `timer`.
+    pub fn new(timer: Arc<dyn HookTimer>) -> Driver {
+        Driver { timer, receivers: HashMap::new(), seen: Vec::new() }
+    }
+
+    /// One hour ahead of the timer.
+    pub fn far(&self) -> Instant {
+        self.timer.now() + Duration::from_secs(3600)
+    }
+
+    /// `by` ahead of the timer.
+    pub fn after(&self, by: Duration) -> Instant {
+        self.timer.now() + by
+    }
+
+    /// The `CallStart` of the call `id`, whose events this driver reads.
+    pub fn call(&mut self, id: u64, parent: Option<u64>, target: CallTarget, input: &str, deadline: Instant) -> CallStart {
+        let (events, receiver): (Sender<CallEvent>, Receiver<CallEvent>) = std::sync::mpsc::channel();
+        assert!(self.receivers.insert(id, receiver).is_none(), "the call {id} is not new");
+        CallStart {
+            id,
+            parent,
+            target,
+            input: input.to_string(),
+            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new() },
+            deadline,
+            events: events.into(),
+            // The context of the test thread: the events of the turns of the call go to its capture.
+            trace: ferrobase_js::TraceContext::capture(),
+        }
+    }
+
+    /// Begins the top-level call `id` of `target` with no input, with the deadline `far()`.
+    pub fn begin(&mut self, thread: &RuntimeThread, id: u64, target: CallTarget) {
+        let deadline = self.far();
+        self.begin_with(thread, id, None, target, NO_INPUT, deadline);
+    }
+
+    /// Begins a call.
+    pub fn begin_with(&mut self, thread: &RuntimeThread, id: u64, parent: Option<u64>, target: CallTarget, input: &str, deadline: Instant) {
+        let call = self.call(id, parent, target, input, deadline);
+        assert!(thread.begin(call).is_ok(), "the thread ended before the begin of call {id}");
+    }
+
+    /// The next event of the call `id`; `None` when its channel disconnected. A wait past `HANG_GUARD` fails the test.
+    pub fn next(&mut self, id: u64) -> Option<CallEvent> {
+        let receiver = self.receivers.get(&id).unwrap_or_else(|| panic!("no call {id}"));
+        let seen = match receiver.recv_timeout(HANG_GUARD) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => panic!("no event of call {id} came in {HANG_GUARD:?}; seen: {:?}", self.seen),
+        };
+        self.seen.push((id, seen.clone().map_or(Seen::Gone, Seen::Event)));
+        seen
+    }
+
+    /// The next event of the call `id` when one was sent already; `None` when none was sent. It does not wait.
+    pub fn try_next(&mut self, id: u64) -> Option<Seen> {
+        let receiver = self.receivers.get(&id).unwrap_or_else(|| panic!("no call {id}"));
+        let seen = match receiver.try_recv() {
+            Ok(event) => Seen::Event(event),
+            Err(TryRecvError::Disconnected) => Seen::Gone,
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.seen.push((id, seen.clone()));
+        Some(seen)
+    }
+
+    /// Reads the event `Started` of the call `id`.
+    pub fn started(&mut self, id: u64) {
+        let event = self.next(id);
+        assert_eq!(event, Some(CallEvent::Started), "call {id}");
+    }
+
+    /// Reads a `Request` of the call `id` and gives its id and text.
+    pub fn request(&mut self, id: u64) -> (u64, String) {
+        match self.next(id) {
+            Some(CallEvent::Request { request, text }) => (request, text),
+            other => panic!("call {id}: expected a request, got {other:?}"),
+        }
+    }
+
+    /// Reads `Ended` of the call `id` and gives the end.
+    pub fn ended(&mut self, id: u64) -> CallEnd {
+        match self.next(id) {
+            Some(CallEvent::Ended(end)) => end,
+            other => panic!("call {id}: expected the end, got {other:?}"),
+        }
+    }
+
+    /// Reads `Started` and then `Ended` of the call `id`, and gives the end.
+    pub fn run(&mut self, id: u64) -> CallEnd {
+        self.started(id);
+        self.ended(id)
+    }
+
+    /// Asserts that the channel of the call `id` disconnects next.
+    pub fn gone(&mut self, id: u64) {
+        let event = self.next(id);
+        assert_eq!(event, None, "call {id}: expected a disconnect");
+    }
+
+    /// All that the driver read, in the order in which it read it.
+    pub fn seen(&self) -> &[(u64, Seen)] {
+        &self.seen
+    }
+
+    /// The place of the first `seen` of the call `id` in the list of the driver.
+    pub fn position(&self, id: u64, seen: &Seen) -> Option<usize> {
+        self.seen.iter().position(|(call, read)| *call == id && read == seen)
+    }
+}
+
+/// The end `Done` with the JSON text `result` and no record.
+pub fn done(result: &str) -> CallEnd {
+    CallEnd::Done { result: result.to_string(), record: None }
+}
+
+/// A gate of `__test.block(name)`: the JS of the call waits on it until the test opens it.
+pub struct Gate(Sender<()>);
+
+impl Gate {
+    /// The gate `name` of `thread`.
+    pub fn new(thread: &RuntimeThread, name: &str) -> Gate {
+        Gate(thread.gate_for_tests(name))
+    }
+
+    /// Opens the gate.
+    pub fn open(&self) {
+        self.0.send(()).unwrap();
+    }
+}
+
+/// The flags of `__test.flag(name)` of a thread.
+pub struct TestFlags<'a>(pub &'a RuntimeThread);
+
+impl TestFlags<'_> {
+    /// Sets the flag `name`.
+    pub fn set(&self, name: &str) {
+        self.0.set_flag_for_tests(name, true);
+    }
+
+    /// Clears the flag `name`.
+    pub fn clear(&self, name: &str) {
+        self.0.set_flag_for_tests(name, false);
+    }
+}
+
+/// The capture of the log of a test (`ferrobase_testlog`), from `collect_events` until its drop. A runtime thread that
+/// starts in that time sends its events there too: it takes the dispatcher of the thread that starts it.
+pub use ferrobase_testlog::Capturing as Events;
+
+/// Starts a capture of the log of this thread.
+pub fn collect_events() -> Events {
+    Events::start()
+}
+
+/// A tokio runtime whose threads (its workers and its blocking pool) send their events to `events` too.
+pub fn tokio_runtime_with(events: &Events) -> tokio::runtime::Runtime {
+    let dispatch = events.dispatch().clone();
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .on_thread_start(move || {
+            // The guard lives as long as the thread: each thread of the runtime keeps this dispatcher.
+            std::mem::forget(tracing::dispatcher::set_default(&dispatch));
+        })
+        .build()
+        .unwrap()
+}
+
+/// The environment variable that names the case that a child process of a test binary runs.
+pub const CHILD_CASE: &str = "FERROBASE_ENGINE_CHILD_CASE";
+
+/// True in the child process of the case `name`. The child also starts a watchdog: when a step of the child does not
+/// return in `HANG_GUARD`, the child prints a line and ends with the status 3 (a failure path only).
+pub fn in_child(name: &str) -> bool {
+    in_child_of(CHILD_CASE, name)
+}
+
+/// As `in_child`, with the environment variable `variable`.
+pub fn in_child_of(variable: &str, name: &str) -> bool {
+    if std::env::var(variable).ok().as_deref() != Some(name) {
+        return false;
+    }
+    // The test harness writes the name of the test with no line end before the first line of the child.
+    println!();
+    let (keep, never) = std::sync::mpsc::channel::<()>();
+    std::mem::forget(keep);
+    std::thread::spawn(move || {
+        if never.recv_timeout(HANG_GUARD).is_err() {
+            println!("WATCHDOG: a step of the child did not return");
+            std::process::exit(3);
+        }
+    });
+    true
+}
+
+/// The output of a child process that ran the test `name` of this binary with `variable` set to `name`.
+pub struct Child {
+    pub status: std::process::ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Child {
+    /// True when the child printed the line `line`.
+    pub fn printed(&self, line: &str) -> bool {
+        self.stdout.lines().any(|printed| printed.trim() == line)
+    }
+}
+
+/// Runs the test `name` of this binary in a child process, with `variable` set to `name`.
+pub fn run_child(variable: &str, name: &str) -> Child {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+        .env(variable, name)
+        .output()
+        .unwrap();
+    Child {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call and its deadline (on the pool's timer).
+pub struct Nest {
+    pub call: HookCall,
+    pub deadline: Instant,
+}
+
+/// A `TxServer` over a map of rows, which records each request.
+///
+/// A test request of the lease loop (`__test.wait(name)` and `__test.mark(name)`) comes as `TxRequest::Sql` with the
+/// text of the request (`wait:<name>`, `mark:<name>`). On `wait:nest` the server makes its nested call (`nest`) on the
+/// session and keeps the result. Each request text also goes to `seen`, when it is set.
+#[derive(Default)]
+pub struct MemoryTx {
+    rows: BTreeMap<(String, String), Row>,
+    requests: Vec<TxRequest>,
+    seen: Option<Sender<String>>,
+    nest: Option<Nest>,
+    nested: Vec<Result<HookReply, HookError>>,
+    gate: Option<(String, Receiver<()>)>,
+}
+
+impl MemoryTx {
+    /// A server that sends the text of each request to `seen`.
+    pub fn with_seen(seen: Sender<String>) -> MemoryTx {
+        MemoryTx { seen: Some(seen), ..MemoryTx::default() }
+    }
+
+    /// A server whose answer to the request `wait:<name>` waits until the test sends on the result (a gate).
+    pub fn with_gate(name: &str) -> (MemoryTx, Sender<()>) {
+        let (open, gate) = std::sync::mpsc::channel();
+        (MemoryTx { gate: Some((format!("wait:{name}"), gate)), ..MemoryTx::default() }, open)
+    }
+
+    /// The same server, which also sends the text of each request to `seen` (for a gate: before its wait).
+    #[must_use]
+    pub fn and_seen(self, seen: Sender<String>) -> MemoryTx {
+        MemoryTx { seen: Some(seen), ..self }
+    }
+
+    /// A server that makes `nest` on the request `wait:nest`.
+    pub fn with_nest(nest: Nest) -> MemoryTx {
+        MemoryTx { nest: Some(nest), ..MemoryTx::default() }
+    }
+
+    /// Each request so far, in order.
+    pub fn requests(&self) -> Vec<TxRequest> {
+        self.requests.clone()
+    }
+
+    /// The results of the nested calls so far.
+    pub fn nested(&self) -> Vec<Result<HookReply, HookError>> {
+        self.nested.clone()
+    }
+
+    fn key(collection: &CollectionName, id: &str) -> (String, String) {
+        (collection.to_string(), id.to_string())
+    }
+
+    fn apply(&mut self, ops: Vec<Op>) -> Vec<Row> {
+        let mut written = Vec::new();
+        for op in ops {
+            match op {
+                Op::Insert { collection, row } => {
+                    let id = match row.get("id") {
+                        Some(Value::Text(id)) => id.clone(),
+                        _ => String::new(),
+                    };
+                    self.rows.insert(MemoryTx::key(&collection, &id), row.clone());
+                    written.push(row);
+                }
+                Op::Update { collection, id, set } => {
+                    let row = self.rows.entry(MemoryTx::key(&collection, id.as_str())).or_default();
+                    row.extend(set);
+                    written.push(row.clone());
+                }
+                Op::Delete { collection, id } => {
+                    self.rows.remove(&MemoryTx::key(&collection, id.as_str()));
+                }
+            }
+        }
+        written
+    }
+}
+
+/// The text of a request for `MemoryTx::with_seen`: the text of a test request, else its debug form.
+fn request_text(request: &TxRequest) -> String {
+    match request {
+        TxRequest::Sql { text, .. } => text.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+impl TxServer for MemoryTx {
+    fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        self.requests.push(request.clone());
+        if let Some(seen) = &self.seen {
+            let _ = seen.send(request_text(&request));
+        }
+        match request {
+            TxRequest::Sql { text, .. } if text == "wait:nest" => {
+                if let Some(nest) = self.nest.take() {
+                    let result = session.call(nest.call, self, nest.deadline);
+                    self.nested.push(result);
+                }
+                TxReply::Done
+            }
+            TxRequest::Sql { text, .. } if self.gate.as_ref().is_some_and(|(name, _)| *name == text) => {
+                if let Some((_, gate)) = self.gate.take() {
+                    assert!(gate.recv_timeout(HANG_GUARD).is_ok(), "the gate of {text} was not opened in {HANG_GUARD:?}");
+                }
+                TxReply::Done
+            }
+            TxRequest::Get { collection, id, .. } => TxReply::Record(self.rows.get(&MemoryTx::key(&collection, id.as_str())).cloned()),
+            TxRequest::Find { collection, .. } => {
+                let name = collection.to_string();
+                TxReply::Records(self.rows.iter().filter(|((of, _), _)| *of == name).map(|(_, row)| row.clone()).collect())
+            }
+            TxRequest::Write { ops, .. } => TxReply::Written(self.apply(ops)),
+            _ => TxReply::Done,
+        }
+    }
+}
+
+/// The compiled schema of the pool tests: the package `notes` with one collection `notes`. A user reads a note that is
+/// not private, or that the user owns.
+const POOL_SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
+            }
+        }
+    }
+}"#;
+
+/// The schema of the pool tests.
+pub fn pool_schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), POOL_SCHEMA).unwrap()
+}
+
+/// The import of the bundles of the pool tests, and `rejectWith(reason, message)`: the error that `reject` of
+/// `ferrobase:server` will make (a `FerrobaseError` with the code `rejected`).
+pub const POOL_PRELUDE: &str = "import { hooks, jobs } from 'ferrobase:server'
+const rejectWith = (reason, message) => {
+    const error = new Error(message)
+    error.name = 'FerrobaseError'
+    error.code = 'rejected'
+    error.reason = reason
+    return error
+}
+";
+
+/// The settings of the pool tests: `write_runtimes` write runtimes, no shared thread, the other defaults.
+pub fn pool_settings(write_runtimes: usize) -> PoolSettings {
+    PoolSettings {
+        write_runtimes,
+        shared_threads: 0,
+        server_sessions: ferrobase_js::default_server_sessions(write_runtimes),
+        ..PoolSettings::default()
+    }
+}
+
+/// A pool for the bundle `POOL_PRELUDE` + `body`, with `settings`, on a held timer: no limit comes by real time.
+pub fn pool_with(body: &str, settings: PoolSettings) -> Arc<Pool> {
+    pool_timed(body, settings).0
+}
+
+/// `pool_with`, and its held timer: a test about a limit moves the timer past the limit.
+pub fn pool_timed(body: &str, settings: PoolSettings) -> (Arc<Pool>, Arc<TestTimer>) {
+    let timer = TestTimer::held();
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    match Pool::start_with_timer(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings, clock) {
+        Ok(pool) => (pool, timer),
+        Err(error) => panic!("the pool did not start: {error}"),
+    }
+}
+
+/// The collection `notes/notes`.
+pub fn notes() -> CollectionName {
+    CollectionName::parse("notes/notes").unwrap()
+}
+
+/// The user `alice`.
+pub fn alice() -> User {
+    User { id: test_id("alice").into(), role: "member".into() }
+}
+
+/// A note with the test id of `id`, the title `title`, owned by alice and not private.
+pub fn note(id: &str, title: &str) -> Row {
+    [
+        ("id".to_string(), Value::Text(test_id(id))),
+        ("title".to_string(), Value::Text(title.to_string())),
+        ("owner".to_string(), Value::Text(test_id("alice"))),
+        ("private".to_string(), Value::Bool(false)),
+    ]
+    .into()
+}
+
+/// The origin of a client write of alice.
+pub fn origin() -> Origin {
+    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new() }
+}
+
+/// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
+pub fn before_at(index: usize, record: Row) -> HookCall {
+    HookCall {
+        kind: HookKind::Before,
+        index,
+        collection: notes(),
+        operation: Some(Operation::Create),
+        input: HookInput::Before { record, old: None },
+        origin: origin(),
+    }
+}
+
+/// A call of the first registration (index 0) as the `before` hook of a create of `record`.
+pub fn before_create(record: Row) -> HookCall {
+    before_at(0, record)
+}
+
+/// A call of the guard `index` of a create of `values` in `notes/notes`, for alice.
+pub fn guard_at(index: usize, values: Row) -> HookCall {
+    HookCall {
+        kind: HookKind::Guard,
+        index,
+        collection: notes(),
+        operation: Some(Operation::Create),
+        input: HookInput::Guard { user: alice(), values: Some(values), old: None },
+        origin: origin(),
+    }
+}
+
+/// A call of the `beforeCommit` hook `index` of `notes/notes`, with no change.
+pub fn before_commit_at(index: usize) -> HookCall {
+    HookCall {
+        kind: HookKind::BeforeCommit,
+        index,
+        collection: notes(),
+        operation: None,
+        input: HookInput::BeforeCommit { changes: Vec::new() },
+        origin: origin(),
+    }
+}
+
+/// The deadline of a call that must not end by time: `HANG_GUARD` from now. On a held timer it comes only when the test
+/// moves the timer that far, and a held wait of a lease ends at its own hang guard. On a real clock it is the hang
+/// guard: a failure path only, which no passing test reaches.
+pub fn far() -> Instant {
+    Instant::now() + HANG_GUARD
+}
+
+/// Runs the hook call `call` of `session` on `tx` with `deadline` on a new thread: the test moves the timer while the
+/// call runs. The receiver gets the result, the session and the server.
+pub fn call_on_thread<S: HookSession + Send + 'static>(
+    mut session: S,
+    call: HookCall,
+    mut tx: MemoryTx,
+    deadline: Instant,
+) -> Receiver<(Result<HookReply, HookError>, S, MemoryTx)> {
+    on_thread(move || {
+        let result = session.call(call, &mut tx, deadline);
+        (result, session, tx)
+    })
+}
+
+/// Runs `work` on a new thread and gives a receiver of its result.
+pub fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+}
+
+/// The value of `receiver`; a wait past `HANG_GUARD` fails the test with `what`.
+pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
+    match receiver.recv_timeout(HANG_GUARD) {
+        Ok(value) => value,
+        Err(error) => panic!("{what} did not happen in {HANG_GUARD:?}: {error}"),
+    }
+}
+
+/// Blocks until `done` is true for the counts of `pool`; a wait past `HANG_GUARD` fails the test with the counts.
+pub fn wait_for(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let waiter = pool.clone();
+    let reached = on_thread(move || waiter.wait_for_counts(done));
+    if reached.recv_timeout(HANG_GUARD).is_err() {
+        panic!("the counts of the pool did not come in {HANG_GUARD:?}; now {:?}", pool.counts());
+    }
+}
+
+/// Blocks until `done` is true for the test counts of the shared threads of `pool` (restarts and held calls); a wait
+/// past `HANG_GUARD` fails the test with the counts.
+pub fn wait_for_shared(pool: &Arc<Pool>, done: impl Fn(&SharedTestCounts) -> bool + Send + 'static) {
+    let waiter = pool.clone();
+    let reached = on_thread(move || waiter.wait_for_shared_counts_for_tests(done));
+    if reached.recv_timeout(HANG_GUARD).is_err() {
+        panic!("the test counts of the shared threads did not come in {HANG_GUARD:?}; now {:?}", pool.shared_counts_for_tests());
+    }
+}
+
+/// Blocks until a shared call of `pool` made the request `text`; a wait past `HANG_GUARD` fails the test.
+pub fn seen(pool: &Arc<Pool>, text: &str) {
+    let (waiter, wanted) = (pool.clone(), text.to_string());
+    let reached = on_thread(move || waiter.wait_for_request_for_tests(&wanted));
+    if reached.recv_timeout(HANG_GUARD).is_err() {
+        panic!("no shared call made the request {text} in {HANG_GUARD:?}; requests: {:?}", pool.requests_for_tests());
+    }
+}
+
+/// The memory of one call on a shared thread in the tests: 16 MiB.
+pub const CALL_MEMORY: usize = 16 * 1024 * 1024;
+
+/// The settings of the tests of the shared threads: two write runtimes, one of them for a server session (a bundle with
+/// jobs or `after` hooks needs one, review 8 of 3a, item 3), `threads` shared threads of `places` places each, a turn
+/// limit of 1 h, and no cap for `after` runs.
+pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
+    PoolSettings {
+        write_runtimes: 2,
+        server_sessions: 1,
+        shared_threads: threads,
+        shared_call_memory_bytes: CALL_MEMORY,
+        shared_thread_memory_bytes: places * CALL_MEMORY,
+        turn_limit: Duration::from_secs(3600),
+        after_calls: 1000,
+        ..PoolSettings::default()
+    }
+}
+
+/// The tokio runtime of a test of the shared threads: the calls run on it, and the test thread waits on their results.
+pub fn tokio_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
+/// it has no job id, so its writes have no key.
+pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
+    assert!(pool.registrations().jobs.contains_key(name), "no job {name}");
+    TopCall {
+        target: TopTarget::Job { name: name.to_string() },
+        input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
+        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new() },
+        limit,
+        job: None,
+    }
+}
+
+/// Runs the job `name` on a place of the class `Job` on `runtime`, with the limit `limit`, and gives a receiver of
+/// the result. `None` in the result: the pool gave no place.
+pub fn spawn_job(
+    runtime: &tokio::runtime::Runtime,
+    pool: &Arc<Pool>,
+    name: &str,
+    limit: Duration,
+) -> Receiver<Option<Result<String, CallError>>> {
+    spawn_call(runtime, pool, name, limit, Class::Job)
+}
+
+/// As `spawn_job`, on a place of the class `class`.
+pub fn spawn_call(
+    runtime: &tokio::runtime::Runtime,
+    pool: &Arc<Pool>,
+    name: &str,
+    limit: Duration,
+    class: Class,
+) -> Receiver<Option<Result<String, CallError>>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (pool, call) = (pool.clone(), job_call(pool, name, limit));
+    runtime.spawn(async move {
+        // The job is named by its name: each attempt finds it in the table of its place's generation.
+        let result = match pool.place(class).await {
+            Some(place) => Some(place.run(call).await),
+            None => None,
+        };
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// The result of a job of `spawn_job`; a wait past `HANG_GUARD`, or no place, fails the test.
+pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: &str) -> Result<String, CallError> {
+    within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
+}

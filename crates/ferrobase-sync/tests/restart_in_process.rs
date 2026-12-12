@@ -2,7 +2,7 @@
 //! backend again in the process while sync clients are connected. The hub closes each socket with 1012 and waits for
 //! each connection task, the database stops its writer thread, the same data directory opens again under a new hub on
 //! the same listener, and a client resumes its session and gets a delta.
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, WriteError};
+use ferrobase_data::{User, WriteError};
 use ferrobase_sync::{
     server::CLOSE_SERVICE_RESTART,
     test_support::{Client, Held, TestServer, start, test_id},
@@ -21,10 +21,6 @@ const SCHEMA: &str = r#"{
 }"#;
 
 const NOTES: &str = "notes/notes";
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn alice() -> User {
     User { id: test_id("alice").into(), role: "member".into() }
@@ -46,7 +42,7 @@ async fn answer(client: &mut Client) -> Value {
 
 #[tokio::test]
 async fn close_all_closes_each_socket_with_1012_and_ends_each_task() {
-    let server = start(SCHEMA, no_hooks()).await;
+    let server = start(SCHEMA).await;
     let mut first = Client::connect(server.port, &test_id("alice")).await;
     let mut second = Client::connect(server.port, &test_id("bob")).await;
     let mut before_hello = Client::connect_raw(server.port).await;
@@ -63,7 +59,7 @@ async fn close_all_closes_each_socket_with_1012_and_ends_each_task() {
 
 #[tokio::test]
 async fn after_shutdown_the_same_directory_opens_and_a_client_resumes_with_deltas() {
-    let mut server: TestServer = start(SCHEMA, no_hooks()).await;
+    let mut server: TestServer = start(SCHEMA).await;
     server.write_as(&alice(), note("n1", "one")).unwrap();
     let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     let session = ready["session"].as_str().unwrap().to_string();
@@ -94,12 +90,13 @@ async fn after_shutdown_the_same_directory_opens_and_a_client_resumes_with_delta
 
 #[tokio::test]
 async fn a_write_after_shutdown_is_stopped_and_a_read_works() {
-    let server = start(SCHEMA, no_hooks()).await;
+    let server = start(SCHEMA).await;
     let seq = server.write_as(&alice(), note("n1", "one")).unwrap();
     server.database.shutdown().unwrap();
+    // A writer that has stopped answers `server_busy`, which a client sends again (part 3a, M4).
     match server.write_as(&alice(), note("n2", "two")) {
-        Err(WriteError::Storage(message)) => assert!(message.contains("stopped"), "{message}"),
-        other => panic!("a write after shutdown must fail as stopped: {other:?}"),
+        Err(WriteError::Busy) => {}
+        other => panic!("a write after shutdown must fail as server_busy: {other:?}"),
     }
     assert_eq!(server.database.seq().unwrap(), seq);
     // A second call does nothing.
@@ -108,7 +105,7 @@ async fn a_write_after_shutdown_is_stopped_and_a_read_works() {
 
 #[tokio::test]
 async fn a_socket_that_upgrades_during_close_all_is_closed_too() {
-    let server = start(SCHEMA, no_hooks()).await;
+    let server = start(SCHEMA).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     // Each connection task waits at its end until the guard goes, so `close_all` stays in its wait for the tasks.
     let ends = server.hub.hold_task_ends().await;
@@ -146,7 +143,7 @@ async fn read_until_commit(client: &mut Client, held: &mut Held, seq: u64) {
 /// connection after the restart (item 4).
 #[tokio::test]
 async fn a_resume_after_writes_before_and_during_the_restart_loses_and_repeats_no_change() {
-    let mut server = start(SCHEMA, no_hooks()).await;
+    let mut server = start(SCHEMA).await;
     server.write_as(&alice(), note("n1", "one")).unwrap();
     let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     let session = ready["session"].as_str().unwrap().to_string();

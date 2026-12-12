@@ -1,4 +1,4 @@
-//! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle, the web SPA
+//! Builds with Rolldown, with no Node: the server module, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
 #[cfg(feature = "test-support")]
@@ -23,10 +23,12 @@ mod react_compiler;
 mod resolve;
 mod routes;
 mod schema_bundle;
-mod server_bundle;
+mod server_module;
+mod server_npm;
 mod sources;
 mod syntax;
 mod tailwind;
+mod text;
 mod uniwind;
 mod web;
 
@@ -38,8 +40,8 @@ pub use fingerprint::{
     installed_package, update_fingerprint,
 };
 pub use output::{
-    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
-    no_duplicate_keys, read_manifest,
+    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, ServerFiles,
+    SourceMaps, no_duplicate_keys, read_manifest,
 };
 pub use pnpm_patches::{patch_key_includes, workspace_patched_dependencies};
 pub use public::public_files;
@@ -47,7 +49,8 @@ pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at, build_schema_bundle_with_files};
-pub use server_bundle::{build_server_bundle, build_server_bundle_with_files};
+pub use server_module::{ServerModule, ServerModuleInputs, build_server_module, build_server_module_with, build_server_module_with_files};
+pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{

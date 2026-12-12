@@ -1,5 +1,5 @@
 //! The protocol version in `hello`, the session in `ready`, and the refusal of an unsupported version.
-use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Options, PackageName, Schema, User, UserId};
+use ferrobase_data::{Database, Options, PackageName, Schema, User, UserId};
 use ferrobase_sync::{
     protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, WireLimits},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, session_fingerprint},
@@ -21,12 +21,8 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 fn is_hex32(text: &str) -> bool {
@@ -189,7 +185,7 @@ async fn protocol_6_gets_ready_with_every_field() {
 #[tokio::test]
 async fn ready_carries_the_time_of_the_writers_clock() {
     let clock = TestClock::at(1_765_065_600_000);
-    let server = start_with_clock(SCHEMA, no_hooks(), clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
+    let server = start_with_clock(SCHEMA, clock.clone(), ferrobase_data::DEFAULT_TOMBSTONE_RETENTION).await;
     let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
     let first = ready_of(&server, hello.clone()).await;
     assert_eq!((first["t"].as_str(), first["time"].as_i64()), (Some("ready"), Some(1_765_065_600_000)), "{first}");
@@ -298,7 +294,7 @@ async fn the_session_is_32_hex_characters_and_equal_for_two_connections_of_one_u
 
 #[tokio::test]
 async fn the_session_is_the_fingerprint_of_the_database_id_the_schema_version_and_the_user() {
-    let server = start_with_schema_version(SCHEMA, no_hooks(), "a-schema-version").await;
+    let server = start_with_schema_version(SCHEMA, "a-schema-version").await;
     let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(ready["schemaVersion"], "a-schema-version");
     let user = User { id: UserId::from(test_id("alice")), role: "member".into() };
@@ -360,7 +356,7 @@ fn a_zero_byte_in_a_field_cannot_move_bytes_between_the_user_id_and_the_role() {
 
 #[tokio::test]
 async fn two_hubs_on_one_database_with_other_schema_versions_give_other_sessions_and_do_not_resume() {
-    let server = start_with_schema_version(SCHEMA, no_hooks(), "schema-one").await;
+    let server = start_with_schema_version(SCHEMA, "schema-one").await;
     let other = server.serve_again("schema-two").await;
     let hello = json!({"t": "hello", "protocol": 6, "userId": test_id("alice")});
     let one = ready_of(&server, hello.clone()).await;
@@ -386,7 +382,7 @@ async fn the_session_differs_between_two_databases() {
 
 fn open_database(dir: &std::path::Path) -> Database {
     let schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).unwrap();
-    Database::open(dir, schema, Options { hooks: no_hooks(), on_commit: Box::new(|_| {}), ..Options::default() }).unwrap()
+    Database::open(dir, schema, Options { on_commit: Box::new(|_| {}), ..Options::default() }).unwrap()
 }
 
 #[test]

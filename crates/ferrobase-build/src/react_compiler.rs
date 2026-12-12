@@ -207,7 +207,7 @@ pub(crate) fn off_report(state: &str) -> ReactCompilerReport {
 /// A [`BuildError::Io`] when `<app>/packages` cannot be read.
 pub(crate) fn source_packages(app: &Path) -> Result<BTreeMap<PathBuf, String>, BuildError> {
     let mut packages = BTreeMap::new();
-    for (name, dir) in crate::server_bundle::package_dirs(app)? {
+    for (name, dir) in crate::schema_bundle::package_dirs(app)? {
         if let Ok(root) = dir.canonicalize() {
             packages.entry(root).or_insert_with(|| format!("packages/{name}"));
         }

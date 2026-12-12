@@ -235,7 +235,12 @@ mod tests {
     }
 
     fn change(old: Option<Row>, new: Option<Row>) -> Change {
-        Change { collection: CollectionName::parse("notes/notes").unwrap(), old: old.map_or(OldRow::Absent, OldRow::Row), new }
+        Change {
+            collection: CollectionName::parse("notes/notes").unwrap(),
+            old: old.map_or(OldRow::Absent, OldRow::Row),
+            new,
+            by_record: true,
+        }
     }
 
     fn bob() -> User {
@@ -336,7 +341,12 @@ mod tests {
     }
 
     fn unreadable(new: Option<Row>) -> Change {
-        Change { collection: CollectionName::parse("notes/notes").unwrap(), old: OldRow::Unreadable { id: test_id("n1").into() }, new }
+        Change {
+            collection: CollectionName::parse("notes/notes").unwrap(),
+            old: OldRow::Unreadable { id: test_id("n1").into() },
+            new,
+            by_record: true,
+        }
     }
 
     /// The old row is unknown: whoever may have held the row must lose it, or keep the new row.
@@ -422,14 +432,18 @@ mod tests {
                     collection: CollectionName::parse("notes/notes").unwrap(),
                     old: OldRow::Row(titled(&test_id("gone"), "x", 1)),
                     new: None,
+                    by_record: true,
                 },
                 Change {
                     collection: CollectionName::parse("notes/notes").unwrap(),
                     old: OldRow::Unreadable { id: test_id("bad").into() },
                     new: None,
+                    by_record: true,
                 },
-                Change { collection: other, old: OldRow::Absent, new: Some(titled(&test_id("elsewhere"), "x", 1)) },
+                Change { collection: other, old: OldRow::Absent, new: Some(titled(&test_id("elsewhere"), "x", 1)), by_record: true },
             ],
+            origin: ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() },
+            generation: None,
         };
         let ids = changed_ids(&commit, &CollectionName::parse("notes/notes").unwrap());
         assert_eq!(ids.iter().map(ToString::to_string).collect::<Vec<_>>(), [test_id("n1"), test_id("gone"), test_id("bad")]);

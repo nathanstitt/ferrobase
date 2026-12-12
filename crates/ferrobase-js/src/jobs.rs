@@ -1,0 +1,567 @@
+//! The job runner (docs/specs/2026-12-06-js-runtime-3-design.md, sections 11.3 to 11.6; plan 2, Task 3).
+//!
+//! One runner task takes a job permit (a semaphore of `JobSettings::concurrency`), then a place of the class `Job` on a
+//! shared thread, then claims the next due job on the writer. With a job it spawns the run and loops. With none it
+//! gives the place and the permit back and waits for the first of: the wake of an enqueue (`Database::job_wake`), the
+//! end of a run, and the `run_at` of the next waiting job on the writer's clock. A run is one top-level call on its
+//! place (`Place::run`); its end deletes the row, sets it back to `waiting` at its retry time, or sets it to `failed`.
+//!
+//! The lock order is the one of the pool: the place, then a write runtime (inside the call), then the writer.
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{ClaimedJob, Clock, Database, JobEnd, Origin, WriteError};
+use serde_json::json;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::JoinSet;
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
+
+use crate::trace::{Outcome, PACKAGE, record_end};
+use crate::{CallError, Class, Place, Pool, PoolSettings, Registrations, TopCall, TopTarget};
+
+/// The job permits of each shared thread by default (spec 11.3).
+const PERMITS_PER_THREAD: usize = 4;
+
+/// The wait of the runner after the first failed claim; each next failure doubles it, up to `CLAIM_BACKOFF_MAX`.
+const CLAIM_BACKOFF_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait of the runner after a failed claim.
+const CLAIM_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// The settings of the job runner.
+#[derive(Debug, Clone, Copy)]
+pub struct JobSettings {
+    /// The most jobs that run at one time; at least 1.
+    pub concurrency: usize,
+    /// The runs of a job before it fails, when `jobs.define` gives no `attempts`.
+    pub attempts: u32,
+    /// The delay before the second run; each later delay is twice the one before it.
+    pub retry_base: Duration,
+    /// The largest delay before a run.
+    pub retry_max: Duration,
+    /// How long the trim keeps a `failed` job (`Options::failed_job_retention`).
+    pub failed_retention: Duration,
+}
+
+impl JobSettings {
+    /// The defaults for a pool: `concurrency` is 4 for each shared thread of `pool`, at least 1; 5 attempts; 10 s; 1 h;
+    /// 7 days.
+    #[must_use]
+    pub fn for_pool(pool: &PoolSettings) -> JobSettings {
+        JobSettings {
+            concurrency: pool.shared_threads.saturating_mul(PERMITS_PER_THREAD).max(1),
+            attempts: 5,
+            retry_base: Duration::from_secs(10),
+            retry_max: Duration::from_secs(3600),
+            failed_retention: ferrobase_data::DEFAULT_FAILED_JOB_RETENTION,
+        }
+    }
+
+    /// The delay after the failed attempt `attempts` (1 for the first run): `retry_base × 2^(attempts − 1)`, at most
+    /// `retry_max`.
+    fn retry_delay(&self, attempts: u32) -> Duration {
+        let factor = 2_u32.saturating_pow(attempts.saturating_sub(1));
+        self.retry_base.saturating_mul(factor).min(self.retry_max)
+    }
+}
+
+impl Default for JobSettings {
+    /// `JobSettings::for_pool(&PoolSettings::default())`.
+    fn default() -> Self {
+        JobSettings::for_pool(&PoolSettings::default())
+    }
+}
+
+/// The job runner of one database and one pool. Its drop stops the runner and each run (a run that the drop cuts stays
+/// `running` on disk; the next start recovers it, spec 11.5).
+pub struct Jobs {
+    inner: Arc<Inner>,
+    runner: tokio::task::AbortHandle,
+}
+
+/// What the runner, its runs and `idle` share.
+struct Inner {
+    pool: Arc<Pool>,
+    database: Arc<Database>,
+    clock: Arc<dyn Clock>,
+    settings: JobSettings,
+    permits: Arc<Semaphore>,
+    /// The runs that hold a claim: counted from before the claim to after the end of the row, so that a `running` row
+    /// is always counted.
+    running: AtomicUsize,
+    /// The runs that ended (their row was changed after the run).
+    ended: AtomicU64,
+    /// The claims that failed.
+    claims_failed: AtomicU64,
+    /// Goes up at each change that `idle` checks again for: a claim and the end of a run.
+    state: watch::Sender<u64>,
+    /// Goes up at the end of each run: the runner checks the next due time again (a retry changes it).
+    run_ends: watch::Sender<u64>,
+    /// The subscriber of the log of the runner: the one of the caller of `start`.
+    dispatch: tracing::Dispatch,
+    /// The hold of the runner after a claim, before it takes the generation of the run (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    claims: ClaimHold,
+    /// The hold of a run after its call ended and its place was given back, before the end of its row (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    ends: ClaimHold,
+}
+
+/// A hold of the runner at one step (after each claim, `Jobs::hold_claims_for_tests`; before the end of the row of each
+/// run, `Jobs::hold_ends_for_tests`): the runs that stopped there, and the releases that the test gave.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct ClaimHold {
+    on: std::sync::atomic::AtomicBool,
+    held: AtomicU64,
+    released: watch::Sender<u64>,
+}
+
+impl Jobs {
+    /// Recovers the `running` rows (spec 11.5), then starts the runner task on the current tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// The recovery failed; `server_error` when no tokio runtime runs.
+    pub fn start(pool: Arc<Pool>, database: Arc<Database>, settings: JobSettings) -> Result<Arc<Jobs>, WriteError> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|error| WriteError::ServerError(format!("the job runner needs a tokio runtime: {error}")))?;
+        let registrations = pool.registrations();
+        let recovered = database.recover_jobs(&|name| attempts_limit(&registrations, &settings, name))?;
+        if recovered > 0 {
+            tracing::info!(recovered, "the runs that a stop cut go back to waiting");
+        }
+        let inner = Arc::new(Inner {
+            clock: database.clock(),
+            pool,
+            database,
+            settings,
+            permits: Arc::new(Semaphore::new(settings.concurrency.max(1))),
+            running: AtomicUsize::new(0),
+            ended: AtomicU64::new(0),
+            claims_failed: AtomicU64::new(0),
+            state: watch::Sender::new(0),
+            run_ends: watch::Sender::new(0),
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            #[cfg(feature = "test-support")]
+            claims: ClaimHold::default(),
+            #[cfg(feature = "test-support")]
+            ends: ClaimHold::default(),
+        });
+        let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
+        Ok(Arc::new(Jobs { inner, runner }))
+    }
+
+    /// Resolves when no job runs and no waiting job is due at the clock's time. It checks again after each claim, each
+    /// end of a run and each wake of the runner.
+    pub fn idle(&self) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        async move {
+            let mut state = inner.state.subscribe();
+            loop {
+                state.borrow_and_update();
+                // The due time first, then the count: a row is `running` only while the count holds it, so a claim
+                // between the two reads is seen in the count.
+                let next = blocking({
+                    let database = inner.database.clone();
+                    move || database.next_job_at().map_err(|error| error.to_string())
+                })
+                .await;
+                let quiet = inner.running.load(Ordering::SeqCst) == 0;
+                match next {
+                    Ok(next) if quiet && next.is_none_or(|at| at > inner.clock.now_ms()) => return,
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::error!(error = %error, "the next due job could not be read; idle ends");
+                        return;
+                    }
+                }
+                if state.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Resolves when at least `count` runs ended (their row was changed after the run).
+    #[cfg(feature = "test-support")]
+    pub fn ended_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.ended)
+    }
+
+    /// Resolves when at least `count` claims failed.
+    #[cfg(feature = "test-support")]
+    pub fn claims_failed_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.claims_failed)
+    }
+
+    /// Makes the runner stop after each claim, before the run takes its place, until `release_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_claims_for_tests(&self) {
+        self.inner.claims.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` claims stopped at the hold of `hold_claims_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_claims_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.claims.held)
+    }
+
+    /// Ends the hold of the claims: each held claim goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_claims_for_tests(&self) {
+        self.inner.claims.on.store(false, Ordering::SeqCst);
+        self.inner.claims.released.send_modify(|count| *count += 1);
+    }
+
+    /// Makes each run stop after its call ended and its place was given back, before the end of its row, until
+    /// `release_ends_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_ends_for_tests(&self) {
+        self.inner.ends.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` runs stopped at the hold of `hold_ends_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_ends_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.ends.held)
+    }
+
+    /// Ends the hold of the ends of the runs: each held run goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_ends_for_tests(&self) {
+        self.inner.ends.on.store(false, Ordering::SeqCst);
+        self.inner.ends.released.send_modify(|count| *count += 1);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn counted_for_tests(&self, count: u64, counter: fn(&Inner) -> &AtomicU64) -> impl Future<Output = ()> + Send + 'static {
+        let inner = self.inner.clone();
+        async move {
+            let mut state = inner.state.subscribe();
+            loop {
+                state.borrow_and_update();
+                if counter(&inner).load(Ordering::SeqCst) >= count || state.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        // The runner owns the runs (a `JoinSet`): its end aborts each of them.
+        self.runner.abort();
+    }
+}
+
+/// The runs of a job before it fails: the `attempts` of its `jobs.define`, else the setting.
+fn attempts_limit(registrations: &Registrations, settings: &JobSettings, name: &str) -> u32 {
+    registrations
+        .jobs
+        .get(name)
+        .and_then(|index| registrations.all.get(*index))
+        .and_then(|registration| registration.attempts)
+        .unwrap_or(settings.attempts)
+}
+
+/// Runs `work` on tokio's blocking pool; the error is its text. A panic of the work is an error too.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    // The work runs in the context of its caller (the span of a run, the subscriber of the runner).
+    let context = crate::TraceContext::capture();
+    match tokio::task::spawn_blocking(move || context.run(work)).await {
+        Ok(result) => result,
+        Err(error) => Err(format!("a database call of the job runner failed: {error}")),
+    }
+}
+
+/// The loop of the runner (spec 11.3).
+async fn run_loop(inner: Arc<Inner>) {
+    let mut runs = JoinSet::new();
+    let mut wake = inner.database.job_wake();
+    let mut ends = inner.run_ends.subscribe();
+    // The wait after the last failed claim; `None` after a claim that did not fail.
+    let mut backoff: Option<Duration> = None;
+    loop {
+        while runs.try_join_next().is_some() {}
+        let Ok(permit) = inner.permits.clone().acquire_owned().await else { return };
+        // A wake or an end from here on ends the wait below: none is lost between the claim and the wait.
+        wake.borrow_and_update();
+        ends.borrow_and_update();
+        let Some(place) = inner.pool.place(Class::Job).await else { return };
+        let claim = Claim::new(&inner);
+        let claimed = blocking({
+            let database = inner.database.clone();
+            move || Ok(database.claim_job())
+        })
+        .await;
+        // A claim that the writer refuses as busy met a writer that has stopped (the stop of the server): it is no fault
+        // of the claim, and no `error` of the log (final review of 3a, item 9).
+        let (claimed, stopped) = match claimed {
+            Ok(Ok(job)) => (Ok(job), false),
+            Ok(Err(WriteError::Busy)) => (Err(WriteError::Busy.to_string()), true),
+            Ok(Err(error)) => (Err(error.to_string()), false),
+            Err(error) => (Err(error), false),
+        };
+        match claimed {
+            Ok(Some(job)) => {
+                backoff = None;
+                inner.bump_state();
+                #[cfg(feature = "test-support")]
+                inner.hold_claim().await;
+                // The job takes its generation after its claim (review 7 of 3a, item 2): a place that a swap made old
+                // while the claim ran is given back for a place of the current generation. A place held through the
+                // claim keeps the job within the job concurrency.
+                let mut place = place;
+                while place.generation().number != inner.pool.current_generation() {
+                    drop(place);
+                    let Some(next) = inner.pool.place(Class::Job).await else { return };
+                    place = next;
+                }
+                runs.spawn(run_job(inner.clone(), job, place, permit, claim).with_subscriber(inner.dispatch.clone()));
+                continue;
+            }
+            Ok(None) => backoff = None,
+            Err(error) => {
+                drop((place, permit, claim));
+                // A claim that fails can fail again at once: the runner waits on the clock, longer at each failure, and
+                // logs one line for each step (never a loop of claims).
+                let wait = backoff.map_or(CLAIM_BACKOFF_FIRST, |last: Duration| last.saturating_mul(2).min(CLAIM_BACKOFF_MAX));
+                backoff = Some(wait);
+                let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+                // The end of the wait is read before the failure is counted: a test that sees the count and then moves
+                // the clock moves it past this end, never before it is read.
+                let at = inner.clock.now_ms().saturating_add(i64::try_from(wait_ms).unwrap_or(i64::MAX));
+                if stopped {
+                    tracing::debug!(backoff_ms = wait_ms, "job_claim_stopped: the writer has stopped; the runner waits for its own stop");
+                } else {
+                    tracing::error!(error = %error, backoff_ms = wait_ms, "job_claim_failed: the claim of a job failed; the runner waits");
+                }
+                inner.claims_failed.fetch_add(1, Ordering::SeqCst);
+                inner.bump_state();
+                inner.clock.sleep_until(at).await;
+                continue;
+            }
+        }
+        drop((place, permit, claim));
+        let next = blocking({
+            let database = inner.database.clone();
+            move || database.next_job_at().map_err(|error| error.to_string())
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(error = %error, "the next due job could not be read; the runner waits for the next event");
+            None
+        });
+        let due = async {
+            match next {
+                Some(at) => inner.clock.sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            woken = wake.changed() => {
+                if woken.is_err() {
+                    // The database is gone: no job can come.
+                    return;
+                }
+            }
+            _ = ends.changed() => {}
+            () = due => {}
+        }
+    }
+}
+
+/// A claim of the runner: counted as running from before the claim; its drop counts the end.
+struct Claim {
+    inner: Arc<Inner>,
+}
+
+impl Claim {
+    fn new(inner: &Arc<Inner>) -> Claim {
+        inner.running.fetch_add(1, Ordering::SeqCst);
+        Claim { inner: inner.clone() }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.inner.running.fetch_sub(1, Ordering::SeqCst);
+        self.inner.bump_state();
+    }
+}
+
+impl Inner {
+    fn bump_state(&self) {
+        self.state.send_modify(|value| *value += 1);
+    }
+
+    /// The hold of `Jobs::hold_claims_for_tests` after a claim.
+    #[cfg(feature = "test-support")]
+    async fn hold_claim(&self) {
+        self.hold_at(&self.claims).await;
+    }
+
+    /// The hold of `Jobs::hold_ends_for_tests` before the end of the row of a run.
+    #[cfg(feature = "test-support")]
+    async fn hold_end(&self) {
+        self.hold_at(&self.ends).await;
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn hold_at(&self, hold: &ClaimHold) {
+        let mut released = hold.released.subscribe();
+        released.borrow_and_update();
+        if !hold.on.load(Ordering::SeqCst) {
+            return;
+        }
+        hold.held.fetch_add(1, Ordering::SeqCst);
+        self.bump_state();
+        // An error is a sender that has gone: the runner ends anyway.
+        let _ = released.changed().await;
+    }
+}
+
+/// One run of a claimed job on `place`, then the end of its row. The permit and the claim go at the end.
+async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: OwnedSemaphorePermit, claim: Claim) {
+    let request_id = request_id(inner.clock.now_ms());
+    // The generation of the place runs the job (spec 11.5): its build id, and its table below.
+    let span = span_of(&job, &request_id, place.build_id());
+    let started = Instant::now();
+    let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
+    record_end(&span, started, outcome);
+    #[cfg(feature = "test-support")]
+    inner.hold_end().await;
+    let (database, id) = (inner.database.clone(), job.id.clone());
+    let ended = blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).instrument(span.clone()).await;
+    span.in_scope(|| match ended {
+        Ok(None) => {}
+        Ok(Some(twin)) => tracing::warn!(
+            job_id = %job.id, by = %twin, name = %job.name,
+            "job_replaced: a waiting job with the same name and key runs in the place of this job"
+        ),
+        Err(error) => tracing::error!(
+            job_id = %job.id, name = %job.name, error = %error,
+            "the end of a job run was not stored; the row stays running until the next start"
+        ),
+    });
+    inner.ended.fetch_add(1, Ordering::SeqCst);
+    inner.run_ends.send_modify(|value| *value += 1);
+    drop(permit);
+    drop(claim);
+}
+
+/// The span of a job run (spec 12.2, item 2): `info`, with the request id of the run and `enqueued_by`, the request id
+/// of the enqueue; `duration_us`, `outcome` and `reason` are recorded at its end.
+fn span_of(job: &ClaimedJob, request_id: &str, build_id: &str) -> tracing::Span {
+    tracing::info_span!(
+        "ferrobase.job",
+        package = PACKAGE,
+        kind = "job",
+        job = job.name.as_str(),
+        job.id = job.id.as_str(),
+        attempt = job.attempts,
+        request_id,
+        enqueued_by = job.origin.as_deref(),
+        depth = 0_u8,
+        build_id,
+        duration_us = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        reason = tracing::field::Empty,
+    )
+}
+
+/// The call of the job on its place, with the request id of the run: how its row ends, and the outcome of its span.
+async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id: String) -> (JobEnd, Outcome) {
+    let registrations = place.registrations();
+    let payload: serde_json::Value = match serde_json::from_str(&job.payload) {
+        Ok(payload) => payload,
+        Err(error) => {
+            drop(place);
+            tracing::error!(job_id = %job.id, name = %job.name, "job_payload_invalid: the stored payload is not JSON; the job fails");
+            return (JobEnd::Failed { error: format!("the stored payload is not JSON: {error}") }, Outcome::ERROR);
+        }
+    };
+    let input = json!({ "payload": payload, "job": { "id": job.id, "name": job.name, "attempt": job.attempts } }).to_string();
+    let call = TopCall {
+        // By its name: each attempt finds the function in the table of its own place's generation (a thread end can move
+        // the call to a new generation).
+        target: TopTarget::Job { name: job.name.clone() },
+        input,
+        origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new() },
+        limit: inner.pool.call_limit(),
+        job: Some(job.id.clone()),
+    };
+    let result = place.run(call).await;
+    let outcome = Outcome::of_result(&result);
+    match result {
+        Ok(_) => (JobEnd::Done, outcome),
+        Err(CallError::UnknownJob(_)) => {
+            // Spec 11.4: a claimed job that the bundle does not define fails at once, with no retry.
+            tracing::error!(job_id = %job.id, name = %job.name, "job_unknown: the bundle defines no job of this name; the job fails");
+            (JobEnd::Failed { error: "unknown_job".to_string() }, outcome)
+        }
+        Err(failure) => (failed_attempt(inner, &registrations, job, &failure), outcome),
+    }
+}
+
+/// The end of a failed attempt (spec 11.4): the `warn` event `job_attempt_failed`, then a retry or, at the limit,
+/// `failed` and the `error` event `job_failed`.
+fn failed_attempt(inner: &Inner, registrations: &Registrations, job: &ClaimedJob, failure: &CallError) -> JobEnd {
+    // The events have the stack (mapped, spec 12.3) in the field `stack`; the stored error has it after the message.
+    let (text, stack) = (error_text(failure), stack_of(failure));
+    let error = if stack.is_empty() { text.clone() } else { format!("{text}\n{stack}") };
+    let (outcome, attempt) = (failure.outcome(), job.attempts);
+    match failure.reason() {
+        Some(reason) => tracing::warn!(
+            name = %job.name, job_id = %job.id, attempt, outcome, reason, error = %text, stack,
+            "job_attempt_failed: a run of a job failed"
+        ),
+        None => {
+            tracing::warn!(name = %job.name, job_id = %job.id, attempt, outcome, error = %text, stack, "job_attempt_failed: a run of a job failed");
+        }
+    }
+    let limit = attempts_limit(registrations, &inner.settings, &job.name);
+    if attempt < limit {
+        let delay = i64::try_from(inner.settings.retry_delay(attempt).as_millis()).unwrap_or(i64::MAX);
+        return JobEnd::Retry { run_at_ms: inner.clock.now_ms().saturating_add(delay), error };
+    }
+    tracing::error!(name = %job.name, job_id = %job.id, attempts = attempt, error = %text, stack, "job_failed: a job failed at each of its attempts");
+    JobEnd::Failed { error }
+}
+
+/// The mapped stack of a throw; empty for each other failure.
+fn stack_of(failure: &CallError) -> &str {
+    match failure {
+        CallError::Thrown { stack, .. } => stack,
+        _ => "",
+    }
+}
+
+/// The stored error of a failed attempt (spec 11.4) without the stack: the message of a throw; `out_of_memory`;
+/// `runtime_recreated: <reason>`; `runtime_thread_abandoned`; else the outcome and the reason.
+fn error_text(failure: &CallError) -> String {
+    match failure {
+        CallError::Thrown { message, .. } => message.clone(),
+        CallError::OutOfMemory => "out_of_memory".to_string(),
+        CallError::Recreated(reason) => format!("runtime_recreated: {reason}"),
+        CallError::Abandoned => "runtime_thread_abandoned".to_string(),
+        CallError::NeverEnds => "error: never_ends".to_string(),
+        CallError::LoadFailed(reason) => format!("error: load_failed: {reason}"),
+        CallError::UnknownJob(_) => "unknown_job".to_string(),
+        CallError::Timeout(_) => format!("{}: {}", failure.outcome(), failure.reason().unwrap_or_default()),
+    }
+}
+
+/// The request id of a run: a new ULID.
+fn request_id(now_ms: i64) -> String {
+    let mut random = [0_u8; 10];
+    // With no random source the id still differs by its time; a request id is for the log only.
+    let _ = getrandom::fill(&mut random);
+    ferrobase_data::new_ulid(u64::try_from(now_ms).unwrap_or(0), random)
+}

@@ -34,7 +34,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -48,9 +48,10 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CheckedSearch, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent,
-    Json, KeyField, MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, SearchError, SearchSpec,
-    Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid, read_condition,
+    AggregateQuery, AggregateSnapshot, Authority, CheckedSearch, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr,
+    Extent, Json, KeyField, MAX_SNAPSHOT_ROWS, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume, ResumeRefusal, Row,
+    RowId, SearchError, SearchSpec, ServerCode, Snapshot, User, UserId, Value, Window, WindowEnd, WriteError, WriteKey, Written,
+    effective_filter, is_ulid, new_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -369,6 +370,9 @@ pub struct Hub {
     sub_permits: Arc<Semaphore>,
     /// The permits of the re-runs of live aggregates: `AGGREGATE_QUERY_PERMITS`, or `Limits::aggregate_queries`.
     pub(crate) aggregate_permits: Arc<Semaphore>,
+    /// The server code of the app: the guards and hooks of a client batch run on it. `NoServerCode` until
+    /// `attach_server_code`.
+    server_code: RwLock<Arc<dyn ServerCode>>,
     /// The closing budget: one permit for each socket that sends its close frame or drains
     /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
     close_places: Arc<Semaphore>,
@@ -569,9 +573,21 @@ impl Hub {
             schema_version: OnceLock::new(),
             counters: Arc::default(),
             slots: Arc::default(),
+            server_code: RwLock::new(Arc::new(NoServerCode)),
             stop: watch::Sender::new(None),
             tasks: Mutex::new(JoinSet::new()),
         })
+    }
+
+    /// The server code of this hub. With none, a write runs no JS. A write that started before the call keeps the
+    /// server code that it had.
+    pub fn attach_server_code(&self, code: Arc<dyn ServerCode>) {
+        *self.server_code.write().unwrap_or_else(std::sync::PoisonError::into_inner) = code;
+    }
+
+    /// The server code now.
+    fn server_code(&self) -> Arc<dyn ServerCode> {
+        self.server_code.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Closes each socket with `code` and `reason`, takes no new upgrade (503) and no new `hello`, and returns
@@ -1575,11 +1591,112 @@ fn keys_error(code: &str, message: impl Into<String>, sub: String, n: u64) -> Se
     ServerMessage::Error { code: code.to_string(), message: message.into(), id: Some(sub), n: Some(n), supported: None, limit: None }
 }
 
-/// Runs blocking database work on tokio's blocking pool, in the current span, so that its events
-/// (and the writer thread's, which takes the span on) keep the connection's context.
+/// Runs blocking database work on tokio's blocking pool, in the current span and with the current dispatcher (a
+/// `TraceContext`), so that its events (and the writer thread's, which takes the context on) keep the connection's
+/// context.
 pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tokio::task::JoinError> {
-    let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(work)).await
+    let context = ferrobase_data::TraceContext::capture();
+    tokio::task::spawn_blocking(move || context.run(work)).await
+}
+
+/// A new request id for the log: a ULID of the time now and 80 random bits. When the system gives no random bytes, a
+/// count of the process takes their place: the id is for the log, not a secret.
+fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    let mut random = [0u8; 10];
+    if getrandom::fill(&mut random).is_err() {
+        random[2..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    }
+    new_ulid(now_ms, random)
+}
+
+/// The `(collection, id)` of each op of a batch, for the read of the `old` records of its guards. An insert gives the
+/// id of its row (or an empty id, which no stored row has).
+fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
+    ops.iter()
+        .map(|op| match op {
+            Op::Insert { collection, row } => {
+                let id = match row.get("id") {
+                    Some(Value::Text(id)) => id.clone(),
+                    _ => String::new(),
+                };
+                (collection.clone(), RowId::from(id))
+            }
+            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+        })
+        .collect()
+}
+
+/// A client batch under its write key, with the server code (spec section 8.4): the stored answer of a repeat first,
+/// then the session (it can wait for a write runtime), then, with a session, the `old` records and the guards, and last
+/// the write with the session. The lock order is a write runtime, then the writer: the session exists before the
+/// command goes to the writer. A refusal of a guard that is a decision about the ops is stored with the key.
+///
+/// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored. A
+/// refusal that is not stored is the answer only when the key still holds no answer (`Database::store_refusal_for`).
+fn write_batch(
+    database: &Database,
+    code: &dyn ServerCode,
+    user: &User,
+    key: &WriteKey,
+    ops: Vec<Op>,
+    request_id: String,
+) -> Result<Written, WriteError> {
+    // A repeat gets the stored answer, and takes no session and runs no guard and no hook: a full pool never refuses the
+    // resend of a committed write (final review of 3a, item 1). A replayed key has no records.
+    if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
+        return answer;
+    }
+    // A twin of the write can commit the key while this one waits for a write runtime.
+    let Ok(mut session) = code.session(&ops) else {
+        return database.store_refusal_for(user, key, &ops, &WriteError::Busy);
+    };
+    if let Some(held) = session.as_mut() {
+        let stored = database.stored_rows(user, &op_ids(&ops)).map_err(read_failure)?;
+        // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
+        // read, gets `None` from `stored_rows`.
+        let old: Vec<Option<Row>> =
+            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+        if let Err(refusal) = code.guard(held.as_mut(), user, &request_id, &ops, &old) {
+            drop(session);
+            return database.store_refusal_for(user, key, &ops, &refusal);
+        }
+    }
+    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new() };
+    database.write_keyed_with(&Authority::User(user.clone()), origin, Some(key), ops, session)
+}
+
+/// The message that a client gets for a write that failed on the server (`storage`, `server_error`): a fixed text for
+/// each code, so that no SQL text, file path or panic text reaches a client (spec 14.2).
+const STORAGE_MESSAGE: &str = "the server could not store this write";
+const SERVER_ERROR_MESSAGE: &str = "the server could not do this write";
+
+/// The error body of a failed write for the client. A `storage` or `server_error` failure gets the fixed message of its
+/// code, and its detail goes to the log as one `error` event with the code and the request id. The other codes are
+/// refusals whose messages are written for the client.
+fn write_failure_body(failure: &WriteError, request_id: &str) -> ErrorBody {
+    let message = match failure {
+        WriteError::Storage(detail) => Some((STORAGE_MESSAGE, detail.as_str())),
+        WriteError::ServerError(detail) => Some((SERVER_ERROR_MESSAGE, detail.as_str())),
+        _ => None,
+    };
+    let Some((message, detail)) = message else {
+        tracing::debug!(code = failure.code(), "refused");
+        return ErrorBody::of(failure);
+    };
+    tracing::error!(code = failure.code(), request_id, detail, "a write failed on the server");
+    ErrorBody { code: failure.code().to_string(), message: message.to_string(), field: None, reason: failure.reason().map(str::to_string) }
+}
+
+/// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
+fn read_failure(error: QueryError) -> WriteError {
+    match error {
+        QueryError::Stopped => WriteError::Busy,
+        other => WriteError::Storage(other.to_string()),
+    }
 }
 
 /// The longest part of a user id that an error message shows.
@@ -1606,21 +1723,57 @@ fn shown(id: &str) -> String {
 /// get `unknown_user`. The protocol test `a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role`
 /// guards this. A row whose `role` is not text (the schema makes it
 /// `TEXT NOT NULL`) is a storage error.
-async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, String> {
-    let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;
+async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, HelloRead> {
+    let users = CollectionName::parse("users").map_err(|failure| HelloRead::Failed(failure.to_string()))?;
     if !database.schema().collections.contains_key(&users) {
         return Ok(None);
     }
     let (database, lookup) = (database.clone(), User { id: user_id.clone(), role: String::new() });
     let snapshot = match blocking(move || database.query(&lookup, &users, None)).await {
         Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(failure)) => return Err(failure.to_string()),
-        Err(failure) => return Err(failure.to_string()),
+        Ok(Err(failure)) => return Err(HelloRead::of(&failure)),
+        Err(failure) => return Err(HelloRead::Failed(failure.to_string())),
     };
     let Some(mut row) = snapshot.rows.into_iter().next() else { return Ok(None) };
     match row.remove("role") {
         Some(Value::Text(role)) => Ok(Some(User { id: user_id.clone(), role })),
-        _ => Err("the users row of this user has no text role".to_string()),
+        _ => Err(HelloRead::Failed("the users row of this user has no text role".to_string())),
+    }
+}
+
+/// A read of `hello` (the user, the sequence number, the database id) that failed.
+enum HelloRead {
+    /// A stop round of the WAL ceiling stopped the read (spec 8.10): the client connects again.
+    Stopped,
+    /// Any other failure; the text is for the log only.
+    Failed(String),
+}
+
+/// The message of `server_busy` for a `hello` whose read a stop round stopped.
+const HELLO_BUSY_MESSAGE: &str = "the server is busy; connect again";
+/// The message of `storage` for a `hello` whose read failed; the detail is in the log.
+const HELLO_STORAGE_MESSAGE: &str = "the server could not read its data";
+
+impl HelloRead {
+    fn of(failure: &QueryError) -> HelloRead {
+        match failure {
+            QueryError::Stopped => HelloRead::Stopped,
+            other => HelloRead::Failed(other.to_string()),
+        }
+    }
+
+    /// The error frame for the client, with a fixed message; the detail goes to the log with `what`.
+    fn frame(self, what: &str) -> ServerMessage {
+        match self {
+            HelloRead::Stopped => {
+                tracing::warn!(read = what, "a stop round stopped a read of hello; the client gets server_busy");
+                error("server_busy", HELLO_BUSY_MESSAGE, None)
+            }
+            HelloRead::Failed(detail) => {
+                tracing::error!(read = what, error = %detail, "a read of hello failed");
+                error("storage", HELLO_STORAGE_MESSAGE, None)
+            }
+        }
     }
 }
 
@@ -1816,6 +1969,22 @@ impl Connection {
             }
             return vec![refusal];
         }
+        // An id goes into the log (the span of its frame) and back to the client: a control character in it could
+        // start a new line of the log or send a terminal command (review 4 of 3a, item 3). It is refused, and not echoed.
+        if let ClientMessage::Sub { id, .. }
+        | ClientMessage::Agg { id, .. }
+        | ClientMessage::Unsub { id }
+        | ClientMessage::Write { id, .. }
+        | ClientMessage::Keys { sub: id, .. } = &message
+            && id.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+        {
+            record_failure("invalid_message", "an id with a control character");
+            let mut refusal = error("invalid_message", "an id cannot hold a control character", None);
+            if let ServerMessage::Error { n, .. } = &mut refusal {
+                *n = keys_n;
+            }
+            return vec![refusal];
+        }
         if self.session.is_none() && !matches!(message, ClientMessage::Hello { .. }) {
             let id = match &message {
                 ClientMessage::Sub { id, .. }
@@ -1852,6 +2021,8 @@ impl Connection {
                 // Of `expand`, only the number of paths, then of nodes and of their rows. Of a search, never the
                 // text: only that there is one, and the numbers of its terms and snippets (after the check).
                 let terms = order_by.as_ref().map_or(0, Vec::len);
+                // The id and the address are the client's text: the text log of the binary quotes and escapes each
+                // field (`ferrobase::log_format`), so that they cannot forge a field of a line of the log.
                 let span = tracing::debug_span!(
                     "sub",
                     id = %id,
@@ -1929,8 +2100,8 @@ impl Connection {
                 Vec::new()
             }
             ClientMessage::Write { id, key, ops } => {
-                // The key is never logged.
-                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), seq = Empty, code = Empty);
+                // The key is never logged; the id is the client's text, which the text log quotes and escapes.
+                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
             }
         }
@@ -1971,10 +2142,7 @@ impl Connection {
                 self.close_with = Some((CLOSE_UNKNOWN_USER, "unknown_user"));
                 return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
             }
-            Err(message) => {
-                tracing::error!(error = %message, "cannot look up the user");
-                return vec![error("storage", message, None)];
-            }
+            Err(failure) => return vec![failure.frame("the user")],
         };
         let Some(user_slot) = self.hub.admit_user(&user.id) else {
             let max = self.hub.limits.max_connections_per_user;
@@ -2000,14 +2168,8 @@ impl Connection {
         .await;
         let (seq, time, database_id) = match read {
             Ok(Ok(read)) => read,
-            Ok(Err(failure)) => {
-                tracing::error!(error = %failure, "cannot read the sequence number");
-                return vec![error("storage", failure.to_string(), None)];
-            }
-            Err(failure) => {
-                tracing::error!(error = %failure, "the sequence number task failed");
-                return vec![error("storage", failure.to_string(), None)];
-            }
+            Ok(Err(failure)) => return vec![HelloRead::of(&failure).frame("the sequence number")],
+            Err(failure) => return vec![HelloRead::Failed(failure.to_string()).frame("the sequence number")],
         };
         Span::current().record("user.id", user_id.as_str());
         let session = session_fingerprint(database_id, &schema_version, &user);
@@ -2671,7 +2833,7 @@ impl Connection {
                     id,
                     ok: false,
                     seq: None,
-                    error: Some(ErrorBody { code: "invalid_message".into(), message }),
+                    error: Some(ErrorBody::new("invalid_message", message)),
                 }];
             }
         };
@@ -2690,21 +2852,26 @@ impl Connection {
                     id,
                     ok: false,
                     seq: None,
-                    error: Some(ErrorBody { code: "unknown_collection".into(), message }),
+                    error: Some(ErrorBody::new("unknown_collection", message)),
                 }];
             }
         };
-        let result = blocking(move || database.write_keyed(&user, &key, ops)).await;
-        let (code, message) = match result {
-            Ok(Ok(seq)) => {
-                Span::current().record("seq", seq);
-                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None }];
+        let request_id = request_id();
+        Span::current().record("request_id", request_id.as_str());
+        let code = self.hub.server_code();
+        let logged_id = request_id.clone();
+        let result = blocking(move || write_batch(&database, &*code, &user, &key, ops, request_id)).await;
+        let failure = match result {
+            Ok(Ok(written)) => {
+                Span::current().record("seq", written.seq);
+                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(written.seq), error: None }];
             }
-            Ok(Err(failure)) => (failure.code(), failure.to_string()),
-            Err(failure) => ("storage", failure.to_string()),
+            Ok(Err(failure)) => failure,
+            // A panic of the write's task: its text stays in the log.
+            Err(failure) => WriteError::ServerError(format!("the task of the write failed: {failure}")),
         };
-        record_failure(code, &message);
-        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }]
+        Span::current().record("code", failure.code());
+        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(write_failure_body(&failure, &logged_id)) }]
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker. A queried
