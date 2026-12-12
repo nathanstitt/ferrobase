@@ -429,7 +429,15 @@ export function createQueue(deps: QueueDeps): QueueCore {
             return null
         }
         try {
-            opened = await serial(() => storage.open(known, owner))
+            const first = await serial(() => storage.open(known, owner))
+            // A sign-out whose delete failed left its mark (`signOut`): the scope goes before any of its entries is
+            // loaded or sent, whoever opens it now.
+            if (await serial(() => first.clearPending())) {
+                await serial(() => first.destroy())
+                opened = await serial(() => storage.open(known, owner))
+            } else {
+                opened = first
+            }
         } catch (error) {
             failed = true
             report(storageError('open its store; writes are refused until a restart', error))
@@ -656,6 +664,10 @@ export function createQueue(deps: QueueDeps): QueueCore {
                         return
                     }
                     store = null
+                    // The mark first: when the delete fails, the next open deletes the scope before it loads an entry,
+                    // so no write of this user goes out after the sign-out, whoever signs in next. A mark that fails
+                    // leaves it to the delete; a delete that fails is reported below.
+                    await target.markClear().catch(() => undefined)
                     await target.destroy()
                 }).catch((error: unknown) => {
                     const failure = storageError('delete the store at sign-out', error)

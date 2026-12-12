@@ -213,6 +213,8 @@ function heldAdds(inner: QueueStorage) {
                 dismiss: (key) => store.dismiss(key),
                 setLimits: (limits) => store.setLimits(limits),
                 onAdopted: (listener) => store.onAdopted(listener),
+                markClear: () => store.markClear(),
+                clearPending: () => store.clearPending(),
                 destroy: () => store.destroy(),
                 close: () => store.close(),
                 async add(entry) {

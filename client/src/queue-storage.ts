@@ -125,6 +125,14 @@ export interface QueueStore {
     dismiss(key: string): Promise<void>
     setLimits(limits: StoredLimits): Promise<void>
     onAdopted(listener: (entries: StoredEntry[]) => void): () => void
+    /**
+     * Marks the scope to be deleted at its next open. A sign-out marks it before `destroy`, so that a delete that fails
+     * leaves no entry that a later open sends: the queue core reads `clearPending` after each open, and deletes the scope
+     * before it loads an entry.
+     */
+    markClear(): Promise<void>
+    /** True when `markClear` marked the scope and the scope was not deleted since. */
+    clearPending(): Promise<boolean>
     destroy(): Promise<void>
     close(): void
 }

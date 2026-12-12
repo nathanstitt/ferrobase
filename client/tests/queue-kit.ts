@@ -116,6 +116,8 @@ export function observed(storage: QueueStorage) {
             dismiss: op('dismiss', (key: string) => store.dismiss(key)),
             setLimits: op('setLimits', (limits: StoredLimits) => store.setLimits(limits)),
             onAdopted: (listener) => store.onAdopted(listener),
+            markClear: op('markClear', () => store.markClear()),
+            clearPending: () => store.clearPending(),
             destroy: op('destroy', () => store.destroy()),
             close: () => store.close(),
         }
@@ -155,6 +157,8 @@ export function counterStorage(): QueueStorage {
         dismiss: async () => {},
         setLimits: async () => {},
         onAdopted: () => () => {},
+        markClear: async () => {},
+        clearPending: async () => false,
         destroy: async () => {},
         close: () => {},
     }

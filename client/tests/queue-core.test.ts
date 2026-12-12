@@ -113,6 +113,8 @@ function stubStorage(notices: QueueNotice[], mode: 'persistent' | 'memory', dura
                 dismiss: (key) => store.dismiss(key),
                 setLimits: (limits) => store.setLimits(limits),
                 onAdopted: (listener) => store.onAdopted(listener),
+                markClear: () => store.markClear(),
+                clearPending: () => store.clearPending(),
                 destroy: () => store.destroy(),
                 close: () => store.close(),
             }
@@ -621,7 +623,30 @@ describe('the core', () => {
         faults.release()
         await stored
         await out
-        expect(faults.log.slice(-2)).toEqual(['add', 'destroy'])
+        expect(faults.log.slice(-3)).toEqual(['add', 'markClear', 'destroy'])
+    })
+
+    it('a sign-out whose delete fails leaves a mark: the next open deletes the store before it loads an entry', async () => {
+        // Final review of 1c, item 8.
+        const inner = memoryQueue()
+        const { storage, faults } = faulty(inner)
+        const first = harness(storage)
+        await first.core.start()
+        await first.core.store(first.core.create('k1', OPS, MUTATIONS), null)
+        faults.failing.add('destroy')
+        await expect(first.core.signOut()).rejects.toMatchObject({ code: 'queue_storage' })
+        faults.failing.delete('destroy')
+        // The process of the first core ends: its store of the scope closes, and its entry has no living owner.
+        const ended = await inner.open(scope, 'me')
+        ended.close()
+        const next = harness(storage, 'next')
+        const loaded = await next.core.start()
+        expect(loaded?.map((entry) => entry.key)).toEqual([])
+        expect(next.reports.map((error) => error.code)).toEqual([])
+        const left = await inner.open(scope, 'probe')
+        expect((await left.load()).entries).toEqual([])
+        expect(await left.clearPending()).toBe(false)
+        left.close()
     })
 
     it('close ends the owner after the operations that wait', async () => {

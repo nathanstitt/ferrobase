@@ -89,6 +89,8 @@ function wrapStore(store: QueueStore, overrides: Partial<Pick<QueueStore, 'load'
         dismiss: overrides.dismiss ?? ((key) => store.dismiss(key)),
         setLimits: overrides.setLimits ?? ((limits) => store.setLimits(limits)),
         onAdopted: (listener) => store.onAdopted(listener),
+        markClear: () => store.markClear(),
+        clearPending: () => store.clearPending(),
         destroy: overrides.destroy ?? (() => store.destroy()),
         close: () => store.close(),
     }

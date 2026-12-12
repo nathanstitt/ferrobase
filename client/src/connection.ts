@@ -1554,6 +1554,11 @@ export function connect(options: ConnectOptions): Connection {
                 fail(new FerrobaseError('offline', 'The connection is closed'))
                 return
             }
+            const signingOut = signingOutRefusal()
+            if (signingOut !== null) {
+                fail(signingOut)
+                return
+            }
             // Another user signed in, and this connection has not stopped yet (an app listener of `auth` ran before its
             // own watch): the write must not go into the queue of the user before (review of Task 17).
             const signedInNow = auth?.user?.id
@@ -3000,6 +3005,10 @@ export function connect(options: ConnectOptions): Connection {
             if (stopped) {
                 return Promise.reject(new FerrobaseError('offline', 'The connection is closed'))
             }
+            const signingOut = signingOutRefusal()
+            if (signingOut !== null) {
+                return Promise.reject(signingOut)
+            }
             return new Promise<void>((resolve, reject) => {
                 const wireId = newId('w')
                 const write = pendingWrite(newWriteKey(), ops, null, resolve, reject)
@@ -3064,6 +3073,13 @@ export function connect(options: ConnectOptions): Connection {
             })
             return deleting
         },
+    }
+
+    // The refusal of a write while `auth` signs out (final review of 1c, item 7). A listener of the app that was added
+    // before `connect` runs before the connection's own, so the connection can still be open then: the write would go
+    // out under the user who is signing out, or into the queue that the sign-out deletes.
+    function signingOutRefusal(): FerrobaseError | null {
+        return auth?.state === 'signingOut' ? new FerrobaseError('signed_out', 'A sign-out is running; the write was not stored or sent') : null
     }
 
     // The end of the connection by the app (`close`, `signOut`).

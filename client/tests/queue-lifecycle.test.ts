@@ -8,7 +8,7 @@ import { memoryQueue } from '../src/memory-queue.ts'
 import type { FerrobaseError, WriteOp } from '../src/protocol.ts'
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
 import { type FakeSocket, fakeSockets, fakeToken } from './fake-socket.ts'
-import { testId } from './helpers.ts'
+import { testId, untilEvent } from './helpers.ts'
 import {
     authOf,
     closeConnections,
@@ -60,6 +60,8 @@ function unavailableStorage(): QueueStorage {
                 dismiss: (key) => store.dismiss(key),
                 setLimits: (limits) => store.setLimits(limits),
                 onAdopted: (listener) => store.onAdopted(listener),
+                markClear: () => store.markClear(),
+                clearPending: () => store.clearPending(),
                 destroy: () => store.destroy(),
                 close: () => store.close(),
             }
@@ -191,6 +193,65 @@ describe('close and sign-out', () => {
         await connection.signOut()
     })
 
+    it('a write while auth signs out rejects with signed_out and sends nothing, also before the connection stops', async () => {
+        // Final review of 1c, item 7: a listener of the app that was added before `connect` runs first, so the
+        // connection is still open while the state is `signingOut`.
+        const auth = authOf(USER)
+        let release: () => void = () => {}
+        auth.onSignOut(
+            () =>
+                new Promise<void>((resolve) => {
+                    release = resolve
+                })
+        )
+        const { link, sockets, faults } = opened(memoryQueue())
+        await faults.untilDone('load', 1)
+        const socket = online(sockets[0])
+        await faults.untilDone('setLimits', 1)
+        const signingOut = auth.signOut()
+        await untilEvent(
+            (listener) => auth.subscribe(listener),
+            () => auth.state === 'signingOut'
+        )
+        const write = link.write(insert('n1'))
+        write.answered.catch(() => {})
+        const outcome = await write.stored.then(
+            () => 'stored',
+            (error: FerrobaseError) => error.code
+        )
+        expect(outcome).toBe('signed_out')
+        expect(writeFrames(socket)).toEqual([])
+        release()
+        await signingOut
+    })
+
+    it('a write with no queue while auth signs out rejects with signed_out and sends nothing', async () => {
+        const auth = authOf(USER)
+        let release: () => void = () => {}
+        auth.onSignOut(
+            () =>
+                new Promise<void>((resolve) => {
+                    release = resolve
+                })
+        )
+        const { sockets, factory } = fakeSockets()
+        const connection = connect({ url: URL, auth, webSocketFactory: factory })
+        connections.push(connection)
+        const socket = online(sockets[0])
+        const signingOut = auth.signOut()
+        await untilEvent(
+            (listener) => auth.subscribe(listener),
+            () => auth.state === 'signingOut'
+        )
+        const written = connection.write(insert('n1'))
+        written.catch(() => {})
+        // A connection with no queue sends a write at once when the socket is ready.
+        expect(writeFrames(socket)).toEqual([])
+        await expect(written).rejects.toMatchObject({ code: 'signed_out' })
+        release()
+        await signingOut
+    })
+
     it('signOut with an entry on the wire: the entry is not sent again by a later connection', async () => {
         const inner = memoryQueue()
         const first = opened(inner)
@@ -254,6 +315,8 @@ describe('close and sign-out', () => {
                     dismiss: (key) => store.dismiss(key),
                     setLimits: (limits) => store.setLimits(limits),
                     onAdopted: (listener) => store.onAdopted(listener),
+                    markClear: () => store.markClear(),
+                    clearPending: () => store.clearPending(),
                     destroy: () => store.destroy(),
                     close: () => {
                         calls.push('store.close')

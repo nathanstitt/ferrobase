@@ -491,6 +491,16 @@ class SqlStore implements QueueStore {
         })
     }
 
+    markClear(): Promise<void> {
+        return this.step(async (db) => {
+            await db.run('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', ['clear', 'true'])
+        })
+    }
+
+    clearPending(): Promise<boolean> {
+        return this.step(async (db) => (await db.run('SELECT value FROM meta WHERE key = ?', ['clear'])).rows.length > 0)
+    }
+
     onAdopted(listener: (entries: StoredEntry[]) => void): () => void {
         this.listeners.add(listener)
         return () => this.listeners.delete(listener)
