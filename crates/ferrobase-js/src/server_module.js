@@ -1187,9 +1187,26 @@ delete globalThis.performance
 // - flag(name): true while the test sets the flag `name`.
 // - panic(): a panic in a native function.
 // - leak(): keeps a JS value of the runtime in Rust, in a cell that the drop of the runtime does not clear.
+// - side(op): the side request `{ op, h }` (`h` is a handle that is new in the runtime); a promise of the JSON text of
+//   its answer, or a throw of the `FerrobaseError` of its refusal.
+// - echoBytes(view, { hold, answerBytes }): the request `{ op: 'test.echo', h }` with the bytes of `view` (`undefined`
+//   for none) through `native.requestBytes`; the test server answers with the same bytes, or `answerBytes` zero bytes,
+//   after the gate `hold` opens. A promise of `[text, ArrayBuffer | null]`.
 if (native.test !== undefined) {
     const test = native.test
+    let sideHandle = 0
     const testObject = ObjectFreeze({
+        async side(op) {
+            sideHandle += 1
+            return JSONStringify(await ask({ op: StringConstructor(op), h: sideHandle }))
+        },
+        echoBytes(view, options) {
+            sideHandle += 1
+            const message = { op: 'test.echo', h: sideHandle }
+            if (options !== undefined && options.hold !== undefined) message.hold = StringConstructor(options.hold)
+            if (options !== undefined && options.answerBytes !== undefined) message.answer_bytes = options.answerBytes
+            return native.requestBytes(JSONStringify(message), view)
+        },
         wait(name) {
             return native.request('wait:' + StringConstructor(name))
         },

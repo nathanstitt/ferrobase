@@ -4,7 +4,7 @@
 //! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
 //! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
@@ -15,6 +15,9 @@ use ferrobase_data::{Origin, WriteClaim};
 
 use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
+#[cfg(feature = "test-support")]
+use crate::side::SideKind;
+use crate::side::{FETCHES_PER_CALL, Side, SideContext, StreamTable, refused_in_transaction, side_kind};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
     RuntimeThread, TimeoutOf, TraceContext,
@@ -305,6 +308,17 @@ struct State {
     tests: TestRequests,
 }
 
+/// A request that the test server holds until the test opens its gate.
+#[cfg(feature = "test-support")]
+struct HeldRequest {
+    gate: String,
+    thread: Arc<SharedThread>,
+    call: u64,
+    request: u64,
+    text: String,
+    bytes: Option<bytes::Bytes>,
+}
+
 /// What the test server of the shared calls holds.
 #[cfg(feature = "test-support")]
 #[derive(Default)]
@@ -313,8 +327,9 @@ struct TestRequests {
     seen: Vec<String>,
     /// The names of `__test.wait(name)` that the test opened.
     opened: HashSet<String>,
-    /// The requests `wait:<name>` that wait for their gate: the name, the thread, the call and the request.
-    pending: Vec<(String, Arc<SharedThread>, u64, u64)>,
+    /// The requests `wait:<name>` and the `test.echo` with a `hold` that wait for their gate: the name, the thread, the
+    /// call, the request, and the answer (its text and its bytes).
+    pending: Vec<HeldRequest>,
     /// True when the test steps the wait of a restart helper between two loads (`Pool::pace_restarts_for_tests`).
     paced: bool,
     /// The steps that the test gave and that no helper took yet.
@@ -1000,6 +1015,21 @@ pub(crate) fn start_shared(shared: &Shared, generation: &Generation) -> Result<R
 /// The longest span of a deadline that never comes: about a hundred years.
 const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
+/// True when `text` is a request of the database primitive: a JSON object that is not a side request.
+fn is_database(text: &str) -> bool {
+    is_primitive(text) && side_kind(text).is_none()
+}
+
+/// True for a request that the call serves while a request of the database primitive waits: a side request, and in a
+/// build with the feature `test-support` the note `mark:<name>` (an event that no one answers, so no order holds it).
+fn is_at_once(text: &str) -> bool {
+    #[cfg(feature = "test-support")]
+    if text.starts_with("mark:") {
+        return true;
+    }
+    side_kind(text).is_some()
+}
+
 /// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
 fn never_after(from: Instant) -> Instant {
     let mut span = NEVER;
@@ -1141,28 +1171,67 @@ impl Place {
         // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
         // the call started made no write.
         let job = call.job.clone().map(JobRun::new);
+        // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
+        // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
+        let mut side = Side::default();
+        let context = self.side_context(deadline);
+        // The events that came while a request of the database primitive waited, and that the call serves after it:
+        // the database requests of one call keep their order (fact F2).
+        let mut later: VecDeque<CallEvent> = VecDeque::new();
         loop {
-            tokio::select! {
-                event = events.recv() => match event {
-                    Some(CallEvent::Started) => {
-                        started = true;
-                        self.started();
+            let next = match later.pop_front() {
+                Some(event) => Some(event),
+                None => tokio::select! {
+                    event = events.recv() => event,
+                    Some(answer) = side.next() => {
+                        self.answer_side(id, answer);
+                        continue;
                     }
-                    Some(CallEvent::Request { text, .. })
-                        if is_primitive(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
-                    {
-                        // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
-                        // no more of its requests is served.
+                    () = limit.as_mut() => {
+                        side.clear();
+                        guard.armed = false;
+                        if let Some(runtime) = self.thread.runtime().as_ref() {
+                            let _ = runtime.cut(id);
+                        }
+                        return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                     }
-                    Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
-                        // The limit of the call also ends a request that waits (for a write runtime, the writer or a
-                        // read). A record write that the writer has begun is the exception: no write commits after the
-                        // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
-                        let claim = WriteClaim::new();
-                        let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
-                        let mut primitive = std::pin::pin!(primitive);
-                        let answer = tokio::select! {
-                            answer = primitive.as_mut() => answer,
+                },
+            };
+            match next {
+                Some(CallEvent::Started) => {
+                    started = true;
+                    self.started();
+                }
+                Some(CallEvent::Request { text, .. })
+                    if is_database(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
+                {
+                    // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
+                    // no more of its requests is served.
+                }
+                Some(CallEvent::Request { request, text, .. }) if is_database(&text) => {
+                    // The limit of the call also ends a request that waits (for a write runtime, the writer or a
+                    // read). A record write that the writer has begun is the exception: no write commits after the
+                    // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
+                    let claim = WriteClaim::new();
+                    // The scope for the side requests that come during the wait: the scope that the call had when it
+                    // sent this request.
+                    let in_transaction = matches!(scope, CallScope::InTransaction { .. });
+                    let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
+                    let mut primitive = std::pin::pin!(primitive);
+                    let mut closed = false;
+                    let answer = loop {
+                        tokio::select! {
+                            answer = primitive.as_mut() => break answer,
+                            // A side request (and a note of a test, which is no request) is served now: a database request
+                            // that waits holds none of them. The other events wait their turn, in order.
+                            event = events.recv(), if !closed => match event {
+                                Some(CallEvent::Request { request, text, bytes }) if is_at_once(&text) => {
+                                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                                }
+                                Some(event) => later.push_back(event),
+                                None => closed = true,
+                            },
+                            Some(answer) = side.next() => self.answer_side(id, answer),
                             () = limit.as_mut() => {
                                 if !claim.give_up() {
                                     #[cfg(feature = "test-support")]
@@ -1170,48 +1239,85 @@ impl Place {
                                     tracing::debug!(call = id, "the end of a call waits for the answer of a write that the writer began");
                                     let _ = primitive.as_mut().await;
                                 }
+                                side.clear();
                                 guard.armed = false;
                                 if let Some(runtime) = self.thread.runtime().as_ref() {
                                     let _ = runtime.cut(id);
                                 }
                                 return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                             }
-                        };
-                        if let Some(runtime) = self.thread.runtime().as_ref() {
-                            let _ = runtime.answer(id, request, answer);
                         }
-                    }
-                    Some(CallEvent::Request { request, text }) => self.serve(id, request, &text),
-                    Some(CallEvent::Ended(end)) => {
-                        guard.armed = false;
-                        if let CallEnd::Recreated(reason) = end {
-                            thread_ended(shared, self.slot, &self.thread, reason);
-                        }
-                        return Attempt::Ended(result_of(end, &self.generation));
-                    }
-                    None => {
-                        guard.armed = false;
-                        #[cfg(feature = "test-support")]
-                        shared.threads.hold_end(&shared.changes).await;
-                        thread_ended(shared, self.slot, &self.thread, "thread_ended");
-                        if !started {
-                            return Attempt::NotStarted;
-                        }
-                        return Attempt::Ended(Err(match self.thread.end() {
-                            Some(ThreadEnd::Abandoned { running }) if running == id => CallError::Abandoned,
-                            Some(ThreadEnd::Abandoned { .. }) => CallError::Recreated("thread_abandoned"),
-                            None => CallError::Recreated("thread_ended"),
-                        }));
-                    }
-                },
-                () = limit.as_mut() => {
-                    guard.armed = false;
+                    };
                     if let Some(runtime) = self.thread.runtime().as_ref() {
-                        let _ = runtime.cut(id);
+                        let _ = runtime.answer(id, request, answer);
                     }
-                    return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
+                }
+                Some(CallEvent::Request { request, text, bytes }) => {
+                    let in_transaction = matches!(scope, CallScope::InTransaction { .. });
+                    self.serve_at_once(id, &mut side, &context, in_transaction, (request, text, bytes));
+                }
+                Some(CallEvent::Ended(end)) => {
+                    guard.armed = false;
+                    if let CallEnd::Recreated(reason) = end {
+                        thread_ended(shared, self.slot, &self.thread, reason);
+                    }
+                    return Attempt::Ended(result_of(end, &self.generation));
+                }
+                None => {
+                    guard.armed = false;
+                    #[cfg(feature = "test-support")]
+                    shared.threads.hold_end(&shared.changes).await;
+                    thread_ended(shared, self.slot, &self.thread, "thread_ended");
+                    if !started {
+                        return Attempt::NotStarted;
+                    }
+                    return Attempt::Ended(Err(match self.thread.end() {
+                        Some(ThreadEnd::Abandoned { running }) if running == id => CallError::Abandoned,
+                        Some(ThreadEnd::Abandoned { .. }) => CallError::Recreated("thread_abandoned"),
+                        None => CallError::Recreated("thread_ended"),
+                    }));
                 }
             }
+        }
+    }
+
+    /// An answer of a side request goes to its call. No answer comes after the end of the attempt: `Side::clear` drops
+    /// each side request in flight first, and an answer to an ended call is dropped by the thread.
+    fn answer_side(&self, call: u64, (request, text, bytes): (u64, String, Option<bytes::Bytes>)) {
+        if let Some(runtime) = self.thread.runtime().as_ref() {
+            let _ = runtime.answer_bytes(call, request, text, bytes);
+        }
+    }
+
+    /// Serves a request that is not a request of the database primitive, at once: a side request starts (or is refused
+    /// in the writer scope: ruling 34); any other request is a request of `__test`.
+    fn serve_at_once(
+        &self,
+        call: u64,
+        side: &mut Side,
+        context: &SideContext,
+        in_transaction: bool,
+        (request, text, bytes): (u64, String, Option<bytes::Bytes>),
+    ) {
+        match side_kind(&text) {
+            #[cfg(feature = "test-support")]
+            Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
+            Some(kind) if in_transaction && kind.waits_on_a_peer() => side.answer_now(request, refused_in_transaction(kind)),
+            Some(_) => side.start(request, &text, bytes, context),
+            None => self.serve(call, request, &text, bytes),
+        }
+    }
+
+    /// What the side requests of an attempt of this place use.
+    fn side_context(&self, ends: Instant) -> SideContext {
+        SideContext {
+            // The clock of the database is for the timers (Task 3). The `Arc` of the pool is not taken here: its drop
+            // can be the last one, and it joins the threads (see `primitive`).
+            database: None,
+            pool: self.shared.pool.get().cloned().unwrap_or_default(),
+            ends,
+            streams: StreamTable::default(),
+            fetches: Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_CALL)),
         }
     }
 
@@ -1270,29 +1376,48 @@ impl Place {
     /// Serves one request of `__test` of the call `call`: in a build with the feature `test-support` the test server of
     /// the pool records it and answers `wait:<name>` when the test opened `name`; else the request gets a server error
     /// (only the database primitive makes requests there).
-    fn serve(&self, call: u64, request: u64, text: &str) {
+    ///
+    /// A `test.echo` request (`__test.echoBytes`) is answered with the bytes that it carried, or with `answer_bytes`
+    /// zero bytes when its text has that number; when its text has `hold`, the answer waits for the gate of that name.
+    fn serve(&self, call: u64, request: u64, text: &str, bytes: Option<::bytes::Bytes>) {
         #[cfg(feature = "test-support")]
         {
-            let answer_now = {
+            // The gate that the answer waits for, the answer text and the answer bytes; `None` for a request that the
+            // test server only records.
+            let answer = match text.strip_prefix("wait:") {
+                Some(name) => Some((Some(name.to_string()), "null".to_string(), None)),
+                None if side_kind(text) == Some(SideKind::TestEcho) => {
+                    let options: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+                    let echoed = match options["answer_bytes"].as_u64().and_then(|size| usize::try_from(size).ok()) {
+                        Some(size) => Some(::bytes::Bytes::from(vec![0_u8; size])),
+                        None => bytes,
+                    };
+                    Some((options["hold"].as_str().map(str::to_string), r#"{"echo":true}"#.to_string(), echoed))
+                }
+                None => None,
+            };
+            let answered = {
                 let mut state = self.shared.threads.state();
                 state.tests.seen.push(text.to_string());
-                match text.strip_prefix("wait:") {
-                    Some(name) if state.tests.opened.contains(name) => true,
-                    Some(name) => {
-                        state.tests.pending.push((name.to_string(), self.thread.clone(), call, request));
-                        false
+                match answer {
+                    Some((Some(gate), text, bytes)) if !state.tests.opened.contains(&gate) => {
+                        state.tests.pending.push(HeldRequest { gate, thread: self.thread.clone(), call, request, text, bytes });
+                        None
                     }
-                    None => false,
+                    Some((_, text, bytes)) => Some((text, bytes)),
+                    None => None,
                 }
             };
             self.shared.changes.bump();
-            if answer_now && let Some(runtime) = self.thread.runtime().as_ref() {
-                let _ = runtime.answer(call, request, "null".to_string());
+            if let Some((text, bytes)) = answered
+                && let Some(runtime) = self.thread.runtime().as_ref()
+            {
+                let _ = runtime.answer_bytes(call, request, text, bytes);
             }
         }
         #[cfg(not(feature = "test-support"))]
         {
-            let _ = text;
+            let _ = (text, bytes);
             let reply = r#"{"error":{"code":"server_error","message":"a request of a call is not a request of the database primitive","field":null,"reason":null}}"#;
             if let Some(runtime) = self.thread.runtime().as_ref() {
                 let _ = runtime.answer(call, request, reply.to_string());
@@ -1304,18 +1429,19 @@ impl Place {
 /// The test functions of the shared threads (feature `test-support`).
 #[cfg(feature = "test-support")]
 impl Threads {
-    /// Opens the gate `name`: each request `wait:<name>` gets its answer, now and later.
+    /// Opens the gate `name`: each request `wait:<name>` and each `test.echo` held at `name` gets its answer, now and
+    /// later.
     pub(crate) fn open(&self, name: &str) {
-        let pending: Vec<(Arc<SharedThread>, u64, u64)> = {
+        let pending: Vec<HeldRequest> = {
             let mut state = self.state();
             state.tests.opened.insert(name.to_string());
-            let (open, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tests.pending).into_iter().partition(|(of, ..)| of == name);
+            let (open, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut state.tests.pending).into_iter().partition(|held| held.gate == name);
             state.tests.pending = rest;
-            open.into_iter().map(|(_, thread, call, request)| (thread, call, request)).collect()
+            open
         };
-        for (thread, call, request) in pending {
+        for HeldRequest { thread, call, request, text, bytes, .. } in pending {
             if let Some(runtime) = thread.runtime().as_ref() {
-                let _ = runtime.answer(call, request, "null".to_string());
+                let _ = runtime.answer_bytes(call, request, text, bytes);
             }
         }
     }

@@ -36,6 +36,7 @@ mod pure;
 mod queue;
 mod runtime;
 mod shared;
+mod side;
 mod stack;
 mod table;
 mod trace;

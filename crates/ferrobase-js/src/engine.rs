@@ -21,11 +21,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::HookTimer;
-use rquickjs::{AsyncContext, AsyncRuntime, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState};
+use rquickjs::object::Property;
+use rquickjs::{
+    Array, ArrayBuffer, AsyncContext, AsyncRuntime, Ctx, Function, Module, Object, Persistent, Promise, Value, promise::PromiseState,
+};
 
 use crate::call::{Begun, CallEnd, CallEvent, CallTarget, RuntimeKind, TimeoutOf};
 use crate::error::{Thrown, call_end_of, call_end_of_error, describe};
-use crate::runtime::{Budget, Control, JS_STACK_BYTES, Message, Start, State, load_error, note_kept, rejection_tracker, set_natives};
+use crate::runtime::{Budget, Control, JS_STACK_BYTES, Message, Open, Start, State, load_error, note_kept, rejection_tracker, set_natives};
 use crate::table::MAX_REGISTRATIONS;
 use crate::{LoadError, RawRegistration, RegistrationKind, TraceContext};
 
@@ -124,8 +127,23 @@ struct Loading {
 enum Action {
     /// Calls the function of the target with the input.
     Enter { target: CallTarget, input: String },
-    /// Resolves the promise of a request with the text of its answer.
-    Resolve { resolve: Persistent<Function<'static>>, text: String },
+    /// Resolves the promise of a request with its answer: the text, or for `native.requestBytes` (`pair`) the array
+    /// `[text, buffer]` with a new `ArrayBuffer` of `bytes`, or `null` for no bytes.
+    Resolve { resolve: Persistent<Function<'static>>, text: String, bytes: Option<::bytes::Bytes>, pair: bool },
+}
+
+/// The answer of `native.requestBytes`: the array `[text, buffer]`. The buffer is a copy that counts against the memory
+/// limit of the runtime. `prop` defines the elements, so a setter that a script put on `Array.prototype` does not see
+/// them.
+fn answer_pair<'js>(ctx: &Ctx<'js>, text: String, bytes: Option<::bytes::Bytes>) -> rquickjs::Result<Array<'js>> {
+    let pair = Array::new(ctx.clone())?;
+    pair.prop(0, Property::from(text))?;
+    let buffer = match bytes {
+        Some(bytes) => ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value(),
+        None => Value::new_null(ctx.clone()),
+    };
+    pair.prop(1, Property::from(buffer))?;
+    Ok(pair)
 }
 
 /// What a turn did.
@@ -330,10 +348,15 @@ impl Unit {
                         Err(error) => (None, Some(call_end_of_error(&ctx, error))),
                     }
                 }
-                Action::Resolve { resolve, text } => match resolve.restore(&ctx).and_then(|resolve| resolve.call::<_, ()>((text,))) {
-                    Ok(()) => (None, None),
-                    Err(error) => (None, Some(call_end_of_error(&ctx, error))),
-                },
+                Action::Resolve { resolve, text, bytes, pair } => {
+                    let called = resolve.restore(&ctx).and_then(|resolve| {
+                        if pair { resolve.call::<_, ()>((answer_pair(&ctx, text, bytes)?,)) } else { resolve.call::<_, ()>((text,)) }
+                    });
+                    match called {
+                        Ok(()) => (None, None),
+                        Err(error) => (None, Some(call_end_of_error(&ctx, error))),
+                    }
+                }
             })
             .await;
         let mut job_error = None;
@@ -587,7 +610,7 @@ impl Engine {
             Message::Stop => return false,
             Message::Begin(begun) => self.begin(begun).await,
             // Each turn of a call runs in the `TraceContext` of the call (spec 12.2, item 4).
-            Message::Answer { call, request, text } => self.trace_of(call).instrument(self.answer(call, request, text)).await,
+            Message::Answer { call, request, text, bytes } => self.trace_of(call).instrument(self.answer(call, request, text, bytes)).await,
             Message::Cut { call } => self.trace_of(call).instrument(self.cut(call)).await,
             #[cfg(feature = "test-support")]
             Message::Eval { script, limit, reply } => {
@@ -872,11 +895,11 @@ impl Engine {
         let flow = self.run_turn(id, action).await;
         // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
         self.control.set_running(None);
-        for (call, request, text) in self.control.take_outbox() {
+        for (call, request, text, bytes) in self.control.take_outbox() {
             let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
             // The requests of a call that went over its memory limit are dropped (final review of 3a, item 3).
             if open && !self.control.is_over(call) {
-                self.control.send(call, CallEvent::Request { request, text });
+                self.control.send(call, CallEvent::Request { request, text, bytes });
             }
         }
         if flow == Flow::Stop {
@@ -976,12 +999,14 @@ impl Engine {
     async fn judge(&self, id: u64) -> Option<CallEnd> {
         let call = self.calls.get(&id)?;
         let unit = self.unit_of(id)?;
+        // A call that awaits a request of any kind is not `NeverEnds`; only work in flight (not a timer) makes it `Floating`.
         let open = unit.state.has_requests(id);
+        let work = unit.state.has_work_in_flight(id);
         let judged = match &call.promise {
             Some(promise) => unit.judge(promise).await,
             None => Judged::Pending,
         };
-        let floating = |end: CallEnd| if open { CallEnd::Floating(Box::new(end)) } else { end };
+        let floating = |end: CallEnd| if work { CallEnd::Floating(Box::new(end)) } else { end };
         let end = match (call.job_error.clone(), judged) {
             (Some(error), Judged::Pending) => Some(error),
             (Some(error), Judged::Settled(_)) => Some(floating(error)),
@@ -1079,8 +1104,8 @@ impl Engine {
 
     /// The answer to a request: its promise is resolved in the runtime of its call, in a turn of the call. An answer
     /// for a call that ended, or for a request that is not open, is dropped.
-    async fn answer(&mut self, id: u64, request: u64, text: String) -> Flow {
-        self.control.took_answer(id, text.len());
+    async fn answer(&mut self, id: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> Flow {
+        self.control.took_answer(id, text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len)));
         // The answers of the call went over its memory limit while they waited (the M5 ruling): it ends `OutOfMemory`,
         // and its other answers are dropped.
         if self.control.is_over(id) && self.calls.contains_key(&id) {
@@ -1089,11 +1114,11 @@ impl Engine {
         let Some(unit) = self.unit_of(id).filter(|_| self.calls.contains_key(&id)) else {
             return Flow::Go;
         };
-        let Some((resolve, reject)) = unit.state.take_request(id, request) else {
+        let Some(Open { resolve, reject, pair, .. }) = unit.state.take_request(id, request) else {
             return Flow::Go;
         };
         drop(reject);
-        self.turn(id, Action::Resolve { resolve, text }).await
+        self.turn(id, Action::Resolve { resolve, text, bytes, pair }).await
     }
 
     /// A cut: a call that waits for its start ends with no `Started`; a call that started ends at once.

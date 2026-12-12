@@ -23,6 +23,7 @@ use crate::pool::{Generation, Shared};
 use crate::primitives::error_text;
 use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
 use crate::queue::Kind;
+use crate::side::{refused_in_hook, side_kind};
 use crate::trace::{Outcome, PACKAGE, record_end};
 use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeThread, ThreadGone, TimeoutOf, TraceContext};
 
@@ -77,6 +78,10 @@ impl Lease {
     /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
     /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
     fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope) -> String {
+        // A hook holds a write runtime: no side request (fetch, a timer, a body stream) works in it.
+        if side_kind(text).is_some() {
+            return refused_in_hook();
+        }
         let request = if is_primitive(text) {
             hook_request(scope, text)
         } else {
@@ -132,7 +137,7 @@ impl Lease {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
                     // no more of its requests is served.
                 }
-                Ok(CallEvent::Request { request, text }) => {
+                Ok(CallEvent::Request { request, text, .. }) => {
                     let reply = self.serve(&text, tx, scope);
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer(id, request, reply));

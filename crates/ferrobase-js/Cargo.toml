@@ -19,6 +19,10 @@ ferrobase-data = { path = "../ferrobase-data" }
 tokio.workspace = true
 # `crypto.getRandomValues` and `crypto.randomUUID` of server code. Cargo.lock pins the version.
 getrandom = { version = "0.3.4", features = ["std"] }
+# The bytes that cross with a request or an answer (`CallEvent::Request`, `RuntimeThread::answer_bytes`).
+bytes.workspace = true
+# The side requests of a call that are in flight at the same time (`side.rs`).
+futures-util.workspace = true
 # The source map of the server bundle, for the stack traces of server code (spec 12.3). The build already brings it.
 oxc_sourcemap.workspace = true
 

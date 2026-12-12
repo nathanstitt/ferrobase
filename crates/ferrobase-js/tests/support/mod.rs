@@ -176,7 +176,7 @@ impl Driver {
     /// Reads a `Request` of the call `id` and gives its id and text.
     pub fn request(&mut self, id: u64) -> (u64, String) {
         match self.next(id) {
-            Some(CallEvent::Request { request, text }) => (request, text),
+            Some(CallEvent::Request { request, text, .. }) => (request, text),
             other => panic!("call {id}: expected a request, got {other:?}"),
         }
     }

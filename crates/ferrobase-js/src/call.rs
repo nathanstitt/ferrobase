@@ -121,12 +121,14 @@ impl From<tokio::sync::mpsc::UnboundedSender<CallEvent>> for EventSink {
 pub enum CallEvent {
     /// The thread is about to run the first JS of the call (on a shared thread: the load of its runtime).
     Started,
-    /// A primitive call of the JS: the caller answers with `RuntimeThread::answer`.
+    /// A request of the JS: the caller answers with `RuntimeThread::answer` or `RuntimeThread::answer_bytes`.
     Request {
         /// The id of the request in its call.
         request: u64,
         /// The text of the request.
         text: String,
+        /// The one buffer that `native.requestBytes` attached; `None` for `native.request`.
+        bytes: Option<::bytes::Bytes>,
     },
     /// The last event of the call.
     Ended(CallEnd),

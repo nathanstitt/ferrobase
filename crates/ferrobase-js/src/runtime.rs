@@ -137,7 +137,7 @@ pub(crate) enum Message {
     /// Starts a call.
     Begin(Begun),
     /// The answer to a request of a call.
-    Answer { call: u64, request: u64, text: String },
+    Answer { call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes> },
     /// Ends a call.
     Cut { call: u64 },
     /// Evaluates a script and replies with its value as text, or the text of its error.
@@ -209,6 +209,9 @@ impl ReloadStarts {
     }
 }
 
+/// A request of the turn that runs: the call, the request, its text and its buffer.
+pub(crate) type Sent = (u64, u64, String, Option<::bytes::Bytes>);
+
 /// The part of [`Control`] behind its lock.
 #[derive(Default)]
 struct ControlState {
@@ -222,9 +225,9 @@ struct ControlState {
     wakers: Vec<Arc<tokio::sync::Notify>>,
     /// The primitive requests that the JS of the turn that runs made: the call, the request and its text. They go to
     /// their callers at the end of the turn, when the engine knows that their call still lives (spec 7.3).
-    outbox: Vec<(u64, u64, String)>,
-    /// The bytes that Rust holds for each call: the answers that wait in the mailbox, and the texts of its requests that
-    /// are not answered yet.
+    outbox: Vec<Sent>,
+    /// The bytes that Rust holds for each call: the answers that wait in the mailbox, and the texts and the buffers of
+    /// its requests that are not answered yet.
     queued: HashMap<u64, usize>,
     /// The bytes of the text of each request (call, request) that is not answered yet: they leave `queued` with its
     /// answer.
@@ -326,22 +329,23 @@ impl Control {
         self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
     }
 
-    /// Keeps a primitive request of the turn that runs, for `take_outbox`. Its text counts against the memory limit of
-    /// its call until its answer (`answered`). False when the call is over the limit (now or before): the text is
+    /// Keeps a request of the turn that runs, for `take_outbox`. Its text and its buffer count against the memory limit
+    /// of its call until its answer (`answered`). False when the call is over the limit (now or before): they are
     /// dropped, and the call ends `OutOfMemory` (the interrupt handler fires while its JS runs; else at the end of the
     /// turn).
-    fn queue_request(&self, call: u64, request: u64, text: String) -> bool {
+    fn queue_request(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> bool {
+        let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
         let mut state = self.state();
-        if !self.count_bytes(&mut state, call, text.len()) {
+        if !self.count_bytes(&mut state, call, held) {
             return false;
         }
-        state.requests.insert((call, request), text.len());
-        state.outbox.push((call, request, text));
+        state.requests.insert((call, request), held);
+        state.outbox.push((call, request, text, bytes));
         true
     }
 
-    /// The primitive requests that the turn made, in order.
-    pub(crate) fn take_outbox(&self) -> Vec<(u64, u64, String)> {
+    /// The requests that the turn made, in order.
+    pub(crate) fn take_outbox(&self) -> Vec<Sent> {
         std::mem::take(&mut self.state().outbox)
     }
 
@@ -619,12 +623,24 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn answer(&self, call: u64, request: u64, text: String) -> Result<(), ThreadGone> {
+        self.answer_bytes(call, request, text, None)
+    }
+
+    /// Answers `request` of `call` with `text` and one buffer, which the JS gets as a new `ArrayBuffer` (the promise of
+    /// `native.requestBytes` resolves with `[text, buffer]`; the promise of `native.request` gets the text only). The
+    /// bytes count against the memory limit of the call as the text does.
+    ///
+    /// # Errors
+    ///
+    /// The thread ended.
+    pub fn answer_bytes(&self, call: u64, request: u64, text: String, bytes: Option<::bytes::Bytes>) -> Result<(), ThreadGone> {
         // The text of the request leaves the count of the call, and its answer comes in.
         self.control.answered(call, request);
-        if self.control.queue_answer(call, text.len()) {
-            self.message(Message::Answer { call, request, text })
+        let held = text.len().saturating_add(bytes.as_ref().map_or(0, ::bytes::Bytes::len));
+        if self.control.queue_answer(call, held) {
+            self.message(Message::Answer { call, request, text, bytes })
         } else {
-            self.message(Message::Answer { call, request, text: String::new() })
+            self.message(Message::Answer { call, request, text: String::new(), bytes: None })
         }
     }
 
@@ -848,8 +864,18 @@ pub(crate) struct Budget {
     pub(crate) spent: bool,
 }
 
-/// The resolve and reject functions of the open requests of a runtime, by call and request.
-type Requests = BTreeMap<(u64, u64), (Persistent<Function<'static>>, Persistent<Function<'static>>)>;
+/// An open request: the resolve and reject functions of its promise, and what the engine needs to know of it.
+pub(crate) struct Open {
+    pub(crate) resolve: Persistent<Function<'static>>,
+    pub(crate) reject: Persistent<Function<'static>>,
+    /// True for a request of `native.requestBytes`: its promise resolves with `[text, buffer]`.
+    pub(crate) pair: bool,
+    /// True for a timer: it is no work in flight when the promise of the call settles (ruling 17).
+    timer: bool,
+}
+
+/// The open requests of a runtime, by call and request.
+type Requests = BTreeMap<(u64, u64), Open>;
 
 /// What the native functions of `ferrobase:server` of one runtime share with the engine.
 ///
@@ -1113,17 +1139,47 @@ impl State {
     /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
     /// that the call did not await) is never served (spec 7.3).
     fn request<'js>(&self, ctx: &Ctx<'js>, text: String) -> rquickjs::Result<Promise<'js>> {
+        self.send_request(ctx, "request", text, None, false)
+    }
+
+    /// The native `requestBytes(text, view)`: as `request`, with the bytes of `view` (an `ArrayBuffer`, a typed array or
+    /// a `DataView`; `undefined` for none) attached. They are copied out of JS here, and count against the memory limit
+    /// of the call. The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the
+    /// answer has no bytes.
+    fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>) -> rquickjs::Result<Promise<'js>> {
+        let bytes = if view.is_undefined() || view.is_null() {
+            None
+        } else {
+            let copied = crate::js_bytes_to_vec(&view).ok_or_else(|| {
+                native_error("requestBytes", "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached")
+            })?;
+            Some(::bytes::Bytes::from(copied))
+        };
+        self.send_request(ctx, "requestBytes", text, bytes, true)
+    }
+
+    /// The body of `request` and `request_bytes`.
+    fn send_request<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        function: &'static str,
+        text: String,
+        bytes: Option<::bytes::Bytes>,
+        pair: bool,
+    ) -> rquickjs::Result<Promise<'js>> {
         if self.open.get() {
-            return Err(native_error("request", "a primitive does not work while the entry module loads"));
+            return Err(native_error(function, "a primitive does not work while the entry module loads"));
         }
-        let (call, request) = self.new_request("request")?;
+        let (call, request) = self.new_request(function)?;
+        let timer = crate::side::side_kind(&text) == Some(crate::side::SideKind::Timer);
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
-        if !self.control.queue_request(call, request, text) {
-            return Err(native_error("request", "the call is over its memory limit"));
+        if !self.control.queue_request(call, request, text, bytes) {
+            return Err(native_error(function, "the call is over its memory limit"));
         }
         let (promise, resolve, reject) = ctx.promise()?;
-        self.requests.borrow_mut().insert((call, request), (Persistent::save(ctx, resolve), Persistent::save(ctx, reject)));
+        let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, timer };
+        self.requests.borrow_mut().insert((call, request), open);
         Ok(promise)
     }
 
@@ -1132,13 +1188,19 @@ impl State {
         self.requests.borrow().contains_key(&(call, request))
     }
 
-    /// True when the call `call` has an open request.
+    /// True when the call `call` has an open request: a call that awaits one is not `NeverEnds`.
     pub(crate) fn has_requests(&self, call: u64) -> bool {
         self.requests.borrow().range((call, 0)..=(call, u64::MAX)).next().is_some()
     }
 
-    /// Takes the resolve and reject functions of an open request.
-    pub(crate) fn take_request(&self, call: u64, request: u64) -> Option<(Persistent<Function<'static>>, Persistent<Function<'static>>)> {
+    /// True when the call `call` has an open request that is work in flight: each but a timer (ruling 17). A call that
+    /// settles with one open ends `Floating`.
+    pub(crate) fn has_work_in_flight(&self, call: u64) -> bool {
+        self.requests.borrow().range((call, 0)..=(call, u64::MAX)).any(|(_, open)| !open.timer)
+    }
+
+    /// Takes an open request.
+    pub(crate) fn take_request(&self, call: u64, request: u64) -> Option<Open> {
         self.requests.borrow_mut().remove(&(call, request))
     }
 
@@ -1222,6 +1284,13 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
         "request",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<Promise<'js>> { requests.request(&ctx, text) })?,
     )?;
+    let with_bytes = state.clone();
+    natives.set(
+        "requestBytes",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
+            with_bytes.request_bytes(&ctx, text, view)
+        })?,
+    )?;
     let entry = state.clone();
     natives.set(
         "setEntry",
@@ -1243,7 +1312,7 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
         "mark",
         Function::new(ctx.clone(), move |text: String| -> rquickjs::Result<()> {
             let (call, request) = mark.new_request("mark")?;
-            mark.control.send(call, CallEvent::Request { request, text });
+            mark.control.send(call, CallEvent::Request { request, text, bytes: None });
             Ok(())
         })?,
     )?;
@@ -1253,7 +1322,7 @@ fn test_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Result<Obje
         Function::new(ctx.clone(), move |name: String| -> rquickjs::Result<()> {
             let (call, request) = block.new_request("block")?;
             let gate = block.control.take_gate(&name).ok_or_else(|| native_error("block", "no gate of this name"))?;
-            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}") });
+            block.control.send(call, CallEvent::Request { request, text: format!("block:{name}"), bytes: None });
             gate.recv().map_err(|_| native_error("block", "the gate was dropped"))
         })?,
     )?;

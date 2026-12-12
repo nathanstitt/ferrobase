@@ -1310,10 +1310,12 @@ name = "ferrobase-js"
 version = "0.0.1"
 dependencies = [
  "aes-gcm",
+ "bytes",
  "ed25519-dalek",
  "ferrobase-data",
  "ferrobase-js",
  "ferrobase-testlog",
+ "futures-util",
  "getrandom 0.3.4",
  "hmac",
  "oxc_sourcemap",
