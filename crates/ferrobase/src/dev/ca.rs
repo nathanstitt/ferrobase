@@ -251,8 +251,7 @@ impl DevCa {
         }
         let Some(text) = read_file(&dir.join(CERT_FILE), false)? else { return Ok(None) };
         let der = only_certificate(&text).ok_or_else(|| unreadable(dir, "ca.pem is not exactly one certificate"))?;
-        let (rest, cert) =
-            x509_parser::parse_x509_certificate(&der).map_err(|_| unreadable(dir, "ca.pem is not a certificate"))?;
+        let (rest, cert) = x509_parser::parse_x509_certificate(&der).map_err(|_| unreadable(dir, "ca.pem is not a certificate"))?;
         let ours = cert.subject().iter_common_name().any(|name| name.as_str().is_ok_and(|name| name == CA_NAME));
         let is_ca = cert.basic_constraints().ok().flatten().is_some_and(|basic| basic.value.ca);
         if !rest.is_empty() || !ours || !is_ca {
@@ -542,7 +541,10 @@ fn only_certificate(text: &str) -> Option<CertificateDer<'static>> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     let body = text.trim();
-    if !body.starts_with(BEGIN) || !body.ends_with(END) || body.matches("-----BEGIN ").count() != 1 || body.matches("-----END ").count() != 1
+    if !body.starts_with(BEGIN)
+        || !body.ends_with(END)
+        || body.matches("-----BEGIN ").count() != 1
+        || body.matches("-----END ").count() != 1
     {
         return None;
     }

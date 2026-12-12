@@ -367,12 +367,8 @@ mod tests {
     fn a_named_device_that_all_booted_lists_again_changes_one_time() {
         let (_parent, dir) = ca_dir("dev-ca");
         let runner = FakeRunner::with(ADB, SIMCTL);
-        let both = TrustArgs {
-            udids: vec!["AAAA-1111".into()],
-            serials: vec!["emulator-5554".into()],
-            all_booted: true,
-            ..TrustArgs::default()
-        };
+        let both =
+            TrustArgs { udids: vec!["AAAA-1111".into()], serials: vec!["emulator-5554".into()], all_booted: true, ..TrustArgs::default() };
         trust(&both, &dir, false, Path::new(KEYCHAIN), &runner, now()).unwrap();
         let changes = runner.calls().iter().filter(|c| c.contains(&"add-root-cert".to_string()) || c.contains(&"push".to_string())).count();
         assert_eq!(changes, 2, "{:?}", runner.calls());
