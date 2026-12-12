@@ -337,7 +337,7 @@ Decision D5: part 5e adds the debug overlay to the e2e fixture and documents it.
 - **Android, release build type:** the file that exists (`e2e-native/fixture/e2e-network/network_security_config.xml`; clear text only to `10.0.2.2` and `localhost`, for the test server of the fixture). A product app has clear text off in release.
 - `e2e-native/build-binaries.sh` writes both files. The debug file is an input of the debug fingerprint (`ferrobase.nativeFiles.android`), and no input of the release fingerprint.
 - A check in the build script: the merged manifest of the release APK does not name the debug file. A release binary with the debug file would ship with clear text on.
-- **iOS:** One's prebuild sets `NSAllowsLocalNetworking`. A debug binary for a phone needs `NSLocalNetworkUsageDescription`; the fixture's `Info.plist` gets it. The user allows local network access once.
+- **iOS:** One's prebuild sets `NSAllowsLocalNetworking` in the one `Info.plist` of both configurations. Only a debug binary keeps it: the build script removes it from the `Info.plist` of a release build, and a check refuses a release app that has it (CA review of Task 31; `e2e-native/lib/ios-network-config.sh`). A product app does the same in its own release build. A debug binary for a phone needs `NSLocalNetworkUsageDescription`; the fixture's `Info.plist` gets it. The user allows local network access once.
 
 ## 16. LogBox and the errors
 

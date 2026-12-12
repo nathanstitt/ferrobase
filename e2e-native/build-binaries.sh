@@ -33,7 +33,8 @@
 # binary or template must not copy it; production apps use wss://.
 # The Android debug binary also gets the debug overlay (fixture/e2e-network/debug/, copied to src/debug/): clear text
 # to each host and user CAs, for a dev server on the LAN. The script checks that the debug APK has it and the release
-# APK does not. Both iOS binaries get NSLocalNetworkUsageDescription in Info.plist (the LAN permission prompt).
+# APK does not. Both iOS binaries get NSLocalNetworkUsageDescription in Info.plist (the LAN permission prompt); only
+# the iOS debug binary keeps NSAllowsLocalNetworking (lib/ios-network-config.sh), and the script checks both.
 set -euo pipefail
 
 PLATFORM="${1:-}"
@@ -57,6 +58,8 @@ FERROBASE="$REPO/target/debug/ferrobase"
 NEED_GB=18
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
+# shellcheck source=lib/ios-network-config.sh
+source "$HERE/lib/ios-network-config.sh"
 
 # macOS only: the iOS build needs Xcode, and the commands below use the macOS forms (df -g, plutil, codesign).
 # The Android half could run on Linux, but it is not tested there, so the script stops.
@@ -149,6 +152,9 @@ else
     # only when the user allows it once. The text is in both configurations (the key is no part of the fingerprint).
     plutil -replace NSLocalNetworkUsageDescription -string \
         'The development server of this app is on your local network.' "$FIXTURE/ios/Fixture/Info.plist"
+    # One's prebuild writes NSAllowsLocalNetworking into the Info.plist of both configurations: a release binary
+    # loses it (CA review of Task 31, item 3); check_ios_app checks the built app.
+    ios_network_for_config "$CONFIG" "$FIXTURE/ios/Fixture/Info.plist"
 fi
 
 # The checks of both configurations: the runtime version, no update URL, a valid signature.
@@ -158,6 +164,8 @@ check_ios_app() {
     # The whole plist first (a plutil failure stops the script), then the test of its text.
     [ -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$DST/Info.plist")" ] \
         || { echo "error: Info.plist has no NSLocalNetworkUsageDescription" >&2; exit 1; }
+    # check-release of iOS: no NSAllowsLocalNetworking in a release app; a debug app has it.
+    ios_network_check "$CONFIG" "$DST/Info.plist" || exit 1
     PLIST_JSON=$(plutil -convert json -o - "$DST/Info.plist")
     case "$PLIST_JSON" in
         *'"OneUpdatesURL"'*) echo "error: the app has an update URL" >&2; exit 1 ;;
