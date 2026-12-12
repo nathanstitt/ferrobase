@@ -11,6 +11,7 @@ use ferrobase_auth::{
         client::ProviderHttp,
         discovery::{discover, jwks},
         id_token::{Expected, IdTokenFault, verify},
+        providers::subject_per_client,
     },
     test_provider::{TestKey, TestProvider},
     test_support::{Reply, SettingsPatch, TestAuth},
@@ -664,6 +665,57 @@ async fn a_stale_link_is_no_sign_in_method() {
     // The positive control: with force both go.
     assert_eq!(remove("gh2", "?force=true").await.status, 204);
     assert_eq!(remove("gh3", "?force=true").await.status, 204);
+}
+
+/// The ruling after Task 36 (spec 20.2): Microsoft's `sub` is per application and Apple's is per team, so a new
+/// client id of such a provider is a new issuer for its links: the force guard applies, and its links go in the same
+/// write. A new client id of another provider keeps the links and needs no force. The test provider stands in for
+/// Apple (a row with the Apple fields); Microsoft's issuer is checked by the function that the change calls.
+#[tokio::test]
+async fn a_new_client_id_of_microsoft_or_apple_is_a_new_issuer() {
+    let (auth, provider, _bearer) = admin(SettingsPatch::default()).await;
+    let key = ferrobase_auth::test_provider::TestEcKey::new();
+    let set = |args: Value| {
+        let auth = &auth;
+        async move { auth.control(&json!({"v": 1, "op": "provider.set", "args": args})).await }
+    };
+    let apple = json!({
+        "id": "apple", "kind": "oidc", "issuer": provider.issuer(), "clientId": "com.example.app.web",
+        "clientSecret": key.pem().as_str(), "apple": {"teamId": "TEAM123456", "keyId": "KEY7654321"},
+    });
+    assert_eq!(set(apple).await["ok"], true);
+    assert_eq!(set(json!({"id": "gh", "kind": "github", "clientId": "c", "clientSecret": "s"})).await["ok"], true);
+    let no_password = || ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() };
+    let (only, two) = (auth.make_user_with(no_password()).await, auth.make_user_with(no_password()).await);
+    let issuer = provider.issuer();
+    link(&auth, &[(&issuer, "1", "apple", &only.id), (&issuer, "2", "apple", &two.id), ("https://github.com", "3", "gh", &two.id)]);
+
+    let new_client = json!({"id": "apple", "kind": "oidc", "issuer": provider.issuer(), "clientId": "com.example.other"});
+    let refused = set(new_client.clone()).await;
+    assert_eq!(refused["error"]["code"], "last_sign_in_method", "the guard of a new issuer: {refused}");
+    assert_eq!(links_of(&auth, "apple"), 2, "a refused change keeps the links");
+    let mut forced = new_client;
+    forced["force"] = json!(true);
+    let changed = set(forced).await;
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(links_of(&auth, "apple"), 0, "the change deleted the links of the old client");
+    let now = ferrobase_data::Clock::now_ms(auth.clock());
+    assert_eq!((lost_method_at(&auth, &only.id), lost_method_at(&auth, &two.id)), (Some(now), None));
+    let event = auth.events().into_iter().rev().find(|event| event.event == "provider.changed").expect("the event");
+    assert_eq!((event.detail["staleLinks"].clone(), event.detail["onlyMethod"].clone()), (json!(2), json!(1)), "{event:?}");
+
+    // GitHub gives one subject for each person: a new client id keeps the link, with no force for the only method.
+    let github = set(json!({"id": "gh", "kind": "github", "clientId": "c2"})).await;
+    assert_eq!(github["ok"], true, "{github}");
+    assert_eq!(links_of(&auth, "gh"), 1, "the link of a github provider stays");
+
+    let microsoft = "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0";
+    assert!(subject_per_client(microsoft, false), "Microsoft: the subject is per application");
+    assert!(subject_per_client("https://appleid.apple.com", false), "Apple's issuer: the subject is per team");
+    assert!(subject_per_client("https://id.example.test", true), "a row with the Apple fields");
+    for issuer in ["https://accounts.google.com", "https://github.com", "https://login.microsoftonline.com.example.test/x/v2.0"] {
+        assert!(!subject_per_client(issuer, false), "one subject for each person: {issuer}");
+    }
 }
 
 /// The count of the open flows of `provider`.

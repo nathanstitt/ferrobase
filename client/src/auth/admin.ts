@@ -63,8 +63,8 @@ export interface AdminHelpers {
     updateSettings(patch: Partial<OrgSettings>): Promise<OrgSettings>
     /** R51: the provider rows, with no secret (a superuser only). */
     providers(): Promise<ProviderRow[]>
-    /** R52: sets a provider row, with a fresh proof (a superuser only). `force` lets a disable, a new issuer or a new
-     * kind end the only sign-in method of a user. */
+    /** R52: sets a provider row, with a fresh proof (a superuser only). `force` lets a disable, a new issuer, a new
+     * kind, or a new client id of Microsoft or Apple end the only sign-in method of a user. */
     setProvider(id: string, args: ProviderArgs, options?: ProviderForce): Promise<ProviderRow>
     /** R53: removes a provider row and its links, with a fresh proof (a superuser only). `force` lets it end the only
      * sign-in method of a user. */

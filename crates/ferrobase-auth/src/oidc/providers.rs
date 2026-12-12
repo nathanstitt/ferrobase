@@ -132,8 +132,9 @@ pub struct ProviderArgs {
     /// True when absent.
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// A disable, a new issuer or a new kind of a provider that is the only sign-in method of a user is refused unless
-    /// `force` (review 33, item 1; review 34, item 1), as R53.
+    /// A disable, a new issuer, a new kind, or a new client id of Microsoft or Apple ([`subject_per_client`]) of a
+    /// provider that is the only sign-in method of a user is refused unless `force` (review 33, item 1; review 34, item
+    /// 1; the ruling after Task 36), as R53.
     #[serde(default)]
     pub force: bool,
 }
@@ -202,6 +203,15 @@ fn check_issuer(issuer: &str) -> AuthResult<()> {
     Ok(())
 }
 
+/// True when the provider of `issuer` (with the Apple fields when `apple`) gives each client its own subject: Microsoft
+/// (the `sub` is per application) and Apple (the `sub` is per team). A new client id of such a provider is a new
+/// issuer for its links (the ruling after Task 36): they go under the force guard. Other providers give one subject
+/// for each person, so a new client id keeps the links.
+#[must_use]
+pub fn subject_per_client(issuer: &str, apple: bool) -> bool {
+    apple || issuer == super::apple::AUDIENCE || Url::parse(issuer).is_ok_and(|url| url.host_str() == Some(MICROSOFT_HOST))
+}
+
 /// A row as it is checked, before the write.
 struct Checked {
     id: String,
@@ -230,6 +240,7 @@ struct Stored {
     enabled: bool,
     apple: Option<String>,
     issuer: String,
+    client_id: String,
 }
 
 /// The default scopes of a kind: `openid` for `oidc`, none for `github`.
@@ -406,7 +417,8 @@ impl Auth {
                 let Checked { id, kind, name, issuer, client_id, secret, apple, scopes, enabled, force } = checked;
                 let existing: Option<Stored> = tx
                     .query_row(
-                        "SELECT name, client_secret IS NOT NULL, kind, scopes, enabled, apple, issuer FROM _oauth_providers WHERE id = ?1",
+                        "SELECT name, client_secret IS NOT NULL, kind, scopes, enabled, apple, issuer, client_id FROM _oauth_providers \
+                         WHERE id = ?1",
                         [&id],
                         |row| {
                             Ok(Stored {
@@ -417,6 +429,7 @@ impl Auth {
                                 enabled: row.get(4)?,
                                 apple: row.get(5)?,
                                 issuer: row.get(6)?,
+                                client_id: row.get(7)?,
                             })
                         },
                     )
@@ -434,8 +447,13 @@ impl Auth {
                 let apple = apple.or_else(|| same_kind.and_then(|stored| stored.apple.clone()));
                 let enabled = enabled.or_else(|| existing.as_ref().map(|stored| stored.enabled)).unwrap_or(true);
                 // A disable, or a new issuer or kind (its links are then stale), ends the method of each user whose only
-                // sign-in method the provider is: the guard of R53 (review 33, item 1; review 34, item 1).
-                let stale_links = existing.as_ref().is_some_and(|stored| stored.issuer != issuer || stored.kind != kind.text());
+                // sign-in method the provider is: the guard of R53 (review 33, item 1; review 34, item 1). A new client id
+                // of a provider that gives each client its own subject is a new issuer (the ruling after Task 36).
+                let stale_links = existing.as_ref().is_some_and(|stored| {
+                    stored.issuer != issuer
+                        || stored.kind != kind.text()
+                        || (stored.client_id != client_id && subject_per_client(&stored.issuer, stored.apple.is_some()))
+                });
                 let ends_method = stale_links || existing.as_ref().is_some_and(|stored| stored.enabled && !enabled);
                 let (only, ended) = if ends_method {
                     lose_only_method(&auth, tx, &id, force, now).map_err(|error| match error {
@@ -477,8 +495,9 @@ impl Auth {
                      apple = excluded.apple, scopes = excluded.scopes, enabled = excluded.enabled, updated_at = excluded.updated_at",
                     params![id, kind.text(), name, issuer, client_id, sealed, apple, scopes, enabled, now],
                 )?;
-                // A link names the issuer of its provider at the link: after a new issuer or kind no link of the provider
-                // works, so each goes in this write (review 34, item 1). The guard above has counted their users.
+                // A link names the issuer of its provider at the link: after a new issuer or kind (or a new client id of
+                // Microsoft or Apple) no link of the provider works, so each goes in this write (review 34, item 1). The
+                // guard above has counted their users.
                 let removed_links = if stale_links { tx.execute("DELETE FROM _oauth_identities WHERE provider = ?1", [&id])? } else { 0 };
                 let detail = json!({"provider": id, "forced": force, "onlyMethod": only, "staleLinks": removed_links});
                 note_from(tx, "provider.changed", None, &actor, now, detail, &source)?;
