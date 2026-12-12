@@ -316,7 +316,7 @@ Decision D4: part 5e builds the base. A debug binary still loads its bundle over
 - The server certificate is made at each start, in memory: valid for 90 days, key ECDSA P-256, extended key usage `serverAuth`, subject alternative names `localhost`, `127.0.0.1`, `::1`, `10.0.2.2` and the `--lan` address. Its key is not written to a file.
 - TLS 1.2 and 1.3 only (`rustls` with its default suites). No client certificate.
 - The `ready` event has `tlsUrl` and `caUrl`.
-- `GET /__ferrobase/dev/ca.pem` on each listener gives the CA certificate (not the key), as `application/x-pem-file`. A real phone installs it by hand from this URL (iOS: the profile and then the full-trust switch; Android: a user CA).
+- `GET /__ferrobase/dev/ca.pem` on each listener gives the CA certificate (not the key), as `application/x-pem-file`. A real phone installs it by hand from this URL (iOS: the profile and then the full-trust switch; Android: a user CA). The URL is plain HTTP on the LAN, so a device that takes the server's address (ARP) can give the phone a CA of its own (TLS review of Task 32, item 1). So the `ready` event (`caFingerprint`), the log of `--tls` and the output of `dev trust` give the SHA-256 fingerprint of the CA, and the user compares it with the fingerprint that the phone shows before turning on trust. After the first trust, the phone can get `ca.pem` again from the TLS listener, where its browser verifies the server.
 - The bundle request works on the TLS listener too, but no stock binary asks there.
 
 ### `ferrobase dev trust`

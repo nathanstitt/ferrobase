@@ -43,6 +43,9 @@ pub enum Event {
         /// The URL of the dev CA certificate.
         #[serde(skip_serializing_if = "Option::is_none")]
         ca_url: Option<String>,
+        /// The SHA-256 fingerprint of the dev CA certificate, which a user compares on a phone before trusting it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ca_fingerprint: Option<String>,
     },
     /// A change batch gave a good build of one engine.
     Built {
@@ -281,6 +284,7 @@ mod tests {
             lan_url: None,
             tls_url: None,
             ca_url: None,
+            ca_fingerprint: None,
         };
         assert_eq!(
             ready.line(),
@@ -299,6 +303,7 @@ mod tests {
             lan_url: None,
             tls_url: None,
             ca_url: None,
+            ca_fingerprint: None,
         };
         assert!(ready_failed.line().contains("\"build\":0,\"state\":\"failed\""), "{}", ready_failed.line());
 
@@ -364,6 +369,7 @@ mod tests {
             lan_url: None,
             tls_url: None,
             ca_url: None,
+            ca_fingerprint: None,
         };
         assert_eq!(
             ready.line(),
@@ -384,11 +390,12 @@ mod tests {
             lan_url: Some("http://192.168.1.2:8081".into()),
             tls_url: Some("https://127.0.0.1:8443".into()),
             ca_url: Some("http://127.0.0.1:8081/__ferrobase/dev/ca.pem".into()),
+            ca_fingerprint: Some("AB:CD".into()),
         };
         assert!(
             urls.line().ends_with(
                 "\"native\":[],\"addresses\":[],\"lanUrl\":\"http://192.168.1.2:8081\",\"tlsUrl\":\"https://127.0.0.1:8443\",\
-                 \"caUrl\":\"http://127.0.0.1:8081/__ferrobase/dev/ca.pem\"}\n"
+                 \"caUrl\":\"http://127.0.0.1:8081/__ferrobase/dev/ca.pem\",\"caFingerprint\":\"AB:CD\"}\n"
             ),
             "{}",
             urls.line()

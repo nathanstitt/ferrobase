@@ -768,6 +768,8 @@ pub struct DevSession {
     lan_url: Option<String>,
     /// The port of the HTTPS listeners (`--tls`), for the `ready` event.
     tls_port: Option<u16>,
+    /// The SHA-256 fingerprint of the development CA (`--tls`), for the `ready` event.
+    ca_fingerprint: Option<String>,
     /// The host of the LAN listener (an IP literal, in brackets for IPv6), for the HTTPS address of the LAN.
     lan_host: Option<String>,
     /// Each turn of the loop, in order (a test hook).
@@ -1091,6 +1093,7 @@ impl DevSession {
             port,
             lan_url: lan_lists.as_ref().and_then(|lists| lists.hosts.first().map(|host| format!("http://{host}:{}", lists.port))),
             tls_port: tls.as_ref().map(|tls| tls.port),
+            ca_fingerprint: tls.as_ref().and_then(|tls| super::ca::fingerprint_of_pem(&tls.ca_pem)),
             lan_host: lan_lists.as_ref().and_then(|lists| lists.hosts.first().cloned()),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
@@ -1371,6 +1374,7 @@ impl DevSession {
             lan_url: self.lan_url.clone(),
             tls_url: self.tls_port.map(|port| format!("https://127.0.0.1:{port}")),
             ca_url: self.tls_port.map(|_| format!("{url}{}", super::tls::CA_PATH)),
+            ca_fingerprint: self.ca_fingerprint.clone(),
         }
     }
 

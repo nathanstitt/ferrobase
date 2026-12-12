@@ -97,8 +97,8 @@ pub enum CaError {
         "the development CA cannot sign a certificate for {0}: it signs only localhost, the names below .local, and the loopback, private and link-local addresses"
     )]
     NotPermitted(String),
-    /// The CA is of an older form (it has no extended key usage `serverAuth` only). [`DevCa::load_or_create`] makes a
-    /// new CA in its place.
+    /// The CA is of an older or another form: not the extended key usage `serverAuth` only, a path length other than 0,
+    /// other name constraints, or a lifetime over [`CA_DAYS`]. [`DevCa::load_or_create`] makes a new CA in its place.
     #[error("the development CA in {0} is of an older form; run `ferrobase dev trust --remove`, then `ferrobase dev trust`")]
     Outdated(PathBuf),
     /// A parent directory of the CA directory belongs to another user (not root), or other users can write to it
@@ -135,7 +135,7 @@ impl DevCa {
             Err(CaError::Outdated(_)) => {
                 // No release exists, so a CA of the older form has no upgrade path: it is made again.
                 tracing::warn!(
-                    "the development CA in {} is of an older form (no extended key usage serverAuth): a new CA replaces it; run `ferrobase dev trust` again",
+                    "the development CA in {} is of another form (its extended key usage, path length, name constraints or lifetime): a new CA replaces it; run `ferrobase dev trust` again",
                     dir.display()
                 );
                 Self::remove(dir)?;
@@ -198,7 +198,12 @@ impl DevCa {
                     && !(eku.any || eku.client_auth || eku.code_signing || eku.email_protection || eku.time_stamping || eku.ocsp_signing)
                     && eku.other.is_empty()
             });
-            if !server_auth_only {
+            // TLS review, item 3: the CA must be of the form of `ca_params`: path length 0, the name constraints (and no
+            // other), and a lifetime of at most CA_DAYS. A CA of another form is made again, as an older form.
+            let path_len_0 = cert.basic_constraints().ok().flatten().is_some_and(|basic| basic.value.path_len_constraint == Some(0));
+            let validity = cert.validity();
+            let lifetime_ok = validity.not_after.to_datetime() - validity.not_before.to_datetime() <= Duration::days(CA_DAYS);
+            if !server_auth_only || !path_len_0 || !lifetime_ok || !has_the_name_constraints(&cert) {
                 return Err(CaError::Outdated(dir.to_path_buf()));
             }
             cert.validity().not_after.to_datetime()
@@ -218,6 +223,13 @@ impl DevCa {
     /// The certificate of the CA as DER.
     pub fn cert_der(&self) -> &CertificateDer<'static> {
         &self.cert_der
+    }
+
+    /// The SHA-256 fingerprint of the certificate (TLS review, item 1): upper-case hex pairs with colons, as a phone
+    /// shows it. A user compares it on the phone before trusting a CA that came over plain HTTP.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of_der(&self.cert_der)
     }
 
     /// The whole days until the end of the CA, for the warning of [`CA_WARN_DAYS`].
@@ -280,6 +292,21 @@ impl DevCa {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not the directory of a CA", dir.display())));
         }
+        // TLS review, item 4: a directory with another file is not only a CA (a wrong FERROBASE_DEV_CA_DIR): nothing
+        // is deleted.
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if name != KEY_FILE && name != CERT_FILE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the CA directory {} holds other files than ca.key and ca.pem (for example {}): nothing is deleted",
+                        dir.display(),
+                        name.to_string_lossy()
+                    ),
+                ));
+            }
+        }
         for file in [KEY_FILE, CERT_FILE] {
             match fs::remove_file(dir.join(file)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -340,6 +367,50 @@ fn permitted(name: &ServerName) -> bool {
                 .any(|base| dns == *base || dns.strip_suffix(base).is_some_and(|head| head.len() > 1 && head.ends_with('.')))
         }
         ServerName::Ip(ip) => PERMITTED_IPS.iter().any(|(base, prefix)| in_range(*ip, *base, *prefix)),
+    }
+}
+
+/// The fingerprint of [`DevCa::fingerprint`] for the first certificate of a PEM text, or `None` when it has none.
+#[must_use]
+pub fn fingerprint_of_pem(pem: &str) -> Option<String> {
+    CertificateDer::from_pem_slice(pem.as_bytes()).ok().map(|der| fingerprint_of_der(&der))
+}
+
+/// The SHA-256 of `der`, in upper-case hex pairs with colons.
+fn fingerprint_of_der(der: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(der).iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":")
+}
+
+/// Whether `cert` has exactly the name constraints of [`ca_params`]: critical, the permitted DNS names and address
+/// ranges in their order, and no excluded subtree.
+fn has_the_name_constraints(cert: &x509_parser::certificate::X509Certificate<'_>) -> bool {
+    use x509_parser::extensions::GeneralName;
+    let Ok(Some(constraints)) = cert.name_constraints() else { return false };
+    if !constraints.critical || constraints.value.excluded_subtrees.is_some() {
+        return false;
+    }
+    let Some(permitted) = constraints.value.permitted_subtrees.as_ref() else { return false };
+    let ranges: Vec<Vec<u8>> = PERMITTED_IPS.iter().map(|(base, prefix)| range_bytes(*base, *prefix)).collect();
+    let want: Vec<GeneralName<'_>> = PERMITTED_DNS
+        .iter()
+        .map(|name| GeneralName::DNSName(name))
+        .chain(ranges.iter().map(|bytes| GeneralName::IPAddress(bytes)))
+        .collect();
+    permitted.len() == want.len() && permitted.iter().zip(&want).all(|(subtree, want)| subtree.base == *want)
+}
+
+/// The bytes of a range in a name constraint: the address, then the mask.
+fn range_bytes(base: IpAddr, prefix: u8) -> Vec<u8> {
+    match base {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            [v4.octets(), mask.to_be_bytes()].concat()
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            [v6.octets(), mask.to_be_bytes()].concat()
+        }
     }
 }
 
@@ -1214,5 +1285,78 @@ mod tests {
         assert!(listing(tmp.path()).is_empty());
         DevCa::remove(&dir).unwrap();
         assert!(DevCa::load(&dir, now()).unwrap().is_none());
+    }
+
+    /// Puts a CA certificate of the fields `params` (signed with the key of the CA of `dir`) in the place of `ca.pem`.
+    fn replace_cert(dir: &Path, params: &CertificateParams) -> String {
+        let key = KeyPair::from_pem(&std::fs::read_to_string(dir.join("ca.key")).unwrap()).unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        std::fs::remove_file(dir.join("ca.pem")).unwrap();
+        std::fs::write(dir.join("ca.pem"), &pem).unwrap();
+        pem
+    }
+
+    /// TLS review, item 3: a CA that is not of the form of `ca_params` (other name constraints or none, another path
+    /// length, a lifetime over 730 days) is made again with a warning, as a CA of an older form.
+    #[test]
+    fn a_ca_of_another_form_is_made_again() {
+        type Change = fn(&mut CertificateParams);
+        let forms: [(&str, Change); 5] = [
+            ("no name constraints", |params| params.name_constraints = None),
+            ("a permitted public name", |params| {
+                if let Some(constraints) = params.name_constraints.as_mut() {
+                    constraints.permitted_subtrees.push(GeneralSubtree::DnsName("example.com".to_string()));
+                }
+            }),
+            ("an excluded subtree only", |params| {
+                params.name_constraints = Some(NameConstraints {
+                    permitted_subtrees: Vec::new(),
+                    excluded_subtrees: vec![GeneralSubtree::DnsName("example.com".to_string())],
+                });
+            }),
+            ("no path length", |params| params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained)),
+            ("ten years", |params| params.not_after = params.not_before + days(3650)),
+        ];
+        for (form, change) in forms {
+            let tmp = tempfile::tempdir().unwrap();
+            let (dir, _) = ca_in(&tmp);
+            let mut params = ca_params(now());
+            change(&mut params);
+            let other = replace_cert(&dir, &params);
+            assert!(matches!(DevCa::load(&dir, now()), Err(CaError::Outdated(_))), "{form}: the CA is not refused as another form");
+            let ca = DevCa::load_or_create(&dir, now()).unwrap();
+            assert_ne!(ca.cert_pem(), other, "{form}: the CA must be made again");
+        }
+    }
+
+    /// TLS review, item 1: the fingerprint that a user compares on a phone is the SHA-256 of the DER of the CA
+    /// certificate, in upper-case hex pairs with colons (as iOS and Android show it).
+    #[test]
+    fn the_fingerprint_is_the_sha_256_of_the_certificate() {
+        use sha2::Digest;
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, ca) = ca_in(&tmp);
+        let want: Vec<String> = sha2::Sha256::digest(ca.cert_der()).iter().map(|byte| format!("{byte:02X}")).collect();
+        assert_eq!(ca.fingerprint(), want.join(":"));
+        assert_eq!(fingerprint_of_pem(ca.cert_pem()).as_deref(), Some(want.join(":").as_str()));
+    }
+
+    /// TLS review, item 4: the re-make of a CA of another form, and the removal, delete nothing when the directory holds
+    /// more than `ca.key` and `ca.pem`; the error names the directory.
+    #[test]
+    fn a_ca_directory_with_other_files_is_not_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, _) = ca_in(&tmp);
+        let mut old = ca_params(now());
+        old.extended_key_usages.clear();
+        replace_cert(&dir, &old);
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        let before = listing(&dir);
+        let error = DevCa::load_or_create(&dir, now()).expect_err("a directory with another file");
+        assert!(error.to_string().contains(&dir.display().to_string()), "{error}");
+        assert_eq!(listing(&dir), before, "a file was deleted");
+        let error = DevCa::remove(&dir).expect_err("a directory with another file");
+        assert!(error.to_string().contains(&dir.display().to_string()), "{error}");
+        assert_eq!(listing(&dir), before, "a file was deleted");
     }
 }

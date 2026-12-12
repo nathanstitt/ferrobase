@@ -201,6 +201,7 @@ pub fn trust(
     now: time::OffsetDateTime,
 ) -> anyhow::Result<Vec<DeviceResult>> {
     let file = dir.join(CERT_FILE);
+    let mut fingerprint = None;
     if args.remove {
         // An ended CA or one of an older form is removed too: `load` would refuse it, and the removal is its fix.
         let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir());
@@ -210,10 +211,17 @@ pub fn trust(
             return Ok(vec![note("host", "remove", format!("no development CA in {}: nothing to remove", dir.display()))]);
         }
     } else {
-        DevCa::load_or_create(dir, now).context("the development CA")?;
+        fingerprint = Some(DevCa::load_or_create(dir, now).context("the development CA")?.fingerprint());
     }
     let pem = file.to_str().with_context(|| format!("the path {} is not UTF-8", file.display()))?;
-    let mut results = vec![host(args.remove, macos, login_keychain, pem, runner)];
+    let mut host = host(args.remove, macos, login_keychain, pem, runner);
+    // TLS review, item 1: a phone gets the CA over plain HTTP; the user compares this value on the phone.
+    if let (Some(fingerprint), Some(message)) = (fingerprint, host.message.as_mut()) {
+        message.push_str(&format!(
+            ". The SHA-256 fingerprint of the CA is {fingerprint}: compare it on a phone before you trust the CA there"
+        ));
+    }
+    let mut results = vec![host];
     results.extend(simulators(args.remove, pem, runner));
     results.extend(emulators(args.remove, pem, runner));
     if args.remove {
@@ -287,7 +295,9 @@ mod tests {
                 call(&["adb", "-s", "emulator-5554", "push", &pem, ON_EMULATOR]),
             ]
         );
-        assert!(DevCa::load(&dir, now()).unwrap().is_some(), "the CA was not made");
+        let ca = DevCa::load(&dir, now()).unwrap().expect("the CA was not made");
+        // TLS review, item 1: the output has the SHA-256 fingerprint of the CA, for the comparison on a phone.
+        assert!(results[0].message.as_deref().unwrap_or_default().contains(&ca.fingerprint()), "{results:?}");
         assert_eq!(results.iter().map(|r| r.platform).collect::<Vec<_>>(), ["host", "ios", "android"], "{results:?}");
         assert!(results.iter().all(|r| r.ok), "{results:?}");
         assert_eq!((results[1].id.as_str(), results[2].id.as_str()), ("AAAA-1111", "emulator-5554"));
@@ -312,6 +322,8 @@ mod tests {
         assert!(message.contains("update-ca-certificates") && message.contains("/usr/local/share/ca-certificates/"), "{message}");
         assert!(message.contains("update-ca-trust") && message.contains("/etc/pki/ca-trust/source/anchors/"), "{message}");
         assert!(message.contains(&pem_of(&dir)), "{message}");
+        let fingerprint = DevCa::load(&dir, now()).unwrap().unwrap().fingerprint();
+        assert!(message.contains(&fingerprint), "{message}");
         // The removal prints the commands that take it out.
         let results = trust(&remove(), &dir, false, Path::new(KEYCHAIN), &runner, now()).unwrap();
         let message = results[0].message.as_deref().unwrap_or_default();

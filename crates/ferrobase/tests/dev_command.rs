@@ -986,6 +986,19 @@ fn the_ready_line_has_the_tls_url_and_the_ca_url() {
     let (status, body) = raw(server.port(), &get_head(server.port(), "/__ferrobase/dev/ca.pem"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, std::fs::read_to_string(ca.path().join("ca/ca.pem")).unwrap());
+    // TLS review, item 1: the SHA-256 fingerprint of the CA is in the ready line and in the log, for the comparison on
+    // a phone.
+    let fingerprint = sha256_fingerprint(&body);
+    assert_eq!(ready["caFingerprint"], json!(fingerprint), "{ready}");
+    server.wait_stderr(|line| line.contains(&fingerprint));
+}
+
+/// The SHA-256 of the DER of the certificate of `pem`, in upper-case hex pairs with colons.
+fn sha256_fingerprint(pem: &str) -> String {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    use sha2::Digest;
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+    sha2::Sha256::digest(&der).iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":")
 }
 
 #[test]

@@ -344,6 +344,12 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     }
     if let Some(tls) = &tls_start {
         tracing::info!(url = %format!("https://127.0.0.1:{}", tls.loopback.1.port()), "listening with TLS");
+        // TLS review, item 1: a phone gets the CA over plain HTTP, so the user compares this value on the phone.
+        if let Some(fingerprint) = ca::fingerprint_of_pem(&tls.ca_pem) {
+            tracing::info!(
+                "the development CA has the SHA-256 fingerprint {fingerprint}: compare it on a phone before you trust the CA there"
+            );
+        }
         if let Some((_, lan_addr)) = &tls.lan {
             tracing::info!("the LAN listener {lan_addr} (TLS) answers only the same devices, also a browser on them");
         }
