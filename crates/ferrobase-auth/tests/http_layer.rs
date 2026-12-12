@@ -1084,13 +1084,13 @@ async fn mail_odd_inputs(auth: &TestAuth) {
     let bearer = auth.http().with_bearer(&user_token);
     assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202, "R15");
     assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": "moved@example.test"})).await.status, 202, "R17");
-    assert_eq!(auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await.status, 202, "R13");
-    let mails = auth.mails().await;
-    let token = |prefix: &str| {
+    let token_in = |mails: &[ferrobase_auth::mail::Mail], prefix: &str| {
         let text = &mails.iter().rev().find(|mail| mail.text.contains(prefix)).expect("a mail").text;
         let start = text.find(prefix).expect("a token");
         text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect::<String>()
     };
+    let mails = auth.mails().await;
+    let token = |prefix: &str| token_in(&mails, prefix);
     let confirm = |path: &'static str, body: Value| {
         let http = auth.http();
         async move { http.post(path, &body).await.status }
@@ -1099,7 +1099,9 @@ async fn mail_odd_inputs(auth: &TestAuth) {
     assert_eq!(confirm("/api/auth/email/change/confirm", json!({"token": token("fb_email_")})).await, 204, "R18");
     let reply = bearer.post("/api/auth/password/change", &json!({"password": "a new long password of the user"})).await;
     assert_eq!(reply.status, 204, "R12: {reply:?}");
-    let reset_token = token("fb_reset_");
+    // R18 and R12 ended the open mail tokens (review 22, item 1): R13 after them, to the new address of R18.
+    assert_eq!(auth.http().post("/api/auth/password/reset/request", &json!({"email": "moved@example.test"})).await.status, 202, "R13");
+    let reset_token = token_in(&auth.mails().await, "fb_reset_");
     let reset_body = json!({"token": reset_token, "password": "a third long password"});
     assert_eq!(confirm("/api/auth/password/reset/confirm", reset_body).await, 204, "R14");
     let reply = auth.http().with_bearer(&root_token).post(&reset, &json!({"sendMail": false})).await;

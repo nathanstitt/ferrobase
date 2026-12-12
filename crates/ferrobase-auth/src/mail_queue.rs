@@ -1,0 +1,170 @@
+//! The mail queue (spec 15.1; review 22, item 4): the work after a commit (each mail, and the lookup of R13) waits in
+//! one queue of at most [`MAIL_QUEUE`] jobs, and [`MAIL_WORKERS`] threads do it, one job at a time each. A mailer that
+//! hangs therefore holds at most the workers, never an unbounded count of threads. A job over the cap is refused (the
+//! service drops it with the event `mail.dropped`). At the close, each job that still waits is dropped and logged.
+//!
+//! The workers hold the service only while a job runs (a `Weak`), so a queue that waits does not keep the service, and
+//! its database, open.
+use std::{
+    collections::VecDeque,
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, Condvar, Mutex, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use crate::{
+    AuthError, AuthResult,
+    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind},
+    service::Auth,
+};
+
+/// The work of a job.
+pub(crate) type Work = Box<dyn FnOnce(&Auth) + Send>;
+
+/// One job: its work, the kind of its mail (for a log line or an event), and the signal of its end.
+struct Job {
+    kind: MailKind,
+    work: Work,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct State {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
+/// Why [`MailQueue::push`] refused a job. The receiver has fired.
+pub(crate) enum Refused {
+    /// [`MAIL_QUEUE`] jobs wait already.
+    Full(tokio::sync::oneshot::Receiver<()>),
+    /// The queue is closed.
+    Closed(tokio::sync::oneshot::Receiver<()>),
+}
+
+/// The queue and the counts of its jobs.
+#[derive(Default)]
+pub(crate) struct MailQueue {
+    state: Mutex<State>,
+    ready: Condvar,
+    started: AtomicU64,
+    ended: AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
+/// Counts the end of a job when it is dropped, also by a panic, so that [`MailQueue::settled`] never hangs.
+struct JobEnd<'a> {
+    queue: &'a MailQueue,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for JobEnd<'_> {
+    fn drop(&mut self) {
+        self.queue.end();
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+impl MailQueue {
+    /// Starts the [`MAIL_WORKERS`] threads of `queue` for the service `auth`. They stop when the queue is closed.
+    ///
+    /// # Errors
+    ///
+    /// `storage` when a thread cannot start.
+    pub(crate) fn start_workers(queue: &Arc<MailQueue>, auth: &Weak<Auth>) -> AuthResult<()> {
+        for n in 0..MAIL_WORKERS {
+            let (queue, auth) = (queue.clone(), auth.clone());
+            std::thread::Builder::new()
+                .name(format!("ferrobase-mail-{n}"))
+                .spawn(move || queue.work(&auth))
+                .map_err(|error| AuthError::storage(format!("a mail worker cannot start: {error}")))?;
+        }
+        Ok(())
+    }
+
+    /// The loop of a worker.
+    fn work(&self, auth: &Weak<Auth>) {
+        while let Some(Job { kind, work, done }) = self.next() {
+            let _end = JobEnd { queue: self, done: Some(done) };
+            let Some(auth) = auth.upgrade() else {
+                tracing::warn!(?kind, "a mail was dropped at shutdown");
+                continue;
+            };
+            // A panic of one job does not stop the worker.
+            if std::panic::catch_unwind(AssertUnwindSafe(|| work(&auth))).is_err() {
+                tracing::warn!(?kind, "a mail job failed with a panic");
+            }
+        }
+    }
+
+    /// The next job; `None` when the queue is closed.
+    fn next(&self) -> Option<Job> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Puts `work` in the queue. The receiver fires when the job ends.
+    pub(crate) fn push(&self, kind: MailKind, work: Work) -> Result<tokio::sync::oneshot::Receiver<()>, Refused> {
+        let (done, receiver) = tokio::sync::oneshot::channel();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.closed || state.jobs.len() >= MAIL_QUEUE {
+            let closed = state.closed;
+            drop(state);
+            let _ = done.send(());
+            return Err(if closed { Refused::Closed(receiver) } else { Refused::Full(receiver) });
+        }
+        self.started.fetch_add(1, Ordering::SeqCst);
+        state.jobs.push_back(Job { kind, work, done });
+        drop(state);
+        self.ready.notify_one();
+        Ok(receiver)
+    }
+
+    /// Closes the queue: each job that waits is dropped, with a log line for each; the workers stop after their job.
+    /// Returns the count of the dropped jobs.
+    pub(crate) fn close(&self) -> usize {
+        let waiting: Vec<Job> = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state.jobs.drain(..).collect()
+        };
+        self.ready.notify_all();
+        let count = waiting.len();
+        for Job { kind, done, .. } in waiting {
+            tracing::warn!(?kind, "a mail was dropped at shutdown");
+            let _end = JobEnd { queue: self, done: Some(done) };
+        }
+        count
+    }
+
+    fn end(&self) {
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// Ends when each job that was put in the queue so far has ended.
+    pub(crate) async fn settled(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the counts are read, so an end between the read and the wait is not lost.
+            changed.as_mut().enable();
+            if self.ended.load(Ordering::SeqCst) >= self.started.load(Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}

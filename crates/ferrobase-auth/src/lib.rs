@@ -19,6 +19,7 @@ pub mod json;
 pub mod keys;
 pub mod links;
 pub mod mail;
+mod mail_queue;
 pub mod mail_tokens;
 pub mod manage;
 mod mfa;

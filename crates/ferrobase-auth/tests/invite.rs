@@ -527,7 +527,8 @@ fn invite_tokens(auth: &TestAuth, id: &str) -> Vec<Vec<u8>> {
 }
 
 /// Review 21, item 2: R20 for a disabled invitee is `user_disabled`; no password is set and the token stays unused.
-/// The positive control: after the user is enabled again, the same token accepts.
+/// Review 22, item 1: the disable deletes the invite token; the row is put back to stand for a disable after R20 read
+/// it. The positive control: after the user is enabled again, the same token accepts.
 #[tokio::test]
 async fn invite_accept_refuses_a_disabled_user() {
     let auth = TestAuth::start(tinycld()).await;
@@ -535,7 +536,39 @@ async fn invite_accept_refuses_a_disabled_user() {
     let invite_token = invited(&auth, &token, "frozen", "member").await;
     let id = test_id("frozen");
     let cli = ferrobase_auth::Actor::Cli { uid: 0 };
+    type Row = (Vec<u8>, String, String, String, Option<String>, i64, i64);
+    let read_id = id.clone();
+    let rows: Vec<Row> = auth
+        .database()
+        .auth_read(move |conn| {
+            conn.prepare("SELECT hash, kind, user, sent_to, created_by, created_at, expires_at FROM _auth_tokens WHERE user = ?1")?
+                .query_map([read_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+                })?
+                .collect::<rusqlite::Result<Vec<Row>>>()
+        })
+        .expect("a read");
+    assert_eq!(rows.len(), 1, "the invite token");
     ferrobase_auth::ops::user_set_disabled(auth.auth(), &cli, &id, true).expect("a disable");
+    assert!(invite_tokens(&auth, &id).is_empty(), "the disable deletes the invite token");
+    let gone = accept(&auth, &invite_token).await;
+    assert_eq!((gone.status, code(&gone).as_str()), (400, "invalid_token"), "{gone:?}");
+    let database = auth.database().clone();
+    tokio::task::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |tx| {
+            for (hash, kind, user, sent_to, created_by, created_at, expires_at) in &rows {
+                tx.execute(
+                    "INSERT INTO _auth_tokens (hash, kind, user, sent_to, created_by, created_at, expires_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![hash, kind, user, sent_to, created_by, created_at, expires_at],
+                )?;
+            }
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the row is back");
     let refused = accept(&auth, &invite_token).await;
     assert_eq!((refused.status, code(&refused).as_str()), (403, "user_disabled"), "{refused:?}");
     assert_eq!(auth.stored_password(&id), None, "no password is set");

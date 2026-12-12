@@ -32,19 +32,39 @@ use crate::{
     user_changes::UserChanges,
 };
 
-/// The mailer of a test server: the capture mailer, which refuses each mail while `failing` is true.
+/// The hold of [`TestAuth::hold_mails`]: each send says that it came, on `reached`, then waits for one value of
+/// `release` (or for its drop, which lets each send go).
+type MailGate = (std::sync::mpsc::Sender<()>, Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+/// The mailer of a test server: the capture mailer, which refuses each mail while `failing` is true, and holds each
+/// mail while a test holds the mails.
 struct SwitchMailer {
     capture: Arc<CaptureMailer>,
     failing: Arc<AtomicBool>,
+    gate: Arc<Mutex<Option<MailGate>>>,
 }
 
 impl Mailer for SwitchMailer {
     fn send(&self, mail: Mail) -> Result<(), MailError> {
+        let gate = self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some((reached, release)) = gate {
+            let _ = reached.send(());
+            let _ = release.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+        }
         if self.failing.load(Ordering::SeqCst) {
             return Err(MailError("the test mailer refuses each mail".to_string()));
         }
         self.capture.send(mail)
     }
+}
+
+/// The mails of a test server held by [`TestAuth::hold_mails`].
+#[derive(Debug)]
+pub struct MailHold {
+    /// One value for each send that came to the mailer and waits.
+    pub reached: std::sync::mpsc::Receiver<()>,
+    /// One value lets one waiting send go; the drop lets each go, also each later one.
+    pub release: std::sync::mpsc::Sender<()>,
 }
 
 /// The public URL of a test server when the patch gives none.
@@ -158,6 +178,7 @@ pub struct TestAuth {
     hub: Arc<Hub>,
     mailer: Arc<CaptureMailer>,
     mail_fails: Arc<AtomicBool>,
+    mail_gate: Arc<Mutex<Option<MailGate>>>,
     user_changes: Arc<Mutex<Vec<UserChange>>>,
     cell: Arc<UserChanges>,
     users_made: AtomicUsize,
@@ -373,13 +394,14 @@ impl TestAuth {
         };
         let mailer = Arc::new(CaptureMailer::new(dir.path()).expect("the capture mailer"));
         let mail_fails = Arc::new(AtomicBool::new(false));
+        let mail_gate: Arc<Mutex<Option<MailGate>>> = Arc::default();
         let opened = Auth::open(AuthParts {
             db: database.clone(),
             data: dir.path().to_path_buf(),
             settings,
             master,
             timer,
-            mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone() }),
+            mailer: Arc::new(SwitchMailer { capture: mailer.clone(), failing: mail_fails.clone(), gate: mail_gate.clone() }),
             sockets: hub.sockets(),
         });
         let auth = match opened {
@@ -435,6 +457,7 @@ impl TestAuth {
             hub,
             mailer,
             mail_fails,
+            mail_gate,
             user_changes,
             cell,
             users_made: AtomicUsize::new(0),
@@ -504,6 +527,15 @@ impl TestAuth {
     /// With `true`, the mailer refuses each mail after this call (spec 15.1: a failed mail is one warning).
     pub fn fail_mails(&self, on: bool) {
         self.mail_fails.store(on, Ordering::SeqCst);
+    }
+
+    /// Holds each mail after this call in the mailer (a mailer that hangs), until the test releases it.
+    #[must_use]
+    pub fn hold_mails(&self) -> MailHold {
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        *self.mail_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached_tx, Arc::new(Mutex::new(release_rx))));
+        MailHold { reached, release }
     }
 
     /// The setup token of this start (spec 16.2), from the line that the binary writes to stderr: once; `None` when a

@@ -563,6 +563,8 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
                         params![id, view.email, view.username, phc, now],
                     )?;
                     let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "password_set", now)?;
+                    // Each open mail token goes (review 22, item 1).
+                    crate::mail_tokens::revoke_all(tx, &id)?;
                     note(tx, "password.set", Some(&id), &actor, now, json!({}))?;
                     Ok(ended)
                 })

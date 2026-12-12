@@ -746,6 +746,7 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
     // The control socket (spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = start_control(auth.clone(), data).await?;
+    let mail = auth.clone();
     let auth_http = HttpState::new(auth, hub.clone());
 
     let listener =
@@ -762,6 +763,8 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
     }
     // A clean exit removes the socket file.
     control.stop().await;
+    // Each mail that still waits for a worker is logged as dropped (1c review 22, item 4).
+    mail.close_mail();
     Ok(())
 }
 

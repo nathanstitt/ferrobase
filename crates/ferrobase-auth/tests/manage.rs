@@ -465,10 +465,12 @@ async fn deleted_user_leftovers() {
             assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{what} {path}: {reply:?}");
         }
     }
-    // The positive control of the mail tokens: a live user's tokens work.
-    let live = auth.make_user("member").await;
-    let signed = auth.sign_in(&live).await;
-    for (path, body) in mail_tokens_of(&auth, &live, &signed.access_token, 9).await {
+    // The positive control of the mail tokens: a live user's tokens work. One user for each kind: a use of R14 or R18
+    // ends the other open tokens of its user (review 22, item 1).
+    for kind in 0..3 {
+        let live = auth.make_user("member").await;
+        let signed = auth.sign_in(&live).await;
+        let (path, body) = mail_tokens_of(&auth, &live, &signed.access_token, 9 + kind).await.swap_remove(kind);
         assert_eq!(auth.http().post(&path, &body).await.status, 204, "{path}");
     }
     let me = auth.http().with_bearer(&other_signed.access_token).get("/api/auth/me").await;

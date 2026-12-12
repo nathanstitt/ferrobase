@@ -9,8 +9,9 @@ use std::{
 };
 
 use ferrobase_auth::{
+    Actor,
     links::Template,
-    mail::{Mail, MailKind},
+    mail::{MAIL_QUEUE, MAIL_WORKERS, Mail, MailKind},
     test_support::{NewTestUser, Reply, SettingsPatch, Signed, TestAuth, TestUser},
 };
 use ferrobase_data::{Clock as _, WriteError, test_id};
@@ -388,9 +389,65 @@ async fn manager_reset_link_refuses_an_invited_user() {
     assert_eq!(reset_link(&auth, &token, &member.id, &json!({})).await.status, 200, "the positive control");
 }
 
-/// Spec 15.4 and 29a, R14 (the ruling after Task 22): a user who became disabled after the token was made gets
-/// `user_disabled`. The check runs in the transaction before any write: the password stays, the token stays unused,
-/// and no event is written. The positive control: after the user is enabled again, the same token works.
+/// A row of `_auth_tokens`: the hash, kind, user, `sent_to`, `new_email`, `created_by`, `created_at`, `expires_at`.
+type RawToken = (Vec<u8>, String, String, String, Option<String>, Option<String>, i64, i64);
+
+/// The rows of `_auth_tokens` of `user` of the kind `kind`.
+fn token_rows(auth: &TestAuth, user: &str, kind: &str) -> Vec<RawToken> {
+    let (user, kind) = (user.to_string(), kind.to_string());
+    auth.database()
+        .auth_read(move |conn| {
+            conn.prepare(
+                "SELECT hash, kind, user, sent_to, new_email, created_by, created_at, expires_at FROM _auth_tokens \
+                 WHERE user = ?1 AND kind = ?2",
+            )?
+            .query_map([user, kind], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .expect("a read")
+}
+
+/// Writes `rows` back into `_auth_tokens`: it stands for a token that a change deleted after a route read it, and
+/// before the route's own write (a race that no request can force).
+async fn put_token_rows(auth: &TestAuth, rows: Vec<RawToken>) {
+    assert!(!rows.is_empty(), "rows to put back");
+    let database = auth.database().clone();
+    tokio::task::spawn_blocking(move || {
+        database.system_write(Vec::new(), move |tx| {
+            for (hash, kind, user, sent_to, new_email, created_by, created_at, expires_at) in &rows {
+                tx.execute(
+                    "INSERT INTO _auth_tokens (hash, kind, user, sent_to, new_email, created_by, created_at, expires_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![hash, kind, user, sent_to, new_email, created_by, created_at, expires_at],
+                )?;
+            }
+            Ok::<(), WriteError>(())
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the rows");
+}
+
+/// R43 `disabled` of `user` by the bearer `token`.
+async fn set_disabled(auth: &TestAuth, token: &str, user: &str, disabled: bool) {
+    let body = serde_json::to_vec(&json!({"disabled": disabled})).expect("JSON");
+    let reply =
+        auth.http().with_bearer(token).send("PATCH", &format!("/api/auth/admin/users/{user}"), Some("application/json"), body).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+}
+
+/// The open mail tokens of `user`.
+fn open_tokens(auth: &TestAuth, user: &str) -> i64 {
+    count(auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1", user)
+}
+
+/// Spec 15.4 and 29a, R14 (the rulings after Task 22 and of review 22, item 1): a disable deletes the reset token. When
+/// the token is still there (a disable after R14 read it), R14 refuses the disabled user with `user_disabled` in its
+/// transaction before any write: the password stays, the token stays unused, and no event is written. The positive
+/// control: after the user is enabled again, the same token works.
 #[tokio::test]
 async fn reset_confirm_refuses_a_disabled_user() {
     let auth = TestAuth::start(tinycld()).await;
@@ -400,13 +457,12 @@ async fn reset_confirm_refuses_a_disabled_user() {
     let reply = reset_link(&auth, &token, &member.id, &json!({})).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     let reset = reply.json()["reset"]["token"].as_str().expect("a token").to_string();
-    let patch = |disabled: bool| {
-        let (http, path) = (auth.http().with_bearer(&token), format!("/api/auth/admin/users/{}", member.id));
-        let body = serde_json::to_vec(&json!({"disabled": disabled})).expect("JSON");
-        async move { http.send("PATCH", &path, Some("application/json"), body).await }
-    };
-    let disable = patch(true).await;
-    assert_eq!(disable.status, 200, "{disable:?}");
+    let rows = token_rows(&auth, &member.id, "reset");
+    set_disabled(&auth, &token, &member.id, true).await;
+    assert_eq!(open_tokens(&auth, &member.id), 0, "the disable deletes the token");
+    let gone = reset_confirm(&auth, &reset, NEW_PASSWORD).await;
+    assert_eq!((gone.status, code(&gone).as_str()), (400, "invalid_token"), "{gone:?}");
+    put_token_rows(&auth, rows.clone()).await;
     let before = user_text(&auth, "SELECT password FROM _credentials WHERE user = ?1", &member.id);
     let refused = reset_confirm(&auth, &reset, NEW_PASSWORD).await;
     assert_eq!(refused.status, 403, "{refused:?}");
@@ -415,9 +471,218 @@ async fn reset_confirm_refuses_a_disabled_user() {
     assert_eq!(count(&auth, "SELECT count(*) FROM _auth_tokens WHERE user = ?1 AND kind = 'reset'", &member.id), 1, "the token stays");
     assert!(!auth.events().iter().any(|event| event.event == "password.reset"), "no event");
     assert!(mails_to(&auth, &member.email, MailKind::PasswordChanged).await.is_empty(), "no notice");
-    let enable = patch(false).await;
-    assert_eq!(enable.status, 200, "{enable:?}");
+    set_disabled(&auth, &token, &member.id, false).await;
     assert_eq!(reset_confirm(&auth, &reset, NEW_PASSWORD).await.status, 204, "the positive control");
+}
+
+/// Review 22, item 1: R18 refuses a disabled user in its transaction (`user_disabled`), with no change. The positive
+/// control: after the user is enabled again, the same token works.
+#[tokio::test]
+async fn email_change_confirm_refuses_a_disabled_user() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let token = auth.sign_in(&owner).await.access_token;
+    let member = user_with_email(&auth, "member", "before@example.test").await;
+    let signed = auth.sign_in(&member).await;
+    let bearer = auth.http().with_bearer(&signed.access_token);
+    assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": "after@example.test"})).await.status, 202);
+    let change = mailed_token(&auth, "after@example.test", MailKind::EmailChange, "fb_email_").await;
+    let rows = token_rows(&auth, &member.id, "email_change");
+    set_disabled(&auth, &token, &member.id, true).await;
+    assert_eq!(open_tokens(&auth, &member.id), 0, "the disable deletes the token");
+    put_token_rows(&auth, rows).await;
+    let confirm = |token: String| {
+        let http = auth.http();
+        async move { http.post("/api/auth/email/change/confirm", &json!({"token": token})).await }
+    };
+    let refused = confirm(change.clone()).await;
+    assert_eq!(refused.status, 403, "{refused:?}");
+    assert_eq!(code(&refused), "user_disabled");
+    assert_eq!(user_text(&auth, "SELECT email FROM users WHERE id = ?1", &member.id).as_deref(), Some("before@example.test"));
+    assert_eq!(open_tokens(&auth, &member.id), 1, "the token stays");
+    set_disabled(&auth, &token, &member.id, false).await;
+    assert_eq!(confirm(change).await.status, 204, "the positive control");
+}
+
+/// Review 22, item 1 (the reviewer's probe P7): a thief with a session starts an email change; the owner resets the
+/// password; the thief's R18 is then `invalid_token`, and the address stays the owner's.
+#[tokio::test]
+async fn email_change_dies_at_a_password_reset() {
+    let auth = TestAuth::start(tinycld()).await;
+    let user = user_with_email(&auth, "member", "victim@example.test").await;
+    let thief = auth.sign_in(&user).await;
+    let bearer = auth.http().with_bearer(&thief.access_token);
+    assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": "thief@example.test"})).await.status, 202);
+    let change = mailed_token(&auth, "thief@example.test", MailKind::EmailChange, "fb_email_").await;
+    assert_eq!(reset_request(&auth, &user.email).await.status, 202);
+    let reset = mailed_token(&auth, &user.email, MailKind::Reset, "fb_reset_").await;
+    assert_eq!(reset_confirm(&auth, &reset, NEW_PASSWORD).await.status, 204);
+    let refused = auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert_eq!(code(&refused), "invalid_token");
+    assert_eq!(user_text(&auth, "SELECT email FROM users WHERE id = ?1", &user.id).as_deref(), Some("victim@example.test"));
+}
+
+/// Review 22, item 1: each event that changes the trust in an account deletes each open mail token of the user (reset,
+/// verify, email change, invite): R12, R14, a disable, R5, the CLI's password set, R45 (which keeps only its own new
+/// token) and R18. The positive control: the three tokens are there before each event.
+#[tokio::test]
+async fn trust_changes_end_open_mail_tokens() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let owner_token = auth.sign_in(&owner).await.access_token;
+    let events = ["R12", "R14", "disable", "R5", "set-password", "R45", "R18"];
+    for (n, event) in events.iter().enumerate() {
+        let user = user_with_email(&auth, "member", &format!("trust{n}@example.test")).await;
+        let signed = auth.sign_in(&user).await;
+        let bearer = auth.http().with_bearer(&signed.access_token);
+        assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202);
+        assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": format!("moved{n}@example.test")})).await.status, 202);
+        assert_eq!(reset_request(&auth, &user.email).await.status, 202);
+        let reset = mailed_token(&auth, &user.email, MailKind::Reset, "fb_reset_").await;
+        let change = mailed_token(&auth, &format!("moved{n}@example.test"), MailKind::EmailChange, "fb_email_").await;
+        assert_eq!(open_tokens(&auth, &user.id), 3, "{event}: the three tokens");
+        let left = match *event {
+            "R12" => {
+                assert_eq!(bearer.post("/api/auth/password/change", &json!({"password": NEW_PASSWORD})).await.status, 204);
+                0
+            }
+            "R14" => {
+                assert_eq!(reset_confirm(&auth, &reset, NEW_PASSWORD).await.status, 204);
+                0
+            }
+            "disable" => {
+                set_disabled(&auth, &owner_token, &user.id, true).await;
+                0
+            }
+            "R5" => {
+                assert_eq!(bearer.post("/api/auth/sign-out-all", &json!({})).await.status, 204);
+                0
+            }
+            "set-password" => {
+                let ended = ferrobase_auth::ops::user_set_password(auth.auth(), &Actor::Cli { uid: 0 }, &user.id, NEW_PASSWORD).await;
+                assert!(ended.is_ok(), "{ended:?}");
+                0
+            }
+            "R45" => {
+                assert_eq!(reset_link(&auth, &owner_token, &user.id, &json!({})).await.status, 200);
+                assert_eq!(token_rows(&auth, &user.id, "reset").len(), 1, "R45's own token");
+                1
+            }
+            _ => {
+                assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await.status, 204);
+                0
+            }
+        };
+        assert_eq!(open_tokens(&auth, &user.id), left, "{event}: the open tokens after it");
+    }
+    // An invite token goes with a disable too.
+    let id = test_id("trustinvited");
+    let body = json!({"id": id, "email": "trust.invited@example.test", "role": "member"});
+    let invited = auth.http().with_bearer(&owner_token).post("/api/auth/admin/users", &body).await;
+    assert_eq!(invited.status, 200, "{invited:?}");
+    assert_eq!(open_tokens(&auth, &id), 1, "the invite token");
+    set_disabled(&auth, &owner_token, &id, true).await;
+    assert_eq!(open_tokens(&auth, &id), 0, "the disable deletes the invite token");
+}
+
+/// Review 22, item 2: R14 compares the address of an R13 token with the user's address now, as R16 does: a reset token
+/// of an old address fails after an email change. The positive control: a token of the new address works.
+#[tokio::test]
+async fn reset_token_of_an_old_address_fails() {
+    let auth = TestAuth::start(tinycld()).await;
+    let user = user_with_email(&auth, "member", "old.address@example.test").await;
+    assert_eq!(reset_request(&auth, &user.email).await.status, 202);
+    let old_reset = mailed_token(&auth, &user.email, MailKind::Reset, "fb_reset_").await;
+    let rows = token_rows(&auth, &user.id, "reset");
+    let signed = auth.sign_in(&user).await;
+    let bearer = auth.http().with_bearer(&signed.access_token);
+    assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": "new.address@example.test"})).await.status, 202);
+    let change = mailed_token(&auth, "new.address@example.test", MailKind::EmailChange, "fb_email_").await;
+    assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": change})).await.status, 204);
+    // R18 deleted the open tokens; the row comes back to prove the address check of R14 alone.
+    if token_rows(&auth, &user.id, "reset").is_empty() {
+        put_token_rows(&auth, rows).await;
+    }
+    let refused = reset_confirm(&auth, &old_reset, NEW_PASSWORD).await;
+    assert_eq!(refused.status, 400, "{refused:?}");
+    assert_eq!(code(&refused), "invalid_token");
+    assert_eq!(reset_request(&auth, "new.address@example.test").await.status, 202);
+    let new_reset = mailed_token(&auth, "new.address@example.test", MailKind::Reset, "fb_reset_").await;
+    assert_eq!(reset_confirm(&auth, &new_reset, NEW_PASSWORD).await.status, 204, "the positive control");
+}
+
+/// Review 22, item 4: the mails go through a queue with a fixed number of workers and a cap. With each worker held by a
+/// mailer that hangs and the queue full, one more mail is dropped with the event `mail.dropped` (its kind, no address),
+/// and the caller does not wait. After the release, each queued mail goes.
+#[tokio::test]
+async fn a_hanging_mailer_fills_a_capped_queue() {
+    let auth = TestAuth::start(tinycld()).await;
+    let hold = auth.hold_mails();
+    for n in 0..MAIL_WORKERS {
+        auth.auth().send_test_mail(&format!("worker{n}@example.test"));
+    }
+    let reached = hold.reached;
+    let reached = tokio::task::spawn_blocking(move || {
+        for _ in 0..MAIL_WORKERS {
+            reached.recv().expect("a worker reached the mailer");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    for n in 0..MAIL_QUEUE {
+        auth.auth().send_test_mail(&format!("queued{n}@example.test"));
+    }
+    assert!(!auth.events().iter().any(|event| event.event == "mail.dropped"), "no drop below the cap");
+    auth.auth().send_test_mail("over@example.test");
+    let dropped: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.dropped").collect();
+    assert_eq!(dropped.len(), 1, "{dropped:?}");
+    assert_eq!(dropped[0].detail["kind"], "password_changed");
+    assert!(!format!("{dropped:?}").contains("over@example.test"), "no address in the event");
+    drop(hold.release);
+    drop(reached);
+    auth.mails().await;
+    // The capture file has each mail (the memory keeps the last 100 only).
+    let captured = std::fs::read_to_string(auth.data_dir().join(ferrobase_auth::mail::CAPTURE_FILE)).expect("the capture file");
+    assert_eq!(captured.lines().count(), MAIL_WORKERS + MAIL_QUEUE, "each queued mail went");
+    assert!(!captured.contains("over@example.test"), "the dropped mail did not go");
+}
+
+/// Review 22, item 4: at shutdown each queued mail is logged as dropped, and a mail after it is dropped. The mails that
+/// the workers hold still go.
+#[tokio::test]
+async fn queued_mails_are_dropped_at_shutdown() {
+    let log = log();
+    let auth = TestAuth::start(tinycld()).await;
+    let hold = auth.hold_mails();
+    for n in 0..MAIL_WORKERS {
+        auth.auth().send_test_mail(&format!("held{n}@example.test"));
+    }
+    let reached = hold.reached;
+    let reached = tokio::task::spawn_blocking(move || {
+        for _ in 0..MAIL_WORKERS {
+            reached.recv().expect("a worker reached the mailer");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    for n in 0..3 {
+        auth.auth().send_test_mail(&format!("waiting{n}@example.test"));
+    }
+    let lines = || {
+        let text = String::from_utf8_lossy(&log.lock().unwrap_or_else(std::sync::PoisonError::into_inner)).to_string();
+        text.lines().filter(|line| line.contains("a mail was dropped at shutdown")).count()
+    };
+    let before = lines();
+    assert_eq!(auth.auth().close_mail(), 3, "the three queued mails");
+    assert!(lines() >= before + 3, "a line for each");
+    auth.auth().send_test_mail("late@example.test");
+    drop(hold.release);
+    drop(reached);
+    let mails = auth.mails().await;
+    assert_eq!(mails.len(), MAIL_WORKERS, "the held mails went: {mails:?}");
 }
 
 /// Spec 15.1 (the ruling after Task 22): a mail that the mailer refuses is one warning line with the kind of the mail,
@@ -446,6 +711,11 @@ async fn a_failed_mail_is_one_warning() {
     assert_eq!(warned.len(), 1, "one warning: {warned:?}");
     assert!(warned[0].contains("WARN") && warned[0].contains("Verify"), "the level and the kind: {}", warned[0]);
     assert!(!warned[0].contains(&user.email) && !warned[0].contains("fb_verify_"), "no address and no token: {}", warned[0]);
+    // Review 22, item 4: the failure is also the event `mail.failed`, with the kind and no address.
+    let failed: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.failed").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].detail["kind"], "verify");
+    assert!(!format!("{failed:?}").contains(&user.email), "no address in the event");
 }
 
 /// Spec 15.4, R15 and R16: the token goes to the user's address; R16 sets `email_verified`, one time.
@@ -510,6 +780,10 @@ async fn email_change() {
     assert_eq!(sign_in(&auth, "new@example.test", &user.password).await.status, 200);
     assert_eq!(code(&sign_in(&auth, &user.email, &user.password).await), "invalid_credentials");
     assert!(auth.events().iter().any(|event| event.event == "email.changed"));
+    // Review 22, item 8: the old address gets a notice that the change is done, with no token.
+    let done = mails_to(&auth, &user.email, MailKind::EmailChanged).await;
+    assert_eq!(done.len(), 1, "the notice of the change to the old address");
+    assert!(!done[0].text.contains("fb_"), "the notice has no token");
     assert_eq!(code(&confirm(token).await), "invalid_token", "one use");
     // An address that was taken in the meantime.
     assert_eq!(request(signed.access_token.clone(), "later@example.test").await.status, 202);

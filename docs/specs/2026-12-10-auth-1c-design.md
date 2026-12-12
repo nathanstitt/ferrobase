@@ -19,7 +19,8 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 | Item | Where it goes |
 |---|---|
 | Pages, forms and React components for auth | The app. Components can come later |
-| SMTP, mail templates, a mail queue | Part 1e. 1c has a `Mailer` interface and a capture implementation (D1) |
+| SMTP, mail templates, a durable mail queue | Part 1e. 1c has a `Mailer` interface, a capture implementation (D1), and a bounded queue in memory (section 15.1) |
+| An undo link in the notice of a done email change, so that the owner of the old address can take the account back | Later (review 22, item 8) |
 | An RBAC roles table. `users.role` then becomes a membership, and `auth.managerRoles` becomes a "manage users" permission. The superuser stays a flag outside RBAC | Later (D3, D30) |
 | A resolver registry for sign-in names (D4, option C); guest creation from a package route (D21, option B) | Sub-project 3 |
 | Open sign-up, CAPTCHA (D19, option B) | Later, if an app needs it |
@@ -130,6 +131,7 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 - The domain of an email is stored and compared in its ASCII form (IDNA, UTS 46), in lower case, with no dot at the end: `alice@bücher.de` and `alice@xn--bcher-kva.de` are one name, and so are `a@c.d.` and `a@c.d`. A domain with an empty label is refused.
 - The domain follows the STD3 rules of UTS 46: each label has letters, digits and hyphens only, and no hyphen at its start or its end. So `_`, `[` and `]` are refused. An IP literal (`a@1.2.3.4`, `a@[1.2.3.4]`, `a@[::1]`) is refused: the last label of a domain is never all digits (review of Task 9, item 7).
 - The local part keeps its normal form. A `+` tag is part of it: `a+tag@c.d` and `a@c.d` are two names. **Accepted risk (the owner can veto):** a local part with a letter of another script that looks the same (a Cyrillic `а` in place of a Latin `a`) is another real mailbox, so it is another account. The server does not fold such letters, because two people can own the two mailboxes.
+- The local part has no quoted part and none of the special characters that only a quoted part can hold: `"`, `<`, `>`, `(`, `)`, `,`, `;`, `:`, `\`, `[`, `]` (review 22, item 7). So a mailer never reads one address as two, or as a header.
 - A username matches `[a-z0-9][a-z0-9._-]{1,31}` after the normal form. It cannot contain `@`, so a username is never equal to an email.
 - Mail flows (reset, OTP, invite, verification) use the email with each setting.
 
@@ -459,7 +461,7 @@ Each path is below `/api/auth`. The columns:
 | R15 | POST `/email/verify/request` | bearer | | 202 `{}` | | M |
 | R16 | POST `/email/verify/confirm` | none | `{token}` | 204 | `invalid_token` | T |
 | R17 | POST `/email/change/request` | step | `{email}` | 202 `{}`, also when the address is in use | `invalid_email` | M |
-| R18 | POST `/email/change/confirm` | none | `{token}` | 204 | `invalid_token` | T |
+| R18 | POST `/email/change/confirm` | none | `{token}` | 204 | `invalid_token`, `user_disabled` | T |
 
 ### 12.3 Invites, setup and OTP
 
@@ -583,7 +585,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 - 1c has one implementation, the capture mailer (D1). It keeps the last 100 mails in memory, for tests in the process. It also adds each mail as one JSON line to `<data>/captured-mail.jsonl` (mode 0600), for the e2e tests and for an operator. At start the server logs a warning: mail is captured, not sent.
 - The texts are plain English text in the binary. Templates come with part 1e.
-- A mail that fails is a log line and no error for the caller: the flow's answer was sent already, or holds the link. The log line is one warning with the kind of the mail, and no address, link or text (the ruling after Task 22; the test `a_failed_mail_is_one_warning` uses a test mailer that refuses each mail).
+- A mail that fails is a log line and no error for the caller: the flow's answer was sent already, or holds the link. The log line is one warning with the kind of the mail, and no address, link or text (the ruling after Task 22; the test `a_failed_mail_is_one_warning` uses a test mailer that refuses each mail). The failure also writes the event `mail.failed`, with the kind (review 22, item 4).
+- **The mail queue (review 22, item 4).** A mail goes after the commit of its flow. Each mail, and the lookup of R13, waits in one queue for one of 2 worker threads (`mail::MAIL_WORKERS`); each worker sends one mail at a time. At most 100 jobs wait (`mail::MAIL_QUEUE`). A job over the cap is dropped: a warning and the event `mail.dropped`, with the kind and no address. So a mailer that hangs holds 2 threads, never more. At shutdown (`serve` stops, or the service is dropped), each job that still waits is dropped with one warning line ("a mail was dropped at shutdown") and no event; a job after it is dropped too. The CLI's direct path waits for its mails before it closes. These are fixed values, not settings.
 - No mail text and no link goes to Sentry or to the log database.
 
 ### 15.2 Links
@@ -606,6 +609,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - A new token of a kind for a user replaces the older one (the unique index `(user, kind)`).
 - A use deletes the row in the same transaction as the change. A second use is `invalid_token`.
 - `sent_to` records the address that got the mail.
+- **A change of trust ends each open mail token (review 22, item 1).** Each event that changes the trust in an account deletes each open mail token of the user (reset, verify, email change, invite), in the transaction of the change: a password change (R12), a reset (R14), the CLI's `set-password`, a disable (a trigger, so each path, raw SQL too), R5, a manager's reset link (R45, which then makes its own token), an email change (R18), and the MFA reset (R46 and `reset-mfa`, from plan Task 26). So an email change that a thief started does not outlive the owner's reset.
 
 ### 15.4 Effects
 
@@ -613,7 +617,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 - R13 makes a token only for a user who exists, is not disabled, and has accepted the invite.
 - R14 sets the password. It ends each session of the user and each pending step. It keeps the TOTP enrolment, the recovery codes and the API tokens. It does not sign the user in. The user gets a notice mail.
-- R14 refuses a user who is disabled now (the user became disabled after the token was made) with `user_disabled`. The check runs inside the write transaction, before any write: the password does not change, and the token stays unused (the ruling after Task 22).
+- A disable deletes the reset token (section 15.3). R14 also refuses a user who is disabled now (a disable that came after R14 read the token) with `user_disabled`. The check runs inside the write transaction, before any write: the password does not change, and the token stays unused (the ruling after Task 22).
+- R14 compares the `sent_to` of a token of R13 with the user's address now, as R16 does: after an email change, a reset token of the old address is `invalid_token` (review 22, item 2). A token of R45 is not compared: its `sendTo` can be another address by design, and R18 deletes it.
 - A manager can make a reset link for a user below the own role (section 6) (R45), with step-up. A superuser target needs a superuser actor. The event `password.reset_link` records the actor. `sendTo` sends the mail to another address than the user's.
 - R45 refuses an invited user (no password and no provider identity) with `conflict`, inside its write transaction. Only R20 makes an invited user active, so R14 can never make one active (the ruling after Task 22).
 
@@ -621,8 +626,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 **Email change (R17, R18).**
 
-- R17 needs step-up. It stores the new address in the token row, sends the link to the new address, and sends a notice to the old address at once.
-- R18 sets `_credentials.email` and `users.email` and sets `email_verified`. When the address was taken in the meantime, the answer is `invalid_token`. The sessions stay.
+- R17 needs step-up. It stores the new address in the token row, sends the link to the new address, and sends a notice to the old address at once. For an address that another account has, R17 does the same work as for a free one: it makes the token in a savepoint and rolls the savepoint back, so the time of the answer does not tell which addresses are taken (review 22, item 5).
+- R18 sets `_credentials.email` and `users.email` and sets `email_verified`. When the address was taken in the meantime, the answer is `invalid_token`. The sessions stay. R18 refuses a disabled user with `user_disabled`, inside its transaction before any write. It deletes each other open mail token of the user, and sends a notice to the old address that the change is done (`EmailChanged`; review 22, items 1 and 8).
 - Until R18, the old address stays the sign-in name and the target of each mail.
 
 ## 16. Invites and first-run setup
@@ -842,6 +847,8 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `setup.completed` | R21, `create-user --superuser` for the first superuser | The path |
 | `setup.locked` | 5 wrong setup tokens | |
 | `token.cli` | `ferrobase auth token` | The session |
+| `mail.failed` | The mailer refused a mail (section 15.1) | The kind of the mail; no address |
+| `mail.dropped` | The mail queue was full (section 15.1) | The kind of the mail; no address |
 
 ## 24. Settings
 

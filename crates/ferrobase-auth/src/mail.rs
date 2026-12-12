@@ -22,6 +22,12 @@ pub const CAPTURE_FILE: &str = "captured-mail.jsonl";
 /// The mails that a [`CaptureMailer`] keeps in memory.
 pub const KEPT: usize = 100;
 
+/// The workers of the mail queue: each sends one mail at a time (review 22, item 4).
+pub const MAIL_WORKERS: usize = 2;
+
+/// The most mails that wait in the queue for a worker; one more is dropped, with the event `mail.dropped`.
+pub const MAIL_QUEUE: usize = 100;
+
 /// What a mail is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +42,8 @@ pub enum MailKind {
     EmailChangeNotice,
     /// The mail to the new address of an email change when another account has that address (spec 14.1).
     EmailInUse,
+    /// The notice to the old address that an email change is done (review 22, item 8).
+    EmailChanged,
     /// An invite.
     Invite,
     /// The notice of a password change.
@@ -120,6 +128,14 @@ pub fn text_for(kind: MailKind, issuer: &str, link_or_token: &str) -> (String, S
             format!(
                 "Somebody asked to change the email address of an account at {issuer} to this address, but an account with \
                  this address exists. Nothing was changed. If you did not ask for this, do nothing."
+            ),
+        ),
+        MailKind::EmailChanged => (
+            "Your email address changed",
+            format!(
+                "The email address of your account at {issuer} changed to another address. This address no longer signs \
+                 in and gets no more mail of the account. If you did not do this, contact an administrator of {issuer} at \
+                 once."
             ),
         ),
         MailKind::Invite => ("You are invited", format!("You are invited to {issuer}. To accept, use this:\n\n{link_or_token}")),

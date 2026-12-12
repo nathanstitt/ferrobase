@@ -37,6 +37,11 @@ pub fn email(text: &str) -> AuthResult<String> {
         Some((local, domain)) if !local.is_empty() && !domain.is_empty() && !domain.contains('@') => (local, domain),
         _ => return Err(invalid("must have one @ with text on each side")),
     };
+    // No quoted local part, and none of the special characters that only a quoted part can hold (review 22, item 7):
+    // a mailer must never read such an address as two addresses or as a header.
+    if local.chars().any(|c| matches!(c, '"' | '<' | '>' | '(' | ')' | ',' | ';' | ':' | '\\' | '[' | ']')) {
+        return Err(invalid("has a quoted part or a special character before the @"));
+    }
     let domain = domain.strip_suffix('.').unwrap_or(domain);
     // The STD3 rules of UTS 46: letters, digits and inner hyphens only, so no `_`, no `[`, and no hyphen at the start
     // or the end of a label (review 9, item 7).

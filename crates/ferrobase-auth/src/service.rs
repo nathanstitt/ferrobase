@@ -19,11 +19,13 @@ use ferrobase_sync::{
     time::{Every, Timer},
 };
 use serde::Serialize;
+use serde_json::json;
 
 use crate::{
     AuthError, AuthResult,
+    events::{EventFields, Source, record_in},
     keys::SigningKeys,
-    mail::{Mail, Mailer},
+    mail::{Mail, MailKind, Mailer},
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
@@ -275,8 +277,9 @@ pub struct Auth {
     pub(crate) timers: Mutex<Vec<Every>>,
     /// The setup token of this start (spec 16.2).
     pub(crate) setup: crate::setup::SetupSlot,
-    /// The tasks after a commit: the mails, and the lookup of R13 (spec 14.1, 15.1).
-    outbox: Outbox,
+    /// The tasks after a commit: the mails, and the lookup of R13 (spec 14.1, 15.1), in a bounded queue (review 22,
+    /// item 4).
+    outbox: Arc<crate::mail_queue::MailQueue>,
     data: PathBuf,
     /// The held step of the tests in R13: before the lookup of the address.
     #[cfg(feature = "test-support")]
@@ -301,33 +304,10 @@ pub struct Auth {
     user_change_failure: std::sync::atomic::AtomicBool,
 }
 
-/// The counts of the tasks of [`Auth::after_commit`].
-#[derive(Default)]
-struct Outbox {
-    started: AtomicU64,
-    ended: AtomicU64,
-    changed: tokio::sync::Notify,
-}
-
-impl Outbox {
-    fn end(&self) {
-        self.ended.fetch_add(1, Ordering::SeqCst);
-        self.changed.notify_waiters();
-    }
-}
-
-/// The end of a task of [`Auth::after_commit`]: counted when the value is dropped, also by a panic.
-struct TaskEnd {
-    auth: Arc<Auth>,
-    done: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl Drop for TaskEnd {
+impl Drop for Auth {
     fn drop(&mut self) {
-        self.auth.outbox.end();
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
-        }
+        // The workers stop; each mail that still waits is logged as dropped.
+        self.outbox.close();
     }
 }
 
@@ -396,7 +376,7 @@ impl Auth {
             reports: tokio::sync::broadcast::channel(REPORTS).0,
             timers: Mutex::default(),
             setup,
-            outbox: Outbox::default(),
+            outbox: Arc::default(),
             data,
             #[cfg(feature = "test-support")]
             reset_lookup_hold: Mutex::default(),
@@ -413,6 +393,7 @@ impl Auth {
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
+        crate::mail_queue::MailQueue::start_workers(&auth.outbox, &Arc::downgrade(&auth))?;
         auth.fill_ended_set()?;
         auth.start_timers()?;
         Ok(auth)
@@ -605,55 +586,78 @@ impl Auth {
         (reached_rx, releases)
     }
 
-    /// Runs `work` after the caller's commit, in a task of its own on a blocking thread of the runtime (on this thread
-    /// when no runtime runs). The receiver fires when `work` ends, also when it panics. [`Auth::mails_settled`] waits
-    /// for each such task.
-    pub(crate) fn after_commit(&self, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
-        let (done, receiver) = tokio::sync::oneshot::channel();
-        self.outbox.started.fetch_add(1, Ordering::SeqCst);
-        let Ok(auth) = self.arc() else {
-            self.outbox.end();
-            let _ = done.send(());
-            return receiver;
-        };
-        let task = move || {
-            // Counted at the end even when `work` panics, so that a wait never hangs.
-            let _end = TaskEnd { auth: auth.clone(), done: Some(done) };
-            work(&auth);
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => drop(handle.spawn_blocking(task)),
-            Err(_) => task(),
+    /// Runs `work` (for a mail of `kind`) after the caller's commit, in the mail queue (review 22, item 4). The
+    /// receiver fires when `work` ends, also when it panics, or at once when the queue refuses it: over the cap the job
+    /// is dropped with a warning and the event `mail.dropped`; after the close, with a warning. [`Auth::mails_settled`]
+    /// waits for each job.
+    pub(crate) fn after_commit(&self, kind: MailKind, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
+        match self.outbox.push(kind, Box::new(work)) {
+            Ok(receiver) => receiver,
+            Err(crate::mail_queue::Refused::Full(receiver)) => {
+                tracing::warn!(?kind, "a mail was dropped: the mail queue is full");
+                self.mail_event("mail.dropped", kind);
+                receiver
+            }
+            Err(crate::mail_queue::Refused::Closed(receiver)) => {
+                tracing::warn!(?kind, "a mail was dropped at shutdown");
+                receiver
+            }
         }
-        receiver
     }
 
-    /// Sends `mail` after the caller's commit, in a task of its own (spec 15.1).
+    /// Writes the event `event` (`mail.dropped` or `mail.failed`) with the kind of the mail and no address. A failure
+    /// of the write is a warning.
+    fn mail_event(&self, event: &'static str, kind: MailKind) {
+        let now = self.timer.now_ms();
+        let written = self.db.system_write(Vec::new(), move |tx| {
+            let source = Source::default();
+            let fields = EventFields {
+                at: now,
+                user: None,
+                actor: None,
+                session: None,
+                api_token: None,
+                source: &source,
+                detail: json!({"kind": kind}),
+            };
+            record_in(tx, event, fields)
+        });
+        if let Err(error) = written {
+            tracing::warn!(event, %error, "the event of a mail was not written");
+        }
+    }
+
+    /// Sends `mail` after the caller's commit, in the mail queue (spec 15.1).
     pub(crate) fn send_mail(&self, mail: Mail) {
-        self.after_commit(move |auth| auth.deliver(mail));
+        self.after_commit(mail.kind, move |auth| auth.deliver(mail));
     }
 
-    /// Sends `mail` now. A failure is one warning with the kind of the mail, and no address, link or text.
+    /// Puts a notice mail (`PasswordChanged`) to `to` in the mail queue: a test of the queue.
+    #[cfg(feature = "test-support")]
+    pub fn send_test_mail(&self, to: &str) {
+        self.send_mail(self.notice_mail(crate::mail::MailKind::PasswordChanged, to));
+    }
+
+    /// Closes the mail queue: each mail that waits for a worker is dropped and logged; a mail after it is dropped.
+    /// Returns the count of the dropped mails.
+    pub fn close_mail(&self) -> usize {
+        self.outbox.close()
+    }
+
+    /// Sends `mail` now. A failure is one warning with the kind of the mail, and no address, link or text, and the
+    /// event `mail.failed` (review 22, item 4).
     pub(crate) fn deliver(&self, mail: Mail) {
         let kind = mail.kind;
         if let Err(error) = self.mailer.send(mail) {
             tracing::warn!(?kind, %error, "a mail was not sent");
+            self.mail_event("mail.failed", kind);
         }
     }
 
-    /// Ends when each task of [`Auth::after_commit`] that started so far has ended: the mails of the flows, and the
-    /// lookup of R13. A test seam: it waits for an event, not for a time.
+    /// Ends when each job of [`Auth::after_commit`] that was queued so far has ended: the mails of the flows, and the
+    /// lookup of R13. It waits for an event, not for a time.
     pub async fn mails_settled(&self) {
-        loop {
-            let changed = self.outbox.changed.notified();
-            tokio::pin!(changed);
-            // Registered before the counts are read, so an end between the read and the wait is not lost.
-            changed.as_mut().enable();
-            if self.outbox.ended.load(Ordering::SeqCst) >= self.outbox.started.load(Ordering::SeqCst) {
-                return;
-            }
-            changed.await;
-        }
+        self.outbox.settled().await;
     }
 
     /// Holds the next lookup of R13, in its task after the answer. The first value says that the task reached the

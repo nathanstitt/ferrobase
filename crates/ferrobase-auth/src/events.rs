@@ -51,6 +51,8 @@ pub const EVENTS: &[&str] = &[
     "setup.completed",
     "setup.locked",
     "token.cli",
+    "mail.failed",
+    "mail.dropped",
 ];
 
 /// Where a request came from, as a row keeps it: the cut address (spec 4, D8) and the user agent (at most 256

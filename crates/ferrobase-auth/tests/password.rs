@@ -438,6 +438,10 @@ fn name_rules() {
         assert_eq!(code(email(bad)), "invalid_email", "{bad:?}");
         assert_eq!(email(bad).expect_err("an error").status, 422);
     }
+    // Review 22, item 7: a quoted local part, and each special character that only a quoted part can hold.
+    for bad in ["\"a\"@b.c", "a\"<b>\"@b.test", "a<b@c.d", "a>b@c.d", "a,b@c.d", "a;b@c.d", "a:b@c.d", "a(b)@c.d", "a\\b@c.d", "a[b]@c.d"] {
+        assert_eq!(code(email(bad)), "invalid_email", "{bad:?}");
+    }
     let longest_email = format!("{}@b.c", "a".repeat(250));
     for good in ["a@b", "a@b.c", "first.last+tag@sub.example.org", longest_email.as_str()] {
         email(good).unwrap_or_else(|error| panic!("{good}: {error}"));

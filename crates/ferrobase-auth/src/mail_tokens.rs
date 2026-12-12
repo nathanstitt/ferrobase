@@ -167,6 +167,16 @@ pub fn revoke(tx: &Transaction<'_>, kind: MailTokenKind, user: &str) -> AuthResu
     Ok(deleted > 0)
 }
 
+/// Deletes each open mail token of `user` in `tx` (reset, verify, email change, invite): the effect of each event that
+/// changes the trust in the account (review 22, item 1). Returns the count of the rows.
+///
+/// # Errors
+///
+/// The error of the statement.
+pub fn revoke_all(tx: &Transaction<'_>, user: &str) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM _auth_tokens WHERE user = ?1", [user])
+}
+
 /// The row of `token` of `kind` that has not expired at `now`, in `conn`.
 fn find(conn: &Connection, kind: MailTokenKind, token: &str, now: i64) -> AuthResult<Option<TokenRow>> {
     if token.len() > MAX_TOKEN_BYTES || !token.starts_with(kind.prefix()) {

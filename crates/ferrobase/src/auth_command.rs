@@ -608,6 +608,8 @@ async fn direct(common: &Common, line: &Value, lock: std::fs::File) -> anyhow::R
     // The changes of this command are handled before the database closes; a row that is still left goes at the next
     // start.
     user_changes.settled().await;
+    // The mails of this command go before the service closes (the mail queue drops what still waits at its close).
+    auth.mails_settled().await;
     // The database closes before the lock goes.
     drop(auth);
     drop(lock);

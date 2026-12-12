@@ -385,6 +385,8 @@ impl Auth {
                 }
                 // The user's pending steps end too (spec 19.1, 29a; review 10, item 7).
                 tx.execute("DELETE FROM _pending WHERE user = ?1", [user.as_str()])?;
+                // Each open mail token goes too (review 22, item 1): an email change of a thief must not outlive R5.
+                mail_tokens::revoke_all(tx, user.as_str())?;
                 let mut revoked = Vec::new();
                 if api_tokens {
                     let tokens: Vec<(String, String, String)> = tx
@@ -429,6 +431,20 @@ impl Auth {
 
 fn invalid_token() -> AuthError {
     mail_tokens::invalid_token()
+}
+
+/// The first check of a write of a mail token (R14, R18), before any write: a user who is gone is `invalid_token`, a
+/// disabled user is `user_disabled`, and the token stays (the ruling after Task 22; review 22, item 1).
+fn disabled_check(refusal: &Refusal, user: &str) -> impl FnOnce(&Transaction<'_>) -> Result<(), WriteError> + Send + 'static {
+    let (kept, id) = (refusal.clone(), user.to_string());
+    move |tx: &Transaction<'_>| {
+        let disabled: Option<bool> = tx.query_row("SELECT disabled FROM users WHERE id = ?1", [&id], |row| row.get(0)).optional()?;
+        match disabled {
+            None => Err(kept.refuse(invalid_token())),
+            Some(true) => Err(kept.refuse(AuthError::new("user_disabled", 403, "the user is disabled"))),
+            Some(false) => Ok(()),
+        }
+    }
 }
 
 /// Sets the password hash of `user` in `tx`; the `_credentials` row is made from `users` when the user has none.
@@ -511,6 +527,7 @@ impl Auth {
                             ended.extend(service.ended_in(tx, Which::StartedBy(&id), "password_change", now)?);
                         }
                         tx.execute("DELETE FROM _pending WHERE user = ?1", [caller.user.as_str()])?;
+                        mail_tokens::revoke_all(tx, caller.user.as_str())?;
                         let fields = EventFields {
                             at: now,
                             user: Some(caller.user.as_str()),
@@ -543,7 +560,7 @@ impl Auth {
         let normal = names::email(email).ok();
         let allowed = self.mail_limit(request.ip, normal.as_deref()).is_ok();
         let source = source_of(request);
-        self.after_commit(move |auth| {
+        self.after_commit(MailKind::Reset, move |auth| {
             auth.reset_lookup_step();
             let Some(email) = normal.filter(|_| allowed) else { return };
             if let Err(error) = auth.reset_for_address(&email, &source) {
@@ -616,26 +633,20 @@ impl Auth {
                 let refusal = Refusal::default();
                 let kept = refusal.clone();
                 // Before any write (the ruling after Task 22): a disabled user gets no password, and the token stays.
-                let first = {
-                    let (kept, id) = (refusal.clone(), user.clone());
-                    move |tx: &Transaction<'_>| {
-                        let disabled: Option<bool> =
-                            tx.query_row("SELECT disabled FROM users WHERE id = ?1", [&id], |row| row.get(0)).optional()?;
-                        match disabled {
-                            None => Err(kept.refuse(invalid_token())),
-                            Some(true) => Err(kept.refuse(AuthError::new("user_disabled", 403, "the user is disabled"))),
-                            Some(false) => Ok(()),
-                        }
-                    }
-                };
+                let first = disabled_check(&refusal, &user);
                 let (_, ended) = auth
                     .db
                     .system_write_checked(first, Vec::new(), move |tx| {
                         let used = mail_tokens::consume(tx, MailTokenKind::Reset, &token, now).map_err(|error| kept.refuse(error))?;
-                        if used.user != user {
+                        // A token of R13 went to the user's address of that time: after an email change it is no good,
+                        // as in R16 (review 22, item 2). A token of R45 can go to another address (`sendTo`) by design.
+                        let email: Option<String> = tx.query_row("SELECT email FROM users WHERE id = ?1", [&user], |row| row.get(0))?;
+                        let by_request = used.created_by.as_deref() == Some("system");
+                        if used.user != user || (by_request && email.as_deref() != Some(used.sent_to.as_str())) {
                             return Err(kept.refuse(invalid_token()));
                         }
                         set_password_in(tx, &user, &phc, now)?;
+                        mail_tokens::revoke_all(tx, &user)?;
                         let ended = service.end_all_in(tx, &UserId::from(user.clone()), "password_reset", now)?;
                         let fields = EventFields {
                             at: now,
@@ -703,6 +714,9 @@ impl Auth {
         let (_, issued) = self
             .db
             .system_write_checked(first, Vec::new(), move |tx| {
+                // A reset by a manager changes the trust in the account: each other open mail token goes (review 22,
+                // item 1), so that an email change of a thief does not outlive it.
+                mail_tokens::revoke_all(tx, &id)?;
                 let new = NewToken { kind: MailTokenKind::Reset, user: &id, sent_to: &sent_to, new_email: None, created_by: &actor };
                 let issued = mail_tokens::issue(tx, new, now, &settings).map_err(|error| kept.refuse(error))?;
                 let detail = json!({"sendMail": send_mail, "sendTo": send_to});
@@ -800,17 +814,25 @@ impl Auth {
         let (_, issued) = self
             .db
             .system_write(Vec::new(), move |tx| {
-                let issued = if address_taken(tx, &address, &id)? {
+                // The same work for a taken address as for a free one (review 22, item 5): the token is made in a
+                // savepoint in both cases, and for a taken address the savepoint is rolled back, so the time of the
+                // answer does not show which addresses are taken.
+                let taken = address_taken(tx, &address, &id)?;
+                tx.execute_batch("SAVEPOINT email_change_token")?;
+                let new = NewToken {
+                    kind: MailTokenKind::EmailChange,
+                    user: &id,
+                    sent_to: &address,
+                    new_email: Some(&address),
+                    created_by: &actor,
+                };
+                let made = mail_tokens::issue(tx, new, now, &settings).map_err(|error| WriteError::Storage(error.message))?;
+                let issued = if taken {
+                    tx.execute_batch("ROLLBACK TO email_change_token; RELEASE email_change_token")?;
                     None
                 } else {
-                    let new = NewToken {
-                        kind: MailTokenKind::EmailChange,
-                        user: &id,
-                        sent_to: &address,
-                        new_email: Some(&address),
-                        created_by: &actor,
-                    };
-                    Some(mail_tokens::issue(tx, new, now, &settings).map_err(|error| WriteError::Storage(error.message))?)
+                    tx.execute_batch("RELEASE email_change_token")?;
+                    Some(made)
                 };
                 let fields = EventFields {
                     at: now,
@@ -837,11 +859,12 @@ impl Auth {
 
     /// R18 (spec 15.4): the new address of the token becomes the user's address in `users` and `_credentials`, and
     /// `email_verified` becomes true, with the event `email.changed`. The sessions stay. An address that another
-    /// account took in the meantime is `invalid_token`, and nothing changes.
+    /// account took in the meantime is `invalid_token`, and nothing changes. A disabled user is refused before any write.
+    /// Each other open mail token of the user goes, and the old address gets a notice (review 22, items 1 and 8).
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `storage`.
+    /// `invalid_token` (400), `user_disabled` (403), `storage`.
     pub fn email_change_confirm(&self, token: &str) -> AuthResult<()> {
         self.email_change_confirm_from(token, &Source::default())
     }
@@ -856,8 +879,10 @@ impl Auth {
         let (token, user, source, now) = (Zeroizing::new(token.to_string()), row.user.clone(), source.clone(), self.timer.now_ms());
         let refusal = Refusal::default();
         let kept = refusal.clone();
-        self.db
-            .system_write(vec![Op::Update { collection: crate::ops::users()?, id: row.user.into(), set }], move |tx| {
+        let first = disabled_check(&refusal, &user);
+        let (_, old) = self
+            .db
+            .system_write_checked(first, vec![Op::Update { collection: crate::ops::users()?, id: row.user.into(), set }], move |tx| {
                 let used = mail_tokens::consume(tx, MailTokenKind::EmailChange, &token, now).map_err(|error| kept.refuse(error))?;
                 if used.user != user || address_taken(tx, &new, &user)? {
                     return Err(kept.refuse(invalid_token()));
@@ -865,6 +890,8 @@ impl Auth {
                 let old: Option<String> =
                     tx.query_row("SELECT email FROM _credentials WHERE user = ?1", [&user], |row| row.get(0)).optional()?.flatten();
                 tx.execute("UPDATE _credentials SET email = ?1 WHERE user = ?2", params![new, user])?;
+                // The tokens of the old address go (review 22, items 1 and 2).
+                mail_tokens::revoke_all(tx, &user)?;
                 let fields = EventFields {
                     at: now,
                     user: Some(&user),
@@ -874,9 +901,14 @@ impl Auth {
                     source: &source,
                     detail: json!({"old": old, "new": new}),
                 };
-                record_in(tx, "email.changed", fields)
+                record_in(tx, "email.changed", fields)?;
+                Ok(old)
             })
             .map_err(|error| token_write_error(&refusal, error))?;
+        // The old address learns that the change is done (review 22, item 8).
+        if let Some(old) = old {
+            self.send_mail(self.notice_mail(MailKind::EmailChanged, &old));
+        }
         Ok(())
     }
 }
