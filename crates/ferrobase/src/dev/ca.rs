@@ -3,10 +3,12 @@
 //! One CA for each user of the machine, in [`ca_dir`]: `ca.pem` (the certificate) and `ca.key` (its key). The directory
 //! has the mode 0700 and the key file 0600, and the user owns both; a symbolic link is refused. The CA is made on first
 //! use, in a temporary directory beside its place, and then moved there with one rename, so that no reader sees half a
-//! CA and two processes cannot make two CAs.
+//! CA and two processes cannot make two CAs. A temporary directory that an interrupted creation left is removed at the
+//! next load (only a directory of this user with the mode 0700).
 //!
 //! The name constraints of the CA (critical) permit only `localhost`, the names below `local`, and the loopback,
-//! private and link-local address ranges: a certificate that the CA signs for a public name does not verify. The CA
+//! private and link-local address ranges: a certificate that the CA signs for a public name does not verify, and
+//! [`DevCa::server_certificate`] refuses such a name before it signs. The CA
 //! signs only the server certificates of the dev server, which stay in memory. No key is written to a log or an error.
 use std::fmt;
 use std::fs;
@@ -88,6 +90,12 @@ pub enum CaError {
     /// The certificate could not be made.
     #[error("cannot make a certificate: {0}")]
     Make(String),
+    /// A name of a server certificate is outside the name constraints of the CA: a client would refuse the
+    /// certificate.
+    #[error(
+        "the development CA cannot sign a certificate for {0}: it signs only localhost, the names below .local, and the loopback, private and link-local addresses"
+    )]
+    NotPermitted(String),
 }
 
 /// The CA of this user.
@@ -112,11 +120,17 @@ impl DevCa {
     /// # Errors
     /// Each error of [`DevCa::load`]; a damaged CA is an error and is not replaced. An I/O error when the CA is made.
     pub fn load_or_create(dir: &Path, now: OffsetDateTime) -> Result<DevCa, CaError> {
-        if let Some(ca) = Self::load(dir, now)? {
-            return Ok(ca);
-        }
-        create(dir, now)?;
-        Self::load(dir, now)?.ok_or_else(|| unreadable(dir, "the new CA is not in the directory"))
+        let ca = match Self::load(dir, now)? {
+            Some(ca) => ca,
+            None => {
+                create(dir, now)?;
+                Self::load(dir, now)?.ok_or_else(|| unreadable(dir, "the new CA is not in the directory"))?
+            }
+        };
+        // Only now that the CA is in its place: a creation of another process that this removes ends in `create` as a
+        // lost race, and its `load` reads the CA that is in the place.
+        remove_stale_temporaries(dir);
+        Ok(ca)
     }
 
     /// Reads the CA of `dir`; `Ok(None)` when the directory does not exist or has no file of a CA.
@@ -182,8 +196,20 @@ impl DevCa {
     /// The chain is the server certificate and then the CA. Nothing is written.
     ///
     /// # Errors
-    /// A DNS name that a certificate cannot hold, or a failure of the key generation or of the signature.
+    /// A name outside the name constraints of the CA (`NotPermitted`), a DNS name that a certificate cannot hold, or a
+    /// failure of the key generation or of the signature.
     pub fn server_certificate(&self, names: &[ServerName], now: OffsetDateTime) -> Result<ServerCertificate, CaError> {
+        if let Some(name) = names.iter().find(|name| !permitted(name)) {
+            return Err(CaError::NotPermitted(match name {
+                ServerName::Dns(dns) => dns.clone(),
+                ServerName::Ip(ip) => ip.to_string(),
+            }));
+        }
+        self.sign(names, now)
+    }
+
+    /// Signs a server certificate for `names` with no check of the names.
+    fn sign(&self, names: &[ServerName], now: OffsetDateTime) -> Result<ServerCertificate, CaError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(make)?;
         let mut params = CertificateParams::default();
         params.distinguished_name = distinguished_name("ferrobase dev server");
@@ -266,6 +292,78 @@ pub fn server_names(lan: Option<IpAddr>) -> Vec<ServerName> {
         names.push(lan);
     }
     names
+}
+
+/// Whether the name constraints of the CA permit `name`: a DNS name that is a permitted name or a name below one (any
+/// case), or an address in a permitted range of its own family.
+fn permitted(name: &ServerName) -> bool {
+    match name {
+        ServerName::Dns(dns) => {
+            let dns = dns.to_ascii_lowercase();
+            PERMITTED_DNS
+                .iter()
+                .any(|base| dns == *base || dns.strip_suffix(base).is_some_and(|head| head.len() > 1 && head.ends_with('.')))
+        }
+        ServerName::Ip(ip) => PERMITTED_IPS.iter().any(|(base, prefix)| in_range(*ip, *base, *prefix)),
+    }
+}
+
+/// Whether `ip` is in `base/prefix` (the same family only).
+fn in_range(ip: IpAddr, base: IpAddr, prefix: u8) -> bool {
+    match (ip, base) {
+        (IpAddr::V4(ip), IpAddr::V4(base)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(ip) & mask == u32::from(base) & mask
+        }
+        (IpAddr::V6(ip), IpAddr::V6(base)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            u128::from(ip) & mask == u128::from(base) & mask
+        }
+        _ => false,
+    }
+}
+
+/// Removes the temporary directories that an interrupted [`create`] left beside `dir` (`.<name>.<16 hex>.tmp`): each
+/// holds the key of a CA that is not used. Only a directory (not a link) that this user owns with the mode 0700 is
+/// removed, so no directory of another user or program is touched. A failure is a warning: the CA is good.
+fn remove_stale_temporaries(dir: &Path) {
+    let (Some(name), Some(parent)) = (dir.file_name(), dir.parent()) else { return };
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let prefix = format!(".{}.", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(random) = file_name.to_str().and_then(|text| text.strip_prefix(&prefix)).and_then(|rest| rest.strip_suffix(".tmp")) else {
+            continue;
+        };
+        if random.len() != 16 || !random.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.file_type().is_symlink() || !meta.is_dir() || !private_to_user(&meta) {
+            continue;
+        }
+        // `remove_dir_all` does not follow a link that takes the place of the directory after the check.
+        match fs::remove_dir_all(&path) {
+            Ok(()) => tracing::info!("removed a temporary directory of an interrupted creation of the development CA: {}", path.display()),
+            Err(error) => tracing::warn!(%error, "cannot remove the temporary directory {}", path.display()),
+        }
+    }
+}
+
+/// Unix: this user owns it and its mode is 0700. Elsewhere: never (nothing is removed).
+fn private_to_user(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == nix::unistd::getuid().as_raw() && meta.mode() & 0o777 == 0o700
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 fn unreadable(dir: &Path, why: &str) -> CaError {
@@ -548,13 +646,116 @@ mod tests {
             ("8.8.8.8", ServerName::Ip("8.8.8.8".parse().unwrap())),
             ("2001:4860:4860::8888", ServerName::Ip("2001:4860:4860::8888".parse().unwrap())),
         ];
+        // The test signs these with the CA key and no check of the names (`server_certificate` refuses them).
         for (text, name) in public {
-            let cert = ca.server_certificate(&[name], now()).unwrap();
+            let cert = ca.sign(&[name], now()).unwrap();
             assert_eq!(verify(&ca, &cert, text, at), Err(webpki::Error::NameConstraintViolation), "{text} must not verify");
         }
         // A public name beside a permitted one: the whole certificate is refused, also for the permitted name.
-        let mixed = ca.server_certificate(&[ServerName::Dns("localhost".into()), ServerName::Dns("example.com".into())], now()).unwrap();
+        let mixed = ca.sign(&[ServerName::Dns("localhost".into()), ServerName::Dns("example.com".into())], now()).unwrap();
         assert_eq!(verify(&ca, &mixed, "localhost", at), Err(webpki::Error::NameConstraintViolation));
+    }
+
+    /// Ruling into Task 32: `server_certificate` refuses a name that the name constraints do not permit, so that
+    /// `dev --tls` stops at start with a clear message, not with a TLS error on the client. Each name that it accepts
+    /// verifies.
+    #[test]
+    fn server_certificate_refuses_a_name_outside_the_constraints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, ca) = ca_in(&tmp);
+        let dns = |text: &str| ServerName::Dns(text.to_string());
+        let ip = |text: &str| ServerName::Ip(text.parse().unwrap());
+        let refused = [
+            ("example.com", dns("example.com")),
+            ("localhost.evil.com", dns("localhost.evil.com")),
+            ("notlocal", dns("notlocal")),
+            ("evil-localhost", dns("evil-localhost")),
+            ("8.8.8.8", ip("8.8.8.8")),
+            ("11.0.0.1", ip("11.0.0.1")),
+            ("172.32.0.1", ip("172.32.0.1")),
+            ("192.169.0.1", ip("192.169.0.1")),
+            ("2001:4860:4860::8888", ip("2001:4860:4860::8888")),
+            ("::ffff:192.168.1.20", ip("::ffff:192.168.1.20")),
+            ("0.0.0.0", ip("0.0.0.0")),
+        ];
+        for (text, name) in refused {
+            match ca.server_certificate(&[dns("localhost"), name], now()) {
+                Err(error @ CaError::NotPermitted(_)) => assert!(error.to_string().contains(text), "{error}"),
+                other => panic!("{text} must be refused, got {:?}", other.map(|_| "a certificate")),
+            }
+        }
+        let accepted = [
+            ("localhost", dns("localhost")),
+            ("LocalHost", dns("LocalHost")),
+            ("dev.local", dns("dev.local")),
+            ("a.localhost", dns("a.localhost")),
+            ("127.8.9.10", ip("127.8.9.10")),
+            ("10.1.2.3", ip("10.1.2.3")),
+            ("172.31.255.255", ip("172.31.255.255")),
+            ("192.168.1.20", ip("192.168.1.20")),
+            ("169.254.1.1", ip("169.254.1.1")),
+            ("::1", ip("::1")),
+            ("fd00::7", ip("fd00::7")),
+            ("fe80::7", ip("fe80::7")),
+        ];
+        for (text, name) in accepted {
+            let cert = ca.server_certificate(&[name], now()).unwrap_or_else(|error| panic!("{text}: {error}"));
+            assert_eq!(verify(&ca, &cert, &text.to_ascii_lowercase(), now()), Ok(()), "{text}");
+        }
+    }
+
+    /// Ruling into Task 32: a start removes the temporary directories that an interrupted creation of the CA left
+    /// beside it (`.<name>.<16 hex>.tmp`), but only a directory of this user with the mode 0700 that is not a link.
+    #[cfg(unix)]
+    #[test]
+    fn the_stale_temporary_directories_of_this_user_are_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dev-ca");
+        let made = |name: &str, mode: u32| {
+            let path = tmp.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("ca.key"), "a key").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // Stale: the form of `create`, of this user, 0700.
+        made(".dev-ca.0123456789abcdef.tmp", 0o700);
+        made(".dev-ca.fedcba9876543210.tmp", 0o700);
+        // Kept: another mode, another name, another form.
+        made(".dev-ca.1111111111111111.tmp", 0o755);
+        made(".other.2222222222222222.tmp", 0o700);
+        made(".dev-ca.33.tmp", 0o700);
+        made(".dev-ca.ABCDEF0123456789.tmp", 0o700);
+        made("dev-ca.4444444444444444.tmp", 0o700);
+        std::fs::write(tmp.path().join(".dev-ca.5555555555555555.tmp"), "a file").unwrap();
+        // A link of the right name to a private directory: the link and its target stay.
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(target.join("keep"), "x").unwrap();
+        std::os::unix::fs::symlink(&target, tmp.path().join(".dev-ca.6666666666666666.tmp")).unwrap();
+
+        DevCa::load_or_create(&dir, now()).unwrap();
+        let want: BTreeSet<String> = [
+            "dev-ca",
+            ".dev-ca.1111111111111111.tmp",
+            ".other.2222222222222222.tmp",
+            ".dev-ca.33.tmp",
+            ".dev-ca.ABCDEF0123456789.tmp",
+            "dev-ca.4444444444444444.tmp",
+            ".dev-ca.5555555555555555.tmp",
+            "target",
+            ".dev-ca.6666666666666666.tmp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(listing(tmp.path()), want);
+        assert_eq!(listing(&target), BTreeSet::from(["keep".to_string()]));
+        // A second start with a CA that exists removes a stale directory too.
+        made(".dev-ca.0123456789abcdef.tmp", 0o700);
+        DevCa::load_or_create(&dir, now()).unwrap();
+        assert_eq!(listing(tmp.path()), want);
     }
 
     #[cfg(unix)]
