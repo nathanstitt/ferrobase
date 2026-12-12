@@ -1,8 +1,9 @@
 //! A test OIDC provider in the process (feature `test-support`; plan Task 32): an HTTP server on 127.0.0.1 with a
 //! discovery document and a key set, and Ed25519 signing keys that the test holds. Some paths break a rule of spec
-//! 20.3 on purpose: a redirect, a body of more than 1 MiB, an answer that never comes. Task 34 adds GitHub-like
-//! endpoints, and Task 33 the authorization and token endpoints of a flow. Each helper panics when a part does not
-//! work: it is a test helper.
+//! 20.3 on purpose: a redirect, a body of more than 1 MiB, an answer that never comes. It has the authorization and
+//! token endpoints of an OIDC flow, and GitHub-like endpoints (`/login/oauth/authorize`, `/login/oauth/access_token`,
+//! `/user`). [`TestEcKey`] is a key as Apple gives a team. Each helper panics when a part does not work: it is a test
+//! helper.
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -25,7 +26,10 @@ use jsonwebtoken::{
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use crate::oidc::client::{BODY_LIMIT, ProviderHttp};
+use crate::oidc::{
+    client::{BODY_LIMIT, ProviderHttp},
+    github::GithubEndpoints,
+};
 
 /// The PKCS #8 v1 header of an Ed25519 private key (RFC 8410), before the 32 bytes of the seed.
 const ED25519_PKCS8_HEADER: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
@@ -90,6 +94,60 @@ impl TestKey {
     }
 }
 
+/// The PKCS #8 v1 header of an EC P-256 private key (RFC 5915, RFC 5208) with no public key, before the 32 bytes of
+/// the private scalar: the form of Apple's `.p8` key.
+const P256_PKCS8_HEADER: [u8; 35] = [
+    0x30, 0x41, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+    0x3d, 0x03, 0x01, 0x07, 0x04, 0x27, 0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
+];
+
+/// An EC P-256 key of a test, as Apple gives a team's key (a `.p8` file).
+pub struct TestEcKey {
+    der: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for TestEcKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestEcKey").finish_non_exhaustive()
+    }
+}
+
+impl Default for TestEcKey {
+    fn default() -> TestEcKey {
+        TestEcKey::new()
+    }
+}
+
+impl TestEcKey {
+    /// A new random key. 32 random bytes are a valid scalar of P-256 but with a chance of about 2^-32.
+    #[must_use]
+    pub fn new() -> TestEcKey {
+        let scalar = Zeroizing::new(crate::random::bytes::<32>().expect("random bytes"));
+        let mut der = Zeroizing::new(P256_PKCS8_HEADER.to_vec());
+        der.extend_from_slice(scalar.as_slice());
+        TestEcKey { der }
+    }
+
+    /// The PEM text of the key, in lines of 64 characters, as in a `.p8` file.
+    #[must_use]
+    pub fn pem(&self) -> Zeroizing<String> {
+        let body = Zeroizing::new(data_encoding::BASE64.encode(&self.der));
+        let mut pem = Zeroizing::new(String::from("-----BEGIN PRIVATE KEY-----\n"));
+        for line in body.as_bytes().chunks(64) {
+            pem.push_str(&String::from_utf8_lossy(line));
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        pem
+    }
+
+    /// The public JWK of the key, for a check of a signature.
+    #[must_use]
+    pub fn jwk(&self) -> Jwk {
+        Jwk::from_encoding_key(&EncodingKey::from_ec_der(&self.der), Algorithm::ES256).expect("a JWK")
+    }
+}
+
 /// What the test changes, and the requests that came.
 struct ProviderState {
     issuer: String,
@@ -110,6 +168,12 @@ struct ProviderState {
     grants: Mutex<HashMap<String, Grant>>,
     /// The clock of the times of an ID token: the server's clock, after [`TestProvider::use_clock`].
     clock: Mutex<Option<Arc<dyn Clock>>>,
+    /// The client secret of each request of `/token`, in order.
+    token_secrets: Mutex<Vec<String>>,
+    /// The answer of the GitHub-like `/user`.
+    github_user: Mutex<Value>,
+    /// The access tokens that the GitHub-like `/login/oauth/access_token` gave, in order.
+    github_tokens: Mutex<Vec<String>>,
 }
 
 /// What `/authorize` gave a code for.
@@ -160,6 +224,9 @@ impl TestProvider {
             authorize_queries: Mutex::default(),
             grants: Mutex::default(),
             clock: Mutex::default(),
+            token_secrets: Mutex::default(),
+            github_user: Mutex::new(json!({"id": 1, "login": "octocat"})),
+            github_tokens: Mutex::default(),
         });
         let app = Router::new().fallback(answer).with_state(state.clone());
         let task = tokio::spawn(async move {
@@ -174,10 +241,34 @@ impl TestProvider {
         self.state.issuer.clone()
     }
 
-    /// A client of the provider requests that also reaches this provider's plain HTTP origin.
+    /// A client of the provider requests that also reaches this provider's plain HTTP origin, and that sends the
+    /// requests of a `github` provider to this provider's GitHub-like endpoints.
     #[must_use]
     pub fn http(&self, timer: Arc<dyn Timer>) -> ProviderHttp {
-        ProviderHttp::new(timer, Some(&self.state.issuer)).expect("a client")
+        let issuer = &self.state.issuer;
+        let github = GithubEndpoints {
+            authorize: format!("{issuer}/login/oauth/authorize"),
+            token: format!("{issuer}/login/oauth/access_token"),
+            user: format!("{issuer}/user"),
+        };
+        ProviderHttp::new(timer, Some(issuer)).expect("a client").with_github(github)
+    }
+
+    /// The answer of the GitHub-like `/user` from now on (any JSON, so a test can send a wrong `id`).
+    pub fn set_github_user(&self, user: Value) {
+        *self.state.github_user.lock().unwrap_or_else(PoisonError::into_inner) = user;
+    }
+
+    /// The access tokens that the GitHub-like token endpoint gave so far.
+    #[must_use]
+    pub fn github_tokens(&self) -> Vec<String> {
+        self.state.github_tokens.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The client secret of each request of the OIDC `/token` so far.
+    #[must_use]
+    pub fn token_secrets(&self) -> Vec<String> {
+        self.state.token_secrets.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// The `issuer` that the discovery document names from now on.
@@ -298,14 +389,21 @@ fn token(state: &ProviderState, headers: &HeaderMap, body: &[u8]) -> Response {
     };
     let verifier = form.get("code_verifier").cloned().unwrap_or_default();
     let challenge = data_encoding::BASE64URL_NOPAD.encode(&crate::random::sha256(&verifier));
-    let basic_client = headers
+    let basic = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Basic "))
         .and_then(|value| data_encoding::BASE64.decode(value.as_bytes()).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.split_once(':').map(|(id, _)| pairs(&format!("id={id}")).remove("id").unwrap_or_default()));
-    let client = basic_client.or_else(|| form.get("client_id").cloned());
+        .and_then(|text| {
+            text.split_once(':').map(|(id, secret)| {
+                let decode = |text: &str| pairs(&format!("v={text}")).remove("v").unwrap_or_default();
+                (decode(id), decode(secret))
+            })
+        });
+    let secret = basic.as_ref().map(|(_, secret)| secret.clone()).or_else(|| form.get("client_secret").cloned()).unwrap_or_default();
+    state.token_secrets.lock().unwrap_or_else(PoisonError::into_inner).push(secret);
+    let client = basic.map(|(id, _)| id).or_else(|| form.get("client_id").cloned());
     if form.get("grant_type").map(String::as_str) != Some("authorization_code")
         || form.get("redirect_uri") != Some(&grant.redirect_uri)
         || challenge != grant.challenge
@@ -331,6 +429,59 @@ fn token(state: &ProviderState, headers: &HeaderMap, body: &[u8]) -> Response {
         .into_response()
 }
 
+/// The GitHub-like `/login/oauth/authorize`: a redirect to `redirect_uri` with a code and the `state`, and no `iss`
+/// (GitHub sends none).
+fn github_authorize(state: &ProviderState, query: &str) -> Response {
+    let query = pairs(query);
+    state.authorize_queries.lock().unwrap_or_else(PoisonError::into_inner).push(query.clone());
+    let field = |name: &str| query.get(name).cloned();
+    let (Some(client_id), Some(redirect_uri), Some(challenge), Some(flow_state)) =
+        (field("client_id"), field("redirect_uri"), field("code_challenge"), field("state"))
+    else {
+        return oauth_error("invalid_request");
+    };
+    let code = data_encoding::BASE64URL_NOPAD.encode(&crate::random::bytes::<16>().expect("random bytes"));
+    let mut back = url::Url::parse(&redirect_uri).expect("the redirect URI is a URL");
+    back.query_pairs_mut().append_pair("code", &code).append_pair("state", &flow_state);
+    let grant = Grant { client_id, redirect_uri, nonce: String::new(), challenge, subject: String::new(), claims: Value::Null };
+    state.grants.lock().unwrap_or_else(PoisonError::into_inner).insert(code, grant);
+    (StatusCode::FOUND, [(header::LOCATION, back.to_string())]).into_response()
+}
+
+/// The GitHub-like `/login/oauth/access_token`: a code of `/login/oauth/authorize`, one time, with its `redirect_uri`,
+/// its PKCE verifier, the client id and a client secret in the form, gives an access token. As GitHub, a refusal is a
+/// 200 answer with `error`.
+fn github_token(state: &ProviderState, body: &[u8]) -> Response {
+    let form = pairs(&String::from_utf8_lossy(body));
+    let refused = || Json(json!({"error": "bad_verification_code"})).into_response();
+    let Some(grant) = form.get("code").and_then(|code| state.grants.lock().unwrap_or_else(PoisonError::into_inner).remove(code)) else {
+        return refused();
+    };
+    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+    let challenge = data_encoding::BASE64URL_NOPAD.encode(&crate::random::sha256(&verifier));
+    if form.get("redirect_uri") != Some(&grant.redirect_uri)
+        || challenge != grant.challenge
+        || form.get("client_id") != Some(&grant.client_id)
+        || form.get("client_secret").is_none_or(String::is_empty)
+    {
+        return refused();
+    }
+    let token = format!("MARKgho_{}", data_encoding::HEXLOWER.encode(&crate::random::bytes::<16>().expect("random bytes")));
+    state.github_tokens.lock().unwrap_or_else(PoisonError::into_inner).push(token.clone());
+    Json(json!({"access_token": token, "token_type": "bearer", "scope": ""})).into_response()
+}
+
+/// The GitHub-like `/user`: with a `User-Agent` (GitHub refuses a request with none) and the bearer of an access token
+/// that the token endpoint gave, the answer of [`TestProvider::set_github_user`].
+fn github_user(state: &ProviderState, headers: &HeaderMap) -> Response {
+    let bearer = headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()).and_then(|value| value.strip_prefix("Bearer "));
+    let known = bearer.is_some_and(|token| state.github_tokens.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|t| t == token));
+    if !known || !headers.contains_key(header::USER_AGENT) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(state.github_user.lock().unwrap_or_else(PoisonError::into_inner).clone()).into_response()
+}
+
 /// Each path of the provider.
 async fn answer(State(state): State<Arc<ProviderState>>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let path = uri.path().to_string();
@@ -339,6 +490,9 @@ async fn answer(State(state): State<Arc<ProviderState>>, uri: Uri, headers: Head
     match path.as_str() {
         "/authorize" => authorize(&state, uri.query().unwrap_or_default()),
         "/token" => token(&state, &headers, &body),
+        "/login/oauth/authorize" => github_authorize(&state, uri.query().unwrap_or_default()),
+        "/login/oauth/access_token" => github_token(&state, &body),
+        "/user" => github_user(&state, &headers),
         "/.well-known/openid-configuration" => {
             let claim = state.issuer_claim.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let algs = state.algs.lock().unwrap_or_else(PoisonError::into_inner).clone();

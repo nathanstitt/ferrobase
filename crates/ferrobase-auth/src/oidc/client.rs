@@ -11,7 +11,7 @@ use ferrobase_sync::time::Timer;
 use serde_json::Value;
 use url::Url;
 
-use super::{JwkSet, discovery::Metadata, provider_failed};
+use super::{JwkSet, discovery::Metadata, github::GithubEndpoints, provider_failed};
 use crate::{AuthError, AuthResult};
 
 /// The time limit of one request to a provider, from the start to the last byte of the body.
@@ -19,6 +19,9 @@ pub const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 
 /// The most bytes of the body of an answer of a provider.
 pub const BODY_LIMIT: usize = 1024 * 1024;
+
+/// The `User-Agent` of each request to a provider.
+const USER_AGENT: &str = "ferrobase";
 
 /// A discovery document and when it was read (spec 20.3: kept 1 hour).
 pub(crate) struct CachedMetadata {
@@ -42,6 +45,8 @@ pub struct ProviderHttp {
     pub(crate) keys: Mutex<HashMap<String, CachedKeys>>,
     /// One lock for each key set: one read of it at a time; the others wait and take its result (review 32, item 3).
     pub(crate) key_reads: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The endpoints of a `github` provider: the fixed ones of spec 20.1, except in the tests.
+    github: GithubEndpoints,
 }
 
 impl std::fmt::Debug for ProviderHttp {
@@ -60,6 +65,8 @@ impl ProviderHttp {
     pub fn new(timer: Arc<dyn Timer>, http_origin: Option<&str>) -> AuthResult<ProviderHttp> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            // GitHub's API refuses a request with no User-Agent.
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|error| AuthError::storage(format!("the HTTPS client of the providers cannot be made: {error}")))?;
         let http_origin = match http_origin {
@@ -68,7 +75,29 @@ impl ProviderHttp {
             ),
             None => None,
         };
-        Ok(ProviderHttp { client, http_origin, timer, documents: Mutex::default(), keys: Mutex::default(), key_reads: Mutex::default() })
+        Ok(ProviderHttp {
+            client,
+            http_origin,
+            timer,
+            documents: Mutex::default(),
+            keys: Mutex::default(),
+            key_reads: Mutex::default(),
+            github: GithubEndpoints::default(),
+        })
+    }
+
+    /// The tests: this client sends the requests of a `github` provider to `endpoints` (the test provider's).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_github(mut self, endpoints: GithubEndpoints) -> ProviderHttp {
+        self.github = endpoints;
+        self
+    }
+
+    /// The endpoints of a `github` provider.
+    #[must_use]
+    pub fn github(&self) -> &GithubEndpoints {
+        &self.github
     }
 
     /// True when a request may go to `url`: HTTPS with a host, or plain HTTP of the one allowed origin.
@@ -105,6 +134,20 @@ impl ProviderHttp {
         let url = self.checked_url(url)?;
         let request = self.client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json");
         self.json_of(request, &url).await
+    }
+
+    /// GET of `url` with the access token `token` as the bearer (a user-info call, such as GitHub's): the body as JSON,
+    /// with the rules of [`ProviderHttp::get_json`]. The token is in no log line.
+    ///
+    /// # Errors
+    ///
+    /// `provider_error` (the log has the detail, never the token).
+    pub async fn get_json_bearer(&self, url: &Url, token: &str) -> AuthResult<Value> {
+        if !self.allows(url) {
+            return Err(provider_failed(format!("{url} is not an https URL: a request to a provider is HTTPS only")));
+        }
+        let request = self.client.get(url.clone()).header(reqwest::header::ACCEPT, "application/json").bearer_auth(token);
+        self.json_of(request, url).await
     }
 
     /// POST of the form `form` to `url` (a token request, RFC 6749 section 4.1.3): the body as JSON, with the rules of

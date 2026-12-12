@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::{discovery::discover, id_token::ALGORITHMS, provider_failed};
+use super::{apple, discovery::discover, id_token::ALGORITHMS, provider_failed};
 use crate::{
     AuthError, AuthResult,
     events::Source,
@@ -44,7 +44,7 @@ const MICROSOFT_NO_TENANT: [&str; 3] = ["common", "organizations", "consumers"];
 pub enum ProviderKind {
     /// A generic OIDC provider with discovery.
     Oidc,
-    /// GitHub, a plain OAuth2 provider with its own user-info call (Task 34).
+    /// GitHub, a plain OAuth2 provider with its own user-info call ([`super::github`]).
     Github,
 }
 
@@ -87,7 +87,8 @@ pub struct Provider {
     pub enabled: bool,
 }
 
-/// The Apple fields of a provider row (spec 20.1; Task 34 signs the client secret with them).
+/// The Apple fields of a provider row (spec 20.1): the server signs the client secret with them ([`apple::client_secret`]).
+/// A row with them has the scope `openid` only, and its secret is the team's key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AppleFields {
@@ -335,7 +336,8 @@ impl Auth {
             let refusal = Refusal::default();
             let kept = refusal.clone();
             let now = service.timer.now_ms();
-            let env_secret = service.settings.provider_secrets.get(&checked.id).is_some();
+            let env_value = service.settings.provider_secrets.get(&checked.id).cloned();
+            let env_secret = env_value.is_some();
             let written = service.db.system_write(Vec::new(), move |tx| {
                 let actor = actor_in(tx, &actor, now).map_err(|error| kept.refuse(error))?;
                 superuser_only(&actor).map_err(|error| kept.refuse(error))?;
@@ -369,6 +371,17 @@ impl Auth {
                 let apple = apple.or_else(|| same_kind.and_then(|stored| stored.apple.clone()));
                 let enabled = enabled.or_else(|| existing.as_ref().map(|stored| stored.enabled)).unwrap_or(true);
                 let name = name.or_else(|| existing.map(|stored| stored.name)).unwrap_or_else(|| id.clone());
+                if let Some(apple) = &apple {
+                    // Apple sends the code in the query only for the scope `openid` (spec 20.1).
+                    if scopes != "openid" {
+                        return Err(kept.refuse(invalid("the scope of an Apple provider is openid only")));
+                    }
+                    // The secret of an Apple row is the team's key: it must sign (the variable of the environment wins).
+                    if let Some(key) = env_value.as_ref().or(secret.as_ref()) {
+                        let fields: AppleFields = serde_json::from_str(apple).map_err(|error| kept.refuse(storage(error)))?;
+                        apple::client_secret(&fields.team_id, &fields.key_id, &client_id, key, now).map_err(|error| kept.refuse(error))?;
+                    }
+                }
                 // A change of a provider ends its open flows (review 32, item 2): a flow keeps the old row's values.
                 tx.execute("DELETE FROM _oauth_flows WHERE provider = ?1", [&id])?;
                 // Sealed on the writer with the key of this moment (plan Correction 22): a rotation cannot miss it.
@@ -483,6 +496,20 @@ impl Auth {
             .filter(|provider| provider.enabled)
             .map(|provider| ProviderView { id: provider.id, kind: provider.kind.text().to_string(), name: provider.name })
             .collect())
+    }
+
+    /// The Apple fields of the provider `id`; `None` for a provider that is not Apple, or no row.
+    ///
+    /// # Errors
+    ///
+    /// `storage`.
+    pub fn provider_apple(&self, id: &str) -> AuthResult<Option<AppleFields>> {
+        let key = id.to_string();
+        let text: Option<Option<String>> = self
+            .db
+            .auth_read(move |conn| conn.query_row("SELECT apple FROM _oauth_providers WHERE id = ?1", [key], |row| row.get(0)).optional())
+            .map_err(storage)?;
+        text.flatten().map(|text| serde_json::from_str(&text).map_err(storage)).transpose()
     }
 
     /// The client secret of the provider `id`: the variable of the environment, else the stored one.

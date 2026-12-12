@@ -1,8 +1,11 @@
 //! Sign-in with an external provider (spec 20): the HTTPS client of the provider requests, OIDC discovery and the keys
-//! of a provider, the checks of an ID token, the provider rows of R51 to R53, and the flow of R34 to R38.
+//! of a provider, the checks of an ID token, the provider rows of R51 to R53, the flow of R34 to R38, GitHub as a plain
+//! OAuth2 provider, and Apple's client secret.
+pub mod apple;
 pub mod client;
 pub mod discovery;
 pub mod flow;
+pub mod github;
 pub mod id_token;
 pub mod providers;
 

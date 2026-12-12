@@ -606,3 +606,29 @@ fn env_file_is_checked_on_the_open_file() {
     let error = envfile::read(&linked, &app, None).expect_err("a hard link of a file of the app was taken");
     assert!(error.message.contains(&linked.display().to_string()) && error.message.contains("link"), "{}", error.message);
 }
+
+/// Spec 20.1 (plan Task 34): the `.env` file has one line for each value, so Apple's key (the secret of an Apple
+/// provider) is on one line with `\n` escapes. It is read as it is, with its `=` padding, and it signs a client secret.
+#[test]
+fn apple_key_on_one_line_of_the_env_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (app, data) = (dir.path().join("app"), dir.path().join("data"));
+    for each in [&app, &data] {
+        std::fs::create_dir(each).expect("mkdir");
+    }
+    let key = ferrobase_auth::test_provider::TestEcKey::new();
+    let one_line = key.pem().replace('\n', "\\n");
+    let file = data.join(".env");
+    write(&file, &format!("FERROBASE_AUTH_PROVIDER_APPLE_CLIENT_SECRET=\"{one_line}\"\n"), 0o600);
+    let read = envfile::read(&file, &app, None).expect("the file is read");
+    let settings = load(&Sources {
+        flags: flags(&[("http.publicUrl", PUBLIC)]),
+        env: EnvValues::new(BTreeMap::new(), read),
+        package_json: Value::Null,
+    });
+    let secret = settings.provider_secrets.get("apple").expect("the secret of the provider apple");
+    assert_eq!(secret.as_str(), one_line, "the value as it is in the file");
+    let signed = ferrobase_auth::oidc::apple::client_secret("TEAM123456", "KEY7654321", "com.example.app.web", secret, 1_700_000_000_000)
+        .expect("the key of one line signs");
+    assert_eq!(signed.split('.').count(), 3);
+}

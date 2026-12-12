@@ -535,6 +535,19 @@ impl TestAuth {
         assert_eq!(answer["ok"], true, "the provider row: {answer}");
     }
 
+    /// The `github` provider row `id` (through the control socket), with the client id `client-<id>`. The requests go
+    /// to the GitHub-like endpoints of the test provider of [`TestAuth::use_test_provider`].
+    ///
+    /// # Panics
+    ///
+    /// When the row is not stored.
+    pub async fn github_provider(&self, id: &str) {
+        let args =
+            json!({"id": id, "kind": "github", "name": id, "clientId": format!("client-{id}"), "clientSecret": "a test client secret"});
+        let answer = self.control(&json!({"v": 1, "op": "provider.set", "args": args})).await;
+        assert_eq!(answer["ok"], true, "the provider row: {answer}");
+    }
+
     /// A whole provider flow in a new [`Browser`](crate::test_provider::Browser) with a new PKCE pair: R34 (the body
     /// `{provider, purpose, clientChallenge}` and the fields of `start`, with `bearer`), R35, the provider, R36, and R37
     /// (the body `{code, clientVerifier}` and the fields of `exchange`, with `bearer`). The answer of R37.

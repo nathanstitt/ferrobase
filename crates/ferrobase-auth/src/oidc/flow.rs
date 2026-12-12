@@ -17,8 +17,10 @@ use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use super::{
+    apple,
     client::ProviderHttp,
     discovery::{Metadata, discover, jwks},
+    github::GitHub,
     id_token::{Expected, verify},
     provider_failed,
     providers::{Provider, ProviderKind, is_provider_id},
@@ -220,8 +222,8 @@ pub enum Exchanged {
 /// The future of [`IdentitySource::identity`].
 pub type IdentityFuture<'a> = Pin<Box<dyn Future<Output = AuthResult<ProviderIdentity>> + Send + 'a>>;
 
-/// The code of one kind of provider: where the browser goes, and how the redirect gives an identity. `Oidc` here;
-/// Task 34 adds GitHub.
+/// The code of one kind of provider: where the browser goes, and how the redirect gives an identity: [`Oidc`], and
+/// [`GitHub`].
 pub trait IdentitySource: Send + Sync {
     /// The URL of the provider for `flow`, with `redirect_uri`.
     ///
@@ -251,7 +253,7 @@ impl Clock for At {
 }
 
 /// The base64url of the SHA-256 of `text`: the S256 challenge of a PKCE verifier (RFC 7636).
-fn s256(text: &str) -> String {
+pub(crate) fn s256(text: &str) -> String {
     BASE64URL_NOPAD.encode(&random::sha256(text))
 }
 
@@ -438,10 +440,23 @@ impl Auth {
                 let http = self.provider_http()?;
                 let metadata = discover(&http, &provider.issuer, self.timer.as_ref()).await?;
                 let id = provider.id.clone();
-                let secret = self.blocking(move |auth| auth.provider_secret(&id)).await?;
+                let (secret, apple) = self.blocking(move |auth| Ok((auth.provider_secret(&id)?, auth.provider_apple(&id)?))).await?;
+                // Apple: the stored secret is the team's key, and the client secret is a JWT signed with it (spec 20.1).
+                let secret = match apple {
+                    Some(fields) => {
+                        apple::client_secret(&fields.team_id, &fields.key_id, &provider.client_id, &secret, self.timer.now_ms())
+                            .map_err(|_| provider_failed(format!("the key of the Apple provider {} does not sign", provider.id)))?
+                    }
+                    None => secret,
+                };
                 Ok(Box::new(Oidc { metadata, secret, redirect_uri: self.redirect_uri() }))
             }
-            ProviderKind::Github => Err(AuthError::new("not_configured", 503, "a github sign-in is not built in this version")),
+            ProviderKind::Github => {
+                let http = self.provider_http()?;
+                let id = provider.id.clone();
+                let secret = self.blocking(move |auth| auth.provider_secret(&id)).await?;
+                Ok(Box::new(GitHub::new(http.github().clone(), secret, self.redirect_uri())))
+            }
         }
     }
 
