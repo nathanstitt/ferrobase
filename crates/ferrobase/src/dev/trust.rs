@@ -1,6 +1,8 @@
-//! `ferrobase dev trust` (spec 14 of 5e): the development CA goes into the TLS trust store of the host, of each booted
-//! iOS simulator and of each running Android emulator; `--remove` takes it out and deletes the CA directory. A program
-//! starts with an argument list and never through a shell, and each argument that comes from a tool is checked first.
+//! `ferrobase dev trust` (spec 14 of 5e): the development CA goes into the TLS trust store of the host and of the
+//! devices that the user names (`--udid`, `--serial`, or `--all-booted` for each booted iOS simulator and each running
+//! Android emulator); with none of them only the host changes. `--remove` takes it out and deletes the CA directory. A
+//! program starts with an argument list and never through a shell, and each argument that comes from a tool is checked
+//! first.
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -101,19 +103,37 @@ fn device_result(
     DeviceResult { platform, id, name, action, ok, message }
 }
 
-/// Each booted simulator: `simctl keychain add-root-cert`. No `simctl` command takes one root out, so a removal is a
-/// message with the command that erases the trust of the simulator.
-fn simulators(remove: bool, pem: &str, runner: &dyn Runner) -> Vec<DeviceResult> {
-    let listed = match run_checked(runner, "ios", "xcrun", &["simctl", "list", "devices", "booted", "--json"]) {
-        Ok(output) => output,
-        Err(result) => return vec![result],
-    };
-    let simulators = match parse_simctl(&listed.stdout) {
-        Ok(simulators) => simulators,
-        Err(error) => {
-            return vec![failure("ios", "xcrun simctl list devices booted --json", format!("the list of simulators is not JSON: {error}"))];
+/// The simulators that change: each named UDID, and with `all_booted` each booted simulator that the list gives. With
+/// neither, no program runs (not even the list). A named UDID is changed whether or not it is booted: `simctl` says so.
+fn simulators(remove: bool, pem: &str, runner: &dyn Runner, named: &[String], all_booted: bool) -> Vec<DeviceResult> {
+    let mut simulators: Vec<(String, String)> = Vec::new();
+    for udid in named {
+        if !simulators.iter().any(|(known, _)| known == udid) {
+            simulators.push((udid.clone(), udid.clone()));
         }
-    };
+    }
+    if all_booted {
+        let listed = match run_checked(runner, "ios", "xcrun", &["simctl", "list", "devices", "booted", "--json"]) {
+            Ok(output) => output,
+            Err(result) => return vec![result],
+        };
+        match parse_simctl(&listed.stdout) {
+            Ok(booted) => {
+                for (udid, name) in booted {
+                    if !simulators.iter().any(|(known, _)| *known == udid) {
+                        simulators.push((udid, name));
+                    }
+                }
+            }
+            Err(error) => {
+                return vec![failure(
+                    "ios",
+                    "xcrun simctl list devices booted --json",
+                    format!("the list of simulators is not JSON: {error}"),
+                )];
+            }
+        }
+    }
     let mut results = Vec::new();
     for (udid, name) in simulators {
         if !is_device_id(&udid) {
@@ -139,15 +159,29 @@ fn simulators(remove: bool, pem: &str, runner: &dyn Runner) -> Vec<DeviceResult>
     results
 }
 
-/// Each running emulator (a serial `emulator-<port>` of `adb devices` in the state `device`): the CA file goes to its
-/// Download folder, and the message has the steps in the Settings app (a stock image installs a user CA only there).
-fn emulators(remove: bool, pem: &str, runner: &dyn Runner) -> Vec<DeviceResult> {
-    let listed = match run_checked(runner, "android", "adb", &["devices"]) {
-        Ok(output) => output,
-        Err(result) => return vec![result],
-    };
+/// The Android devices that change: each named serial, and with `all_booted` each running emulator (a serial
+/// `emulator-<port>` of `adb devices` in the state `device`). The CA file goes to the Download folder, and the message
+/// has the steps in the Settings app (a stock image installs a user CA only there). With neither, no program runs.
+fn emulators(remove: bool, pem: &str, runner: &dyn Runner, named: &[String], all_booted: bool) -> Vec<DeviceResult> {
+    let mut serials: Vec<String> = Vec::new();
+    for serial in named {
+        if !serials.contains(serial) {
+            serials.push(serial.clone());
+        }
+    }
+    if all_booted {
+        let listed = match run_checked(runner, "android", "adb", &["devices"]) {
+            Ok(output) => output,
+            Err(result) => return vec![result],
+        };
+        for serial in parse_adb_devices(&listed.stdout).into_iter().filter(|serial| serial.starts_with("emulator-")) {
+            if !serials.contains(&serial) {
+                serials.push(serial);
+            }
+        }
+    }
     let mut results = Vec::new();
-    for serial in parse_adb_devices(&listed.stdout).into_iter().filter(|serial| serial.starts_with("emulator-")) {
+    for serial in serials {
         if !is_device_id(&serial) {
             results.push(skipped("android", &serial, &serial, "adb".to_string()));
             continue;
@@ -173,15 +207,22 @@ fn emulators(remove: bool, pem: &str, runner: &dyn Runner) -> Vec<DeviceResult> 
 }
 
 /// What `ferrobase dev trust` is made from.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct TrustArgs {
     /// Take the CA out, and delete the CA directory.
     pub remove: bool,
     /// Print one JSON object.
     pub json: bool,
+    /// The UDIDs of the iOS simulators that change.
+    pub udids: Vec<String>,
+    /// The serials of the Android devices and emulators that change.
+    pub serials: Vec<String>,
+    /// Also each booted simulator and each running emulator (the opt-in of the ruling of Task 33).
+    pub all_booted: bool,
 }
 
-/// Installs (or with `remove` takes out) the CA of `dir` on the host, each booted simulator and each running emulator.
+/// Installs (or with `remove` takes out) the CA of `dir` on the host, and on the devices that `args` names (with
+/// `all_booted`, also on each booted simulator and each running emulator). With none of them, only the host changes.
 /// `macos` selects the host commands; on another system the host result has `ok: true`, the action `print`, and the
 /// commands in `message`.
 ///
@@ -222,8 +263,8 @@ pub fn trust(
         ));
     }
     let mut results = vec![host];
-    results.extend(simulators(args.remove, pem, runner));
-    results.extend(emulators(args.remove, pem, runner));
+    results.extend(simulators(args.remove, pem, runner, &args.udids, args.all_booted));
+    results.extend(emulators(args.remove, pem, runner, &args.serials, args.all_booted));
     if args.remove {
         let action = format!("delete {}", dir.display());
         match DevCa::remove(dir) {
@@ -259,12 +300,56 @@ mod tests {
         time::OffsetDateTime::now_utc()
     }
 
+    /// Each booted device, as the ruling of Task 33 makes it opt-in.
     fn install() -> TrustArgs {
-        TrustArgs { remove: false, json: false }
+        TrustArgs { all_booted: true, ..TrustArgs::default() }
     }
 
     fn remove() -> TrustArgs {
-        TrustArgs { remove: true, json: false }
+        TrustArgs { remove: true, all_booted: true, ..TrustArgs::default() }
+    }
+
+    #[test]
+    fn with_no_device_named_no_device_program_runs() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        for args in [TrustArgs::default(), TrustArgs { remove: true, ..TrustArgs::default() }] {
+            let results = trust(&args, &dir, true, Path::new(KEYCHAIN), &runner, now()).unwrap();
+            assert!(results.iter().all(|r| r.platform == "host"), "{results:?}");
+        }
+        assert!(runner.calls().iter().all(|c| c[0] == "security"), "{:?}", runner.calls());
+    }
+
+    #[test]
+    fn a_named_device_changes_and_no_list_is_read() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let named = TrustArgs { udids: vec!["BBBB-2222".into()], serials: vec!["R58M123".into()], ..TrustArgs::default() };
+        let results = trust(&named, &dir, false, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let pem = pem_of(&dir);
+        assert_eq!(
+            runner.calls(),
+            [
+                call(&["xcrun", "simctl", "keychain", "BBBB-2222", "add-root-cert", &pem]),
+                call(&["adb", "-s", "R58M123", "push", &pem, ON_EMULATOR]),
+            ]
+        );
+        assert_eq!(results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["linux", "BBBB-2222", "R58M123"], "{results:?}");
+    }
+
+    #[test]
+    fn a_named_device_that_all_booted_lists_again_changes_one_time() {
+        let (_parent, dir) = ca_dir("dev-ca");
+        let runner = FakeRunner::with(ADB, SIMCTL);
+        let both = TrustArgs {
+            udids: vec!["AAAA-1111".into()],
+            serials: vec!["emulator-5554".into()],
+            all_booted: true,
+            ..TrustArgs::default()
+        };
+        trust(&both, &dir, false, Path::new(KEYCHAIN), &runner, now()).unwrap();
+        let changes = runner.calls().iter().filter(|c| c.contains(&"add-root-cert".to_string()) || c.contains(&"push".to_string())).count();
+        assert_eq!(changes, 2, "{:?}", runner.calls());
     }
 
     /// A temporary directory and the CA directory in it (not made yet).

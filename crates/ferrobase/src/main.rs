@@ -478,20 +478,32 @@ enum DevCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Install the development CA in the TLS trust stores of this computer and of the running devices, and end.
+    /// Install the development CA in the TLS trust store of this computer and of the devices that you name, and end.
     ///
     /// Makes the CA when it does not exist (`FERROBASE_DEV_CA_DIR`, else the CA directory of this user). On macOS:
     /// `security add-trusted-cert -r trustRoot -p ssl -k <login keychain> ca.pem` (macOS asks for your password; the
     /// CA is trusted for TLS only). On Linux: prints the commands of Debian and Fedora and runs none (they need root).
-    /// Each booted iOS simulator: `xcrun simctl keychain <udid> add-root-cert ca.pem`. Each running Android emulator:
-    /// `adb push` of ca.pem to Download, and the steps in the Settings app. --remove takes it out of this computer and
-    /// of the emulators, prints the command that erases the trust of a simulator, and deletes the CA directory.
-    /// Stdout has one line for each result, or with --json one object `{"devices": [...]}`. Exit 0: each step passed.
-    /// Exit 1: a step failed. Exit 2: a usage error.
+    /// With none of --udid, --serial and --all-booted, only this computer changes. --udid <id>: that iOS simulator,
+    /// `xcrun simctl keychain <udid> add-root-cert ca.pem`. --serial <id>: that Android device or emulator, `adb push`
+    /// of ca.pem to Download, and the steps in the Settings app. Each of the two can be given more than once.
+    /// WARNING: --all-booted adds each booted simulator and each running emulator to the named devices, also a
+    /// simulator or an emulator that you use for something else. --remove takes the CA out of this computer and of
+    /// the named Android devices, prints the command that erases the trust of a named simulator, and deletes the CA
+    /// directory. Stdout has one line for each result, or with --json one object `{"devices": [...]}`. Exit 0: each
+    /// step passed. Exit 1: a step failed. Exit 2: a usage error.
     Trust {
         /// Take the CA out, and delete the CA directory.
         #[arg(long)]
         remove: bool,
+        /// The UDID of an iOS simulator that gets (or loses) the CA. Can be given more than once.
+        #[arg(long, value_name = "ID", value_parser = parse_device_id)]
+        udid: Vec<String>,
+        /// The serial of an Android device or emulator that gets (or loses) the CA. Can be given more than once.
+        #[arg(long, value_name = "ID", value_parser = parse_device_id)]
+        serial: Vec<String>,
+        /// Also each booted iOS simulator and each running Android emulator (WARNING: all of them).
+        #[arg(long)]
+        all_booted: bool,
         /// Print one JSON object on stdout.
         #[arg(long)]
         json: bool,
@@ -736,6 +748,15 @@ fn parse_platform(text: &str) -> Result<ferrobase_build::Platform, String> {
     text.parse()
 }
 
+/// The value of `--udid` and `--serial`: an id that goes to `xcrun` or `adb` as an argument.
+fn parse_device_id(text: &str) -> Result<String, String> {
+    if ferrobase::dev::device::is_device_id(text) {
+        Ok(text.to_string())
+    } else {
+        Err("a device id has 1 to 128 characters of A-Z, a-z, 0-9, ., _, : and -, and does not start with -".into())
+    }
+}
+
 /// The value of `--ios-bundle-id`: a bundle id, which goes to `xcrun` as an argument.
 fn parse_bundle_id(text: &str) -> Result<String, String> {
     if ferrobase::dev::device::is_bundle_id(text) {
@@ -967,13 +988,13 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 stderr: String::new(),
             })
         }
-        Command::Dev { command: Some(DevCommand::Trust { remove, json }), .. } => {
+        Command::Dev { command: Some(DevCommand::Trust { remove, udid, serial, all_booted, json }), .. } => {
             let home = std::env::home_dir().context("the home directory of this user is not known")?;
             let macos = cfg!(target_os = "macos");
             let dir = ferrobase::dev::ca::ca_dir(|name| std::env::var(name).ok(), &home, macos);
             // Always the login keychain of the user: no flag and no test seam changes it (spec 21 of 5e).
             let keychain = ferrobase::dev::trust::login_keychain(&home);
-            let args = ferrobase::dev::trust::TrustArgs { remove, json };
+            let args = ferrobase::dev::trust::TrustArgs { remove, json, udids: udid, serials: serial, all_booted };
             let now = time::OffsetDateTime::now_utc();
             let results = ferrobase::dev::trust::trust(&args, &dir, macos, &keychain, &ferrobase::dev::device::SystemRunner, now)?;
             Ok(Outcome {

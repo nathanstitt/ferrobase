@@ -861,11 +861,11 @@ fn dev_device_with_a_bad_bundle_id_is_a_usage_error() {
     assert!(!dir.path().join("calls").exists(), "a program started");
 }
 
-/// `ferrobase dev trust` with a `PATH` that holds ONLY stand-in scripts named `security`, `xcrun` and `adb`, which
-/// write their arguments to a file. The real `security` program is not on that `PATH`, so this test cannot change a
-/// trust setting of the user (spec 21 of 5e).
-#[test]
-fn dev_trust_json_with_stand_in_programs() {
+/// A `PATH` directory that holds ONLY stand-in scripts named `security`, `xcrun` and `adb`, which write their
+/// arguments to a file. The real `security` program is not on that `PATH`, so a test with it cannot change a trust
+/// setting of the user (spec 21 of 5e). Returns the temporary directory (also the home of the child), the `PATH`
+/// directory, the path of a CA directory that does not exist yet, and the file of the recorded calls.
+fn trust_programs() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
@@ -884,12 +884,95 @@ fn dev_trust_json_with_stand_in_programs() {
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let ca = dir.path().join("ca dir");
-    let run = |args: &[&str]| {
+    (dir, bin, ca, record)
+}
+
+/// The lines that the stand-in programs recorded (none when no program ran).
+fn recorded(record: &Path) -> Vec<String> {
+    std::fs::read_to_string(record).unwrap_or_default().lines().map(String::from).collect()
+}
+
+/// Rulings of Task 33: with no `--udid`, `--serial` or `--all-booted`, `dev trust` changes the host only. It does not
+/// even list the simulators and the emulators.
+#[test]
+fn dev_trust_with_no_device_flag_runs_no_device_program() {
+    let (dir, bin, ca, record) = trust_programs();
+    for args in [&["dev", "trust", "--json"][..], &["dev", "trust", "--remove", "--json"][..]] {
         let mut command = ferrobase(args);
-        command.env("PATH", &bin).env("FERROBASE_DEV_CA_DIR", &ca);
+        command.env("PATH", &bin).env("HOME", dir.path()).env("FERROBASE_DEV_CA_DIR", &ca);
+        let output = finished(command);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("not one JSON object: {stdout:?}"));
+        let platforms: Vec<&str> = json["devices"].as_array().unwrap().iter().map(|d| d["platform"].as_str().unwrap()).collect();
+        assert!(platforms.iter().all(|p| *p == "host"), "{args:?}: {json}");
+        let calls = recorded(&record);
+        assert!(calls.iter().all(|line| line.starts_with("security ")), "{args:?}: a device program ran: {calls:?}");
+    }
+}
+
+/// A named device is the only device that changes: `--udid` and `--serial` are repeatable, the lists are not read, and
+/// a device that is booted but not named (AAAA-1111, emulator-5554) gets nothing.
+#[test]
+fn dev_trust_changes_only_the_named_devices() {
+    let (dir, bin, ca, record) = trust_programs();
+    let flags = ["--udid", "BBBB-2222", "--udid", "CCCC-3333", "--serial", "R58M123", "--serial", "R58M456"];
+    let run = |extra: &[&str]| {
+        let mut args = vec!["dev", "trust", "--json"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&flags);
+        let mut command = ferrobase(&args);
+        command.env("PATH", &bin).env("HOME", dir.path()).env("FERROBASE_DEV_CA_DIR", &ca);
         finished(command)
     };
-    let output = run(&["dev", "trust", "--json"]);
+    let output = run(&[]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let pem = ca.join("ca.pem").display().to_string();
+    let calls = recorded(&record);
+    for udid in ["BBBB-2222", "CCCC-3333"] {
+        assert!(calls.iter().any(|line| line == &format!("xcrun simctl keychain {udid} add-root-cert {pem}")), "{udid}: {calls:?}");
+    }
+    for serial in ["R58M123", "R58M456"] {
+        let push = format!("adb -s {serial} push {pem} /sdcard/Download/ferrobase-dev-ca.pem");
+        assert!(calls.iter().any(|line| line == &push), "{serial}: {calls:?}");
+    }
+    let devices: Vec<&String> = calls.iter().filter(|line| !line.starts_with("security ")).collect();
+    assert_eq!(devices.len(), 4, "a list was read or another device changed: {devices:?}");
+    // `--remove` with named devices: the serials lose the file; a simulator gets the command to erase its trust.
+    let output = run(&["--remove"]);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let calls = recorded(&record);
+    assert!(calls.iter().any(|line| line == "adb -s R58M123 shell rm -f /sdcard/Download/ferrobase-dev-ca.pem"), "{calls:?}");
+    assert!(!calls.iter().any(|line| line.contains("AAAA-1111") || line.contains("emulator-5554")), "{calls:?}");
+}
+
+/// A device id that has characters a program could read as an option or a shell word is a usage error: no program runs.
+#[test]
+fn dev_trust_refuses_a_bad_device_id() {
+    let (dir, bin, ca, record) = trust_programs();
+    for flags in [["--udid", "-x"], ["--udid", "a b"], ["--serial", "$(x)"], ["--serial", "-s"]] {
+        let mut args = vec!["dev", "trust"];
+        args.extend_from_slice(&flags);
+        let mut command = ferrobase(&args);
+        command.env("PATH", &bin).env("HOME", dir.path()).env("FERROBASE_DEV_CA_DIR", &ca);
+        let output = finished(command);
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(recorded(&record).is_empty(), "a program started");
+}
+
+/// `ferrobase dev trust --all-booted`: the host, each booted simulator and each running emulator (the way that
+/// `dev trust` ran before the rulings of Task 33).
+#[test]
+fn dev_trust_json_with_stand_in_programs() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, bin, ca, record) = trust_programs();
+    let run = |args: &[&str]| {
+        let mut command = ferrobase(args);
+        command.env("PATH", &bin).env("HOME", dir.path()).env("FERROBASE_DEV_CA_DIR", &ca);
+        finished(command)
+    };
+    let output = run(&["dev", "trust", "--all-booted", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
@@ -903,7 +986,7 @@ fn dev_trust_json_with_stand_in_programs() {
     let pem = ca.join("ca.pem").display().to_string();
     let calls = std::fs::read_to_string(&record).unwrap();
     if cfg!(target_os = "macos") {
-        let keychain = std::env::home_dir().unwrap().join("Library/Keychains/login.keychain-db");
+        let keychain = dir.path().join("Library/Keychains/login.keychain-db");
         let install = format!("security add-trusted-cert -r trustRoot -p ssl -k {} {pem}", keychain.display());
         assert!(calls.lines().any(|line| line == install), "{calls}");
     } else {
@@ -912,7 +995,7 @@ fn dev_trust_json_with_stand_in_programs() {
     assert!(calls.lines().any(|line| line == format!("xcrun simctl keychain AAAA-1111 add-root-cert {pem}")), "{calls}");
     assert!(calls.lines().any(|line| line == format!("adb -s emulator-5554 push {pem} /sdcard/Download/ferrobase-dev-ca.pem")), "{calls}");
     // `--remove` takes it out and deletes the directory.
-    let output = run(&["dev", "trust", "--remove", "--json"]);
+    let output = run(&["dev", "trust", "--all-booted", "--remove", "--json"]);
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(!ca.exists(), "the CA directory is still there");
     let calls = std::fs::read_to_string(&record).unwrap();
