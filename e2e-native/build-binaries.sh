@@ -230,7 +230,10 @@ check_android_apk() {
     esac
     # The config file of the APK as the build type merged it: debug has the clear text config of the dev server on
     # the LAN, release must not (S20: a release binary with the debug file would ship with clear text on).
-    "$AAPT2" dump xmltree --file res/xml/network_security_config.xml "$DST" > "$LOGS/android-network-config-tree.txt"
+    # A release APK has shortened resource paths (res/8G.xml), so the path comes from the resource table.
+    CONFIG_PATH=$(grep -A1 'xml/network_security_config$' "$LOGS/android-resources.txt" | grep -o 'res/[^ ]*\.xml' | head -1)
+    [ -n "$CONFIG_PATH" ] || { echo "error: the APK has no network security config resource" >&2; exit 1; }
+    "$AAPT2" dump xmltree --file "$CONFIG_PATH" "$DST" > "$LOGS/android-network-config-tree.txt"
     if [ "$CONFIG" = debug ]; then
         python3 -I "$HERE/lib/android-network-config.py" check-debug "$LOGS/android-manifest-tree.txt" "$LOGS/android-network-config-tree.txt"
     else

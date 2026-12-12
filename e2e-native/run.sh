@@ -83,7 +83,9 @@ ERRORS='View config (not found|getter)|both static and native view config are mi
 # The build warnings that the fixture has on purpose or from a dependency; any other warning is a failed check.
 # lib/app-log.ts reads three names that this build does not set: FIXTURE_NOT_SET, and the two values of the bundles
 # of the flow `ota` (FERROBASE_PUBLIC_E2E_LABEL and FERROBASE_PUBLIC_E2E_FAIL).
+# app/dev.tsx (the dev lab of part 5e) reads FERROBASE_PUBLIC_E2E_TLS_PORT, which only `run-dev.sh` sets.
 EXPECTED_WARNINGS='eval node_modules/react-native-worklets/src/memory/valueUnpacker.native.ts
+env_not_public app/dev.tsx
 env_not_public lib/app-log.ts
 env_not_public lib/app-log.ts
 env_not_public lib/app-log.ts'

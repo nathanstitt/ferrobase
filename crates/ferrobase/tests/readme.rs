@@ -183,7 +183,7 @@ fn each_json_condition_of_the_readme_is_read_by_the_server() {
 #[test]
 fn the_readme_names_each_flag_of_dev_and_of_dev_device() {
     let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
-    for args in [vec!["dev", "--help"], vec!["dev", "device", "--help"]] {
+    for args in [vec!["dev", "--help"], vec!["dev", "device", "--help"], vec!["dev", "trust", "--help"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_ferrobase")).args(&args).output().unwrap();
         assert!(output.status.success(), "{args:?}");
         let help = String::from_utf8(output.stdout).unwrap();
@@ -199,6 +199,26 @@ fn the_readme_names_each_flag_of_dev_and_of_dev_device() {
             assert!(readme.contains(&format!("`{flag}")), "the README does not name {flag} of `ferrobase {}`", args.join(" "));
         }
     }
+}
+
+/// What a user must read before `dev trust` changes a trust store (rulings of Task 33 and its review): the command
+/// changes only this computer unless a device is named, `--all-booted` is every booted device, the installers get the
+/// checked copy, and S10 is not built on Windows.
+#[test]
+fn the_readme_warns_about_all_booted_and_names_the_install_file_and_the_windows_limit() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    for text in [
+        "With no `--udid`, `--serial` or `--all-booted` it changes this computer only.",
+        "**`--all-booted` includes EVERY booted iOS simulator and EVERY running Android emulator**",
+        "`ca.install.pem`",
+        "`FERROBASE_DEV_CA_DIR` must be an absolute path.",
+        "is not built on Windows",
+        "docs/checklists/5e-real-phones.md",
+    ] {
+        assert!(readme.contains(text), "the README does not say: {text}");
+    }
+    assert!(!readme.contains("This is every booted simulator"), "the README still says that dev trust takes every simulator");
+    assert!(std::path::Path::new(ROOT).join("docs/checklists/5e-real-phones.md").is_file(), "the checklist file is missing");
 }
 
 #[test]

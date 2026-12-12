@@ -104,10 +104,15 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
+            # Part `rest` on the three targets runs the native dev tests of part 5e with the feature `test-support` (the
+            # dev-dependency of the crate on itself turns it on): `dev_lan`, `dev_tls`, `dev_symbolicate`,
+            # `dev_native_socket`, `dev_native`, `dev_command` and the unit tests of `dev::`. No test changes the trust
+            # settings of the runner: the host install of `ferrobase dev trust` is on the checklist of
+            # `docs/checklists/5e-real-phones.md`.
             # The test `the_listeners_are_loopback_and_the_lan_address_only` (`crates/ferrobase/tests/dev_command.rs`)
             # needs a private address on an interface; a runner can have none. It fails with no address, so this step
             # gives one: a dummy interface on Linux and an alias of `lo0` on macOS. (The tests are `cfg(unix)`: there is
-            # no Windows job.)
+            # no Windows job, and S10 is not built on Windows.)
             - name: A private address for the LAN listener test
               if: matrix.part == 'rest'
               run: |

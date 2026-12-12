@@ -639,10 +639,9 @@ async fn a_production_bundle_has_no_dev_server_lookup() {
         let code = bundle(&app, &options(platform)).await.unwrap();
         // The fixture calls `devServerUrl()` (lib/server-url.ts), so the function is in the bundle.
         assert!(code.contains("devServerUrl"), "{name}: the fixture's call of devServerUrl is not in the bundle");
-        // `bundleLoadedFromServer` is the field of React Native's `getDevServer` module; the dev shell keeps it in
-        // `__ferrobase_dev_server__`, which the client reads. (React Native's asset code has its own `getDevServerURL`,
-        // which is no sign of the client's lookup.)
-        assert!(!code.contains("bundleLoadedFromServer"), "{name}: the production bundle has a lookup of the dev server");
+        // The client reads the answer of React Native's `getDevServer` from `__ferrobase_dev_server__`, which the dev
+        // shell sets. The field name `bundleLoadedFromServer` is no sign of the client's lookup: the fixture's dev lab
+        // imports React Native's `symbolicateStackTrace`, which calls `getDevServer` in a production bundle too.
         assert!(!code.contains("__ferrobase_dev_server__"), "{name}: the production bundle reads the dev shell's answer");
         assert!(!code.contains("Devtools/getDevServer"), "{name}: the production bundle has the module of the dev server lookup");
     }

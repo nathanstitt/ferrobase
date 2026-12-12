@@ -1,7 +1,7 @@
 # Build pipeline, part 5e: native dev mode: design
 
 Date: 2026-12-10
-Status: stages 1 and 2 are built (Tasks 1 to 25); stages 3 to 5 are not built. Stage 2: Fast Refresh and the hot style module run on the simulator and the emulator (`e2e-native/run-dev.sh`, flows 1 to 8 of section 21 with the stage 2 forms).
+Status: stages 1 to 5 are built (Tasks 1 to 33), with the fingerprint warning of Task 36 (after part 5c) and the documents of Task 34. Task 35 (the native sign-in) waits for part 1c, and the checklist on real phones (`docs/checklists/5e-real-phones.md`) is the owner's: it is not done. Proved on the iOS simulator and the Android emulator: `e2e-native/run-dev.sh` (8 flows, 79 checks on each platform) and `e2e-native/trust-check.sh` (4 checks on each platform; the Android emulator is an AVD with a `google_apis` image). Not proved: a real phone on the LAN, the local network prompt of iOS, the host install of `ferrobase dev trust`, and any use of `--lan` (it is refused until part 1c). Section 30 lists what the tasks changed in this spec.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8 ("Dev mode", "OTA"), section 11 ("Dev TLS") and section 12 (row 5e). Builds on part 5b (native bundles, on `main`) and on part 5d (`docs/specs/2026-12-07-build-5d-web-dev-design.md` on the branch `web-dev-5d`; "5d spec N" below is its section N).
 Decisions: `.superpowers/sdd/5e-decisions/decisions.md` (the owner accepted each one on 2026-12-10). Research with the options and the evidence: `docs/plans/2026-12-10-native-dev-5e-decisions-research.md` ("research X" below is its decision X).
 
@@ -42,7 +42,7 @@ Section 23 has the full "later" list. The main items:
 - **Web dev mode (5d, branch `web-dev-5d`).** `DevSession` with one loop, the change source, the merge, the classes, the event stream and the backend procedure (`crates/ferrobase/src/dev/session.rs`); `DevWeb` over `rolldown_dev::DevEngine` 1.3.2 (`crates/ferrobase-build/src/dev.rs`); the dev socket and its frames (`dev/frames.rs`, `dev/clients.rs`); the site in memory (`dev/site.rs`); the guard (`dev/guard.rs`); the runtime part of the dev client, which uses no `window` and no `document` (`crates/ferrobase-build/src/dev/runtime.js`). Stage 1 of 5d is built. Stage 2 (Fast Refresh) is in work.
 - **The native e2e runner (5b).** `e2e-native/run.sh` uses release binaries only and has no lock. `e2e-native/build-binaries.sh` builds a release binary in about 7 min (iOS) and 9 min (Android).
 - **The fixture's Android network config** permits clear text only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`).
-- **OTA (5c) and auth (1c)** are not on `main`. Updates are off in a debug binary (5c, fact F12). 1c removes `--insecure-dev-auth`.
+- **OTA (5c)** is on `main` and merged into this branch (the fingerprint warning of Task 36 uses it); **auth (1c)** is not on `main`. Updates are off in a debug binary (5c, fact F12). 1c removes `--insecure-dev-auth`.
 
 ## 4. Facts that are proved
 
@@ -322,10 +322,12 @@ Decision D4: part 5e builds the base. A debug binary still loads its bundle over
 ### `ferrobase dev trust`
 
 - It makes the CA when it does not exist, and installs the certificate:
-  - the host: on macOS `security add-trusted-cert -r trustRoot -p ssl -k <login keychain> ca.pem` (the system asks the user; `-p ssl`: the CA is trusted for TLS only, and it goes into no other trust store); on Linux it prints the commands of the distribution and runs none (they need root);
-  - each booted iOS simulator: `xcrun simctl keychain <udid> add-root-cert ca.pem`;
-  - each running Android emulator: `adb -s <serial> push ca.pem /sdcard/Download/ferrobase-dev-ca.pem`, and it prints the steps in the Settings app (a stock image installs a user CA only through its UI).
-- `--remove` takes the certificate out of the host store and of each booted simulator, and deletes the CA directory.
+  - the host: on macOS `security add-trusted-cert -r trustRoot -p ssl -k <login keychain> ca.install.pem` (the system asks the user; `-p ssl`: the CA is trusted for TLS only, and it goes into no other trust store); on Linux it prints the commands of the distribution and runs none (they need root);
+  - each iOS simulator that `--udid <UDID>` names: `xcrun simctl keychain <udid> add-root-cert ca.install.pem`;
+  - each Android emulator or device that `--serial <serial>` names: `adb -s <serial> push ca.install.pem /sdcard/Download/ferrobase-dev-ca.pem`, and it prints the steps in the Settings app (a stock image installs a user CA only through its UI).
+- **Devices are named (rulings R19 and R20).** With no `--udid`, `--serial` or `--all-booted` the command changes the host only. `--all-booted` adds every booted iOS simulator and every running Android emulator (the README and the `--help` text warn that it means all of them). The values are checked as before (section 25, S17).
+- **The installers get a checked copy (Trust review).** `ca.pem` must be exactly one PEM block of the type `CERTIFICATE` and must parse as the certificate of this CA (a second block, a trailing block and text outside the block are refused). `trust` encodes the checked certificate again and writes it to a new file `ca.install.pem` (mode 0600, in the 0700 CA directory; an older file or link of that name is removed first), and gives that path to `security`, `simctl` and `adb`. `GET /__ferrobase/dev/ca.pem` gives the same re-encoded certificate. So a file that changes between the check and the install does not reach a trust store. `FERROBASE_DEV_CA_DIR` must be an absolute path (a relative one is refused with an error).
+- `--remove` takes the certificate out of the host store and of each named simulator and emulator, and deletes the CA directory (`ca.key`, `ca.pem`, `ca.install.pem`; a directory with another file is not deleted). It checks the CA directory first, and reads only a `ca.pem` that parses as one certificate with the name of our CA: with another file it removes nothing from a store.
 - Output and exit codes as `dev device`.
 - The host install changes the trust settings of the user and opens a dialog of the system. So no automated test runs it (section 21): it is a line of the owner's checklist.
 
@@ -402,7 +404,7 @@ Decision F3.
 - `ferrobase dev` serves no `/ota/v1` path (404).
 - A debug binary has updates off (5c, fact F12).
 - A release binary that connects to a dev server keeps its embedded bundle and uses only the sync path.
-- A phone sends the fingerprint of its binary in `hello`. The server puts it into the `native` event. After part 5c is merged, the server compares it with the debug fingerprint of the app (`ferrobase_build::debug_fingerprint`). A difference is a warning ("build the debug binary again") in the log, in the `native` event, and on the phone as one `console.warn` (the `warn` frame). The server never refuses a client for its fingerprint: a JavaScript change must not need a new binary.
+- A phone sends the fingerprint of its binary in `hello` (the runtime version that the shell reads from `One.Updates`). The server puts it into the `native` event and compares it with the debug fingerprint of the app (`ferrobase_build::debug_fingerprint(app, platform, BYTECODE_VERSION)`, built in Task 36 after part 5c). A difference is a warning (`the debug binary was built for another native set (<its value>, now <ours>): build the debug binary again`) in the log, in the `native` event, and on the phone as one `console.warn` (the `warn` frame). The server computes the value for each `--native` platform at start and again after a Config batch (`package.json`, a lock file, a `tsconfig`), on a blocking thread. A computation that fails gives a log warning and no comparison for that platform. A `hello` with no fingerprint gives no warning. The server never refuses a client for its fingerprint: a JavaScript change must not need a new binary.
 
 ## 21. The three test layers and the device lock
 
@@ -459,7 +461,7 @@ Each security property has one named test. The file is in `crates/ferrobase/` un
 | S7 | The secret is only in the head line of a native bundle: not in an event, a log line, a frame, a map, a web file or an error answer | `tests/dev_native.rs::the_secret_is_only_in_the_head_line` |
 | S8 | The secret is new for each start and comes from the random source of the system | `src/dev/secret.rs::two_secrets_differ_and_have_256_bits` |
 | S9 | `--lan` with `--insecure-dev-auth` is refused; `--lan` with no `--device` is refused; `0.0.0.0`, a public address and a name are refused | `tests/dev_command.rs::the_lan_flags_that_are_refused` |
-| S10 | The listener binds only the named addresses | `tests/dev_command.rs::the_listeners_are_loopback_and_the_lan_address_only` |
+| S10 | The listener binds only the named addresses | `tests/dev_command.rs::the_listeners_are_loopback_and_the_lan_address_only` (needs a private address on an interface, which CI gives the Linux and macOS runners; `cfg(unix)`: **not built on Windows**) |
 | S11 | `/symbolicate` reads no file by a name from the request, refuses a body over 1 MiB, and gives source lines only for a file inside the app that is not hidden | `tests/dev_symbolicate.rs::a_frame_cannot_name_a_file_to_read` |
 | S12 | A `log` frame cannot write a control character to the terminal | `src/dev/native_log.rs::control_characters_are_escaped` |
 | S13 | An unknown `.bundle` platform, a path with `..` in `/assets`, and an asset that the engine did not make give an error answer and read no file | `tests/dev_native.rs::a_bundle_or_asset_request_cannot_read_a_file` |
@@ -471,6 +473,10 @@ Each security property has one named test. The file is in `crates/ferrobase/` un
 | S19 | After 1c: a native sign-in over plain HTTP from a peer that is not loopback and not listed is refused | `tests/dev_auth.rs::a_native_sign_in_from_an_unlisted_peer_is_refused` |
 | S20 | A release APK of the fixture does not have the debug network config | `e2e-native/build-binaries.sh`, the check `release manifest has no debug network config` |
 | S21 | The dev server serves no update: `/ota/v1/*` is 404 | `tests/dev_native.rs::no_ota_path_is_served` |
+| S22 | `dev trust` with no device flag runs no program for a simulator or an emulator, and a named device is the only one that changes | `tests/dev_command.rs::dev_trust_with_no_device_flag_runs_no_device_program`, `dev_trust_changes_only_the_named_devices` |
+| S23 | A `ca.pem` that is not exactly one certificate (a second block) is refused, and the installers get the re-encoded copy `ca.install.pem` (mode 0600) | `src/dev/ca.rs::a_ca_file_with_more_than_the_one_certificate_is_refused`, `the_install_file_is_private_and_holds_the_checked_pem` |
+| S24 | `dev trust --remove` reads only a certificate of our CA in a private directory, and `FERROBASE_DEV_CA_DIR` must be absolute | `src/dev/ca.rs::the_removal_reads_only_a_certificate_of_our_ca_in_a_private_directory`, `a_relative_ca_dir_from_the_env_is_refused` |
+| S25 | A debug binary with another fingerprint gets a warning, and stays registered | `tests/dev_native_socket.rs::a_native_hello_with_another_fingerprint_gets_a_warning_and_stays` |
 
 The other proofs:
 
@@ -513,6 +519,21 @@ Out of part 5e (decision G2). Each item names where it can go.
 | A release binary built with the debug network config | Clear text in production | The check S20; the check command of sub-project 7 |
 | Two simulators of one platform | `/symbolicate` can use the map of the other bundle | The README limit of section 17 |
 | Part 5d changes under this part | Merge conflicts in `dev/session.rs` and `dev.rs` | 5e merges the 5d branch at each clean point; it changes the shared files in small, named places |
+| `dev trust --all-booted` | Each booted simulator and each running emulator gets the CA, also one of another project | The flag is an opt-in with a warning in `--help` and the README; with no device flag only the host changes (R19) |
+| The session secret does not stop a device that has a listed address | See the accepted risk of section 13 | Unchanged: the device list is the guard; the README says it |
+| A phone downloads the CA over plain HTTP | Another device can give it a CA of its own | The SHA-256 fingerprint in `ready`, the log and the output of `dev trust`, compared on the phone before trust (R21 and section 14) |
+
+### Accepted risks of the tasks (the owner can veto each one)
+
+- The server gives no warning for a bundle request with `bytecode=hermes` of an iOS binary (Task 3).
+- A request to `/inspector/*` gets 404, and the log has no line for each one (Task 3).
+- The dev Hermes text is sloppy mode everywhere, as the production IIFE is: the ESM modules sit at the top level of one chunk, and no place is left for per-module strictness. A package that needs strict mode behaves as it does in production (Review 7).
+- The guard process of the device lock does not kill the process group when the guard itself dies; the lock stays held, so no second run starts (fails safe) (Review 3).
+- `dev device` runs `adb reverse` on every adb device, also a phone on USB that is not an emulator (spec 12).
+- On iOS the server reads the app id of the native project at start; a project it cannot read gets no `app=` filter for `/message` (R26).
+- `MAESTRO_DRIVER_STARTUP_TIMEOUT=600000` in the device runners is the named exception to "no upper bound of a time": Maestro's driver start takes long under a loaded host (Task 25). The runners' own reads wait on events and have no limit, so a device whose system died (a new AVD in its first boot, for example) hangs a run until the owner stops it.
+- A style change with a new scanner word reruns the style module (about 62 ms for the app of 300 routes) (Review 12).
+- A debug fingerprint that cannot be computed (no installed One, no link-set file) gives a log warning and no comparison for that platform (Task 36).
 
 ## 25. Each setting and flag
 
@@ -534,9 +555,12 @@ Out of part 5e (decision G2). Each item names where it can go.
 | `--ios-bundle-id <id>` | `dev device` | The `package.json` key | The bundle id for `RCT_jsLocation` | 1 |
 | `--json` | `dev device`, `dev trust` | Off | One JSON object on stdout | 1, 5 |
 | `--remove` | `dev trust` | Off | Remove the CA from the stores and delete it | 5 |
+| `--udid <ID>`, `--serial <ID>` | `dev trust` | None | A simulator or an emulator (or device) that gets or loses the CA; any number of times. With none of these and no `--all-booted`, only the host changes | 5 |
+| `--all-booted` | `dev trust` | Off | Also every booted iOS simulator and every running Android emulator (all of them: the help text and the README say so) | 5 |
 | `ferrobase.iosBundleId` | `package.json` | None | The bundle id of the app's iOS binary | 1 |
 | `ferrobase.reactCompiler` | `package.json` | On | As 5d, for each engine | 5d |
-| `FERROBASE_DEV_CA_DIR` | Environment | The user's config directory | The directory of the CA | 5 |
+| `FERROBASE_DEV_CA_DIR` | Environment | The user's config directory | The directory of the CA; must be an absolute path | 5 |
+| `FERROBASE_E2E_AVD` | Environment (runners) | `Medium_Phone` (`ferrobase_e2e_google_apis` for `trust-check.sh`) | The Android AVD of a run. `trust-check.sh` needs a `google_apis` image (a Play Store image refuses `adb root`) | 5 |
 | `FERROBASE_DEVICE_LOCK_DIR` | Environment (runners) | `~/Library/Caches/ferrobase` | The directory of the device lock | 1 |
 | `FERROBASE_E2E_IOS_DEVICE`, the Android variables of `e2e-native/lib/android.sh` | Environment (runners) | As 5b | The device of a run | 5b |
 
@@ -575,6 +599,15 @@ Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot
 | R16 | No automated test changes the user's trust settings; the host install of `dev trust` is on the owner's checklist | Ruling |
 | R17 | The 4 GB limit of fact N5 is for the whole process with the three engines | Ruling |
 | R18 | The native dev chunk is ESM (Rolldown's dev mode builds no other form). The lowering step at a bundle request makes the text for Hermes: no `export`, no `import.meta`, the runtime's `import()` through the shell's loader, the modules in one function after the prelude. Minify is dead code only. The notice comes one time (section 8). Made by the coordinator on 2026-12-11 under the owner's rule "the design that makes the most technical sense", after fact N2 refuted the IIFE form | Ruling |
+| R19 | `ferrobase dev trust` changes a simulator, an emulator or a device only when it is named (`--udid`, `--serial`); `--all-booted` is the opt-in for all of them, and with none of these flags only the host changes. Reason: a stock simulator can belong to another project, and the CA is a root there (the incident of Task 21 had the same cause). After the review of Task 33 | Ruling |
+| R20 | The Android test emulator of `trust-check.sh` is an AVD with a `google_apis` image (`ferrobase_e2e_google_apis`, installed with `sdkmanager`): a Play Store image refuses `adb root`, which the user-CA install needs. A local SDK download, easy to undo | Ruling |
+| R21 | `ca.pem` must be exactly one `CERTIFICATE` block in the form of our CA; the installers and `GET /__ferrobase/dev/ca.pem` use the re-encoded checked certificate (`ca.install.pem`); `--remove` reads only such a certificate; `FERROBASE_DEV_CA_DIR` must be absolute (Trust review of Task 33) | Ruling |
+| R22 | The plain HTTP LAN listener serves phones only; the TLS twin of the LAN listener also serves a web client of a listed device (D4), and each listener checks the peer before it reads the request, the TLS one before the handshake (LAN review, TLS review) | Ruling |
+| R23 | The CA has `serverAuth` as its only extended key usage and is trusted for TLS only (`-p ssl`); `server_certificate` refuses a public name or address; a start removes the temporary CA directories of an interrupted creation (CA review) | Ruling |
+| R24 | The iOS key `NSAllowsLocalNetworking` is in the debug binary only (the check `check-release` refuses it in a release binary); the debug binary record holds a hash of the files of the debug network overlay, so a changed overlay makes the binary stale (Task 30 and the CA review) | Ruling |
+| R25 | Dev bundles carry one notice line (not the text "production values"); top-level `await` in dev is refused where production refuses it (Rolldown's `TopLevelAwait` flag); a computed `import()` in app code is refused at the lowering step, and in `node_modules` it throws at run time | Ruling |
+| R26 | `/message` sends `reload` only to the sockets of the app's own `app=` id, which the server reads from the native project at start (an iOS project that the server cannot read gets no filter: accepted) | Ruling |
+| R27 | A fingerprint that differs from the debug fingerprint of the app is a warning and never a refusal; the shell reads the fingerprint from `One.Updates` (the `One` object: the namespace of `one` has no `Updates` member in a bundle) (Task 36) | Ruling |
 
 ## 27. The stages in order
 
@@ -586,7 +619,7 @@ Part 5e builds on the branch `web-dev-5d` until part 5d is merged. Precondition:
 4. **Stage 3** (when N6 is proved), after stage 2 or after the record that stage 2 is not built.
 5. **Stage 4.** The command refuses `--lan` until part 1c is merged.
 6. **Stage 5.**
-7. **After other parts:** the auth task after part 1c is merged; the fingerprint comparison after part 5c is merged; the checklist on real phones with the owner.
+7. **After other parts:** the auth task after part 1c is merged (Task 35, open); the fingerprint comparison after part 5c is merged (Task 36, built); the checklist on real phones with the owner (written in Task 34, not yet done by the owner).
 
 ## 28. Questions for the owner
 
@@ -604,3 +637,40 @@ Part 5e builds on the branch `web-dev-5d` until part 5d is merged. Precondition:
 - The 1c spec: question 3.
 - The 5c spec, section 18: the fingerprint warning of dev mode uses `debug_fingerprint`.
 - The README: a section for native dev mode (the flags of section 25, the addresses of section 12, the limits of sections 13 and 17, the risk of the CA, "no debugger", and `MALLOC_ARENA_MAX` as 5d has it).
+
+Task 34 did the changes to the main design (sections 8, 11, 12), the 5d spec (sections 13 and 17) and the README. The 5c spec already says what it must (section 18). The 1c spec (question 3) waits for part 1c.
+
+## 30. Corrections after the plan was written
+
+Each change that a task or a review made to this spec, in the order of the work. The sections above have the final text; this list says what moved and why.
+
+**Part A and the base**
+
+- **N2 was refuted as written** (Task 2, `a7cc4b03`): Rolldown's dev mode builds only ESM, so the first form (an IIFE) cannot be built. Ruling R18: the ESM chunk, the lowering step that makes text for Hermes at each bundle request, dead-code-only minify, one dev notice line. N3 to N6 were proved on the new form (Tasks 3 to 7); the device facts are in `docs/plans/2026-12-10-native-dev-5e-facts.md`.
+- **The device lock** (Task 1, Review 3): the lock is an `flock` on descriptor 8, held by the runner's shell and inherited by each child, so a `kill -9` of the runner leaves no child that runs with no lock; the runner has its own process group and a guard process stops the whole group when the runner ends. A held lock is a refusal with exit 75. The debug APK is `arm64-v8a` only.
+- **`/message` and `/hot`** (Task 16, Review 16): the server learns the app ids from the native projects at start, so a `reload` by `/message` goes only to the sockets of the app's own `app=` (R26); the native task and the web frames are separate (the native worker), and the lowering step runs outside the lock of the engine.
+- **Strictness** (Reviews 3, 7): `"use strict"` only for the ESM factories of modules; the dev text is sloppy as production is (accepted risk). A top-level `await` follows production (R25).
+
+**Stage 1 and 2**
+
+- Tasks 8 to 13 and 15 to 17: `Build::NativeDev` with env files (`STEP_VERSION` 14); `DevNative` with `bundle_for(client)` (atomic, higher-build cache only); `hello` has `platform`, `secret` and `fingerprint`, and the `log` frame (200 a second at most per client); the site keeps payloads and the build number by engine (R15), and the engine numbers of the web and the native engines are one sequence; the native-only files stay out of the web graph; the backend procedure serves phones, and the sync upgrade takes the origins of all the listeners.
+- **The incident of Task 21:** an old build of `ferrobase dev device` accepted the bundle id `NSGlobalDomain` and wrote `RCT_jsLocation` there, to every booted simulator, also one that was not a test device. `dev device` now refuses that id, it is documented as a command that writes to every booted simulator, and `run-dev.sh` never calls it. This led to R19.
+- Tasks 22 to 25: Fast Refresh and hot updates on native, with the preamble that sets `__ferrobase_refresh__` (the 5d runtime reads it lazily), and the hot style module. The runner restores the fixture from a marker file after a `kill -9`, and does not overwrite a later edit of the developer (hash check).
+- `LOAD_MS` (10 s) is a product timeout for the load of a patch in the shell, and its timer ends when the load ends; `shell.load` is limited to the origin of the bundle.
+
+**Stage 3, 4 and 5**
+
+- Task 26 and 27: the map of the dev bundle and of each patch; `/symbolicate` selects the bundle by the peer address (R9), takes one request at a time for each platform, and reads source lines only for a file inside the app that is not hidden.
+- **The LAN listener serves phones only** (the LAN review of Tasks 28 and 29): the secret gives no protection beyond the device list (the secret is in the head line of the bundle), so section 13 has the accepted risk; a web `hello` on the plain LAN listener is refused; an IPv6 link-local `--lan` address is refused; a `--device` that ends in `.0` or `.255` gets a warning.
+- **The debug network overlay** (Task 30): the fixture's debug config permits clear text to each host and trusts user CAs; the release config has none; `check-debug` and `check-release` prove the iOS keys; the debug binary record holds the hash of the overlay files (R24).
+- **The CA** (Task 31 and its review): the CA has `serverAuth` as its only extended key usage (R23), a CA of an older form is made again with a warning, `server_certificate` refuses a public name or address, and a start removes the temporary directories of an interrupted creation.
+- **`--tls`** (Task 32 and its review): the CA is also served by the TLS listener; the `ready` line, the log and `dev trust` print the SHA-256 fingerprint of the CA, which the user compares on the phone before trust; the peer check of a TLS listener runs when it accepts the connection, before the handshake; the TLS twin of the LAN listener also serves a web client (R22).
+- **`dev trust`** (Task 33 and its reviews): R19 (named devices; `--all-booted`), R20 (the `google_apis` AVD), R21 (one certificate; `ca.install.pem`; `--remove` checks first; an absolute `FERROBASE_DEV_CA_DIR`). `tests/dev_command.rs` sets `HOME` of the child to a temporary directory, so no test reads the home directory of the user. `trust-check.sh` runs the Android check on `ferrobase_e2e_google_apis` and uses the debug fingerprint for the debug binary record.
+
+**Task 36 (after part 5c) and Task 34**
+
+- The brief gave `debug_fingerprint(app, platform)`; the merged function has a third argument, the bytecode version. The session passes `BYTECODE_VERSION`.
+- The shell read the fingerprint from the namespace of `one` (`import * as One`), which has no `Updates` member in a bundle: the `native` event of a real debug binary had no fingerprint. The shell now imports the `One` object (R27). The stand-in of the QuickJS tests has only `One.Updates`, as the bundle has.
+- The merge of `main` (part 5c) changed the start line of the fixture (`at=<ms>` and `label=`); the runners' regexes follow it. The flow `start` of `run-dev.sh` has a check for the fingerprint of the `native` event (8 checks).
+- S10 is `cfg(unix)` and is not built on Windows (section 22).
+- The state of the checklist on real phones: written (`docs/checklists/5e-real-phones.md`), not done.
