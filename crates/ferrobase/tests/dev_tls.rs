@@ -34,6 +34,17 @@ struct TestCa {
     ca_key_text: String,
     /// The first 48 characters of the base64 text of the server key (PKCS #8).
     server_key_text: String,
+    /// TLS review, item 5: other forms of the bytes of the private part of each key (DER), as a log line could write
+    /// them: lower and upper case hex, and the `Debug` text of a byte slice (`12, 34, 56`).
+    key_forms: Vec<String>,
+}
+
+/// The forms of 16 bytes of the private part of a PKCS #8 DER key (past its header) that [`TestCa::key_forms`] holds.
+fn key_forms(der: &[u8]) -> Vec<String> {
+    let part = &der[40..56];
+    let hex: String = part.iter().map(|byte| format!("{byte:02x}")).collect();
+    let debug = part.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+    vec![hex.to_ascii_uppercase(), hex, debug]
 }
 
 /// A text of the dev page that `GET /` gives (the dev fixture has no native engine, so `/status` is 404 there).
@@ -69,7 +80,12 @@ async fn start_with(native: bool, edit: impl FnOnce(&mut ferrobase::dev::session
     let key_pem = std::fs::read_to_string(ca_dir.path().join("dev-ca/ca.key")).unwrap();
     let ca_key_text = key_pem.lines().find(|line| !line.starts_with("-----")).unwrap().to_string();
     let server_key_text = base64(certificate.key.secret_der())[..48].to_string();
-    let test_ca = TestCa { dir: ca_dir, cert: ca.cert_der().clone(), ca_key_text, server_key_text };
+    let ca_key_der = {
+        use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+        PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap().secret_der().to_vec()
+    };
+    let key_forms = [key_forms(&ca_key_der), key_forms(certificate.key.secret_der())].concat();
+    let test_ca = TestCa { dir: ca_dir, cert: ca.cert_der().clone(), ca_key_text, server_key_text, key_forms };
     let (dir, app, data) = if native { copy_native_app(&[]) } else { copy_app(&repo().join("e2e/fixture-dev"), &[]) };
     let tls = Some((ca.cert_pem().to_string(), certificate));
     let h = Harness::start_on_tls(&app, &data, vec![dir], tls, |options| {
@@ -436,6 +452,9 @@ async fn no_key_leaves_the_process() {
         assert!(!text.contains("PRIVATE KEY"), "{text:.300}");
         assert!(!text.contains(&ca.ca_key_text), "the CA key: {text:.300}");
         assert!(!text.contains(&ca.server_key_text), "the server key: {text:.300}");
+        for form in &ca.key_forms {
+            assert!(!text.contains(form.as_str()), "the bytes of a key ({form}): {text:.300}");
+        }
     }
     assert_eq!((key_files(&h.app), key_files(&h.data)), before, "a key or a PEM file was written");
     let names: BTreeSet<String> = std::fs::read_dir(ca.dir.path().join("dev-ca"))

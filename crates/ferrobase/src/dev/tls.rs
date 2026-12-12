@@ -2,7 +2,15 @@
 //! handshake with the server certificate of the development CA ([`super::ca`]), each in its own task, so that a slow
 //! handshake does not hold the next connection. TLS 1.2 and 1.3 only, with the default suites of `rustls`, and no
 //! client certificate. The server key stays in memory.
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::Context;
 use rustls::ServerConfig;
@@ -65,6 +73,8 @@ pub struct TlsListener {
     tcp: Option<TcpListener>,
     /// The lists of the listener: the peers that get a handshake.
     lists: Lists,
+    /// The handshakes that started (TLS review, item 2: a test proves that an unlisted peer starts none).
+    handshakes: Arc<AtomicUsize>,
     ready: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
     sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
 }
@@ -83,7 +93,15 @@ impl TlsListener {
     #[must_use]
     pub fn with_config(tcp: TcpListener, config: Arc<ServerConfig>, lists: Lists) -> TlsListener {
         let (sender, ready) = mpsc::channel(READY_QUEUE);
-        TlsListener { addr: tcp.local_addr().ok(), acceptor: TlsAcceptor::from(config), tcp: Some(tcp), lists, ready, sender }
+        TlsListener {
+            addr: tcp.local_addr().ok(),
+            acceptor: TlsAcceptor::from(config),
+            tcp: Some(tcp),
+            lists,
+            handshakes: Arc::default(),
+            ready,
+            sender,
+        }
     }
 }
 
@@ -93,7 +111,8 @@ impl axum::serve::Listener for TlsListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         if let Some(tcp) = self.tcp.take() {
-            tokio::spawn(accept_loop(tcp, self.acceptor.clone(), self.lists.clone(), self.sender.clone()));
+            let accepting = Accepting { acceptor: self.acceptor.clone(), lists: self.lists.clone(), handshakes: self.handshakes.clone() };
+            tokio::spawn(accept_loop(tcp, accepting, self.sender.clone()));
         }
         match self.ready.recv().await {
             Some(ready) => ready,
@@ -107,10 +126,18 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+/// What the task that accepts needs of its listener.
+struct Accepting {
+    acceptor: TlsAcceptor,
+    lists: Lists,
+    handshakes: Arc<AtomicUsize>,
+}
+
 /// Accepts TCP connections until the listener is dropped, and starts one task for each handshake. A place in the
 /// queue is taken before the accept, so the accept waits while the queue is full. A peer that `lists` does not admit
 /// is closed at once: it gets no handshake and keeps no place.
-async fn accept_loop(mut tcp: TcpListener, acceptor: TlsAcceptor, lists: Lists, sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>) {
+async fn accept_loop(mut tcp: TcpListener, accepting: Accepting, sender: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>) {
+    let Accepting { acceptor, lists, handshakes } = accepting;
     loop {
         let permit = tokio::select! {
             () = sender.closed() => return,
@@ -135,6 +162,7 @@ async fn accept_loop(mut tcp: TcpListener, acceptor: TlsAcceptor, lists: Lists, 
             tracing::debug!(%error, "cannot set TCP_NODELAY on a TLS connection");
         }
         let acceptor = acceptor.clone();
+        handshakes.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
             match tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(stream)).await {
                 Ok(Ok(tls)) => {
@@ -161,4 +189,85 @@ pub fn prepare(dir: &Path, lan: Option<std::net::IpAddr>, now: time::OffsetDateT
     }
     let certificate = ca.server_certificate(&server_names(lan), now).context("--tls: the server certificate")?;
     Ok((ca, certificate))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::serve::Listener as _;
+    use ferrobase_sync::test_support::HANG_GUARD;
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    /// A TLS listener on `bind` for the peers of `peers` (`None`: loopback only), and the CA certificate of its server
+    /// certificate. The temporary directory of the CA is deleted before the return: the listener has its key in memory.
+    async fn listener(bind: &str, peers: Option<Vec<std::net::IpAddr>>) -> (TlsListener, u16, rustls::pki_types::CertificateDer<'static>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, certificate) = prepare(&dir.path().join("dev-ca"), None, time::OffsetDateTime::now_utc()).unwrap();
+        let tcp = TcpListener::bind(bind).await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let lists = Lists { port, hosts: vec!["localhost".into()], peers, phones_only: false };
+        (TlsListener::new(tcp, certificate, lists).unwrap(), port, ca.cert_der().clone())
+    }
+
+    /// The bytes that a connection gets until the server closes it.
+    async fn until_closed(stream: &mut TcpStream) -> usize {
+        let mut seen = 0;
+        let mut buffer = [0u8; 256];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => return seen,
+                Ok(count) => seen += count,
+            }
+        }
+    }
+
+    /// TLS review, item 2: 64 silent connections of a peer that is not listed (the queue of handshakes has 64 places)
+    /// start no handshake and are closed at once, so a listed client gets its handshake. The listener is dual-stack:
+    /// `127.0.0.1` is not listed, `::1` is.
+    #[tokio::test]
+    async fn silent_connections_of_an_unlisted_peer_do_not_block_a_listed_client() {
+        let (mut listener, port, ca) = listener("[::]:0", Some(vec!["::1".parse().unwrap()])).await;
+        let handshakes = listener.handshakes.clone();
+        let server = tokio::spawn(async move { listener.accept().await.1 });
+        let mut silent = Vec::new();
+        for _ in 0..READY_QUEUE {
+            silent.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        for stream in &mut silent {
+            let closed = tokio::time::timeout(HANG_GUARD, until_closed(stream)).await.expect("a silent connection was not closed");
+            assert_eq!(closed, 0, "the server wrote to a peer that is not listed");
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(("::1", port)).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let connected = tokio::time::timeout(HANG_GUARD, tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp)).await;
+        assert!(connected.expect("the listed client got no handshake").is_ok());
+        let peer = tokio::time::timeout(HANG_GUARD, server).await.expect("the listener gave no stream").unwrap();
+        assert_eq!(peer.ip(), "::1".parse::<std::net::IpAddr>().unwrap());
+        assert_eq!(handshakes.load(Ordering::Relaxed), 1, "a peer that is not listed started a handshake");
+        drop(silent);
+    }
+
+    /// TLS review, item 6: a connection that sends nothing is closed at [`HANDSHAKE_LIMIT`], on the clock of tokio
+    /// (paused: it moves only when every task waits). With no limit, the read waits until `HANG_GUARD` and fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_that_does_not_end_is_closed_at_the_limit() {
+        let (mut listener, port, _) = listener("127.0.0.1:0", None).await;
+        let server = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let start = tokio::time::Instant::now();
+        let mut silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let closed = tokio::time::timeout(HANG_GUARD, until_closed(&mut silent)).await;
+        assert!(closed.is_ok(), "the connection was not closed: the handshake has no limit");
+        assert!(start.elapsed() >= HANDSHAKE_LIMIT, "closed before the limit: {:?}", start.elapsed());
+        server.abort();
+    }
 }

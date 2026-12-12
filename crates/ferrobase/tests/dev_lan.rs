@@ -138,10 +138,20 @@ async fn status(port: u16, path: &str) -> u16 {
     Req::get(path, port).send(port).await.status
 }
 
-/// S1: a peer that is not in the list gets 403 on every path, before any file is read and any bundle is made.
+/// S1: a peer that is not in the list gets 403 on every path, before any file is read and any bundle is made. The
+/// session has `--tls` (TLS review, item 8), so the path of the CA certificate is a path that exists.
 #[tokio::test]
 async fn a_peer_that_is_not_listed_gets_403_on_every_path() {
-    let h = start(&[OTHER_PEER]).await;
+    let ca_dir = tempfile::tempdir().unwrap();
+    let ca = ferrobase::dev::ca::DevCa::load_or_create(&ca_dir.path().join("dev-ca"), time::OffsetDateTime::now_utc()).unwrap();
+    let ca_pem = ca.cert_pem().to_string();
+    let h = Harness::start_native(&[Platform::Ios], &[], move |options| {
+        options.lan = Some(Lan { address: ip(LOCALHOST), devices: vec![ip(OTHER_PEER)] });
+        // No HTTPS listener in this test: the routes of `--tls` are what it needs.
+        options.tls = Some(ferrobase::dev::session::SessionTls { port: 1, ca_pem });
+    })
+    .await;
+    assert_eq!(status(h.port, ferrobase::dev::tls::CA_PATH).await, 200, "the CA path is not served on loopback");
     let lan = h.lan_port.unwrap();
     let reads = file_reads(&h.app);
     // Every form is sent, and the test lists each one that was not refused (an assert in the loop would stop at the
@@ -161,6 +171,7 @@ async fn a_peer_that_is_not_listed_gets_403_on_every_path() {
         "/__ferrobase/dev/payload/1/x",
         "/__ferrobase/dev/client.js",
         "/__ferrobase/dev/lazy?id=x&client=y",
+        ferrobase::dev::tls::CA_PATH,
         "/api/notes",
         "/symbolicate",
         "/open-stack-frame",

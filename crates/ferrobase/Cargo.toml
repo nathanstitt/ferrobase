@@ -80,6 +80,8 @@ ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 ferrobase = { path = ".", features = ["test-support"] }
 # The tests of the development CA verify a chain with the CA as the only trust anchor.
 rustls-webpki.workspace = true
+# The paused clock of tokio: the test of the handshake limit of the TLS listener (no wait on real time).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
