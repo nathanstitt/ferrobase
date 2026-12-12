@@ -3,6 +3,7 @@
 //! the dev socket, the checks of a request, the site in memory, the dev sockets, the session with its loop, and the
 //! command ([`dev`]).
 pub mod app_ids;
+pub mod ca;
 pub mod change;
 pub mod classify;
 pub mod clients;

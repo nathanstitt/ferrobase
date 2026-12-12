@@ -88,6 +88,15 @@ swc_ecma_transforms_base = { version = "=49.0.1", features = ["inline-helpers"] 
 swc_ecma_transforms_typescript = "=55.0.4"
 swc_ecma_transforms_compat = "=57.0.3"
 swc_ecma_visit = "=29.0.0"
+# Dev TLS (part 5e, stage 5): the development CA and the server certificate of `ferrobase dev`. The crypto provider
+# is `ring` (no `aws-lc-rs`). `x509-parser` reads a certificate; `rustls-webpki` verifies a chain in tests. The HTTPS
+# listener (`rustls` =0.23.48, `tokio-rustls` =0.26.6, provider `ring` =0.17.14) adds its pins when it uses them:
+# Cargo warns about a workspace dependency that no crate uses.
+rustls-pki-types = "=1.16.0"
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["ring", "std"] }
+time = "=0.3.47"
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
+x509-parser = "=0.18.1"
 
 [workspace.lints.rust]
 # The workspace has no unsafe code; a dependency that needs it keeps it there.

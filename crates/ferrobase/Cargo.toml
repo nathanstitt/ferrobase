@@ -41,11 +41,20 @@ rolldown_common.workspace = true
 rolldown_utils.workspace = true
 # The search for the directories that hold a `CACHEDIR.TAG` when the watcher starts.
 walkdir.workspace = true
+# Dev TLS: the development CA and the server certificates (`dev/ca.rs`).
+rcgen.workspace = true
+rustls-pki-types.workspace = true
+# The validity of the certificates of dev TLS (the version that `rcgen` uses).
+time.workspace = true
+# The read of the development CA: its end date and its public key (the version that `rcgen` uses; the tests also read
+# the extensions of a certificate with it).
+x509-parser.workspace = true
 
-# The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
-# workspace's `unsafe_code = "forbid"` holds. Used on Unix only.
+# The peak resident size of the process for `ferrobase build` (`resource`), and the user id that owns the directory of
+# the development CA (`user`): safe wrappers of `getrusage` and `getuid`, so that the workspace's
+# `unsafe_code = "forbid"` holds. Used on Unix only.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
+nix = { version = "=0.30.1", default-features = false, features = ["resource", "user"] }
 
 [dev-dependencies]
 rquickjs.workspace = true
@@ -66,6 +75,8 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 # The test hooks of the binary that the tests run.
 ferrobase = { path = ".", features = ["test-support"] }
+# The tests of the development CA verify a chain with the CA as the only trust anchor.
+rustls-webpki.workspace = true
 
 [lints]
 workspace = true
