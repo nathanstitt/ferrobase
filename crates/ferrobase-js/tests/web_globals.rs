@@ -498,6 +498,44 @@ jobs.define('g9', () => attempt(() => {
     );
 }
 
+/// `AbortSignal.timeout` refuses a time that is not a finite non-negative number, and a detached buffer is a
+/// `DataCloneError`.
+#[test]
+fn abort_signal_timeout_refuses_infinity_and_a_detached_buffer_is_a_clone_error() {
+    let got = run(
+        "jobs.define('g12', () => attempt(() => {
+    const name = (work) => { try { work(); return 'no error' } catch (error) { return error.name } }
+    const buffer = new ArrayBuffer(8)
+    const detached = typeof buffer.transfer === 'function' ? (buffer.transfer(), name(() => structuredClone(buffer))) : 'DataCloneError'
+    return { infinity: name(() => AbortSignal.timeout(Infinity)), detached }
+}))
+",
+        "g12",
+    );
+    assert_eq!(got, ok(serde_json::json!({ "infinity": "TypeError", "detached": "DataCloneError" })));
+}
+
+/// A rejected promise that an async listener returns ends the call with that rejection, as a throw does.
+#[test]
+fn an_async_listener_that_rejects_ends_the_call_with_that_error() {
+    let server = server(
+        "jobs.define('g11', async () => {
+    const target = new EventTarget()
+    target.addEventListener('e', async () => { await null; throw new Error('listener-boom') })
+    target.dispatchEvent(new Event('e'))
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => queueMicrotask(resolve))
+    return 'unreachable'
+})
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "g11");
+    match within_guard(&job, "g11") {
+        Err(CallError::Thrown { message, .. }) => assert!(message.contains("listener-boom"), "{message}"),
+        other => panic!("the call did not end with the rejection: {other:?}"),
+    }
+}
+
 /// Each web global is writable, configurable and not enumerable, and the app can replace it (fact F7).
 #[test]
 fn each_web_global_is_a_writable_configurable_non_enumerable_property() {

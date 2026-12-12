@@ -31,7 +31,12 @@ function cloneProperties(source, target, memo) {
 function cloneBuffer(buffer, memo) {
     const known = MapGet(memo, buffer)
     if (known !== undefined) return known
-    const copy = ArrayBufferSlice(buffer, 0)
+    let copy
+    try {
+        copy = ArrayBufferSlice(buffer, 0)
+    } catch {
+        throw domException('An ArrayBuffer is detached and could not be cloned.', 'DataCloneError')
+    }
     MapSet(memo, buffer, copy)
     return copy
 }

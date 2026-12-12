@@ -56,12 +56,26 @@ function throwLater(error) {
     })
 }
 
+/**
+ * Treats a promise that a callback returned as its throw: a rejection ends the call with its error, through the same
+ * `throwLater` as a sync throw. An async callback is the common form, and its rejection must not be lost.
+ */
+function throwIfRejected(result) {
+    if (result === null || (typeof result !== 'object' && typeof result !== 'function')) return
+    try {
+        const then = result.then
+        if (typeof then === 'function') ReflectApply(then, result, [undefined, throwLater])
+    } catch (error) {
+        throwLater(error)
+    }
+}
+
 /** Runs the callback of `timer` in a microtask, and resolves after it. A throw of the callback is uncaught: it ends the call. */
 function runCallback(timer) {
     return new PromiseConstructor((resolve) => {
         queueMicrotaskIntrinsic(() => {
             try {
-                ReflectApply(timer.run, undefined, timer.args)
+                throwIfRejected(ReflectApply(timer.run, undefined, timer.args))
             } finally {
                 resolve()
             }
@@ -116,7 +130,12 @@ function maxOne(delay) {
 
 /** Ends the request of the timer, so that its promise gets `{ "cancelled": true }`. */
 async function cancelTimerRequest(handle) {
-    await ask(sideRequest('cancel', handle))
+    try {
+        await ask(sideRequest('cancel', handle))
+    } catch (error) {
+        // A refused cancel ends the call, as any other failure of a timer does.
+        throwLater(error)
+    }
 }
 
 function clearTimer(name, id) {

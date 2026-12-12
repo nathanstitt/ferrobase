@@ -504,3 +504,101 @@ fn the_1025th_timer_in_flight_throws_limit_exceeded() {
         serde_json::json!({ "timeout": "limit_exceeded", "interval": "limit_exceeded", "afterClear": "allowed" })
     );
 }
+
+/// A timer that fires frees its slot: 1100 timeouts one after another stay under the cap of 1024.
+#[test]
+fn a_timer_that_fires_frees_its_slot() {
+    let server = server(
+        "jobs.define('slots', async () => {
+    for (let i = 0; i < 1100; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+    return 'done'
+})
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "slots");
+    assert_eq!(result(&job, "slots"), serde_json::json!("done"));
+}
+
+/// An interval of 0 ms has a period of 1 ms: its request is for the time now + 1.
+#[test]
+fn an_interval_of_zero_has_a_period_of_one_millisecond() {
+    let server = server(
+        "jobs.define('zero', async () => {
+    const id = setInterval(() => {}, 0)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    clearInterval(id)
+    return 'done'
+})
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "zero");
+    server.timers_seen(2);
+    let requests = server.pool.requests_for_tests();
+    assert!(requests.contains(&r#"{"op":"timer","h":1,"at":1}"#.to_string()), "{requests:?}");
+    server.advance(5);
+    assert_eq!(result(&job, "zero"), serde_json::json!("done"));
+}
+
+/// A fraction of a millisecond is cut, and `2^31 - 1` is kept (only a larger delay counts as 1).
+#[test]
+fn a_fractional_delay_is_cut_and_the_largest_delay_is_kept() {
+    let server = server(
+        "jobs.define('edges', async () => {
+    setTimeout(() => {}, 1.9)
+    setTimeout(() => {}, 2147483647)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    return 'done'
+})
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "edges");
+    server.timers_seen(3);
+    let requests = server.pool.requests_for_tests();
+    assert!(requests.contains(&r#"{"op":"timer","h":1,"at":1}"#.to_string()), "{requests:?}");
+    assert!(requests.contains(&r#"{"op":"timer","h":2,"at":2147483647}"#.to_string()), "{requests:?}");
+    server.advance(5);
+    assert_eq!(result(&job, "edges"), serde_json::json!("done"));
+}
+
+/// A call that clears a timer and returns while the answer of the cancel is open ends clean (the cancel is quiet).
+#[test]
+fn a_call_that_clears_a_timer_and_returns_ends_clean() {
+    let events = collect_events();
+    let server = server(
+        "jobs.define('clear', () => {
+    clearTimeout(setTimeout(() => {}, 1000))
+    return 'done'
+})
+",
+    );
+    let runtime = tokio_runtime_with(&events);
+    let job = server.job(&runtime, "clear");
+    assert_eq!(result(&job, "clear"), serde_json::json!("done"));
+    assert_eq!(events.named("floating_promise").len(), 0, "{:?}", events.all());
+}
+
+/// A rejected promise that an async timer callback returns ends the call with that rejection, as a throw does.
+#[test]
+fn an_async_timer_callback_that_rejects_ends_the_call_with_that_error() {
+    let server = server(
+        "jobs.define('async-boom', async () => {
+    setTimeout(async () => { await null; throw new Error('async-boom') }, 5)
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+    return 'unreachable'
+})
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "async-boom");
+    server.timers_seen(2);
+    server.advance(5);
+    // The wait of the job ends too, so that a call that kept going would return and the test would see it.
+    server.advance(1000);
+    match within_guard(&job, "async-boom") {
+        Err(CallError::Thrown { message, .. }) => assert!(message.contains("async-boom"), "{message}"),
+        other => panic!("the call did not end with the rejection: {other:?}"),
+    }
+}

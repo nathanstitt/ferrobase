@@ -183,11 +183,11 @@ function invokeListener(record, target, event) {
     try {
         const callback = record.callback
         if (typeof callback === 'function') {
-            ReflectApply(callback, target, [event])
+            throwIfRejected(ReflectApply(callback, target, [event]))
         } else {
             const handle = callback.handleEvent
             if (typeof handle !== 'function') throw typeError('EventTarget', 'the listener object has no handleEvent function')
-            ReflectApply(handle, callback, [event])
+            throwIfRejected(ReflectApply(handle, callback, [event]))
         }
     } catch (error) {
         throwLater(error)
@@ -322,7 +322,7 @@ class AbortSignal extends EventTarget {
     static timeout(ms) {
         if (arguments.length < 1) throw missingArguments("Failed to execute 'timeout' on 'AbortSignal'", 1, 0)
         const delay = NumberConstructor(ms)
-        if (NumberIsNaN(delay) || delay < 0) throw typeError('AbortSignal.timeout', 'the time must be a non-negative number')
+        if (!NumberIsFinite(delay) || delay < 0) throw typeError('AbortSignal.timeout', 'the time must be a non-negative number')
         const signal = newSignal()
         setTimer('AbortSignal.timeout', () => abortSignal(signal, domException('The operation was aborted due to timeout', 'TimeoutError')), delay, [], false)
         return signal
