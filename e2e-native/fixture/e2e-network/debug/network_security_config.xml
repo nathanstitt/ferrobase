@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DEBUG BUILD TYPE ONLY. Clear text to each host and user CAs, for a dev server on the LAN (spec 15). A release
+     build must never have this file: build-binaries.sh checks the release APK. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

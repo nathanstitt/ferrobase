@@ -30,6 +30,9 @@
 # security config (fixture/e2e-network/network_security_config.xml): cleartext only to 10.0.2.2 and localhost, for
 # the local test server of the flow `queue` of run.sh (plain ws:// on the host). FOR THE FIXTURE ONLY: a product
 # binary or template must not copy it; production apps use wss://.
+# The Android debug binary also gets the debug overlay (fixture/e2e-network/debug/, copied to src/debug/): clear text
+# to each host and user CAs, for a dev server on the LAN. The script checks that the debug APK has it and the release
+# APK does not. Both iOS binaries get NSLocalNetworkUsageDescription in Info.plist (the LAN permission prompt).
 set -euo pipefail
 
 PLATFORM="${1:-}"
@@ -130,6 +133,21 @@ if [ "$PLATFORM" = android ]; then
     mkdir -p "$FIXTURE/android/app/src/main/res/xml"
     cp "$FIXTURE/e2e-network/network_security_config.xml" "$FIXTURE/android/app/src/main/res/xml/network_security_config.xml"
     python3 -I "$HERE/lib/android-network-config.py" set "$FIXTURE/android/app/src/main/AndroidManifest.xml"
+    # The debug build type only (src/debug beats src/main in the merge): clear text to each host and user CAs, for
+    # a dev server on the LAN. Not listed in ferrobase.nativeFiles, so no input of the release fingerprint. A
+    # release build gets no src/debug files (the check of check_android_apk would stop it).
+    DEBUG_SRC="$FIXTURE/android/app/src/debug"
+    rm -rf "$DEBUG_SRC"
+    if [ "$CONFIG" = debug ]; then
+        mkdir -p "$DEBUG_SRC/res/xml"
+        cp "$FIXTURE/e2e-network/debug/network_security_config.xml" "$DEBUG_SRC/res/xml/network_security_config.xml"
+        cp "$FIXTURE/e2e-network/debug/AndroidManifest.xml" "$DEBUG_SRC/AndroidManifest.xml"
+    fi
+else
+    # The local network permission of iOS 14 and later: a debug binary on a phone reaches the dev server on the LAN
+    # only when the user allows it once. The text is in both configurations (the key is no part of the fingerprint).
+    plutil -replace NSLocalNetworkUsageDescription -string \
+        'The development server of this app is on your local network.' "$FIXTURE/ios/Fixture/Info.plist"
 fi
 
 # The checks of both configurations: the runtime version, no update URL, a valid signature.
@@ -137,6 +155,8 @@ check_ios_app() {
     [ "$(plutil -extract OneUpdatesRuntimeVersion raw "$DST/Info.plist")" = "$RV" ] \
         || { echo "error: Info.plist OneUpdatesRuntimeVersion is not $RV" >&2; exit 1; }
     # The whole plist first (a plutil failure stops the script), then the test of its text.
+    [ -n "$(plutil -extract NSLocalNetworkUsageDescription raw "$DST/Info.plist")" ] \
+        || { echo "error: Info.plist has no NSLocalNetworkUsageDescription" >&2; exit 1; }
     PLIST_JSON=$(plutil -convert json -o - "$DST/Info.plist")
     case "$PLIST_JSON" in
         *'"OneUpdatesURL"'*) echo "error: the app has an update URL" >&2; exit 1 ;;
@@ -155,7 +175,14 @@ check_android_apk() {
     case "$(cat "$LOGS/android-manifest-tree.txt")" in
         *dev.onejs.updates.url*) echo "error: the APK has an update URL" >&2; exit 1 ;;
     esac
-    python3 -I "$HERE/lib/android-network-config.py" check "$LOGS/android-manifest-tree.txt"
+    # The config file of the APK as the build type merged it: debug has the clear text config of the dev server on
+    # the LAN, release must not (S20: a release binary with the debug file would ship with clear text on).
+    "$AAPT2" dump xmltree --file res/xml/network_security_config.xml "$DST" > "$LOGS/android-network-config-tree.txt"
+    if [ "$CONFIG" = debug ]; then
+        python3 -I "$HERE/lib/android-network-config.py" check-debug "$LOGS/android-manifest-tree.txt" "$LOGS/android-network-config-tree.txt"
+    else
+        python3 -I "$HERE/lib/android-network-config.py" check-release "$LOGS/android-manifest-tree.txt" "$LOGS/android-network-config-tree.txt"
+    fi
 }
 
 START=$(date +%s)
