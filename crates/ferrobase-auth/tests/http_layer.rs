@@ -721,6 +721,25 @@ async fn odd_inputs_get_a_code() {
             vec![],
             (400, "invalid_request"),
         ),
+        // The ruling after Task 27 (item 3): one first factor only.
+        (
+            "R8: a password and an otpId with its code",
+            "POST",
+            "/api/auth/reauth".into(),
+            json_body(json!({"password": "hunter2-secret", "otpId": "A".repeat(22), "code": "123456"})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
+        (
+            "R8: a password and an otpId with no code",
+            "POST",
+            "/api/auth/reauth".into(),
+            json_body(json!({"password": "hunter2-secret", "otpId": "A".repeat(22)})),
+            true,
+            vec![],
+            (400, "invalid_request"),
+        ),
         (
             "R8: no bearer",
             "POST",

@@ -329,3 +329,52 @@ async fn otp_needs_an_active_user() {
     }
     assert_eq!(answer(&verify(&auth, &test_id("unknown")[..22], "123456").await), (401, "invalid_code".to_string()));
 }
+
+/// The ruling after Task 27 (item 1): each change of trust of spec 15.3 also ends the user's live OTP code, in its
+/// transaction. After R18 a code that went to the old address does not sign in; after a disable (a trigger, so each
+/// path) the code row is gone, and after a re-enable the old code does not sign in. The positive controls: a new code to
+/// the new address signs in; a new code after the re-enable signs in.
+#[tokio::test]
+async fn a_trust_change_ends_the_live_otp_code() {
+    let auth = TestAuth::start(otp_on()).await;
+    let user = auth
+        .make_user_with(ferrobase_auth::test_support::NewTestUser { email: Some("before.move@example.com".into()), ..Default::default() })
+        .await;
+    let (old_id, old_code) = code_for(&auth, &user).await;
+    let signed = auth.sign_in(&user).await;
+    let bearer = auth.http().with_bearer(&signed.access_token);
+    assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": "after.move@example.com"})).await.status, 202);
+    auth.auth().mails_settled().await;
+    let change = auth
+        .mails()
+        .await
+        .into_iter()
+        .rev()
+        .find(|mail| mail.to == "after.move@example.com" && mail.kind == MailKind::EmailChange)
+        .expect("the change mail");
+    let start = change.text.find("fb_email_").expect("a token in the mail");
+    let token: String = change.text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
+    assert_eq!(auth.http().post("/api/auth/email/change/confirm", &json!({"token": token})).await.status, 204);
+    assert_eq!(otp_rows(&auth, &user.id), 0, "R18 ended the live code");
+    assert_eq!(answer(&verify(&auth, &old_id, &old_code).await), (401, "invalid_code".to_string()), "the old address's code");
+    let (new_id, _) = issued(&request(&auth, "after.move@example.com").await);
+    let new_code = mailed_code(&auth, "after.move@example.com").await;
+    assert_eq!(verify(&auth, &new_id, &new_code).await.status, 200, "the positive control");
+
+    let admin = auth.make_superuser().await;
+    let admin = auth.sign_in(&admin).await;
+    let other = auth.make_user("member").await;
+    let (held_id, held_code) = code_for(&auth, &other).await;
+    let patch = |disabled: bool| {
+        let body = serde_json::to_vec(&json!({"disabled": disabled})).expect("json");
+        let path = format!("/api/auth/admin/users/{}", other.id);
+        let http = auth.http().with_bearer(&admin.access_token);
+        async move { http.send("PATCH", &path, Some("application/json"), body).await }
+    };
+    assert_eq!(patch(true).await.status, 200);
+    assert_eq!(otp_rows(&auth, &other.id), 0, "a disable ended the live code");
+    assert_eq!(patch(false).await.status, 200);
+    assert_eq!(answer(&verify(&auth, &held_id, &held_code).await), (401, "invalid_code".to_string()), "the code before the disable");
+    let (again_id, again_code) = code_for(&auth, &other).await;
+    assert_eq!(verify(&auth, &again_id, &again_code).await.status, 200, "the positive control");
+}

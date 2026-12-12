@@ -168,12 +168,15 @@ pub fn revoke(tx: &Transaction<'_>, kind: MailTokenKind, user: &str) -> AuthResu
 }
 
 /// Deletes each open mail token of `user` in `tx` (reset, verify, email change, invite): the effect of each event that
-/// changes the trust in the account (review 22, item 1). Returns the count of the rows.
+/// changes the trust in the account (review 22, item 1). It also deletes the user's live OTP code (the ruling after
+/// Task 27): a code that went to an old address must not sign in after the change. Returns the count of the mail token
+/// rows.
 ///
 /// # Errors
 ///
-/// The error of the statement.
+/// The error of a statement.
 pub fn revoke_all(tx: &Transaction<'_>, user: &str) -> rusqlite::Result<usize> {
+    tx.execute("DELETE FROM _otp WHERE user = ?1", [user])?;
     tx.execute("DELETE FROM _auth_tokens WHERE user = ?1", [user])
 }
 

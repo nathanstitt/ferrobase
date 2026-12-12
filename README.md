@@ -8,6 +8,8 @@ This repository holds a thin slice of the design. It has one example app that ru
 
 Each client signs in. The `hello` of a socket carries an access token (or an API token); the server checks it and takes the user and the role from it. A `hello` with no token is refused. `ferrobase auth create-user` makes a user, also while a server runs (through the control socket of the data directory), and `ferrobase auth token --user <id or email>` gives an access token for a script.
 
+A user with TOTP who sends 10 wrong second-factor codes in 15 minutes is locked until that window ends: each sign-in of that user is refused with `rate_limited`, also with the right password, so the answer never shows whether a password is right. To get out: reset the password by mail (`/password/reset/request`, then `/password/reset/confirm`; this ends each session, so a person who has the old password stops guessing) and sign in when the window ends; or ask a manager for an MFA reset, or run `ferrobase auth reset-mfa --user <id or email>`, which removes the enrolment and the lock at once.
+
 Each user has a role. A rule reads it as `user.role`. `create-user --role <role>` sets it, and `ferrobase auth set-role` changes it. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. The server reads the role when a client connects; a change of the role closes the user's sockets with 4004, and the client connects again with the new role.
 
 The internal tables have no upgrade path between versions of the slice. The server refuses to start on a data directory whose internal tables have an older shape, and the error names the table and the missing column (for example `_tombstones` has no column "version"). Make a new data directory.

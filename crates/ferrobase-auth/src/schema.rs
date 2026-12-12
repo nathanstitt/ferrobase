@@ -152,12 +152,14 @@ BEGIN SELECT RAISE(ABORT, 'auth_column'); END"#,
 BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); END"#,
     ),
     (
-        // A disable on each path also ends each open mail token of the user (review 22, item 1).
+        // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
+        // the ruling after Task 27).
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
 BEGIN
  INSERT INTO "_auth_changes" ("user", "kind", "upto") VALUES (OLD."id", 'disabled', (SELECT "last" FROM "_session_seq" WHERE "one" = 1));
  DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
+ DELETE FROM "_otp" WHERE "user" = OLD."id";
 END"#,
     ),
     (

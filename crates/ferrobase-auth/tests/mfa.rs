@@ -674,6 +674,10 @@ async fn wrong_second_factor_codes_lock_the_sign_in() {
     let limited = sign_in(&auth, &user).await;
     assert_eq!(refused(&limited), (429, "rate_limited".to_string()));
     assert!(limited.json()["error"]["retryAfter"].as_u64().is_some_and(|seconds| seconds > 0), "{limited:?}");
+    // The ruling after Task 27 (item 2): while locked, R2 does not show whether a password is right.
+    let wrong_password =
+        auth.http().post("/api/auth/sign-in", &json!({"name": user.email, "password": "not the password of the user"})).await;
+    assert_eq!((wrong_password.status, wrong_password.json()), (limited.status, limited.json()), "a wrong password gets the same answer");
     let open = verify(&auth, &json!({"pending": kept, "code": fresh_code(&auth, secret.as_slice())})).await;
     assert_eq!(refused(&open), (429, "rate_limited".to_string()), "a step from before the lock takes no code");
     let restarted = auth.restart().await;
