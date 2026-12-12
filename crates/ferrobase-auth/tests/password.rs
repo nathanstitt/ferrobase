@@ -106,6 +106,39 @@ async fn rehash_when_parameters_differ() {
     assert_eq!(current.verify("correct horse battery staple", Some(&long)).await.expect("verify"), Verified::Right { rehash: true });
 }
 
+/// Spec 13 and the measurement of Task 37: each hash runs in the memory of its hash slot, which the hasher keeps and
+/// uses again. So many hashes at once, on many threads, hold the memory of `auth.hashConcurrency` hashes only (19 MiB
+/// each at the defaults); a hash with larger imported parameters grows its slot to them. Without this, each blocking
+/// thread that ran a hash kept its 19 MiB in the allocator: 40 sign-ins at once held more than 1 GiB on brokkr.
+#[tokio::test]
+async fn hashes_use_the_memory_of_their_slots() {
+    let hasher = Arc::new(hasher());
+    let slot = 19_456 * 1024;
+    let tasks: Vec<_> = (0..20)
+        .map(|n| {
+            let hasher = hasher.clone();
+            tokio::spawn(async move { hasher.hash(&format!("a password of task {n}")).await })
+        })
+        .collect();
+    let mut texts = Vec::new();
+    for task in tasks {
+        texts.push(task.await.expect("the task").expect("a hash"));
+    }
+    assert_eq!(hasher.memory_held(), 2 * slot, "two slots of 19 MiB");
+    // Each text is right: the memory of a slot holds nothing of the hash before it.
+    for (n, text) in texts.iter().enumerate() {
+        assert_eq!(hasher.verify(&format!("a password of task {n}"), Some(text)).await.expect("verify"), Verified::Right { rehash: false });
+    }
+    // A stored text of 2 times the memory grows one slot to it.
+    let params = Params::new(2 * 19_456, 2, 1, Some(32)).expect("params");
+    let large = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_with_salt(b"correct horse battery staple", b"sixteen-byte-slt")
+        .expect("a hash")
+        .to_string();
+    assert_eq!(hasher.verify("correct horse battery staple", Some(&large)).await.expect("verify"), Verified::Right { rehash: true });
+    assert_eq!(hasher.memory_held(), 3 * slot, "one slot of 38 MiB and one of 19 MiB");
+}
+
 /// Spec 14.1: no stored hash runs the dummy hash, so each check runs exactly one hash, and gives `Wrong`.
 #[tokio::test]
 async fn dummy_for_none() {

@@ -2,7 +2,9 @@
 //! dummy hash when there is none), the bounded queue of the hash, the password rules, and the check of an imported
 //! hash (`passwordHash`).
 //!
-//! A hash runs on a blocking thread. At most `auth.hashConcurrency` hashes run at a time; at most [`QUEUE`] calls wait
+//! A hash runs on a blocking thread, in the memory of its hash slot, which the hasher keeps and uses again: the hash
+//! memory of the process is that of `auth.hashConcurrency` hashes, whatever the number of threads that ran one (the
+//! measurement of Task 37). At most `auth.hashConcurrency` hashes run at a time; at most [`QUEUE`] calls wait
 //! for one; the next call gets 503 `busy` with `retryAfter` [`BUSY_RETRY_SECONDS`]. A check and a hash share the queue.
 //! A call holds its place (its [`Ticket`] and its hash slot) until its hash ends on the blocking thread, also when the
 //! caller goes away first (review 8, item 1). One name has at most [`QUEUE_PER_NAME`] calls in the queue at a time,
@@ -15,7 +17,7 @@ use std::{
     },
 };
 
-use argon2::{ARGON2ID_IDENT, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, Version};
+use argon2::{ARGON2ID_IDENT, Algorithm, Argon2, Block, Params, PasswordHash, Version};
 use ipnet::IpNet;
 use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -176,6 +178,9 @@ pub struct Hasher {
     running: Arc<Semaphore>,
     /// One permit for each call that runs or waits: `concurrency + QUEUE`.
     admitted: Arc<Semaphore>,
+    /// The memory of each hash slot (one for each permit of `running`), kept and used again (the measurement of Task
+    /// 37): a hash that took new memory on each blocking thread left 19 MiB in the allocator for each thread.
+    memory: Arc<Mutex<Vec<Vec<Block>>>>,
     shares: Arc<Mutex<Shares>>,
     runs: Arc<AtomicU64>,
     #[cfg(feature = "test-support")]
@@ -208,7 +213,7 @@ impl Hasher {
         }
         let params = Params::new(settings.argon2_memory_kib, settings.argon2_iterations, settings.argon2_lanes, Some(OUTPUT_BYTES))
             .map_err(|error| AuthError::storage(format!("the Argon2 parameters are not valid: {error}")))?;
-        let dummy = hash_now(&params, DUMMY_TEXT)?;
+        let dummy = hash_now(&params, DUMMY_TEXT, &mut Vec::new())?;
         let concurrency = usize::try_from(settings.hash_concurrency).unwrap_or(1).max(1);
         let twice = |value: u32, max: u32| value.saturating_mul(2).min(max);
         Ok(Hasher {
@@ -216,9 +221,10 @@ impl Hasher {
             params,
             min_length: usize::try_from(settings.password_min_length).unwrap_or(usize::MAX),
             concurrency,
-            dummy: dummy.to_string(),
+            dummy,
             running: Arc::new(Semaphore::new(concurrency)),
             admitted: Arc::new(Semaphore::new(concurrency + QUEUE)),
+            memory: Arc::new(Mutex::new((0..concurrency).map(|_| Vec::new()).collect())),
             shares: Arc::default(),
             runs: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "test-support")]
@@ -293,7 +299,7 @@ impl Hasher {
         long_password(password)?;
         let input = nfkc(password);
         let params = self.params.clone();
-        self.run(ticket, move || hash_now(&params, input.as_bytes()).map(|phc| phc.to_string())).await
+        self.run(ticket, move |memory| hash_now(&params, input.as_bytes(), memory)).await
     }
 
     /// Checks `password` (made NFKC first) against the stored text `phc`. With no stored text, it checks against the
@@ -331,10 +337,10 @@ impl Hasher {
             None => (parse(&self.dummy).map_err(|problem| AuthError::storage(format!("the dummy hash: {problem}")))?, false),
         };
         let current = self.params.clone();
-        self.run(ticket, move || {
+        self.run(ticket, move |memory| {
             let mut output = Zeroizing::new(vec![0_u8; target.output.len()]);
             Argon2::new(Algorithm::Argon2id, Version::V0x13, target.params.clone())
-                .hash_password_into(input.as_bytes(), &target.salt, &mut output)
+                .hash_password_into_with_memory(input.as_bytes(), &target.salt, &mut output, blocks_for(memory, &target.params))
                 .map_err(|error| AuthError::storage(format!("the password check failed: {error}")))?;
             let same: bool = output.as_slice().ct_eq(&target.output).into();
             Ok(if real && same { Verified::Right { rehash: !same_params(&target.params, &current) } } else { Verified::Wrong })
@@ -346,6 +352,13 @@ impl Hasher {
     #[must_use]
     pub fn hashes_run(&self) -> u64 {
         self.runs.load(Ordering::SeqCst)
+    }
+
+    /// The bytes of hash memory that the hasher holds for its slots, for the tests.
+    #[must_use]
+    pub fn memory_held(&self) -> usize {
+        let memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        memory.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<Block>()
     }
 
     /// The calls that hold a hash slot now.
@@ -425,12 +438,17 @@ impl Hasher {
         Ok(())
     }
 
-    /// Runs `work` on a blocking thread behind the queue.
+    /// Runs `work` on a blocking thread behind the queue, with the memory of a free hash slot.
     /// The ticket and the hash slot move into the blocking closure: they stay taken until the hash ends, also when the
     /// caller drops this future first (review 8, item 1).
-    async fn run<T: Send + 'static>(&self, ticket: Ticket, work: impl FnOnce() -> AuthResult<T> + Send + 'static) -> AuthResult<T> {
+    async fn run<T: Send + 'static>(
+        &self,
+        ticket: Ticket,
+        work: impl FnOnce(&mut Vec<Block>) -> AuthResult<T> + Send + 'static,
+    ) -> AuthResult<T> {
         let running = self.running.clone().acquire_owned().await.map_err(|_| AuthError::storage("the password hash queue is closed"))?;
         let runs = self.runs.clone();
+        let slots = self.memory.clone();
         #[cfg(feature = "test-support")]
         let gate = self.gate.clone();
         tokio::task::spawn_blocking(move || {
@@ -440,7 +458,13 @@ impl Hasher {
                 gate();
             }
             runs.fetch_add(1, Ordering::SeqCst);
-            work()
+            // The holder of a permit of `running` finds a free slot: there is one slot for each permit.
+            let mut memory = slots.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
+            let result = work(&mut memory);
+            // The memory held values made from the password: erase it before the slot goes back.
+            memory.iter_mut().for_each(|block| *block = Block::new());
+            slots.lock().unwrap_or_else(PoisonError::into_inner).push(memory);
+            result
         })
         .await
         .map_err(|error| AuthError::storage(format!("the password hash did not end: {error}")))?
@@ -460,12 +484,32 @@ fn nfkc(password: &str) -> Zeroizing<String> {
     Zeroizing::new(password.nfkc().collect())
 }
 
-/// One Argon2id hash of `input` with a new salt, on this thread.
-fn hash_now(params: &Params, input: &[u8]) -> AuthResult<PasswordHash> {
+/// The first blocks of `memory` that a hash with `params` uses; `memory` grows to them first, and never shrinks.
+fn blocks_for<'a>(memory: &'a mut Vec<Block>, params: &Params) -> &'a mut [Block] {
+    let count = params.block_count();
+    if memory.len() < count {
+        memory.resize_with(count, Block::new);
+    }
+    &mut memory[..count]
+}
+
+/// One Argon2id hash of `input` with a new salt, on this thread, in `memory`: its PHC text.
+fn hash_now(params: &Params, input: &[u8], memory: &mut Vec<Block>) -> AuthResult<String> {
+    let failed = |error: argon2::Error| AuthError::storage(format!("the password hash failed: {error}"));
     let salt = Zeroizing::new(random::bytes::<SALT_BYTES>()?);
+    let mut output = Zeroizing::new([0_u8; OUTPUT_BYTES]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone())
-        .hash_password_with_salt(input, salt.as_slice())
-        .map_err(|error| AuthError::storage(format!("the password hash failed: {error}")))
+        .hash_password_into_with_memory(input, salt.as_slice(), output.as_mut_slice(), blocks_for(memory, params))
+        .map_err(failed)?;
+    // The PHC string form of Argon2 (standard base64 with no padding), as `PasswordHasher` writes it.
+    Ok(format!(
+        "${ARGON2ID_IDENT}$v=19$m={},t={},p={}${}${}",
+        params.m_cost(),
+        params.t_cost(),
+        params.p_cost(),
+        data_encoding::BASE64_NOPAD.encode(salt.as_slice()),
+        data_encoding::BASE64_NOPAD.encode(output.as_slice())
+    ))
 }
 
 /// The parts of an Argon2id text of version 0x13 with parameters in the bounds of the settings. The problem never
