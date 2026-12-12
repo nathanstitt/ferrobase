@@ -220,7 +220,85 @@ describe('startProvider and finishProvider', () => {
     })
 })
 
+/** A `sessionStorage` of a test, over `values`. */
+function stubSessionStorage(values: Map<string, string>): void {
+    vi.stubGlobal('sessionStorage', {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => void values.set(key, value),
+        removeItem: (key: string) => void values.delete(key),
+    })
+}
+
+describe('the return URL (review 36, items 1 to 4)', () => {
+    it('a URL that is not of the return template is refused before the verifier is taken: the flow stays (Q1, Q2)', async () => {
+        const id = await linked('quinn', 'quinn-sub')
+        vi.stubGlobal('sessionStorage', undefined)
+        const auth = newAuth()
+        const back = await follow(await started(auth, 'sign_in', { native: true }), 'quinn-sub')
+        const code = back.slice(back.indexOf('#'))
+        expect(await codeOf(auth.finishProvider('evil.app://anything#error=access_denied'))).toBe('invalid_token')
+        expect(await codeOf(auth.finishProvider(`https://evil.example/x${code}`))).toBe('invalid_token')
+        expect(await codeOf(auth.finishProvider(`com.example.app:/other${code}`))).toBe('invalid_token')
+        expect(auth.state).not.toBe('signedIn')
+        // The positive control: the real return URL still ends the flow.
+        expect('session' in (await auth.finishProvider(back))).toBe(true)
+        expect(auth.user?.id).toBe(id)
+    })
+
+    it('an #error= value that is not a code of a provider flow is provider_error', async () => {
+        vi.stubGlobal('sessionStorage', undefined)
+        const auth = newAuth()
+        await started(auth, 'sign_in')
+        expect(await codeOf(auth.finishProvider('http://localhost/oauth#error=user_disabled'))).toBe('provider_error')
+        await started(auth, 'sign_in')
+        expect(await codeOf(auth.finishProvider('http://localhost/oauth#error=invalid_token'))).toBe('invalid_token')
+    })
+
+    it('when open throws, the kept verifier is removed (Q4)', async () => {
+        const values = new Map<string, string>()
+        stubSessionStorage(values)
+        const auth = newAuth()
+        const failed = auth.startProvider(PROVIDER, 'sign_in', {
+            open: () => {
+                throw new Error('no browser')
+            },
+        })
+        await expect(failed).rejects.toThrow('no browser')
+        expect(values.size).toBe(0)
+    })
+
+    it('on web, a finish removes the fragment of the page with history.replaceState', async () => {
+        await linked('rosa', 'rosa-sub')
+        const values = new Map<string, string>()
+        stubSessionStorage(values)
+        const back = await follow(await started(newAuth(), 'sign_in'), 'rosa-sub')
+        const replaced: (string | URL | null | undefined)[] = []
+        vi.stubGlobal('location', { href: back })
+        vi.stubGlobal('history', { state: null, replaceState: (_data: unknown, _unused: string, url?: string | URL | null) => void replaced.push(url) })
+        const page = newAuth()
+        expect('session' in (await page.finishProvider(back))).toBe(true)
+        expect(replaced).toEqual(['http://localhost/oauth'])
+    })
+})
+
 describe('link, reauth and unlinkIdentity', () => {
+    it('a reauth flow of a user with TOTP takes totp or recoveryCode (review 36, item 5)', async () => {
+        const { auth } = await signedIn('tess')
+        await auth.reauth({ password: PASSWORD })
+        identityOf(await flow(auth, 'link', 'tess-sub'))
+        const { secret } = await auth.startMfaEnrol()
+        const { recoveryCodes } = await auth.confirmMfaEnrol(await server.totpCode(secret))
+        await server.advanceClock(30_000)
+        const totp = await server.totpCode(secret)
+        const proof = await auth.finishProvider(await follow(await started(auth, 'reauth'), 'tess-sub'), { totp })
+        expect(proof).toMatchObject({ provedAt: expect.any(Number), validUntil: expect.any(Number) })
+        const recoveryCode = recoveryCodes[0] ?? ''
+        const second = await auth.finishProvider(await follow(await started(auth, 'reauth'), 'tess-sub'), { recoveryCode })
+        expect(second).toMatchObject({ provedAt: expect.any(Number), validUntil: expect.any(Number) })
+        // A used recovery code is no proof.
+        expect(await codeOf(auth.finishProvider(await follow(await started(auth, 'reauth'), 'tess-sub'), { recoveryCode }))).toBe('invalid_code')
+    })
+
     it('a link flow after reauth gives the identity; a reauth flow gives a proof; unlinkIdentity removes the identity', async () => {
         const { auth } = await signedIn('bob')
         await auth.reauth({ password: PASSWORD })

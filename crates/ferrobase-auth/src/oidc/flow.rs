@@ -361,10 +361,14 @@ fn identity_in_use() -> AuthError {
     AuthError::new("identity_in_use", 409, "another user has this identity of the provider")
 }
 
+/// The return URL of `template` with no fragment: each return of R36 is this text, then `#code=` or `#error=`.
+fn return_base(template: &Template) -> &str {
+    template.as_str().split_once('#').map_or(template.as_str(), |(base, _)| base)
+}
+
 /// The return URL of `template` with `#error=<code>` in place of its fragment.
 fn error_url(template: &Template, code: &str) -> String {
-    let base = template.as_str().split_once('#').map_or(template.as_str(), |(base, _)| base);
-    format!("{base}#error={code}")
+    format!("{}#error={code}", return_base(template))
 }
 
 /// The provider row `id` when it is enabled.
@@ -426,6 +430,13 @@ impl Auth {
     /// The return template of a flow: `auth.urls.oauthReturnNative` for a native flow, else `auth.urls.oauthReturn`.
     fn return_template(&self, native: bool) -> Option<&Template> {
         if native { self.settings.urls.oauth_return_native.as_ref() } else { self.settings.urls.oauth_return.as_ref() }
+    }
+
+    /// The return URL of a flow with no fragment (`returnTo` of R34): the client checks that the URL that it gets back
+    /// starts with this text and a `#` before it takes its verifier (review 36, item 1). `None` with no template.
+    #[must_use]
+    pub fn oauth_return_to(&self, native: bool) -> Option<String> {
+        self.return_template(native).map(|template| return_base(template).to_string())
     }
 
     /// The redirect URI of each flow: the public URL and the path of R36 (spec 20.3).

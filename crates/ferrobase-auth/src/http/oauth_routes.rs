@@ -44,7 +44,8 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/identities/{id}", delete(unlink))
 }
 
-/// R34: a new flow, and the URL of R35. `link` needs step-up; `reauth` a bearer.
+/// R34: a new flow, the URL of R35, and `returnTo`, the return URL of the flow with no fragment (review 36, item 1).
+/// `link` needs step-up; `reauth` a bearer.
 async fn start(
     State(state): State<HttpState>,
     bearer: Bearer,
@@ -60,8 +61,11 @@ async fn start(
         if let (FlowPurpose::Link, Some(caller)) = (body.purpose, caller.clone()) {
             state_ref.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
         }
+        let native = body.native;
         let url = state_ref.auth.blocking(move |auth| auth.oauth_start(caller.as_ref(), body)).await?;
-        Ok(Json(json!({"url": url})).into_response())
+        // R34 refuses a flow with no template (`not_configured`), so a started flow always has its return URL.
+        let return_to = state_ref.auth.oauth_return_to(native);
+        Ok(Json(json!({"url": url, "returnTo": return_to})).into_response())
     })
     .await
 }

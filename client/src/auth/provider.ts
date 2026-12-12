@@ -50,8 +50,10 @@ export interface ProviderHelpers {
     /**
      * R37 with the code of the return URL `url` (its fragment `#code=`) and the kept verifier, which is then gone.
      * `sign_in` and `invite`: the session (the state is then `signedIn`) or a pending step, as `signIn`. `link`: the
-     * new identity. `reauth`: the new proof. A fragment `#error=<code>` throws that code; with no kept verifier (another
-     * app, another tab, or a used one) it throws `invalid_token`.
+     * new identity. `reauth`: the new proof. With no kept verifier (another app, another tab, or a used one), or a URL
+     * that is not the flow's return URL (`returnTo` of R34, then `#`), it throws `invalid_token` and the flow stays. A
+     * fragment `#error=invalid_token` throws that code, and any other `#error=` throws `provider_error`. On web, after a
+     * finish, the page's fragment goes with `history.replaceState`.
      */
     finishProvider(url: string, options?: FinishProviderOptions): Promise<SignedIn | IdentityView | Proof>
     /** R38: removes one of the user's identities, with a fresh proof (else `reauth_required`). */
@@ -68,9 +70,17 @@ export interface ProviderContext extends AccountContext {
 interface KeptFlow {
     verifier: string
     purpose: ProviderPurpose
+    /** The return URL of the flow with no fragment (`returnTo` of R34). */
+    returnTo: string
 }
 
 const PURPOSES: readonly ProviderPurpose[] = ['sign_in', 'link', 'invite', 'reauth']
+
+/**
+ * The codes that R36 puts after `#error=` (1c spec 20.3). Any other text is of a URL that anyone can make, so it is
+ * `provider_error` (review 36, item 2).
+ */
+const RETURN_ERRORS: readonly string[] = ['invalid_token', 'provider_error']
 
 function isObject(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -124,6 +134,22 @@ function fragmentOf(url: string): URLSearchParams {
     return new URLSearchParams(at < 0 ? '' : url.slice(at + 1))
 }
 
+/** `url` with no fragment. */
+function withoutFragment(url: string): string {
+    const at = url.indexOf('#')
+    return at < 0 ? url : url.slice(0, at)
+}
+
+/**
+ * On web, when the page's URL is the return URL `url`, its fragment (a used code) goes from the address bar and from
+ * the history entry (review 36, item 4).
+ */
+function clearPageFragment(url: string): void {
+    const { location, history } = globalThis as { location?: { href?: string }; history?: Pick<History, 'replaceState' | 'state'> }
+    if (location?.href !== url || typeof history?.replaceState !== 'function') return
+    history.replaceState(history.state, '', withoutFragment(url))
+}
+
 /** The helpers over `context`. */
 export function providerHelpers(context: ProviderContext): ProviderHelpers {
     const { route, authed } = context
@@ -140,26 +166,36 @@ export function providerHelpers(context: ProviderContext): ProviderHelpers {
         session.setItem(key, JSON.stringify(flow))
     }
 
-    // The kept flow, which is gone after this call: a verifier ends one flow.
-    function take(): KeptFlow | null {
+    // The kept flow; it stays.
+    function peek(): KeptFlow | null {
         const session = sessionStorageOf()
-        if (session === null) {
-            const flow = inMemory
-            inMemory = null
-            return flow
-        }
+        if (session === null) return inMemory
         const text = session.getItem(key)
-        session.removeItem(key)
         if (text === null) return null
         try {
             const flow: unknown = JSON.parse(text)
-            if (isObject(flow) && typeof flow.verifier === 'string' && PURPOSES.includes(flow.purpose as ProviderPurpose)) {
-                return { verifier: flow.verifier, purpose: flow.purpose as ProviderPurpose }
+            if (
+                isObject(flow) &&
+                typeof flow.verifier === 'string' &&
+                typeof flow.returnTo === 'string' &&
+                PURPOSES.includes(flow.purpose as ProviderPurpose)
+            ) {
+                return { verifier: flow.verifier, purpose: flow.purpose as ProviderPurpose, returnTo: flow.returnTo }
             }
         } catch {
             // Text that this module did not write: no flow.
         }
         return null
+    }
+
+    // Removes the kept flow: a verifier ends one flow.
+    function drop(): void {
+        const session = sessionStorageOf()
+        if (session === null) {
+            inMemory = null
+            return
+        }
+        session.removeItem(key)
     }
 
     // The answer of R37 as the purpose gives it.
@@ -198,24 +234,35 @@ export function providerHelpers(context: ProviderContext): ProviderHelpers {
             }
             const request: RouteRequest = { method: 'POST', path: '/oauth/start', body }
             const answer = purpose === 'link' || purpose === 'reauth' ? await authed(request) : await route(request)
-            if (!isObject(answer) || typeof answer.url !== 'string') throw malformed('URL of the flow')
+            if (!isObject(answer) || typeof answer.url !== 'string' || typeof answer.returnTo !== 'string') throw malformed('URL of the flow')
             // Before the browser leaves the page: the return page reads it.
-            keep({ verifier, purpose })
-            await open(answer.url)
+            keep({ verifier, purpose, returnTo: answer.returnTo })
+            try {
+                await open(answer.url)
+            } catch (cause) {
+                // No browser opened the flow, so no return comes (review 36, item 3). A later start keeps its own.
+                if (peek()?.verifier === verifier) drop()
+                throw cause
+            }
         },
         async finishProvider(url, options = {}) {
+            const flow = peek()
+            if (flow === null) throw new FerrobaseError('invalid_token', 'This app started no provider flow, or the flow was finished')
+            // A URL that is not the return URL of the flow leaves the flow as it is: another app or page can make any URL
+            // (review 36, item 1).
+            if (!url.includes('#') || withoutFragment(url) !== flow.returnTo) {
+                throw new FerrobaseError('invalid_token', 'The URL is not the return URL of the provider flow')
+            }
+            // The flow ended on the server: the verifier goes, right or wrong.
+            drop()
             const fragment = fragmentOf(url)
             const error = fragment.get('error')
             const code = fragment.get('code')
-            // The flow ended on the server, or this URL is no return of it: the verifier goes either way.
-            const flow = take()
             if (error !== null) {
-                // A code of spec 11.3; any other text of a URL that anyone can make is `invalid_token`.
-                const known = /^[a-z_]{1,64}$/.test(error) ? error : 'invalid_token'
+                const known = RETURN_ERRORS.includes(error) ? error : 'provider_error'
                 throw new FerrobaseError(known, `The provider flow ended with ${known}`)
             }
             if (code === null || code === '') throw new FerrobaseError('invalid_token', 'The return URL has no code')
-            if (flow === null) throw new FerrobaseError('invalid_token', 'This app started no provider flow, or the flow was finished')
             const body = {
                 code,
                 clientVerifier: flow.verifier,
@@ -226,7 +273,9 @@ export function providerHelpers(context: ProviderContext): ProviderHelpers {
             const request: RouteRequest = { method: 'POST', path: '/oauth/exchange', body }
             const began = context.generation()
             const answer = flow.purpose === 'link' || flow.purpose === 'reauth' ? await authed(request) : await route(request)
-            return outcome(flow.purpose, answer, began)
+            const result = await outcome(flow.purpose, answer, began)
+            clearPageFragment(url)
+            return result
         },
         async unlinkIdentity(id) {
             await authed({ method: 'DELETE', path: `/identities/${encodeURIComponent(id)}` })

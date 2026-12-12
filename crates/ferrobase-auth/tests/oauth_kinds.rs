@@ -297,6 +297,8 @@ async fn native_flow() {
     let started =
         oauth_start(&auth, None, &json!({"provider": OIDC, "purpose": "sign_in", "clientChallenge": challenge, "native": true})).await;
     assert_eq!(started.status, 200, "{started:?}");
+    // Review 36, item 1: the client checks the return URL against the template, before it takes the verifier.
+    assert_eq!(started.json()["returnTo"], "com.example.app:/oauth", "the native return URL with no fragment: {started:?}");
     let go = started.json()["url"].as_str().expect("the URL").to_string();
     let mut browser = Browser::new();
     let at_go = browser.server(&auth, &go).await;
@@ -328,6 +330,7 @@ async fn native_flow() {
     assert_eq!(answer(&refused), (503, "not_configured".to_string()), "{refused:?}");
     let web = oauth_start(&auth, None, &json!({"provider": OIDC, "purpose": "sign_in", "clientChallenge": challenge})).await;
     assert_eq!(web.status, 200, "the positive control: {web:?}");
+    assert_eq!(web.json()["returnTo"], "https://app.example.test/oauth", "the web return URL with no fragment: {web:?}");
 }
 
 /// Spec 24.3 `web_flow_needs_its_template`: a web flow is `not_configured` with no `auth.urls.oauthReturn`, also when
