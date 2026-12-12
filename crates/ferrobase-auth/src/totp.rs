@@ -98,18 +98,30 @@ pub fn confirmed(tx: &rusqlite::Connection, user: &UserId) -> AuthResult<bool> {
 ///
 /// `already_enrolled` when the user has a complete enrolment, `storage`.
 pub fn store(tx: &Transaction<'_>, key: &WrapKey, user: &UserId, secret: &[u8], confirmed_at: Option<i64>) -> AuthResult<()> {
-    store_with_step(tx, key, user, secret, confirmed_at, None)
+    store_row(tx, key, user, secret, confirmed_at, None, None)
+}
+
+/// An enrolment of `user` with `secret` that is not complete (R25 with a bearer), which ends at `expires_at` (review 25,
+/// item 2): after it, [`pending_enrolment`] does not find it and the trim deletes it. Its count of wrong codes starts
+/// at 0.
+///
+/// # Errors
+///
+/// `already_enrolled`, `storage`.
+pub fn start_enrolment(tx: &Transaction<'_>, key: &WrapKey, user: &UserId, secret: &[u8], expires_at: i64) -> AuthResult<()> {
+    store_row(tx, key, user, secret, None, None, Some(expires_at))
 }
 
 /// [`store`] with the step of the code that completed the enrolment as `last_step`, so that the code does not pass a
-/// second time.
-fn store_with_step(
+/// second time, and with the end of an enrolment that is not complete. Each write sets the count of wrong codes to 0.
+fn store_row(
     tx: &Transaction<'_>,
     key: &WrapKey,
     user: &UserId,
     secret: &[u8],
     confirmed_at: Option<i64>,
     last_step: Option<i64>,
+    expires_at: Option<i64>,
 ) -> AuthResult<()> {
     if confirmed(tx, user)? {
         return Err(already_enrolled());
@@ -118,10 +130,12 @@ fn store_with_step(
     // The `WHERE` holds the rule in the statement too: a complete enrolment is never replaced.
     let changed = tx
         .execute(
-            "INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, ?2, ?4, ?3) \
+            "INSERT INTO _totp (user, secret, last_step, confirmed_at, tries, tries_since, expires_at) \
+             VALUES (?1, ?2, ?4, ?3, 0, NULL, ?5) \
              ON CONFLICT (user) DO UPDATE SET secret = excluded.secret, last_step = excluded.last_step, \
-             confirmed_at = excluded.confirmed_at WHERE _totp.confirmed_at IS NULL",
-            params![user.as_str(), sealed, confirmed_at, last_step],
+             confirmed_at = excluded.confirmed_at, tries = 0, tries_since = NULL, expires_at = excluded.expires_at \
+             WHERE _totp.confirmed_at IS NULL",
+            params![user.as_str(), sealed, confirmed_at, last_step, expires_at],
         )
         .map_err(storage)?;
     if changed != 1 {
@@ -130,17 +144,92 @@ fn store_with_step(
     Ok(())
 }
 
-/// The secret of the enrolment of `user` that is not complete (R25 with a bearer made it), opened with `key`.
+/// An enrolment that is not complete: its secret and its count of wrong codes.
+pub struct PendingEnrolment {
+    /// The secret, opened.
+    pub secret: Zeroizing<Vec<u8>>,
+    /// The wrong codes of R26 so far.
+    pub tries: i64,
+}
+
+/// The enrolment of `user` that is not complete (R25 with a bearer made it) and did not end at `now`, opened with
+/// `key`.
 ///
 /// # Errors
 ///
 /// `storage` on a database error, or when the stored secret does not open.
-pub fn unconfirmed_secret(tx: &rusqlite::Connection, key: &WrapKey, user: &UserId) -> AuthResult<Option<Zeroizing<Vec<u8>>>> {
-    let sealed: Option<Vec<u8>> = tx
-        .query_row("SELECT secret FROM _totp WHERE user = ?1 AND confirmed_at IS NULL", [user.as_str()], |row| row.get(0))
+pub fn pending_enrolment(tx: &rusqlite::Connection, key: &WrapKey, user: &UserId, now: i64) -> AuthResult<Option<PendingEnrolment>> {
+    let found: Option<(Vec<u8>, i64)> = tx
+        .query_row(
+            "SELECT secret, tries FROM _totp WHERE user = ?1 AND confirmed_at IS NULL AND expires_at > ?2",
+            params![user.as_str(), now],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
         .map_err(storage)?;
-    sealed.map(|sealed| key.open(TABLE, user.as_str().as_bytes(), &sealed)).transpose()
+    let Some((sealed, tries)) = found else { return Ok(None) };
+    Ok(Some(PendingEnrolment { secret: key.open(TABLE, user.as_str().as_bytes(), &sealed)?, tries }))
+}
+
+/// One wrong code of the enrolment of `user` that is not complete (class P, in the row: review 25, item 2): the count
+/// goes up, and at `limit` the enrolment is deleted.
+///
+/// # Errors
+///
+/// `storage`.
+pub fn wrong_enrolment_code(tx: &Transaction<'_>, user: &UserId, limit: i64) -> AuthResult<()> {
+    tx.execute("UPDATE _totp SET tries = tries + 1 WHERE user = ?1 AND confirmed_at IS NULL", [user.as_str()]).map_err(storage)?;
+    tx.execute("DELETE FROM _totp WHERE user = ?1 AND confirmed_at IS NULL AND tries >= ?2", params![user.as_str(), limit])
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// The wait in milliseconds while the wrong second-factor codes of `user` are at `limit` in their window (review 25,
+/// item 1), or `None`. The window starts at the first wrong code and lasts `window_ms`; `_totp.tries` and
+/// `_totp.tries_since` of the complete enrolment hold the count, so a restart and a correct password keep it.
+///
+/// # Errors
+///
+/// `storage`.
+pub fn second_factor_wait(conn: &rusqlite::Connection, user: &str, now: i64, limit: i64, window_ms: i64) -> AuthResult<Option<i64>> {
+    let found: Option<(i64, Option<i64>)> = conn
+        .query_row("SELECT tries, tries_since FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL", [user], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(storage)?;
+    Ok(found.and_then(|(tries, since)| {
+        let end = since?.saturating_add(window_ms);
+        (tries >= limit && end > now).then(|| end - now)
+    }))
+}
+
+/// One wrong second-factor code of `user` at `now`: it counts in the window of [`second_factor_wait`], or starts a new
+/// window when the last one ended.
+///
+/// # Errors
+///
+/// `storage`.
+pub fn count_wrong_second_factor(tx: &Transaction<'_>, user: &str, now: i64, window_ms: i64) -> AuthResult<()> {
+    tx.execute(
+        "UPDATE _totp SET \
+         tries = CASE WHEN tries_since IS NULL OR tries_since + ?3 <= ?2 THEN 1 ELSE tries + 1 END, \
+         tries_since = CASE WHEN tries_since IS NULL OR tries_since + ?3 <= ?2 THEN ?2 ELSE tries_since END \
+         WHERE user = ?1 AND confirmed_at IS NOT NULL",
+        params![user, now, window_ms],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// A right second factor of `user`: the count of wrong codes clears (review 25, item 1).
+///
+/// # Errors
+///
+/// `storage`.
+pub fn clear_wrong_second_factor(tx: &Transaction<'_>, user: &str) -> AuthResult<()> {
+    tx.execute("UPDATE _totp SET tries = 0, tries_since = NULL WHERE user = ?1 AND confirmed_at IS NOT NULL", [user]).map_err(storage)?;
+    Ok(())
 }
 
 /// Completes an enrolment of `user` with `secret` when `code` is the code of the step before, the current step or the
@@ -151,7 +240,7 @@ pub fn unconfirmed_secret(tx: &rusqlite::Connection, key: &WrapKey, user: &UserI
 /// `already_enrolled`, `storage`.
 pub fn confirm(tx: &Transaction<'_>, key: &WrapKey, user: &UserId, secret: &[u8], code: &str, now: i64) -> AuthResult<bool> {
     let Some(step) = matched_step(secret, code, now, None) else { return Ok(false) };
-    store_with_step(tx, key, user, secret, Some(now), Some(step))?;
+    store_row(tx, key, user, secret, Some(now), Some(step), None)?;
     Ok(true)
 }
 

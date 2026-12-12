@@ -97,13 +97,15 @@ struct SetupBody {
     username: Option<String>,
 }
 
-/// R21: the first superuser, signed in.
+/// R21: the first superuser, signed in, or its pending step.
 async fn setup(State(state): State<HttpState>, client: ClientInfo, JsonBody(body): JsonBody<SetupBody>) -> AuthResult<Response> {
     let token = Zeroizing::new(body.token);
     limit_text("token", &token, TOKEN_BYTES)?;
     limit_text("name", &body.name, NAME_BYTES)?;
     let args = SetupArgs { id: body.id, email: body.email, name: body.name, password: body.password, username: body.username };
     limit_text("password", &args.password, MAX_PASSWORD_BYTES)?;
-    let answer = state.auth.setup(&token, args, &request_of(&client)).await?;
-    Ok(session_response(answer, client.browser, state.settings.session_idle_days))
+    match state.auth.setup(&token, args, &request_of(&client)).await? {
+        SignedIn::Session(answer) => Ok(session_response(answer, client.browser, state.settings.session_idle_days)),
+        SignedIn::Pending(pending) => Ok(Json(json!({"pending": pending})).into_response()),
+    }
 }

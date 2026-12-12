@@ -105,7 +105,7 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 | `_auth_tokens` | `hash` (blob), `kind` (`reset`, `verify`, `email_change`, `invite`), `user` (cascade), `sent_to`, `new_email` (null), `created_by` (null), `created_at`, `expires_at` | PK `hash`; unique `(user, kind)`; index `expires_at` |
 | `_pending` | `hash` (blob), `user` (cascade), `purpose` (`mfa_verify`, `mfa_enrol`), `method`, `tries`, `secret` (blob, null: the TOTP secret of an enrolment that is not complete), `created_at`, `expires_at` | PK `hash`; index `user`; index `expires_at` |
 | `_otp` | `id` (22 characters), `user` (cascade), `code_mac` (blob), `tries`, `expires_at` | PK `id`; unique `user`; index `expires_at` |
-| `_totp` | `user` (cascade), `secret` (blob, encrypted), `last_step`, `confirmed_at` | PK `user` |
+| `_totp` | `user` (cascade), `secret` (blob, encrypted), `last_step`, `confirmed_at`, `tries` (for an enrolment that is not complete: its wrong R26 codes; for a complete one: the user's wrong second-factor codes in the window of section 14.2), `tries_since` (null: the start of that window), `expires_at` (null: the end of an enrolment that is not complete) | PK `user` |
 | `_recovery_codes` | `user` (cascade), `idx` (0 to 9), `hash` (Argon2id PHC text), `used_at` (null) | PK `(user, idx)` |
 | `_api_tokens` | `id` (12 characters), `user` (cascade), `kind` (`personal`), `name`, `hash` (blob), `scopes` (text: names with a space between), `created_at`, `expires_at` (null), `last_used_at` (null), `revoked_at` (null) | PK `id`; index `user` |
 | `_signing_keys` | `kid` (8 characters), `public` (blob), `secret` (blob, encrypted, null after the key is retired), `created_at`, `retired_at` (null) | PK `kid` |
@@ -556,18 +556,21 @@ There are 53 routes.
 
 ### 14.2 Limits (D17)
 
-All counters are in memory, in sliding windows. A restart forgets them. There is no hard lock.
+All counters are in memory, in sliding windows. A restart forgets them. There is no hard lock. The two counters of the second factor are the exceptions: they are in `_totp`, so a restart keeps them (review 25, items 1 and 2; the bullets below).
 
 | Class | Counts | Limit | Then |
 |---|---|---|---|
 | A (credentials: R2, R8, R23) | Failures only, by account name and by client address. An unknown name counts under the keyed hash of its normal form | 10 for an account and 30 for an address in 15 minutes | 429, `retryAfter` to the end of the window |
 | M (mail: R13, R15, R17, R22, R40, R41, R45) | Each request, by target address; and each request by client address | 3 for an address in 1 hour; 30 for a client address in 15 minutes | For R13 and R22: the normal answer and no mail (the limit must not show whether the address exists). For the others: 429 |
 | T (opaque tokens: R3, R14, R16, R18, R19, R20, R34 to R37) | Failures only, by client address | 30 in 15 minutes | 429 |
-| P (second factor: R24, R25, R26) | Wrong codes of one pending step | 5 | The step ends (`pending_expired`). The user starts again at the first factor, where class A counts |
+| P (second factor: R24, R25, R26) | Wrong codes of one pending step (`_pending.tries`), or of one enrolment of R26 with a bearer (`_totp.tries`) | 5 | The step or the enrolment ends (`pending_expired`). The user starts again at the first factor, where class A counts |
+| Second factor of a user (R24, R8) | Wrong second-factor codes (TOTP or recovery), by user, in `_totp.tries`; the window starts at the first wrong code | The account limit of class A in its window (10 in 15 minutes) | R2 for that user and each check of a second factor of that user answer 429 with `retryAfter` until the window ends |
 | S (setup: R21) | Wrong tokens, for the server as a whole | 5 | The route answers 429 for 10 minutes |
 | G (each route) | Each request, by client address | 600 in 5 minutes | 429 |
 
 - A correct sign-in does not clear the address counter. It clears the account counter.
+- **The wrong second-factor codes of a user are counted in the database (review 25, item 1; the owner can veto).** Reason: each R2 with the correct password opens a new pending step with 5 new tries, and a correct password clears the class A account counter. So a holder of the password would get an unbounded number of TOTP guesses. The count is in `_totp.tries` of the complete enrolment, and a correct password never clears it. Over the limit, R2 for that user answers as class A does, before the password hash, and a pending step that is still open takes no code (the check of a second factor reads the count first, in its write transaction). Only a correct second factor clears the count; else it ends with its window.
+- **The wrong codes of R26 with a bearer are in `_totp.tries` (review 25, item 2).** The count is read before the match, and the match and the count are one write transaction, so the 5th wrong code ends the enrolment also across a restart and for requests at once. R25 and R26 with a bearer need step-up.
 - Each map holds at most 100 000 keys. When a map is full, it drops the keys whose window is the oldest.
 - **The failures of unknown names have their own map (review of Task 7, item 4).** Class A counts a name that belongs to no user in a second map, with the same limit. Reason: an attacker can send any number of junk names. In one shared map, 100 000 junk names would drop the counter of a known name, and the attack on that account could start again at 0. In their own map, junk names can drop only the counters of other unknown names, which protect no account.
 - **Class M keeps one map for each target address (accepted risk; ruling after Task 8; the owner can veto).** Class M counts a mail request by its target address before the server reads the user: R13 and R22 send their answer before the lookup (section 14.1), so at the count the server cannot tell an address of a user from an address of nobody, and cannot put the two in separate maps as class A does. The risk: 100 000 requests to junk addresses drop the counter of a real address, and then 3 more mails an hour can go to it. The mails go only to the owner of the address, they hold no secret that the attacker gets, and the client-address counter of class M (30 in 15 minutes) and class G still bound the requests of one client.
@@ -685,7 +688,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - **Storage.** The secret is encrypted at rest (section 10).
 - **The window.** The server accepts the code of the current step, of one step before and of one step after.
 - **One use.** `_totp.last_step` holds the step of the last accepted code. A code whose step is at or below it is refused. The update of `last_step` and the check are one statement on the writer, so two requests with one code cannot both pass.
-- **Enrolment.** R25 makes a secret and keeps it in the pending row, or in a `_totp` row with `confirmed_at` null. R26 with one correct code completes the enrolment and gives the recovery codes. A user has one enrolment. R25 for a user with a complete enrolment is `already_enrolled`.
+- **Enrolment.** R25 makes a secret and keeps it in the pending row, or in a `_totp` row with `confirmed_at` null. R26 with one correct code completes the enrolment and gives the recovery codes. A user has one enrolment. R25 for a user with a complete enrolment is `already_enrolled`. A `_totp` row that is not complete ends at its `expires_at`, `auth.mfa.enrolMinutes` (15 minutes) after R25, as a pending step `mfa_enrol` does; the hourly trim deletes it.
 - **Recovery codes.** 10 codes. Each has an index digit (0 to 9) and 10 random characters of Crockford base 32 (50 bits). It is shown one time, as `N-XXXXX-XXXXX`. A code works one time, in the place of a TOTP code. R28 makes a new set and deletes the old one.
 - **Storage of a recovery code (the owner's answer; ASVS 6.5.2).** Each code is stored as an Argon2id hash of its 10 characters, with its own salt of 16 bytes and the parameters of section 13. The index is stored in clear and is not secret: it selects the one row to check, so a check runs one hash and not ten. An index with no row, and a used row, run the dummy hash, so the time and the answer are the same. A check goes through the hash queue. The input is made upper case, and `-` and spaces are removed.
 - Making a set runs 10 hashes through the queue (about 0.3 s at the defaults). It happens at an enrolment and at R28 only.
@@ -696,7 +699,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 ### 19.1 The pending step
 
-- After a correct first factor (R2, R20, R23, R37), the server decides:
+- After a correct first factor (R2, R20, R21, R23, R37), the server decides (R21: review 25, item 3):
   1. the user has a TOTP enrolment: a pending step with the purpose `mfa_verify` (5 minutes);
   2. else the org setting `requireMfa` is on: a pending step with the purpose `mfa_enrol` (15 minutes);
   3. else: a session.
@@ -717,7 +720,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - `_sessions.proved_at` is the time of the last full proof. A sign-in sets it. R8 and a `reauth` provider flow set it again.
 - A `step` route requires `0 <= now - proved_at <= 10 minutes` (`auth.stepUpMinutes`). Else it answers `reauth_required`, and the app asks the user to prove again. A proof "in the future" (the clock went back after it) is no proof (review of Task 10, item 5).
 - A proof in R8 is the user's first factor: the password; or, for a user with no password, an OTP code (when OTP is on) or the provider flow. When TOTP is enrolled, R8 also needs a TOTP code or a recovery code. A failure counts in class A.
-- The `step` routes: R12, R17, R25 (with a bearer), R27, R28, R30, R33, R34 (purpose `link`), R38, R43 (the field `superuser`), R44, R45, R46, R50, R52, R53.
+- The `step` routes: R12, R17, R25 and R26 (with a bearer; R26: review 25, item 2), R27, R28, R30, R33, R34 (purpose `link`), R38, R43 (the field `superuser`), R44, R45, R46, R50, R52, R53.
 - An API token and an impersonation session have no `proved_at` and never pass.
 
 ### 19.4 A lost second factor

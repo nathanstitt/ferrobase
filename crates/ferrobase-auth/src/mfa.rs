@@ -23,7 +23,7 @@ use crate::{
     secrets::{WrapLabel, row_parts},
     service::{Auth, Caller, PendingAnswer, PendingPurpose, Request, SessionAnswer, SignedIn},
     sessions::{Grant, NewSession, Started, source_of, storage, user_row},
-    throttle::{LimitClass, ThrottleKey},
+    throttle::limited,
     totp,
 };
 
@@ -269,12 +269,111 @@ enum Checked {
     Disabled,
     /// A wrong code; it counted.
     Wrong,
+    /// The wrong second-factor codes of the user are at the limit; the wait in milliseconds. Nothing changed.
+    Locked(i64),
     /// The session started; with a recovery code, true.
     Done(Started, bool),
 }
 
 /// A recovery code that [`recovery::check`] found right: its index and its hash, to mark in the transaction.
 type RecoveryRow = Option<(i64, String)>;
+
+/// A second factor that is ready for [`check_second_factor`]: a TOTP code, or the row that a recovery code selects
+/// (its hash ran before the transaction, through the hash queue).
+pub(crate) enum Proved {
+    /// The six digits of a TOTP code.
+    Totp(Zeroizing<String>),
+    /// The row of a recovery code that is right, or `None` for a recovery code that is wrong.
+    Recovery(RecoveryRow),
+}
+
+impl Proved {
+    /// The proof of `factor` of `user`: a recovery code runs its one hash here.
+    pub(crate) async fn of(auth: &Auth, user: &UserId, factor: SecondFactor<'_>) -> AuthResult<Proved> {
+        Ok(match factor {
+            SecondFactor::Totp(code) => Proved::Totp(Zeroizing::new(code.to_string())),
+            SecondFactor::Recovery(code) => Proved::Recovery(recovery::check(auth, user, code).await?),
+        })
+    }
+
+    /// The method of the proof, for the event `sign_in.failed`.
+    pub(crate) fn method(&self) -> &'static str {
+        match self {
+            Proved::Totp(_) => "totp",
+            Proved::Recovery(_) => "recovery_code",
+        }
+    }
+
+    /// True for a recovery code.
+    pub(crate) fn is_recovery(&self) -> bool {
+        matches!(self, Proved::Recovery(_))
+    }
+}
+
+/// What [`check_second_factor`] found.
+pub(crate) enum SecondFactorCheck {
+    /// The factor is right: the TOTP step or the recovery code is marked used, and the count of wrong codes cleared.
+    Right,
+    /// The factor is wrong; it counted.
+    Wrong,
+    /// The wrong codes of the user are at the limit: the wait in milliseconds. Nothing was checked.
+    Locked(i64),
+}
+
+/// The limit of the wrong second-factor codes of one user (review 25, item 1): the account limit of class A and its
+/// window, in milliseconds.
+#[derive(Clone, Copy)]
+pub(crate) struct SecondFactorLimit {
+    count: i64,
+    window_ms: i64,
+}
+
+impl SecondFactorLimit {
+    /// The wait in milliseconds while the wrong second-factor codes of `user` are at this limit, or `None`
+    /// ([`totp::second_factor_wait`]).
+    pub(crate) fn wait_in(self, conn: &rusqlite::Connection, user: &str, now: i64) -> AuthResult<Option<i64>> {
+        totp::second_factor_wait(conn, user, now, self.count, self.window_ms)
+    }
+}
+
+impl Auth {
+    /// The limit of the wrong second-factor codes of one user, from the class A settings.
+    pub(crate) fn second_factor_limit(&self) -> SecondFactorLimit {
+        SecondFactorLimit {
+            count: i64::from(self.settings.throttle_account_failures),
+            window_ms: i64::from(self.settings.throttle_window_minutes) * 60_000,
+        }
+    }
+}
+
+/// Checks the second factor of `user` in `tx`, on the writer (R24 and R8). First the count of the user's wrong codes:
+/// at the limit, nothing is checked and the answer is `Locked` (review 25, item 1). Then a TOTP code is checked and its
+/// step marked ([`totp::verify_and_mark`]), or the row of a recovery code is marked ([`recovery::mark_in`]). A wrong
+/// factor counts; a right one clears the count. `key` is the TOTP sub-key, read on the writer (plan Correction 22).
+pub(crate) fn check_second_factor(
+    tx: &Transaction<'_>,
+    key: &crate::secrets::WrapKey,
+    user: &UserId,
+    proved: &Proved,
+    now: i64,
+    limit: SecondFactorLimit,
+) -> Result<SecondFactorCheck, WriteError> {
+    if let Some(wait) = limit.wait_in(tx, user.as_str(), now).map_err(sealing)? {
+        return Ok(SecondFactorCheck::Locked(wait));
+    }
+    let right = match proved {
+        Proved::Totp(code) => totp::verify_and_mark(tx, key, user, code, now).map_err(sealing)?,
+        Proved::Recovery(Some((index, stored))) => recovery::mark_in(tx, user.as_str(), *index, stored, now)?,
+        Proved::Recovery(None) => false,
+    };
+    if right {
+        totp::clear_wrong_second_factor(tx, user.as_str()).map_err(sealing)?;
+        Ok(SecondFactorCheck::Right)
+    } else {
+        totp::count_wrong_second_factor(tx, user.as_str(), now, limit.window_ms).map_err(sealing)?;
+        Ok(SecondFactorCheck::Wrong)
+    }
+}
 
 impl Auth {
     /// R24 (spec 19.1): the second factor of a pending step `mfa_verify`. A right TOTP code (its step is marked) or a
@@ -293,14 +392,12 @@ impl Auth {
             .await?
             .ok_or_else(pending_expired)?;
         let user = UserId::from(row.user.clone());
-        let (code, recovery): (Option<Zeroizing<String>>, Option<RecoveryRow>) = match proof {
-            SecondFactor::Totp(code) => (Some(Zeroizing::new(code.to_string())), None),
-            SecondFactor::Recovery(code) => (None, Some(recovery::check(self, &user, code).await?)),
-        };
-        let method = if code.is_some() { "totp" } else { "recovery_code" };
+        let proved = Proved::of(self, &user, proof).await?;
+        let method = proved.method();
         let new = NewSession { user: &user, kind: SessionKind::User, method: &row.method, mfa: true, request, actor: None };
         let prepared = self.prepare_session(Grant::SecondFactorDone, new)?;
         let source = source_of(request);
+        let limit = self.second_factor_limit();
         let (checked, prepared) = self
             .blocking(move |auth| {
                 let now = auth.timer.now_ms();
@@ -317,21 +414,18 @@ impl Auth {
                             Some((_, true)) => return Ok((Checked::Disabled, prepared)),
                             Some(_) => {}
                         }
-                        let right = match (&code, &recovery) {
-                            (Some(code), _) => {
-                                let master = service.master();
-                                totp::verify_and_mark(tx, master.wrap_key(WrapLabel::Totp), &user, code, now).map_err(sealing)?
+                        let master = service.master();
+                        match check_second_factor(tx, master.wrap_key(WrapLabel::Totp), &user, &proved, now, limit)? {
+                            SecondFactorCheck::Right => {}
+                            SecondFactorCheck::Locked(wait) => return Ok((Checked::Locked(wait), prepared)),
+                            SecondFactorCheck::Wrong => {
+                                wrong_code_in(tx, &hash)?;
+                                return Ok((Checked::Wrong, prepared));
                             }
-                            (None, Some(Some((index, stored)))) => recovery::mark_in(tx, user.as_str(), *index, stored, now)?,
-                            (None, _) => false,
-                        };
-                        if !right {
-                            wrong_code_in(tx, &hash)?;
-                            return Ok((Checked::Wrong, prepared));
                         }
                         tx.execute("DELETE FROM _pending WHERE hash = ?1", [hash.as_slice()])?;
                         let started = prepared.insert(tx)?;
-                        let recovered = recovery.is_some();
+                        let recovered = proved.is_recovery();
                         if recovered {
                             let left = recovery::left_in(tx, user.as_str())?;
                             let fields = EventFields {
@@ -354,6 +448,7 @@ impl Auth {
         match checked {
             Checked::Expired => Err(pending_expired()),
             Checked::Disabled => prepared.finish(Started::Disabled),
+            Checked::Locked(wait) => Err(limited(wait)),
             Checked::Wrong => {
                 self.failed_first_factor(&row.user, method, json!({"purpose": "mfa"}), source_of(request)).await;
                 Err(invalid_code())
@@ -404,15 +499,15 @@ impl Auth {
             }
             EnrolWho::Caller(caller) => {
                 let user = caller.user.clone();
+                let expires_at = now.saturating_add(i64::from(self.settings.mfa_enrol_minutes) * 60_000);
                 let (_, stored) = self
                     .db
                     .system_write(Vec::new(), move |tx| {
                         let master = auth.master();
-                        Ok(totp::store(tx, master.wrap_key(WrapLabel::Totp), &user, kept.as_slice(), None))
+                        Ok(totp::start_enrolment(tx, master.wrap_key(WrapLabel::Totp), &user, kept.as_slice(), expires_at))
                     })
                     .map_err(storage)?;
                 stored?;
-                self.throttle.clear(LimitClass::P, &enrol_key(&caller.user));
                 caller.user.to_string()
             }
         };
@@ -499,42 +594,37 @@ impl Auth {
             Checked::Expired => Err(pending_expired()),
             Checked::Disabled => Err(prepared.finish(Started::Disabled).err().unwrap_or_else(pending_expired)),
             Checked::Wrong => Err(invalid_code()),
+            Checked::Locked(wait) => Err(limited(wait)),
             Checked::Done(started, _) => Ok(EnrolDone::Session { session: Box::new(prepared.finish(started)?), recovery_codes: codes }),
         }
     }
 
-    /// R26 with a session: the enrolment of R25 completes; the session's `mfa_at` is set and its sockets close with
-    /// 4004. The wrong codes count in class P for the user; the 5th ends the step (the enrolment that is not complete
-    /// goes).
+    /// R26 with a session (the route checks step-up): the enrolment of R25 completes; the session's `mfa_at` is set and
+    /// its sockets close with 4004. The wrong codes count in `_totp.tries` (class P; review 25, item 2): the count is
+    /// read before the match, and the match and the count are one transaction on the writer, so the 5th wrong code ends
+    /// the enrolment also across a restart and for requests at once. An enrolment past `auth.mfa.enrolMinutes` is gone.
     async fn enrol_confirm_session(&self, caller: &Caller, code: &str) -> AuthResult<Vec<String>> {
-        let key = enrol_key(&caller.user);
-        let now = self.timer.now_ms();
-        let user = caller.user.clone();
+        let (user, guess) = (caller.user.clone(), Zeroizing::new(code.to_string()));
         let secret = self
             .blocking(move |auth| {
-                let master = auth.master();
-                auth.db
-                    .auth_read(move |conn| Ok(totp::unconfirmed_secret(conn, master.wrap_key(WrapLabel::Totp), &user)))
-                    .map_err(storage)?
+                let now = auth.timer.now_ms();
+                let service = auth.arc()?;
+                let (_, matched) = auth
+                    .db
+                    .system_write(Vec::new(), move |tx| {
+                        let master = service.master();
+                        let found = totp::pending_enrolment(tx, master.wrap_key(WrapLabel::Totp), &user, now).map_err(sealing)?;
+                        let Some(found) = found.filter(|found| found.tries < PENDING_TRIES) else { return Ok(Err(pending_expired())) };
+                        if totp::matched_step(&found.secret, &guess, now, None).is_some() {
+                            return Ok(Ok(found.secret));
+                        }
+                        totp::wrong_enrolment_code(tx, &user, PENDING_TRIES).map_err(sealing)?;
+                        Ok(Err(invalid_code()))
+                    })
+                    .map_err(storage)?;
+                matched
             })
-            .await?
-            .ok_or_else(pending_expired)?;
-        if totp::matched_step(&secret, code, now, None).is_none() {
-            self.throttle.fail(LimitClass::P, &key);
-            if self.throttle.check(LimitClass::P, &key).is_err() {
-                let user = caller.user.to_string();
-                self.blocking(move |auth| {
-                    auth.db
-                        .system_write(Vec::new(), move |tx| {
-                            Ok(tx.execute("DELETE FROM _totp WHERE user = ?1 AND confirmed_at IS NULL", [user])?)
-                        })
-                        .map_err(storage)
-                })
-                .await?;
-                self.throttle.clear(LimitClass::P, &key);
-            }
-            return Err(invalid_code());
-        }
+            .await?;
         let (codes, rows) = recovery::hash_set(self).await?;
         let (session_caller, code) = (caller.clone(), Zeroizing::new(code.to_string()));
         let done = self
@@ -548,9 +638,9 @@ impl Auth {
                         let key = master.wrap_key(WrapLabel::Totp);
                         let user = &session_caller.user;
                         // The same enrolment step: R25 did not run again in the meantime.
-                        let same = totp::unconfirmed_secret(tx, key, user)
-                            .map_err(sealing)?
-                            .is_some_and(|again| bool::from(again.as_slice().ct_eq(secret.as_slice())));
+                        let same = totp::pending_enrolment(tx, key, user, now).map_err(sealing)?.is_some_and(|again| {
+                            again.tries < PENDING_TRIES && bool::from(again.secret.as_slice().ct_eq(secret.as_slice()))
+                        });
                         if !same || !totp::confirm(tx, key, user, &secret, &code, now).map_err(sealing)? {
                             return Ok(false);
                         }
@@ -569,7 +659,6 @@ impl Auth {
         if !done {
             return Err(invalid_code());
         }
-        self.throttle.clear(LimitClass::P, &key);
         // `session.mfa` changed: the session's sockets connect again (spec 18, 22a, 29a).
         self.sockets.refresh_sessions(std::slice::from_ref(&caller.session));
         Ok(codes)
@@ -643,11 +732,6 @@ impl Auth {
         .await?;
         Ok(codes)
     }
-}
-
-/// The class P counter of the enrolment of `user` in a session (R26 with a bearer).
-fn enrol_key(user: &UserId) -> ThrottleKey {
-    ThrottleKey::Pending(random::sha256(&format!("enrol {user}")))
 }
 
 /// Writes an MFA event of `user`, with no detail.

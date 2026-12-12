@@ -84,6 +84,26 @@ fn superusers(auth: &TestAuth) -> Vec<(String, String)> {
         .expect("a read")
 }
 
+/// Review 25, item 3 (spec 19.1): with `requireMfa` on, R21 gives the first superuser a pending step `mfa_enrol` and no
+/// session, as each first factor of a user with no enrolment does. The step then enrols and gives the session. The
+/// positive control: with the setting off, R21 gives a session (`setup_once`).
+#[tokio::test]
+async fn setup_with_require_mfa_gives_an_enrolment_step() {
+    let auth = TestAuth::start(tinycld()).await;
+    let set = auth.control(&json!({"v": 1, "op": "settings.set", "args": {"key": "requireMfa", "value": true}})).await;
+    assert_eq!(set["ok"], true, "{set}");
+    let token = auth.setup_token().expect("a setup token while no superuser exists");
+    let reply = setup(&auth, &body(&token, "owner")).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let answer = reply.json();
+    assert!(answer.get("accessToken").is_none(), "no session: {answer}");
+    assert_eq!(answer["pending"]["purpose"], "mfa_enrol", "{answer}");
+    let pending = answer["pending"]["token"].as_str().expect("a pending token").to_string();
+    let started = auth.http().post("/api/auth/mfa/enrol/start", &json!({"pending": pending})).await;
+    assert_eq!(started.status, 200, "{started:?}");
+    assert_eq!(superusers(&auth).len(), 1, "the setup made the superuser");
+}
+
 /// Spec 28 `setup_once`: 5 wrong tokens lock R21 for 10 minutes of the clock (event `setup.locked`); two requests at
 /// once make one superuser with the role `auth.firstRole`, signed in; then R21 is `not_found` and R1 has
 /// `setupRequired: false`; the captured `tracing` output holds no token.

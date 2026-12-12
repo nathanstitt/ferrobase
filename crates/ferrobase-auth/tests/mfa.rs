@@ -634,3 +634,112 @@ async fn the_pending_secret_is_bound_to_its_step() {
     let done = auth.http().post("/api/auth/mfa/enrol/confirm", &json!({"pending": pending, "code": code_now(&auth, &secret)})).await;
     assert_eq!(done.status, 200, "{done:?}");
 }
+
+/// Review 25, item 1 (probe P1): the wrong second-factor codes of a user count in a counter in the database that a
+/// correct password never clears. Each R2 with the right password opens a new step of 5 tries, but over the account
+/// limit of class A (10 in 15 minutes) R2 answers `rate_limited` until the window ends, and a step that is still open
+/// takes no more codes. The positive control: after the window, the right code passes, and it clears the counter.
+#[tokio::test]
+async fn wrong_second_factor_codes_lock_the_sign_in() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let (user, secret) = enrolled(&auth).await;
+    let kept = pending_of(&sign_in(&auth, &user).await).0;
+    let mut wrong = 0;
+    let mut locked = None;
+    for round in 0..8 {
+        let reply = sign_in(&auth, &user).await;
+        if reply.status == 429 {
+            locked = Some(round);
+            break;
+        }
+        let (pending, _) = pending_of(&reply);
+        for _ in 0..5 {
+            let reply = verify(&auth, &json!({"pending": pending, "code": wrong_code(&auth, secret.as_slice())})).await;
+            if refused(&reply) == (401, "invalid_code".to_string()) {
+                wrong += 1;
+            }
+        }
+    }
+    assert_eq!((locked, wrong), (Some(2), 10), "the sign-in locks after 10 wrong codes, not after 40");
+    let limited = sign_in(&auth, &user).await;
+    assert_eq!(refused(&limited), (429, "rate_limited".to_string()));
+    assert!(limited.json()["error"]["retryAfter"].as_u64().is_some_and(|seconds| seconds > 0), "{limited:?}");
+    let open = verify(&auth, &json!({"pending": kept, "code": fresh_code(&auth, secret.as_slice())})).await;
+    assert_eq!(refused(&open), (429, "rate_limited".to_string()), "a step from before the lock takes no code");
+    let restarted = auth.restart().await;
+    assert_eq!(refused(&sign_in(&restarted, &user).await).0, 429, "a restart keeps the counter");
+    restarted.clock().advance(15 * MINUTE);
+    session_with_totp(&restarted, &user, secret.as_slice()).await;
+    let counter = count(&restarted, "SELECT tries FROM _totp WHERE user = ?1", &user.id);
+    assert_eq!(counter, 0, "a right second factor clears the counter");
+}
+
+/// Review 25, item 2 (probe P2): the wrong codes of R26 with a bearer are in `_totp.tries`, so a restart does not reset
+/// them: 4 wrong codes, a restart, and the 5th wrong code end the enrolment. R26 with a bearer needs step-up, as R25.
+#[tokio::test]
+async fn bearer_enrol_tries_survive_a_restart() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let signed = auth.sign_in(&user).await;
+    let (token, mut refresh) = (signed.access_token, signed.refresh_token);
+    let secret = secret_of(&auth.http().with_bearer(&token).post("/api/auth/mfa/enrol/start", &json!({})).await);
+    for n in 1..=4 {
+        let reply = auth.http().with_bearer(&token).post("/api/auth/mfa/enrol/confirm", &json!({"code": wrong_code(&auth, &secret)})).await;
+        assert_eq!(refused(&reply), (401, "invalid_code".to_string()), "wrong code {n}");
+    }
+    assert_eq!(count(&auth, "SELECT tries FROM _totp WHERE user = ?1", &user.id), 4);
+    let auth = auth.restart().await;
+    let bearer = auth.http().with_bearer(&token);
+    let fifth = bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": wrong_code(&auth, &secret)})).await;
+    assert_eq!(refused(&fifth), (401, "invalid_code".to_string()));
+    let late = bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": code_now(&auth, &secret)})).await;
+    assert_eq!(refused(&late), (401, "pending_expired".to_string()), "the 5th wrong code ended the enrolment");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _totp WHERE user = ?1", &user.id), 0);
+
+    // Step-up: an old proof cannot confirm an enrolment; the positive control is a new proof.
+    let secret = secret_of(&bearer.post("/api/auth/mfa/enrol/start", &json!({})).await);
+    auth.clock().advance(11 * MINUTE);
+    let bearer = renewed(&auth, &mut refresh).await;
+    let old = bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": code_now(&auth, &secret)})).await;
+    assert_eq!(refused(&old), (403, "reauth_required".to_string()));
+    let reauth = bearer.post("/api/auth/reauth", &json!({"password": user.password})).await;
+    assert_eq!(reauth.status, 200, "{reauth:?}");
+    let secret = secret_of(&bearer.post("/api/auth/mfa/enrol/start", &json!({})).await);
+    let done = bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": code_now(&auth, &secret)})).await;
+    assert_eq!(done.status, 200, "{done:?}");
+}
+
+/// Review 25, item 2: an enrolment of R25 with a bearer that is not complete ends after `auth.mfa.enrolMinutes`, and the
+/// trim deletes its row. The positive control: one millisecond before the end, the right code completes it.
+#[tokio::test]
+async fn an_unconfirmed_enrolment_ends_after_the_enrol_time() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let mut refresh = auth.sign_in(&user).await.refresh_token;
+    let secret = secret_of(&renewed(&auth, &mut refresh).await.post("/api/auth/mfa/enrol/start", &json!({})).await);
+    auth.clock().advance(5 * MINUTE);
+    let reauth = renewed(&auth, &mut refresh).await.post("/api/auth/reauth", &json!({"password": user.password})).await;
+    assert_eq!(reauth.status, 200, "{reauth:?}");
+    auth.clock().advance(10 * MINUTE);
+    let late = renewed(&auth, &mut refresh).await.post("/api/auth/mfa/enrol/confirm", &json!({"code": code_now(&auth, &secret)})).await;
+    assert_eq!(refused(&late), (401, "pending_expired".to_string()));
+    assert_eq!(count(&auth, "SELECT count(*) FROM _totp WHERE user = ?1", &user.id), 1, "the row waits for the trim");
+    auth.auth().trim().expect("a trim");
+    assert_eq!(count(&auth, "SELECT count(*) FROM _totp WHERE user = ?1", &user.id), 0, "the trim deleted the row");
+
+    let secret = secret_of(&renewed(&auth, &mut refresh).await.post("/api/auth/mfa/enrol/start", &json!({})).await);
+    auth.clock().advance(15 * MINUTE - Duration::from_millis(1));
+    let bearer = renewed(&auth, &mut refresh).await;
+    let reauth = bearer.post("/api/auth/reauth", &json!({"password": user.password})).await;
+    assert_eq!(reauth.status, 200, "{reauth:?}");
+    let done = bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": code_now(&auth, &secret)})).await;
+    assert_eq!(done.status, 200, "{done:?}");
+}
+
+/// A client with a new access token of the session of `refresh` (R3); `refresh` becomes the new refresh token. The
+/// access token lives 10 minutes, so a test that moves the clock further takes a new one before each use.
+async fn renewed(auth: &TestAuth, refresh: &mut String) -> ferrobase_auth::test_support::HttpClient {
+    let reply = auth.http().post("/api/auth/refresh", &json!({"refreshToken": *refresh})).await;
+    *refresh = reply.json()["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {reply:?}")).to_string();
+    auth.http().with_bearer(&access_of(&reply))
+}

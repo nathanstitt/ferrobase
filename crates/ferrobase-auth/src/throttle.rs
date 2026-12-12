@@ -320,7 +320,7 @@ fn until_below(counter: &Counter, rule: Rule, current: i64, length: i64) -> i64 
 }
 
 /// `rate_limited` with the seconds of `wait_ms`, rounded up, at least 1.
-fn limited(wait_ms: i64) -> AuthError {
+pub(crate) fn limited(wait_ms: i64) -> AuthError {
     let seconds = u64::try_from(wait_ms.max(1)).unwrap_or(1).div_ceil(1000).max(1);
     let mut error = AuthError::new("rate_limited", 429, format!("too many attempts; try again in {seconds} seconds"));
     error.retry_after = Some(seconds);

@@ -130,7 +130,10 @@ async fn enrol_confirm(
             state.auth.mfa_enrol_confirm(EnrolWho::Pending(pending), &code, &request_of(&client)).await?
         }
         None => {
+            // With a bearer, step-up, as R25: a stolen access token alone cannot enrol (review 25, item 2).
             let caller = caller(&state, &bearer, "R26").await?;
+            let step = caller.clone();
+            state.auth.blocking(move |auth| auth.require_step_up(&step)).await?;
             state.auth.mfa_enrol_confirm(EnrolWho::Caller(&caller), &code, &request_of(&client)).await?
         }
     };

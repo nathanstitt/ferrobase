@@ -38,7 +38,8 @@ pub struct TrimReport {
     pub sessions_ended: usize,
     /// The ended sessions that it deleted.
     pub sessions_deleted: usize,
-    /// The expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows` that it deleted.
+    /// The expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`, and the TOTP enrolments that ended
+    /// before they were complete (review 25, item 2), that it deleted.
     pub tokens_deleted: usize,
     /// The API tokens that it deleted.
     pub api_tokens_deleted: usize,
@@ -209,6 +210,7 @@ impl Auth {
                     "DELETE FROM _pending WHERE expires_at <= ?1",
                     "DELETE FROM _otp WHERE expires_at <= ?1",
                     "DELETE FROM _oauth_flows WHERE expires_at <= ?1",
+                    "DELETE FROM _totp WHERE confirmed_at IS NULL AND expires_at <= ?1",
                 ] {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }

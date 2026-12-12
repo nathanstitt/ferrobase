@@ -116,8 +116,6 @@ pub(crate) enum Grant {
     SecondFactorDone,
     /// `ferrobase auth token` (spec 26.3): the CLI, whose authority is the data directory. Only `ops.rs` builds it.
     Cli,
-    /// R21 made the first superuser with the setup token (spec 16.2). Only `setup.rs` builds it.
-    Setup,
 }
 
 impl Grant {
@@ -125,7 +123,7 @@ impl Grant {
     fn event(self) -> &'static str {
         match self {
             Self::Cli => "token.cli",
-            Self::FirstFactorDone | Self::SecondFactorDone | Self::Setup => "sign_in",
+            Self::FirstFactorDone | Self::SecondFactorDone => "sign_in",
         }
     }
 
@@ -133,7 +131,7 @@ impl Grant {
     fn detail(self, method: &str, mfa: bool, id: &str) -> Value {
         match self {
             Self::Cli => json!({"session": id}),
-            Self::FirstFactorDone | Self::SecondFactorDone | Self::Setup => json!({"method": method, "mfa": mfa}),
+            Self::FirstFactorDone | Self::SecondFactorDone => json!({"method": method, "mfa": mfa}),
         }
     }
 }
@@ -1032,6 +1030,16 @@ impl Auth {
         let address_key = ThrottleKey::Address(address);
         self.throttle.check(LimitClass::A, &address_key)?;
         self.throttle.check(LimitClass::A, &name_key)?;
+        if let Some((user, _)) = &found {
+            // The wrong second-factor codes of the user, in the database (review 25, item 1): over the limit, R2 answers
+            // as class A does, before the hash. A correct password does not clear them.
+            let (user, now, limit) = (user.clone(), self.timer.now_ms(), self.second_factor_limit());
+            let wait =
+                self.blocking(move |auth| auth.db.auth_read(move |conn| Ok(limit.wait_in(conn, &user, now))).map_err(storage)?).await?;
+            if let Some(wait) = wait {
+                return Err(crate::throttle::limited(wait));
+            }
+        }
         let ticket = self.hasher.admit(&QueueKeys { name: Some(name_hash), address: Some(address) })?;
         let (user, phc) = match found {
             Some((user, phc)) => (Some(user), phc),

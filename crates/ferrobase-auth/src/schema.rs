@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS "_otp" (
 CREATE UNIQUE INDEX IF NOT EXISTS "_otp_user" ON "_otp" ("user");
 CREATE INDEX IF NOT EXISTS "_otp_expires_at" ON "_otp" ("expires_at");
 CREATE TABLE IF NOT EXISTS "_totp" (
-    "user" TEXT PRIMARY KEY NOT NULL, "secret" BLOB NOT NULL, "last_step" INTEGER, "confirmed_at" INTEGER
+    "user" TEXT PRIMARY KEY NOT NULL, "secret" BLOB NOT NULL, "last_step" INTEGER, "confirmed_at" INTEGER,
+    "tries" INTEGER NOT NULL DEFAULT 0, "tries_since" INTEGER, "expires_at" INTEGER
 ) STRICT;
 CREATE TABLE IF NOT EXISTS "_recovery_codes" (
     "user" TEXT NOT NULL, "idx" INTEGER NOT NULL CHECK ("idx" BETWEEN 0 AND 9), "hash" TEXT NOT NULL, "used_at" INTEGER,
