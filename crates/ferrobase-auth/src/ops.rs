@@ -338,10 +338,10 @@ impl Auth {
             set.insert("superuser".into(), DataValue::Bool(on));
             notes.push(("user.superuser_changed", json!({"old": old.superuser, "new": on})));
         }
-        // A role change and a superuser removal change the trust in the account: each open mail token goes (review
-        // 23, item 1). A disable deletes them in its trigger.
+        // A role change and a superuser removal change the trust in the account: the user-change worker deletes each
+        // open mail token and the OTP code (review 23, item 1), as for each other path. A disable deletes them in its
+        // trigger.
         let superuser_removed = patch.superuser == Some(false) && old.superuser;
-        let trust_changed = set.contains_key("role") || superuser_removed;
         let disable = patch.disabled.filter(|on| *on != old_disabled);
         if let Some(on) = disable {
             set.insert("disabled".into(), DataValue::Bool(on));
@@ -374,9 +374,6 @@ impl Auth {
                 if disable == Some(true) || superuser_removed {
                     let reason = if disable == Some(true) { "disabled" } else { "superuser_removed" };
                     ended.extend(auth.ended_in(tx, Which::ImpersonationBy(&target_id), reason, now)?);
-                }
-                if trust_changed {
-                    crate::mail_tokens::revoke_all(tx, &target)?;
                 }
                 for (event, detail) in notes {
                     note_from(tx, event, Some(&target), &actor, now, detail, &source)?;

@@ -669,6 +669,8 @@ async fn trust_changes_end_open_mail_tokens() {
                 0
             }
         };
+        // A change of role or of `superuser` deletes the tokens in the user-change worker (final review of 1c, item 5).
+        auth.user_changes_settled().await;
         assert_eq!(open_tokens(&auth, &user.id), left, "{event}: the open tokens after it");
     }
     // An invite token goes with a disable too.
@@ -680,6 +682,64 @@ async fn trust_changes_end_open_mail_tokens() {
     assert_eq!(open_tokens(&auth, &id), 1, "the invite token");
     set_disabled(&auth, &owner_token, &id, true).await;
     assert_eq!(open_tokens(&auth, &id), 0, "the disable deletes the invite token");
+}
+
+/// Final review of 1c, item 5: a change of role on each path (R43, the CLI's set-role, a system write with no auth
+/// function, raw SQL of server code) deletes the open mail tokens and the live OTP code of the user, as R43 did alone
+/// before. Each path goes through the user-change worker, which does it. The positive control: the reset token and the
+/// OTP code are there before each change.
+#[tokio::test]
+async fn each_role_change_path_ends_mail_tokens_and_the_otp_code() {
+    let auth = TestAuth::start(tinycld().set("auth.otp.enabled", "true")).await;
+    let owner = auth.make_user("owner").await;
+    let owner_token = auth.sign_in(&owner).await.access_token;
+    let cli = Actor::Cli { uid: 0 };
+    let left = |user: &TestUser| (open_tokens(&auth, &user.id), count(&auth, "SELECT count(*) FROM _otp WHERE user = ?1", &user.id));
+    for (n, path) in ["R43", "set-role", "system write", "raw SQL"].into_iter().enumerate() {
+        let user = user_with_email(&auth, "member", &format!("role{n}@example.test")).await;
+        let link = auth.auth().password_reset_link(&cli, &user.id, ferrobase_auth::invite::SendMail::default());
+        assert!(link.is_ok(), "{path}: {link:?}");
+        let otp = auth.http().post("/api/auth/otp/request", &json!({"email": user.email})).await;
+        assert_eq!(otp.status, 200, "{path}: {otp:?}");
+        // The code is stored by a task after the answer, which ends before its mail goes.
+        assert_eq!(mails_to(&auth, &user.email, MailKind::Otp).await.len(), 1, "{path}: the OTP mail");
+        assert_eq!(left(&user), (1, 1), "{path}: the reset token and the OTP code");
+        match path {
+            "R43" => {
+                let body = serde_json::to_vec(&json!({"role": "guest"})).expect("JSON");
+                let path = format!("/api/auth/admin/users/{}", user.id);
+                let changed = auth.http().with_bearer(&owner_token).send("PATCH", &path, Some("application/json"), body).await;
+                assert_eq!(changed.status, 200, "{changed:?}");
+            }
+            "set-role" => {
+                let changed = ferrobase_auth::ops::user_set_role(auth.auth(), &cli, &user.id, "guest");
+                assert!(changed.is_ok(), "{changed:?}");
+            }
+            "system write" => {
+                let (database, id) = (auth.database().clone(), user.id.clone());
+                tokio::task::spawn_blocking(move || {
+                    database.system_write(Vec::new(), move |tx| {
+                        tx.execute("UPDATE users SET role = 'guest' WHERE id = ?1", [&id])?;
+                        Ok::<(), WriteError>(())
+                    })
+                })
+                .await
+                .expect("the write ends")
+                .expect("the system write");
+            }
+            _ => {
+                let (database, id) = (auth.database().clone(), user.id.clone());
+                let origin = ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
+                let params = [ferrobase_data::SqlValue::Text(id)];
+                tokio::task::spawn_blocking(move || database.sql(origin, "UPDATE users SET role = 'guest' WHERE id = ?", &params))
+                    .await
+                    .expect("the statement ends")
+                    .expect("the raw statement");
+            }
+        }
+        auth.user_changes_settled().await;
+        assert_eq!(left(&user), (0, 0), "{path} left the mail tokens or the OTP code of a user whose role changed");
+    }
 }
 
 /// Review 23, item 1 (probe P8a): a thief starts an email change (R17); the owner's manager ends the user's sessions
