@@ -437,6 +437,7 @@ where
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
     ready(&serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id}))?;
+    let _close_on_panic = CloseOnPanic(database.clone());
     // A writer that dies takes no more writes: the server stops, so that its supervisor starts it again (part 1 fixes,
     // M3). The wait ends at the orderly stop below too (`WriterEnd::Closed`), and frees its thread then.
     // The watch does not own the database: a panic that unwinds the server must still run the orderly stop.
@@ -520,6 +521,23 @@ where
         bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
     }
     Ok(())
+}
+
+/// Closes the database in order when a panic unwinds `serve` after its start. Without it, the close waits for the
+/// drop of the last holder of the database, which can be a task of the runtime (the job runner, a connection), and
+/// `main` gives the runtime 200 ms to end after a panic: a close that waits for the disk longer left the mark of an
+/// open database (`a_panic_at_the_stop_ends_the_process_with_a_failure_status`, a run on a loaded machine). Here the
+/// close runs on the thread of the panic, before the runtime ends.
+struct CloseOnPanic(Arc<Database>);
+
+impl Drop for CloseOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A failed close leaves the mark of an open database, and the next start replaces the database id: safe,
+            // and there is no caller to tell during a panic.
+            let _ = self.0.close();
+        }
+    }
 }
 
 /// What the start of `serve` made: the lock of the data directory (held until the process ends), the open database,
