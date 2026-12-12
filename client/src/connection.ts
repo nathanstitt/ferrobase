@@ -2210,10 +2210,13 @@ export function connect(options: ConnectOptions): Connection {
             stopSignedOut(refusal ?? new FerrobaseError('session_ended', 'The server ended the session of the connection'))
             return
         }
-        // The first 4002 is not an error for the app: the token source makes a new token.
+        // The first 4002 is not an error for the app: the token source makes a new token. The second 4002 "in sequence" is
+        // the answer to the one reconnect with that token. A close with another code before a `ready` ends the sequence,
+        // as a `ready` does: the server gave no answer to the new token (a restart, a dropped network), so a later 4002 is a
+        // first one again and gets one more new token.
         const refused = code === 4002
+        refusedOnce = refused
         if (refused) {
-            refusedOnce = true
             refusal = null
         }
         reportRefusal()

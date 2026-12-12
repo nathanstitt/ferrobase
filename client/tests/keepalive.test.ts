@@ -211,6 +211,25 @@ describe('keepalive and close codes', () => {
         expect(reports).toEqual([])
     })
 
+    // Seed 7011 of the queue property test: the server restarts with a new database id two times before the client got
+    // a `ready`. The new token after the first 4002 got no answer (its socket closed with another code), so the 4002 of
+    // a later socket is a first one: one more new token, not "signed out".
+    it('a 4002, then a close of the next socket with another code before its ready: a later 4002 is a first one again', () => {
+        const { connection, socket, count } = openFake({ ready: false })
+        socket(0).fireClose(4002)
+        expect(count()).toBe(2)
+        socket(1).fireOpen()
+        socket(1).fireClose(1001)
+        vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0] ?? 0)
+        expect(count()).toBe(3)
+        socket(2).fireOpen()
+        socket(2).fireClose(4002)
+        // A first 4002: the token source gives a new token at once, and the connection connects again.
+        expect(reports).toEqual([])
+        expect(count()).toBe(4)
+        expect(connection.status()).not.toBe('closed')
+    })
+
     it('an invalid_token error before each of two 4002 in sequence stops the connection, reported once with that code', () => {
         const { connection, socket, count } = openFake({ ready: false })
         socket(0).receive({ t: 'error', code: 'invalid_token', message: 'the token is not valid' })
