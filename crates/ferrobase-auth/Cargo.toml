@@ -68,6 +68,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 # `test_id`: the fixed ULIDs of the test users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
+# `oneshot`: the tests of `PlainHttpNative` call the router with a peer address of their own (`tests/plain_http_native.rs`).
+tower.workspace = true
 # The log lines of a test (the warning of the capture mailer).
 tracing-subscriber.workspace = true
 

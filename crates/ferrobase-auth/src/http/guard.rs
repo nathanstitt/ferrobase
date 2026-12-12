@@ -68,6 +68,7 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(address)| address.ip())
         .ok_or_else(|| AuthError::storage("the request has no peer address: the router is served without connect info"))?;
+    native_peer_allowed(state, peer, request.headers())?;
     let forwarded = forwarded_for(request.headers());
     let ip = client_address(peer, forwarded.as_deref(), &state.settings.trusted_proxies);
     request.extensions_mut().insert(ClientAddress(ip));
@@ -106,6 +107,29 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     // A body past the limit, or one that did not arrive whole: neither is read further.
     let bytes = axum::body::to_bytes(body, BODY_LIMIT).await.map_err(|_| too_large())?;
     Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// [`super::PlainHttpNative`]: a request with no `Origin` (a native client) over a plain-`http` public URL comes from a
+/// loopback peer or a listed peer. The check reads the peer of the connection, not the client address of
+/// [`client_address`], which a proxy header can change.
+///
+/// # Errors
+///
+/// `insecure_transport` (403).
+fn native_peer_allowed(state: &HttpState, peer: IpAddr, headers: &HeaderMap) -> AuthResult<()> {
+    let super::PlainHttpNative::Peers(listed) = &state.plain_http_native else { return Ok(()) };
+    if headers.contains_key(header::ORIGIN) || state.settings.public_url.scheme() == "https" {
+        return Ok(());
+    }
+    let peer = peer.to_canonical();
+    if peer.is_loopback() || listed.iter().any(|device| device.to_canonical() == peer) {
+        return Ok(());
+    }
+    Err(AuthError::new(
+        "insecure_transport",
+        403,
+        "over plain http this server signs in a native client only from this host or a listed device",
+    ))
 }
 
 /// The check of an API token on its route (spec 12.7, 22), before the body is read: on a route of [`ROUTES`] that
