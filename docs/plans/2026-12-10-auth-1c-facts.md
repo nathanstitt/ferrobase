@@ -74,7 +74,7 @@ Task 1 checked the items on 2026-12-10 on `aa6e439` (the branch after the rebase
 
 Summary. False, and a task cannot be done as written (STOP for the owner): B5 (Tasks 15, 20), B7 (Task 6), B17 (Task 18). Different from the plan, with a change to a task but no stop: B8 (Task 5), B9 (Task 7), B14 (Tasks 18, 37), B16 (Tasks 13, 14), B20 (Task 6), B24 (Task 16). Not checked (a check by hand on the Mac): real Safari in B14; `Linking` and the deep link on the simulators in B15. The other items are true.
 
-The rulings that answer the stops (2026-12-10; `.superpowers/sdd/1c-decisions/decisions.md`; spec section 30.3). The plan and the spec were changed to match in the commit "docs: the 1c plan after the facts of Task 1".
+The rulings that answer the stops (2026-12-10; spec section 30.3). The plan and the spec were changed to match in the commit "docs: the 1c plan after the facts of Task 1".
 
 | Fact | Ruling | What changed |
 |---|---|---|

@@ -4654,8 +4654,9 @@ impl Database {
         answer.recv().map_err(|_| WriterError::Stopped)
     }
 
-    /// A write batch of the server (part 1c, spec 5.4): no row rule and no field write rule run; the type and
-    /// required-field checks and the hooks run, and the change capture is on, as for [`Database::write`]. `also` runs on
+    /// A write batch of the server (part 1c, spec 5.4): no row rule, no field write rule and no hook run (the ops have
+    /// full authority and no session, see `system_batch`); the type and required-field checks run, and the change capture
+    /// is on, as for [`Database::write`]. `also` runs on
     /// the same transaction after the ops, so that its SQL on private tables commits with them or not at all. The
     /// transaction runs in the auth scope. Returns the commit's number and the value of `also`. With no op, and no row
     /// of a collection that `also` changed, nothing commits as a new number: the current number comes back.
