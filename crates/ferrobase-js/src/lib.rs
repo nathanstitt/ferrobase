@@ -42,6 +42,7 @@ mod table;
 mod trace;
 mod watchdog;
 mod web;
+mod web_crypto;
 mod web_natives;
 
 pub use bytes::{DataViewGetters, js_bytes_to_vec};

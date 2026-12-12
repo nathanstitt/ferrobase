@@ -913,6 +913,8 @@ pub(crate) struct State {
     pub(crate) clock: RefCell<Option<Arc<dyn ferrobase_data::Clock>>>,
     /// The maker of the ids of `newId()`: they go up within the runtime.
     ids: RefCell<ferrobase_data::UlidMaker>,
+    /// The `CryptoKey`s of `crypto.subtle`. The key bytes stay here; it is dropped with the runtime.
+    keys: RefCell<crate::web_crypto::KeyTable>,
     control: Arc<Control>,
 }
 
@@ -998,6 +1000,7 @@ impl State {
             views: RefCell::default(),
             clock: RefCell::default(),
             ids: RefCell::default(),
+            keys: RefCell::default(),
             control,
         }
     }
@@ -1154,16 +1157,40 @@ impl State {
     /// of the call. The promise resolves with `[text, buffer]`: the buffer is an `ArrayBuffer`, or `null` when the
     /// answer has no bytes.
     fn request_bytes<'js>(&self, ctx: &Ctx<'js>, text: String, view: Value<'js>) -> rquickjs::Result<Promise<'js>> {
-        let bytes = if view.is_undefined() || view.is_null() {
-            None
-        } else {
-            let not_bytes =
-                || native_error("requestBytes", "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached");
-            let views = self.views.borrow().as_ref().and_then(|saved| saved.restore(ctx)).ok_or_else(not_bytes)?;
-            let copied = crate::js_bytes_to_vec(&view, &views).ok_or_else(not_bytes)?;
-            Some(::bytes::Bytes::from(copied))
-        };
+        let bytes = self.bytes_of("requestBytes", ctx, &view)?.map(::bytes::Bytes::from);
         self.send_request(ctx, "requestBytes", text, bytes, true)
+    }
+
+    /// A copy of the bytes of `view` (an `ArrayBuffer`, a typed array or a `DataView`); `None` for `undefined` or `null`.
+    fn bytes_of<'js>(&self, function: &'static str, ctx: &Ctx<'js>, view: &Value<'js>) -> rquickjs::Result<Option<Vec<u8>>> {
+        if view.is_undefined() || view.is_null() {
+            return Ok(None);
+        }
+        let not_bytes = || native_error(function, "the buffer is not an ArrayBuffer, a typed array or a DataView, or it is detached");
+        let views = self.views.borrow().as_ref().and_then(|saved| saved.restore(ctx)).ok_or_else(not_bytes)?;
+        crate::js_bytes_to_vec(view, &views).map(Some).ok_or_else(not_bytes)
+    }
+
+    /// The native `subtle(op, json, view)`: one operation of `crypto.subtle` (`web_crypto.rs`). It gives
+    /// `[text, buffer]`: the JSON text of the outcome (`"ok": false` with `error` and `message` for a failure) and an
+    /// `ArrayBuffer` of the result bytes, or `null`. It is synchronous: each operation is bounded by its input.
+    fn subtle<'js>(&self, ctx: &Ctx<'js>, op: &str, json: &str, view: &Value<'js>) -> rquickjs::Result<rquickjs::Array<'js>> {
+        let data = self.bytes_of("subtle", ctx, view)?.unwrap_or_default();
+        let request: serde_json::Value =
+            serde_json::from_str(json).map_err(|error| native_error("subtle", &format!("the request is not JSON: {error}")))?;
+        let outcome = crate::web_crypto::run(&mut self.keys.borrow_mut(), op, &request, &data);
+        let (text, bytes) = match outcome {
+            Ok(reply) => (reply.json.to_string(), reply.bytes),
+            Err(failure) => (crate::web_crypto::failure_json(&failure).to_string(), None),
+        };
+        let pair = rquickjs::Array::new(ctx.clone())?;
+        pair.prop(0, rquickjs::object::Property::from(text))?;
+        let buffer = match bytes {
+            Some(bytes) => ArrayBuffer::new_copy(ctx.clone(), bytes)?.into_value(),
+            None => Value::new_null(ctx.clone()),
+        };
+        pair.prop(1, rquickjs::object::Property::from(buffer))?;
+        Ok(pair)
     }
 
     /// The body of `request` and `request_bytes`.
@@ -1322,6 +1349,13 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
         "requestBytes",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String, view: Value<'js>| -> rquickjs::Result<Promise<'js>> {
             with_bytes.request_bytes(&ctx, text, view)
+        })?,
+    )?;
+    let subtle = state.clone();
+    natives.set(
+        "subtle",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, op: String, json: String, view: Value<'js>| {
+            subtle.subtle(&ctx, &op, &json, &view)
         })?,
     )?;
     let entry = state.clone();

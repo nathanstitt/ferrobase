@@ -27,6 +27,12 @@ futures-util.workspace = true
 oxc_sourcemap.workspace = true
 # `URL` and `URLSearchParams` of server code: the parse, the setters and the form text (`web_natives.rs`).
 url.workspace = true
+# `crypto.subtle` (`web_crypto.rs`): the digests, HMAC, AES-GCM and Ed25519 of ruling 16. The lines are the workspace's.
+sha1.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+ed25519-dalek.workspace = true
+aes-gcm.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
@@ -35,11 +41,6 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
 # `tests/facts_3b.rs`: the facts of the engine, the HTTP client, the URL parser and the crypto crates of part 3b.
 reqwest.workspace = true
-sha1.workspace = true
-sha2.workspace = true
-hmac.workspace = true
-ed25519-dalek.workspace = true
-aes-gcm.workspace = true
 # The tests of the jobs read the job table directly.
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.
