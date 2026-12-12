@@ -337,6 +337,16 @@ impl SecondFactorLimit {
 }
 
 impl Auth {
+    /// R46 and `user.reset_mfa` (spec 19.4): [`ops::user_reset_mfa`](crate::ops::user_reset_mfa) for `actor` on the
+    /// user `user` (an id or an email). A route checks step-up first. Returns the count of the sessions that ended.
+    ///
+    /// # Errors
+    ///
+    /// `not_found`, `forbidden`, `storage`.
+    pub fn mfa_reset(&self, actor: &crate::service::Actor, user: &str) -> AuthResult<usize> {
+        crate::ops::user_reset_mfa(self, actor, user)
+    }
+
     /// The limit of the wrong second-factor codes of one user, from the class A settings.
     pub(crate) fn second_factor_limit(&self) -> SecondFactorLimit {
         SecondFactorLimit {

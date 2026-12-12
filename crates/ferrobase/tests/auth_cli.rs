@@ -387,6 +387,55 @@ fn cli_token_beside_server() {
     assert_eq!(status, 200);
 }
 
+/// An enrolment of the user `id` with 10 recovery codes, written with no server (a test fixture: the values are not a
+/// real secret or hash; `reset-mfa` only deletes them).
+fn enrol_rows(data: &Path, id: &str) {
+    let conn = ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .expect("the database");
+    conn.execute("INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, x'00', NULL, 1)", [id]).expect("the TOTP row");
+    for index in 0..10 {
+        conn.execute("INSERT INTO _recovery_codes (user, idx, hash) VALUES (?1, ?2, 'x')", rusqlite::params![id, index])
+            .expect("a recovery code");
+    }
+}
+
+/// The TOTP rows and the recovery codes of the user `id`.
+fn mfa_rows(data: &Path, id: &str) -> (i64, i64) {
+    let conn = read_db(data);
+    let count = |sql: &str| conn.query_row(sql, [id], |row| row.get(0)).expect("a count");
+    (count("SELECT count(*) FROM _totp WHERE user = ?1"), count("SELECT count(*) FROM _recovery_codes WHERE user = ?1"))
+}
+
+/// Spec 26.3 `reset-mfa` and 28 `cli_reset_mfa`, on both paths: with no server, and through the control socket. Each
+/// deletes the TOTP row and the recovery codes and ends the sessions (`sessionsEnded`), with the event `mfa.reset` of
+/// the actor `cli`. After it, a sign-in gives a session with no pending step.
+#[test]
+fn cli_reset_mfa() {
+    let data = tempfile::tempdir().expect("data");
+    let created = create(data.path(), "alice@example.test", "member");
+    let id = created["user"]["id"].as_str().expect("id").to_string();
+    enrol_rows(data.path(), &id);
+    ok(&auth(data.path(), &["token", "--user", "alice@example.test", "--json"], ""));
+    assert_eq!(mfa_rows(data.path(), &id), (1, 10));
+    assert_eq!(ok(&auth(data.path(), &["reset-mfa", "--user", "alice@example.test", "--json"], "")), json!({"sessionsEnded": 1}));
+    assert_eq!(mfa_rows(data.path(), &id), (0, 0), "the direct path");
+    enrol_rows(data.path(), &id);
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    assert_eq!((status, &body["pending"]["purpose"]), (200, &json!("mfa_verify")), "the enrolment holds: {body}");
+    ok(&auth(data.path(), &["token", "--user", &id, "--json"], ""));
+    assert_eq!(ok(&auth(data.path(), &["reset-mfa", "--user", &id, "--json"], "")), json!({"sessionsEnded": 1}));
+    assert_eq!(mfa_rows(data.path(), &id), (0, 0), "through the socket");
+    let (status, body) = post(&format!("{}/api/auth/sign-in", server.url), &json!({"name": "alice@example.test", "password": PASSWORD}));
+    assert_eq!(status, 200, "{body}");
+    assert!(body["accessToken"].is_string(), "a session after the reset: {body}");
+    let events = ok(&auth(data.path(), &["events", "--event", "mfa.reset", "--json"], ""));
+    let rows = events["events"].as_array().expect("events");
+    assert_eq!(rows.len(), 2, "{events}");
+    assert!(rows.iter().all(|row| row["actor"] == "cli" && row["user"] == id.as_str()), "{events}");
+    assert_eq!(failed(&auth(data.path(), &["reset-mfa", "--user", "nobody@example.test", "--json"], "")), "not_found");
+}
+
 /// Plan Task 13: `serve` checks a `hello` token with its auth service. The access token of `auth token` opens a
 /// socket with the user and the role in `ready`; a token that does not verify is `invalid_token` and closes with 4002.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -22,9 +22,11 @@ use super::{
 use crate::{
     AuthError, AuthResult,
     account::EVENTS_PAGE,
+    mfa::SecondFactor,
     password::MAX_PASSWORD_BYTES,
     service::{Actor, Auth, Caller, Request, SessionAnswer, SignedIn},
     sessions::Channel,
+    stepup::{FirstFactor, ReauthProof},
     throttle::{LimitClass, ThrottleKey},
 };
 
@@ -120,13 +122,21 @@ async fn rename(
     Ok(Json(json!({"user": user})).into_response())
 }
 
-/// The body of R8 (Tasks 26 and 27 add the other factors).
+/// The most bytes of a second-factor code in a body: a recovery code with spaces, or six digits.
+const CODE_BYTES: usize = 64;
+
+/// The body of R8: the password, and at most one of `totp` and `recoveryCode` (Task 27 adds the OTP factor).
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReauthBody {
     password: String,
+    #[serde(default)]
+    totp: Option<String>,
+    #[serde(default)]
+    recovery_code: Option<String>,
 }
 
-/// R8: a new proof of the user.
+/// R8: a new proof of the user; for a user with TOTP, with the second factor (spec 19.3).
 async fn reauth(
     State(state): State<HttpState>,
     bearer: Bearer,
@@ -136,8 +146,22 @@ async fn reauth(
     let caller = caller(&state, &bearer, "R8").await?;
     let password = Zeroizing::new(body.password);
     limit_text("password", &password, MAX_PASSWORD_BYTES)?;
-    let proof = state.auth.reauth_password(&caller, &password, &request_of(&client)).await?;
-    Ok(Json(proof).into_response())
+    let (totp, recovery) = (body.totp.map(Zeroizing::new), body.recovery_code.map(Zeroizing::new));
+    let second = match (&totp, &recovery) {
+        (None, None) => None,
+        (Some(code), None) => {
+            limit_text("totp", code, CODE_BYTES)?;
+            Some(SecondFactor::Totp(code))
+        }
+        (None, Some(code)) => {
+            limit_text("recoveryCode", code, CODE_BYTES)?;
+            Some(SecondFactor::Recovery(code))
+        }
+        (Some(_), Some(_)) => return Err(AuthError::new("invalid_request", 400, "the body has at most one of totp and recoveryCode")),
+    };
+    let proof = ReauthProof { first: FirstFactor::Password(&password), second };
+    let proved = state.auth.reauth(&caller, proof, &request_of(&client)).await?;
+    Ok(Json(proved).into_response())
 }
 
 /// R9: the own live sessions.

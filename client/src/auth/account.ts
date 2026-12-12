@@ -3,7 +3,7 @@
 // route's answer or throws a FerrobaseError with the route's code.
 
 import { FerrobaseError } from '../protocol.ts'
-import type { InviteView, RouteRequest, SessionAnswer, SetupArgs, SignedIn } from './http.ts'
+import type { InviteView, RouteRequest, SetupArgs, SignedIn } from './http.ts'
 
 /**
  * The token of the fragment of a link (`#token=…`), as an app's page reads it from `location.hash`; the leading `#` may
@@ -58,8 +58,11 @@ export interface AccountHelpers {
     inspectInvite(token: string): Promise<InviteView>
     /** R20: the name and the password of the invited user, who is then signed in (or has a pending step). */
     acceptInvite(token: string, name: string, password: string): Promise<SignedIn>
-    /** R21: the first superuser, with the token of the setup line; the user is then signed in. */
-    setup(args: SetupArgs): Promise<SessionAnswer>
+    /**
+     * R21: the first superuser, with the token of the setup line; the user is then signed in, or has a pending step
+     * `mfa_enrol` when the org requires MFA (as after each first factor).
+     */
+    setup(args: SetupArgs): Promise<SignedIn>
     /** {@link tokenFromLocation}. */
     tokenFromLocation(hash: string): string | null
 }
@@ -99,10 +102,7 @@ export function accountHelpers(context: AccountContext): AccountHelpers {
         },
         async setup(args) {
             const began = context.generation()
-            const answer = await context.signedInWith(await route(post('/setup', args)), began)
-            // R21 answers a session only: the first superuser has no second factor yet.
-            if (!('session' in answer)) throw new FerrobaseError('invalid_message', "The server's answer to the setup has no session")
-            return answer.session
+            return context.signedInWith(await route(post('/setup', args)), began)
         },
         tokenFromLocation,
     }

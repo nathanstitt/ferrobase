@@ -610,6 +610,7 @@ async fn control_ops_list() {
         "user.enable",
         "user.delete",
         "user.end_sessions",
+        "user.reset_mfa",
         "session.token",
         "key.rotate",
         "key.rotate_master",

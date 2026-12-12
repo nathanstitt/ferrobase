@@ -525,7 +525,8 @@ async fn email_change_dies_at_a_password_reset() {
 
 /// Review 22, item 1: each event that changes the trust in an account deletes each open mail token of the user (reset,
 /// verify, email change, invite): R12, R14, a disable, R5, the CLI's password set, R45 (which keeps only its own new
-/// token), R18, and (review 23, item 1) R47, the CLI's end-sessions, an R43 role change, a superuser removal and R10.
+/// token), R18, (review 23, item 1) R47, the CLI's end-sessions, an R43 role change, a superuser removal and R10, and
+/// (plan Correction 29) the MFA reset: R46 and the CLI's reset-mfa.
 /// The positive control: the three tokens are there before each event.
 #[tokio::test]
 async fn trust_changes_end_open_mail_tokens() {
@@ -550,6 +551,8 @@ async fn trust_changes_end_open_mail_tokens() {
         "superuser-off",
         "R43-superuser-off",
         "R10",
+        "R46",
+        "reset-mfa",
     ];
     for (n, event) in events.iter().enumerate() {
         // Class M counts 30 requests of one client address in 15 minutes: each round starts in a new window, with a new
@@ -637,6 +640,17 @@ async fn trust_changes_end_open_mail_tokens() {
                 let path = format!("/api/auth/admin/users/{}", user.id);
                 let changed = auth.http().with_bearer(&root_token).send("PATCH", &path, Some("application/json"), body).await;
                 assert_eq!(changed.status, 200, "{changed:?}");
+                0
+            }
+            "R46" => {
+                let path = format!("/api/auth/admin/users/{}/mfa-reset", user.id);
+                let reset = auth.http().with_bearer(&owner_token).post(&path, &json!({})).await;
+                assert_eq!(reset.status, 204, "{reset:?}");
+                0
+            }
+            "reset-mfa" => {
+                let ended = ferrobase_auth::ops::user_reset_mfa(auth.auth(), &cli, &user.id);
+                assert!(ended.is_ok(), "{ended:?}");
                 0
             }
             _ => {

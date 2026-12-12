@@ -166,6 +166,15 @@ pub enum AuthCommand {
         #[arg(long)]
         user: String,
     },
+    /// Delete the TOTP enrolment and the recovery codes of a user, also of a superuser, and end its sessions.
+    ResetMfa {
+        /// The data directory and the output.
+        #[command(flatten)]
+        common: Common,
+        /// An id or an email.
+        #[arg(long)]
+        user: String,
+    },
     /// Make a session with the method `cli` and print its access token (and its refresh token with --refresh).
     Token {
         /// The data directory and the output.
@@ -271,6 +280,7 @@ impl AuthCommand {
             | AuthCommand::Enable { common, .. }
             | AuthCommand::DeleteUser { common, .. }
             | AuthCommand::EndSessions { common, .. }
+            | AuthCommand::ResetMfa { common, .. }
             | AuthCommand::Token { common, .. }
             | AuthCommand::RotateKey { common }
             | AuthCommand::RotateMasterKey { common, .. }
@@ -318,6 +328,7 @@ fn request(command: &AuthCommand) -> anyhow::Result<(String, Value)> {
         AuthCommand::Enable { user, .. } => user_op("user.enable", user),
         AuthCommand::DeleteUser { user, .. } => user_op("user.delete", user),
         AuthCommand::EndSessions { user, .. } => user_op("user.end_sessions", user),
+        AuthCommand::ResetMfa { user, .. } => user_op("user.reset_mfa", user),
         AuthCommand::Token { user, refresh, .. } => Ok(("session.token".into(), json!({"user": user, "refresh": refresh}))),
         AuthCommand::RotateKey { .. } => Ok(("key.rotate".into(), json!({}))),
         // With --to-env, `run` adds the key that it wrote to --key-out.

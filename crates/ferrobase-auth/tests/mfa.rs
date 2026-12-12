@@ -556,9 +556,9 @@ async fn superuser_always_verifies() {
 }
 
 /// Review 24, item 2: a session whose last proof had no second factor cannot remove or replace MFA. A session that
-/// signed in with the password before another session enrolled, and a session whose last step-up (R8) was the password
-/// only, get `reauth_required` on R27 and R28; the enrolment stays. The positive control: the session that proved the
-/// second factor passes.
+/// signed in with the password before another session enrolled gets `reauth_required` on R27 and R28; R8 with the
+/// password only (Task 26) is `invalid_code` and makes no proof; the enrolment stays. The positive control: the session
+/// that proved the second factor passes.
 #[tokio::test]
 async fn a_password_only_session_cannot_turn_mfa_off() {
     let auth = TestAuth::start(SettingsPatch::default()).await;
@@ -570,13 +570,13 @@ async fn a_password_only_session_cannot_turn_mfa_off() {
     assert_eq!(bearer.post("/api/auth/mfa/enrol/confirm", &json!({"code": code_now(&auth, &secret)})).await.status, 200);
     let proved = session_with_totp(&auth, &user, &secret).await;
     auth.clock().advance(MINUTE);
-    let reauth = auth.http().with_bearer(&proved).post("/api/auth/reauth", &json!({"password": user.password})).await;
-    assert_eq!(reauth.status, 200, "{reauth:?}");
     for token in [&old, &proved] {
-        for path in ["/api/auth/mfa/disable", "/api/auth/mfa/recovery-codes"] {
-            let reply = auth.http().with_bearer(token).post(path, &json!({})).await;
-            assert_eq!(refused(&reply), (403, "reauth_required".to_string()), "{path}: {reply:?}");
-        }
+        let reauth = auth.http().with_bearer(token).post("/api/auth/reauth", &json!({"password": user.password})).await;
+        assert_eq!(refused(&reauth), (401, "invalid_code".to_string()), "{reauth:?}");
+    }
+    for path in ["/api/auth/mfa/disable", "/api/auth/mfa/recovery-codes"] {
+        let reply = auth.http().with_bearer(&old).post(path, &json!({})).await;
+        assert_eq!(refused(&reply), (403, "reauth_required".to_string()), "{path}: {reply:?}");
     }
     assert_eq!(count(&auth, "SELECT count(*) FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL", &user.id), 1);
     let off = auth.http().with_bearer(&enrolling).post("/api/auth/mfa/disable", &json!({})).await;
@@ -742,4 +742,135 @@ async fn renewed(auth: &TestAuth, refresh: &mut String) -> ferrobase_auth::test_
     let reply = auth.http().post("/api/auth/refresh", &json!({"refreshToken": *refresh})).await;
     *refresh = reply.json()["refreshToken"].as_str().unwrap_or_else(|| panic!("no refresh token: {reply:?}")).to_string();
     auth.http().with_bearer(&access_of(&reply))
+}
+
+/// The roles of TinyCld: owner and admin manage users.
+fn tinycld() -> SettingsPatch {
+    SettingsPatch::default()
+        .set("auth.roles", "owner,admin,member,guest")
+        .set("auth.managerRoles", "owner,admin")
+        .set("auth.firstRole", "owner")
+}
+
+/// R46 of `token` on the user `id`.
+async fn mfa_reset_of(auth: &TestAuth, token: &str, id: &str) -> Reply {
+    auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/mfa-reset"), &json!({})).await
+}
+
+/// The MFA rows of `user`: the TOTP row and the recovery codes.
+fn mfa_rows(auth: &TestAuth, user: &str) -> (i64, i64) {
+    (
+        count(auth, "SELECT count(*) FROM _totp WHERE user = ?1", user),
+        count(auth, "SELECT count(*) FROM _recovery_codes WHERE user = ?1", user),
+    )
+}
+
+/// An enrolled user of `role` (`superuser` too when asked), with recovery codes, signed in through R24: its refresh
+/// token.
+async fn enrolled_with_codes(auth: &TestAuth, role: &str, superuser: bool) -> (TestUser, zeroize::Zeroizing<[u8; 20]>, String) {
+    let user = auth
+        .make_user_with(ferrobase_auth::test_support::NewTestUser {
+            role: role.into(),
+            superuser,
+            password: Some(format!("a long password of {role} {superuser}")),
+            ..ferrobase_auth::test_support::NewTestUser::default()
+        })
+        .await;
+    let secret = auth.enrol_totp(&user.id).await;
+    recovery::make_set(auth.auth(), &UserId::from(user.id.clone())).await.expect("the codes");
+    let refresh = refresh_with_totp(auth, &user, secret.as_slice()).await;
+    (user, secret, refresh)
+}
+
+/// Spec 19.4 and 28 `mfa_reset`: a manager resets the MFA of a user below the own role with R46 and step-up. The TOTP
+/// row and the recovery codes go, each session of the target ends, the event `mfa.reset` holds the actor, the target
+/// gets the notice mail `MfaReset`, and the next sign-in of the target gives a session with no pending step. An old
+/// proof is `reauth_required`, and nothing changes then.
+#[tokio::test]
+async fn mfa_reset() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let (target, _, refresh) = enrolled_with_codes(&auth, "member", false).await;
+    assert_eq!(mfa_rows(&auth, &target.id), (1, 10));
+    let mut owner_refresh = auth.sign_in(&owner).await.refresh_token;
+    auth.clock().advance(11 * MINUTE);
+    let old = renewed(&auth, &mut owner_refresh).await;
+    let late = old.post(&format!("/api/auth/admin/users/{}/mfa-reset", target.id), &json!({})).await;
+    assert_eq!(refused(&late), (403, "reauth_required".to_string()));
+    assert_eq!(mfa_rows(&auth, &target.id), (1, 10), "no change with an old proof");
+    let fresh = auth.sign_in(&owner).await.access_token;
+    let done = mfa_reset_of(&auth, &fresh, &target.id).await;
+    assert_eq!(done.status, 204, "{done:?}");
+    assert_eq!(mfa_rows(&auth, &target.id), (0, 0));
+    assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE user = ?1 AND ended_at IS NULL", &target.id), 0);
+    let dead = auth.http().post("/api/auth/refresh", &json!({"refreshToken": refresh})).await;
+    assert_eq!(dead.status, 401, "the target's session ended: {dead:?}");
+    let event = auth.events().into_iter().find(|event| event.event == "mfa.reset").expect("the event mfa.reset");
+    assert_eq!((event.user.as_deref(), event.actor.as_deref()), (Some(target.id.as_str()), Some(owner.id.as_str())));
+    auth.mail_events_settled().await;
+    assert!(auth.mails().await.iter().any(|mail| mail.kind == MailKind::MfaReset && mail.to == target.email), "the notice mail");
+    access_of(&sign_in(&auth, &target).await);
+}
+
+/// Spec 19.4 and 28 `mfa_reset_of_a_superuser`: a manager who is no superuser gets `forbidden` for a superuser target; a
+/// superuser with a proof of 11 minutes gets `reauth_required`; a superuser with step-up passes: the TOTP row and the
+/// recovery codes of the target go, each session of the target ends and its socket closes with 4003, the event
+/// `mfa.reset` holds the actor, and the target gets the notice mail. R46 on the own id is `forbidden`.
+#[tokio::test]
+async fn mfa_reset_of_a_superuser() {
+    let auth = TestAuth::start(tinycld()).await;
+    let owner = auth.make_user("owner").await;
+    let root = auth.make_superuser().await;
+    let (target, secret, _) = enrolled_with_codes(&auth, "guest", true).await;
+    let token = session_with_totp(&auth, &target, secret.as_slice()).await;
+    let (mut socket, ready) = auth.socket(&token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let manager = auth.sign_in(&owner).await.access_token;
+    assert_eq!(refused(&mfa_reset_of(&auth, &manager, &target.id).await), (403, "forbidden".to_string()));
+    let mut root_refresh = auth.sign_in(&root).await.refresh_token;
+    auth.clock().advance(11 * MINUTE);
+    let old = renewed(&auth, &mut root_refresh).await;
+    let late = old.post(&format!("/api/auth/admin/users/{}/mfa-reset", target.id), &json!({})).await;
+    assert_eq!(refused(&late), (403, "reauth_required".to_string()));
+    assert_eq!(mfa_rows(&auth, &target.id), (1, 10), "no change before the pass");
+    let root_token = auth.sign_in(&root).await.access_token;
+    let own = mfa_reset_of(&auth, &root_token, &root.id).await;
+    assert_eq!(refused(&own), (403, "forbidden".to_string()), "R46 on the own id");
+    // A second session of the target: each session ends, and each socket closes.
+    let token = session_with_totp(&auth, &target, secret.as_slice()).await;
+    let (mut second, ready) = auth.socket(&token).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let done = mfa_reset_of(&auth, &root_token, &target.id).await;
+    assert_eq!(done.status, 204, "{done:?}");
+    assert_eq!(socket.close_before_pong().await, Some(4003));
+    assert_eq!(second.close_before_pong().await, Some(4003));
+    assert_eq!(mfa_rows(&auth, &target.id), (0, 0));
+    assert_eq!(count(&auth, "SELECT count(*) FROM _sessions WHERE user = ?1 AND ended_at IS NULL", &target.id), 0);
+    let event = auth.events().into_iter().find(|event| event.event == "mfa.reset").expect("the event mfa.reset");
+    assert_eq!((event.user.as_deref(), event.actor.as_deref()), (Some(target.id.as_str()), Some(root.id.as_str())));
+    auth.mail_events_settled().await;
+    assert!(auth.mails().await.iter().any(|mail| mail.kind == MailKind::MfaReset && mail.to == target.email), "the notice mail");
+}
+
+/// Spec 26.2 `user.reset_mfa` and 28 `control_reset_mfa`: through the control socket, with the actor `cli`, also for a
+/// superuser: the rows go, the sessions end (`sessionsEnded`), and the event `mfa.reset` has the actor `cli`. An unknown
+/// user is `not_found`.
+#[tokio::test]
+async fn control_reset_mfa() {
+    let auth = TestAuth::start(tinycld()).await;
+    for superuser in [false, true] {
+        let (target, _, _) = enrolled_with_codes(&auth, "member", superuser).await;
+        let reset = auth.control(&json!({"v": 1, "op": "user.reset_mfa", "args": {"user": target.email}})).await;
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["result"], json!({"sessionsEnded": 1}), "{reset}");
+        assert_eq!(mfa_rows(&auth, &target.id), (0, 0), "superuser {superuser}");
+        let event = auth
+            .events()
+            .into_iter()
+            .find(|event| event.event == "mfa.reset" && event.user.as_deref() == Some(&target.id))
+            .expect("the event mfa.reset");
+        assert_eq!(event.actor.as_deref(), Some("cli"));
+    }
+    let unknown = auth.control(&json!({"v": 1, "op": "user.reset_mfa", "args": {"user": test_id("nobody")}})).await;
+    assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
 }

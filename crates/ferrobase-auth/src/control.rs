@@ -319,6 +319,7 @@ pub const OPS: &[&str] = &[
     "user.enable",
     "user.delete",
     "user.end_sessions",
+    "user.reset_mfa",
     "session.token",
     "key.rotate",
     "key.rotate_master",
@@ -515,6 +516,11 @@ async fn run(auth: &Auth, actor: &Actor, request: ControlRequest) -> AuthResult<
         "user.end_sessions" => {
             let UserArgs { user } = args(&op, given)?;
             let ended = auth.blocking(move |auth| ops::user_end_sessions(auth, &actor, &user)).await?;
+            Ok(json!({"sessionsEnded": ended}))
+        }
+        "user.reset_mfa" => {
+            let UserArgs { user } = args(&op, given)?;
+            let ended = auth.blocking(move |auth| ops::user_reset_mfa(auth, &actor, &user)).await?;
             Ok(json!({"sessionsEnded": ended}))
         }
         "session.token" => {

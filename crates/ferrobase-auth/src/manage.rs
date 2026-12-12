@@ -56,8 +56,7 @@ pub struct UserRow {
     pub superuser: bool,
 }
 
-/// The act of each admin route that names a role or a target, by its id in [`ROUTES`](crate::http::ROUTES). Task 26
-/// adds R46.
+/// The act of each admin route that names a role or a target, by its id in [`ROUTES`](crate::http::ROUTES).
 pub const ACTS_BY_ROUTE: &[(&str, &str)] = &[
     ("R40", "Invite"),
     ("R41", "Reinvite"),
@@ -65,6 +64,7 @@ pub const ACTS_BY_ROUTE: &[(&str, &str)] = &[
     ("R43", "Change"),
     ("R44", "Delete"),
     ("R45", "ResetPassword"),
+    ("R46", "ResetMfa"),
     ("R47", "EndSessions"),
 ];
 

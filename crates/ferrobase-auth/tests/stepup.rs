@@ -1,0 +1,220 @@
+//! Step-up (spec 19.3; plan Task 26): each `step` route needs a proof of the last `auth.stepUpMinutes`; R8 makes a new
+//! proof, and for a user with TOTP it needs the second factor too; a refresh does not renew the proof. No test waits on
+//! real time: the server's clock is a `TestClock`.
+use std::time::Duration;
+
+use ferrobase_auth::{
+    http::{ROUTES, StepUp},
+    mail::MailKind,
+    test_support::{HttpClient, Reply, SettingsPatch, TestAuth, TestUser},
+    totp,
+};
+use ferrobase_data::{Clock as _, UserId};
+use serde_json::{Value, json};
+
+/// One minute.
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// The status and the error code of `reply` (an empty code for an answer with none).
+fn answer(reply: &Reply) -> (u16, String) {
+    let body: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
+    (reply.status, body["error"]["code"].as_str().unwrap_or_default().to_string())
+}
+
+/// A session of `user` that is renewed by its refresh token (R3) before each use: an access token lives 10 minutes, and
+/// a test of step-up moves the clock past that.
+struct Session {
+    refresh: String,
+}
+
+impl Session {
+    async fn of(auth: &TestAuth, user: &TestUser) -> Session {
+        Session { refresh: auth.sign_in(user).await.refresh_token }
+    }
+
+    /// A client with a new access token of the session. The refresh does not renew the proof (spec 19.3).
+    async fn client(&mut self, auth: &TestAuth) -> HttpClient {
+        let reply = auth.http().post("/api/auth/refresh", &json!({"refreshToken": self.refresh})).await;
+        assert_eq!(reply.status, 200, "{reply:?}");
+        let body = reply.json();
+        self.refresh = body["refreshToken"].as_str().expect("a refresh token").to_string();
+        auth.http().with_bearer(body["accessToken"].as_str().expect("an access token"))
+    }
+}
+
+/// The request of the `step` route `id` with the client `client`, on its own target `target` where the route has one.
+async fn call(client: &HttpClient, id: &str, target: &str, password: &str) -> Reply {
+    let user = format!("/api/auth/admin/users/{target}");
+    let send = |method: &'static str, path: String, body: Value| async move {
+        client.send(method, &path, Some("application/json"), serde_json::to_vec(&body).expect("JSON")).await
+    };
+    match id {
+        "R12" => send("POST", "/api/auth/password/change".into(), json!({"password": password})).await,
+        "R17" => send("POST", "/api/auth/email/change/request".into(), json!({"email": format!("moved.{target}@example.test")})).await,
+        "R25" => send("POST", "/api/auth/mfa/enrol/start".into(), json!({})).await,
+        "R26" => send("POST", "/api/auth/mfa/enrol/confirm".into(), json!({"code": "000000"})).await,
+        "R27" => send("POST", "/api/auth/mfa/disable".into(), json!({})).await,
+        "R28" => send("POST", "/api/auth/mfa/recovery-codes".into(), json!({})).await,
+        "R43" => send("PATCH", user, json!({"superuser": true})).await,
+        "R44" => send("DELETE", user, json!({})).await,
+        "R45" => send("POST", format!("{user}/password-reset"), json!({})).await,
+        "R46" => send("POST", format!("{user}/mfa-reset"), json!({})).await,
+        "R50" => send("PATCH", "/api/auth/admin/settings".into(), json!({"requireMfa": false})).await,
+        other => panic!("the test has no request for the step route {other}"),
+    }
+}
+
+/// Spec 19.3 and 28 `step_up_each_route`: each route of `ROUTES` whose `step_up` is not `No` answers `reauth_required`
+/// with a proof of 11 minutes, and passes the check with a new proof of R8. The actor is a superuser with no TOTP, so
+/// each manager and superuser check passes, and R8 takes the password alone.
+#[tokio::test]
+async fn step_up_each_route() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let mut session = Session::of(&auth, &root).await;
+    let mut password = root.password.clone();
+    let mut found = Vec::new();
+    for route in ROUTES.iter().filter(|route| route.step_up != StepUp::No) {
+        found.push(route.id);
+        let target = auth.make_user("member").await;
+        auth.clock().advance(11 * MINUTE);
+        let old = session.client(&auth).await;
+        let refused = call(&old, route.id, &target.id, "a new long password of the root").await;
+        assert_eq!(answer(&refused), (403, "reauth_required".to_string()), "{}: a proof of 11 minutes: {refused:?}", route.id);
+        let fresh = session.client(&auth).await;
+        let proved = fresh.post("/api/auth/reauth", &json!({"password": password})).await;
+        assert_eq!(proved.status, 200, "{}: {proved:?}", route.id);
+        let passed = call(&fresh, route.id, &target.id, "a new long password of the root").await;
+        assert_ne!(answer(&passed).1, "reauth_required", "{}: a new proof: {passed:?}", route.id);
+        assert!(passed.status < 500, "{}: {passed:?}", route.id);
+        if route.id == "R12" {
+            assert_eq!(passed.status, 204, "{passed:?}");
+            "a new long password of the root".clone_into(&mut password);
+        }
+    }
+    for id in ["R12", "R17", "R25", "R26", "R27", "R28", "R43", "R44", "R45", "R46", "R50"] {
+        assert!(found.contains(&id), "{id} is a step route: {found:?}");
+    }
+}
+
+/// The six digits of the TOTP code of `secret` at the server's time, one step later than the last use.
+fn fresh_code(auth: &TestAuth, secret: &[u8]) -> String {
+    auth.clock().advance(Duration::from_secs(30));
+    let step = u64::try_from(auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+    format!("{:06}", totp::code_at(secret, step))
+}
+
+/// A code that is not the code of the steps -1, 0 and +1 of `secret` now.
+fn wrong_code(auth: &TestAuth, secret: &[u8]) -> String {
+    let step = u64::try_from(auth.clock().now_ms().div_euclid(30_000)).expect("a step");
+    let near: Vec<u32> = [step - 1, step, step + 1].iter().map(|step| totp::code_at(secret, *step)).collect();
+    format!("{:06}", (0..1_000_000).find(|code| !near.contains(code)).expect("a wrong code"))
+}
+
+/// A session of an enrolled user, through R2 and R24.
+async fn session_with_totp(auth: &TestAuth, user: &TestUser, secret: &[u8]) -> Session {
+    let reply = auth.http().post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+    let pending = reply.json()["pending"]["token"].as_str().unwrap_or_else(|| panic!("a pending step: {reply:?}")).to_string();
+    let verified = auth.http().post("/api/auth/mfa/verify", &json!({"pending": pending, "code": fresh_code(auth, secret)})).await;
+    assert_eq!(verified.status, 200, "{verified:?}");
+    Session { refresh: verified.json()["refreshToken"].as_str().expect("a refresh token").to_string() }
+}
+
+/// Spec 19.3 and 28 `step_up_needs_the_second_factor`: R8 with the password only, for a user with TOTP, is
+/// `invalid_code`, and so is a wrong TOTP code; neither makes a proof. A recovery code passes and is used (the event
+/// `mfa.recovery_used` and the notice mail); a TOTP code passes. After either, R27 and R28 take the session (a proof of
+/// both factors). A user with no TOTP passes with the password alone (the positive control of the password path).
+#[tokio::test]
+async fn step_up_needs_the_second_factor() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&user.id).await;
+    let id = UserId::from(user.id.clone());
+    let codes = ferrobase_auth::recovery::make_set(auth.auth(), &id).await.expect("the codes");
+    let mut session = session_with_totp(&auth, &user, secret.as_slice()).await;
+    auth.clock().advance(11 * MINUTE);
+    let client = session.client(&auth).await;
+    let reauth = |body: Value| {
+        let client = client.clone();
+        async move { client.post("/api/auth/reauth", &body).await }
+    };
+    for (what, body) in [
+        ("the password only", json!({"password": user.password})),
+        ("a wrong TOTP code", json!({"password": user.password, "totp": wrong_code(&auth, secret.as_slice())})),
+        ("a wrong recovery code", json!({"password": user.password, "recoveryCode": "0-AAAAA-AAAAA"})),
+    ] {
+        assert_eq!(answer(&reauth(body).await), (401, "invalid_code".to_string()), "{what}");
+        let step = client.post("/api/auth/mfa/recovery-codes", &json!({})).await;
+        assert_eq!(answer(&step), (403, "reauth_required".to_string()), "{what} made no proof");
+    }
+    let wrong_password = reauth(json!({"password": "not the password", "totp": fresh_code(&auth, secret.as_slice())})).await;
+    assert_eq!(answer(&wrong_password), (401, "invalid_credentials".to_string()));
+
+    let recovered = reauth(json!({"password": user.password, "recoveryCode": codes[3]})).await;
+    assert_eq!(recovered.status, 200, "{recovered:?}");
+    assert_eq!(ferrobase_auth::recovery::left(auth.auth(), &id).expect("left"), 9, "the code is used");
+    assert!(auth.events().iter().any(|event| event.event == "mfa.recovery_used" && event.user.as_deref() == Some(&user.id)));
+    auth.mail_events_settled().await;
+    assert!(auth.mails().await.iter().any(|mail| mail.kind == MailKind::RecoveryUsed && mail.to == user.email), "the notice mail");
+    let again = reauth(json!({"password": user.password, "recoveryCode": codes[3]})).await;
+    assert_eq!(answer(&again), (401, "invalid_code".to_string()), "a recovery code works one time");
+    let codes_reply = client.post("/api/auth/mfa/recovery-codes", &json!({})).await;
+    assert_eq!(codes_reply.status, 200, "R28 takes a proof of both factors: {codes_reply:?}");
+
+    auth.clock().advance(11 * MINUTE);
+    let client = session.client(&auth).await;
+    let totp = client.post("/api/auth/reauth", &json!({"password": user.password, "totp": fresh_code(&auth, secret.as_slice())})).await;
+    assert_eq!(totp.status, 200, "{totp:?}");
+    let off = client.post("/api/auth/mfa/disable", &json!({})).await;
+    assert_eq!(off.status, 204, "R27 takes a proof of both factors: {off:?}");
+
+    let plain = auth.make_user("member").await;
+    let mut plain_session = Session::of(&auth, &plain).await;
+    auth.clock().advance(11 * MINUTE);
+    let client = plain_session.client(&auth).await;
+    assert_eq!(client.post("/api/auth/reauth", &json!({"password": plain.password})).await.status, 200, "no TOTP: the password");
+}
+
+/// Review 25, item 1, on R8: the wrong second-factor codes of R8 count in the user's counter in the database. At the
+/// account limit, R8 and R2 answer `rate_limited`, also with the right code. The positive control: after the window,
+/// the right code passes.
+#[tokio::test]
+async fn step_up_codes_count_in_the_lock() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&user.id).await;
+    let mut session = session_with_totp(&auth, &user, secret.as_slice()).await;
+    let client = session.client(&auth).await;
+    for n in 1..=10 {
+        let wrong =
+            client.post("/api/auth/reauth", &json!({"password": user.password, "totp": wrong_code(&auth, secret.as_slice())})).await;
+        assert_eq!(answer(&wrong), (401, "invalid_code".to_string()), "wrong code {n}");
+    }
+    let right = client.post("/api/auth/reauth", &json!({"password": user.password, "totp": fresh_code(&auth, secret.as_slice())})).await;
+    assert_eq!(answer(&right), (429, "rate_limited".to_string()), "{right:?}");
+    let sign_in = auth.http().post("/api/auth/sign-in", &json!({"name": user.email, "password": user.password})).await;
+    assert_eq!(answer(&sign_in), (429, "rate_limited".to_string()));
+    auth.clock().advance(15 * MINUTE);
+    let client = session.client(&auth).await;
+    let right = client.post("/api/auth/reauth", &json!({"password": user.password, "totp": fresh_code(&auth, secret.as_slice())})).await;
+    assert_eq!(right.status, 200, "{right:?}");
+}
+
+/// Spec 19.3 and 28: a refresh does not renew the proof. After 11 minutes and a refresh, a `step` route is
+/// `reauth_required`; the positive control: R8 then makes a proof and the route passes.
+#[tokio::test]
+async fn refresh_does_not_renew_the_proof() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let mut session = Session::of(&auth, &user).await;
+    auth.clock().advance(11 * MINUTE);
+    let client = session.client(&auth).await;
+    let me = client.get("/api/auth/me").await;
+    assert_eq!(me.status, 200, "the refreshed token works: {me:?}");
+    let refused = client.post("/api/auth/mfa/disable", &json!({})).await;
+    assert_eq!(answer(&refused), (403, "reauth_required".to_string()));
+    let again = session.client(&auth).await;
+    assert_eq!(answer(&again.post("/api/auth/mfa/disable", &json!({})).await), (403, "reauth_required".to_string()), "a second refresh");
+    assert_eq!(again.post("/api/auth/reauth", &json!({"password": user.password})).await.status, 200);
+    assert_eq!(again.post("/api/auth/mfa/disable", &json!({})).await.status, 204);
+}

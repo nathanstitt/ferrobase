@@ -68,6 +68,21 @@ pub struct RouteInfo {
     pub impersonation: bool,
     /// What an API token may do on it.
     pub api_token: ApiTokenUse,
+    /// When it needs step-up (spec 19.3): a proof of the last [`AuthSettings::step_up_minutes`].
+    pub step_up: StepUp,
+}
+
+/// When a route needs step-up (spec 19.3, the list of the `step` routes). The route checks it; the tests read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUp {
+    /// Never.
+    No,
+    /// At each call.
+    Always,
+    /// At a call with a bearer, not at a call with a pending step (R25, R26).
+    WithBearer,
+    /// At a call whose body has this field (R43 `superuser`).
+    Field(&'static str),
 }
 
 /// The routes of spec 12 that the server has. Each route task adds its rows; the test route of `test-routes` is not
@@ -81,6 +96,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R2",
@@ -90,6 +106,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::A,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R3",
@@ -99,6 +116,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::T,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R4",
@@ -108,6 +126,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: true,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R5",
@@ -117,6 +136,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R6",
@@ -126,6 +146,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: true,
         api_token: ApiTokenUse::Read,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R7",
@@ -135,6 +156,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R8",
@@ -144,6 +166,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::A,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R9",
@@ -153,6 +176,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: true,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R10",
@@ -162,6 +186,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R11",
@@ -171,6 +196,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R12",
@@ -180,6 +206,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
     RouteInfo {
         id: "R13",
@@ -189,6 +216,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::M,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R14",
@@ -198,6 +226,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::T,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R15",
@@ -207,6 +236,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::M,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R16",
@@ -216,6 +246,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::T,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R17",
@@ -225,6 +256,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::M,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
     RouteInfo {
         id: "R18",
@@ -234,6 +266,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::T,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R39",
@@ -243,6 +276,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R19",
@@ -252,6 +286,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::T,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R20",
@@ -261,6 +296,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::T,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R21",
@@ -270,6 +306,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::S,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R40",
@@ -279,6 +316,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::M,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R41",
@@ -288,6 +326,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::M,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R42",
@@ -297,6 +336,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     // R43 with `superuser` also needs a superuser and step-up: the route checks it.
     RouteInfo {
@@ -307,6 +347,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::Field("superuser"),
     },
     // R44 also needs step-up, so an API token never calls it (spec 12.7).
     RouteInfo {
@@ -317,6 +358,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
     // R45 also needs step-up, so an API token never calls it (spec 12.7).
     RouteInfo {
@@ -327,6 +369,18 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::M,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
+    },
+    // R46 also needs step-up, so an API token never calls it (spec 12.7, 19.4).
+    RouteInfo {
+        id: "R46",
+        method: Method::POST,
+        path: "/admin/users/{id}/mfa-reset",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
     RouteInfo {
         id: "R47",
@@ -336,6 +390,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R48",
@@ -345,6 +400,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     RouteInfo {
         id: "R24",
@@ -354,6 +410,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::P,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
     },
     // R25 also takes a bearer with step-up, in place of a pending step.
     RouteInfo {
@@ -364,8 +421,9 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::P,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::WithBearer,
     },
-    // R26 also takes a bearer, in place of a pending step.
+    // R26 also takes a bearer with step-up, in place of a pending step (review 25, item 2).
     RouteInfo {
         id: "R26",
         method: Method::POST,
@@ -374,6 +432,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::P,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::WithBearer,
     },
     RouteInfo {
         id: "R27",
@@ -383,6 +442,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
     RouteInfo {
         id: "R28",
@@ -392,6 +452,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
     RouteInfo {
         id: "R49",
@@ -401,6 +462,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::Admin,
+        step_up: StepUp::No,
     },
     // R50 also needs step-up, so an API token never calls it (spec 12.7).
     RouteInfo {
@@ -411,6 +473,7 @@ pub static ROUTES: &[RouteInfo] = &[
         limit: LimitClass::G,
         impersonation: false,
         api_token: ApiTokenUse::No,
+        step_up: StepUp::Always,
     },
 ];
 

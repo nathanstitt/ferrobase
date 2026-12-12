@@ -1,6 +1,7 @@
 //! The admin routes of spec 12.7 that manage users: R39 (`GET /admin/users`), R40 (`POST /admin/users`), R41 and R42
 //! (`POST` and `DELETE /admin/users/{id}/invite`), R43 (`PATCH /admin/users/{id}`), R44
-//! (`DELETE /admin/users/{id}`), R45 (`POST /admin/users/{id}/password-reset`), R47 (`POST
+//! (`DELETE /admin/users/{id}`), R45 (`POST /admin/users/{id}/password-reset`), R46 (`POST
+//! /admin/users/{id}/mfa-reset`, with step-up), R47 (`POST
 //! /admin/users/{id}/sign-out`), R48 (`GET /admin/events`), and R49 and R50 (`GET` and `PATCH /admin/settings`, the
 //! org settings of spec 24.2; R50 with step-up). Each route
 //! first requires a manager or a superuser (spec 6); the op then checks the actor on the target
@@ -27,7 +28,7 @@ use crate::{
     events::EVENTS,
     invite::{InviteAnswer, InviteArgs, SendMail},
     manage::{Act, USERS_PAGE, allow},
-    ops::{UserPatch, settings_get, settings_set, user_delete_from, user_end_sessions_from},
+    ops::{UserPatch, settings_get, settings_set, user_delete_from, user_end_sessions_from, user_reset_mfa_from},
     service::{Actor, Caller},
     sessions::source_of,
 };
@@ -35,13 +36,14 @@ use crate::{
 /// The most bytes of the user id of the filter of R48.
 const USER_BYTES: usize = 64;
 
-/// The routes R39 to R44, R47 and R48.
+/// The routes R39 to R50.
 pub(crate) fn routes() -> Router<HttpState> {
     Router::new()
         .route("/admin/users", get(list_users).post(create_user))
         .route("/admin/users/{id}", patch(change_user).delete(delete_user))
         .route("/admin/users/{id}/invite", post(invite_again).delete(revoke_invite))
         .route("/admin/users/{id}/password-reset", post(reset_link))
+        .route("/admin/users/{id}/mfa-reset", post(reset_mfa))
         .route("/admin/users/{id}/sign-out", post(sign_out_user))
         .route("/admin/events", get(events))
         .route("/admin/settings", get(read_settings).patch(change_settings))
@@ -240,6 +242,27 @@ async fn delete_user(State(state): State<HttpState>, UlidId(id): UlidId, bearer:
     state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
     let source = source_of(&request_of(&client));
     state.auth.blocking(move |auth| user_delete_from(auth, &actor, &id, &source)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// An empty body (R46).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyBody {}
+
+/// R46: the MFA reset of a user, with step-up (spec 19.4): the enrolment and the recovery codes go and each session of
+/// the user ends. A superuser target needs a superuser; no user resets the own MFA here.
+async fn reset_mfa(
+    State(state): State<HttpState>,
+    UlidId(id): UlidId,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(EmptyBody {}): JsonBody<EmptyBody>,
+) -> AuthResult<Response> {
+    let (caller, actor) = admin(&state, &bearer, "R46", false).await?;
+    state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
+    let source = source_of(&request_of(&client));
+    state.auth.blocking(move |auth| user_reset_mfa_from(auth, &actor, &id, &source)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

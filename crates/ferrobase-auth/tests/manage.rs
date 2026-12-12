@@ -60,6 +60,7 @@ async fn call(auth: &TestAuth, token: &str, route: &str, id: &str, role: &str) -
         "R44" => delete(auth, token, id).await,
         "R47" => sign_out(auth, token, id).await,
         "R45" => auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/password-reset"), &json!({})).await,
+        "R46" => auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/mfa-reset"), &json!({})).await,
         other => panic!("the test has no request for {other}"),
     }
 }
@@ -91,7 +92,8 @@ fn role_of(auth: &TestAuth, id: &str) -> String {
 #[tokio::test]
 async fn manager_strictly_below() {
     let routes: Vec<&str> = ACTS_BY_ROUTE.iter().map(|(route, _)| *route).collect();
-    for route in ["R40", "R41", "R42", "R43", "R44", "R45", "R47"] {
+    assert_eq!(routes.len(), 8, "R40 to R47: {routes:?}");
+    for route in ["R40", "R41", "R42", "R43", "R44", "R45", "R46", "R47"] {
         assert!(routes.contains(&route), "{route} in {routes:?}");
     }
     let auth = TestAuth::start(tinycld()).await;

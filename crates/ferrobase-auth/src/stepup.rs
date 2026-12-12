@@ -1,5 +1,10 @@
 //! Step-up (spec 19.3): R8 proves the user again, and a `step` route requires a proof of the last
-//! `auth.stepUpMinutes`. Tasks 26, 27 and 33 add the other factors of R8.
+//! `auth.stepUpMinutes`. For a user with a complete TOTP enrolment, R8 needs the second factor too (a TOTP code or a
+//! recovery code); such a proof also sets the session's `mfa_at`, so R27 and R28 take it. Tasks 27 and 33 add the
+//! other first factors of R8.
+use std::fmt;
+
+use ferrobase_data::UserId;
 use ferrobase_sync::auth::SessionKind;
 use rusqlite::{OptionalExtension as _, params};
 use serde::Serialize;
@@ -7,14 +12,60 @@ use serde_json::json;
 
 use crate::{
     AuthError, AuthResult,
+    events::{EventFields, record_in},
     http::address::limit_key,
+    mail::MailKind,
+    mfa::{Proved, SecondFactor, SecondFactorCheck, check_second_factor},
     password::{QueueKeys, Verified},
-    secrets::MacLabel,
+    recovery,
+    secrets::{MacLabel, WrapLabel},
     service::{Auth, Caller, Request},
     sessions::{invalid_credentials, source_of, storage},
     settings::SignInWith,
-    throttle::{LimitClass, ThrottleKey},
+    throttle::{LimitClass, ThrottleKey, limited},
 };
+
+/// The first factor of a proof of R8.
+#[derive(Clone, Copy)]
+pub enum FirstFactor<'a> {
+    /// The password of the user.
+    Password(&'a str),
+}
+
+impl fmt::Debug for FirstFactor<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Password(_) => "Password(..)",
+        })
+    }
+}
+
+/// The proof of R8 (spec 19.3): a first factor, and the second factor when the user has TOTP.
+#[derive(Debug, Clone, Copy)]
+pub struct ReauthProof<'a> {
+    /// The first factor.
+    pub first: FirstFactor<'a>,
+    /// The second factor: required when the user has a complete TOTP enrolment.
+    pub second: Option<SecondFactor<'a>>,
+}
+
+/// What the write of R8 found.
+enum Reauthed {
+    /// The proof is made; with a recovery code, the count of the codes left.
+    Proved(Option<i64>),
+    /// The session ended.
+    Ended,
+    /// The user has TOTP and the proof has no second factor.
+    NoSecondFactor,
+    /// The second factor is wrong; it counted.
+    Wrong,
+    /// The wrong second-factor codes of the user are at the limit: the wait in milliseconds.
+    Locked(i64),
+}
+
+fn invalid_code() -> AuthError {
+    AuthError::new("invalid_code", 401, "the code is wrong, used or expired")
+}
 
 /// The answer of R8: when the proof was made, and until when a `step` route takes it, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,18 +91,23 @@ impl Auth {
         i64::from(self.settings.step_up_minutes) * 60 * 1000
     }
 
-    /// R8 with the password (spec 19.3): the password of the caller's user sets `proved_at` of the caller's session.
-    /// Class A counts a failure by the account name and by the client address, and a failure is the event
-    /// `sign_in.failed`. An impersonation session and an API token cannot prove.
+    /// R8 (spec 19.3): the first factor of the caller's user, and for a user with a complete TOTP enrolment the second
+    /// factor too, set `proved_at` of the caller's session; a proof with the second factor also sets `mfa_at`, so that
+    /// R27 and R28 take it (review 24, item 2). The second factor is checked by [`check_second_factor`] in the write:
+    /// a used recovery code writes `mfa.recovery_used` and sends the notice mail; a wrong code counts in the user's
+    /// counter in the database (review 25, items 1 and 4). Class A counts a failure by the account name and by the
+    /// client address, and a failure is the event `sign_in.failed`. An impersonation session and an API token cannot
+    /// prove.
     ///
     /// # Errors
     ///
     /// `not_allowed`, `invalid_request` (a password of more than 256 bytes), `rate_limited`, `busy`,
-    /// `invalid_credentials`, `session_ended`, `storage`.
-    pub async fn reauth_password(&self, caller: &Caller, password: &str, request: &Request<'_>) -> AuthResult<Proof> {
+    /// `invalid_credentials`, `invalid_code` (no second factor, or a wrong one), `session_ended`, `storage`.
+    pub async fn reauth(&self, caller: &Caller, proof: ReauthProof<'_>, request: &Request<'_>) -> AuthResult<Proof> {
         if caller.kind != SessionKind::User {
             return Err(not_allowed());
         }
+        let FirstFactor::Password(password) = proof.first;
         if password.len() > crate::password::MAX_PASSWORD_BYTES {
             return Err(AuthError::new("invalid_request", 400, "a password has at most 256 bytes"));
         }
@@ -87,25 +143,85 @@ impl Auth {
             self.failed_first_factor(&user, "password", json!({"purpose": "reauth"}), source_of(request)).await;
             return Err(invalid_credentials());
         }
-        let now = self.timer.now_ms();
-        let session = caller.session.clone();
-        let changed = self
+        let id = UserId::from(user.clone());
+        let proved = match proof.second {
+            Some(second) => Some(Proved::of(self, &id, second).await?),
+            None => None,
+        };
+        let method = proved.as_ref().map(Proved::method);
+        let (now, session, limit, source) = (self.timer.now_ms(), caller.session.clone(), self.second_factor_limit(), source_of(request));
+        let outcome = self
             .blocking(move |auth| {
+                // The master key is read on the writer, where a rotation swaps it (plan Correction 22).
+                let service = auth.arc()?;
                 auth.db
                     .system_write(Vec::new(), move |tx| {
-                        Ok(tx.execute(
-                            "UPDATE _sessions SET proved_at = ?1 WHERE id = ?2 AND user = ?3 AND ended_at IS NULL",
-                            params![now, session, user],
-                        )?)
+                        let live: bool = tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM _sessions WHERE id = ?1 AND user = ?2 AND ended_at IS NULL)",
+                            params![session, id.as_str()],
+                            |row| row.get(0),
+                        )?;
+                        if !live {
+                            return Ok(Reauthed::Ended);
+                        }
+                        let enrolled =
+                            crate::totp::confirmed(tx, &id).map_err(|error| ferrobase_data::WriteError::Storage(error.message))?;
+                        let mut left = None;
+                        if enrolled {
+                            let Some(proved) = &proved else { return Ok(Reauthed::NoSecondFactor) };
+                            let master = service.master();
+                            match check_second_factor(tx, master.wrap_key(WrapLabel::Totp), &id, proved, now, limit)? {
+                                SecondFactorCheck::Right => {}
+                                SecondFactorCheck::Wrong => return Ok(Reauthed::Wrong),
+                                SecondFactorCheck::Locked(wait) => return Ok(Reauthed::Locked(wait)),
+                            }
+                            if proved.is_recovery() {
+                                let codes_left = recovery::left_in(tx, id.as_str())?;
+                                let fields = EventFields {
+                                    at: now,
+                                    user: Some(id.as_str()),
+                                    actor: None,
+                                    session: Some(&session),
+                                    api_token: None,
+                                    source: &source,
+                                    detail: json!({"codesLeft": codes_left}),
+                                };
+                                record_in(tx, "mfa.recovery_used", fields)?;
+                                left = Some(codes_left);
+                            }
+                        }
+                        // A proof with the second factor sets `mfa_at` too: the last proof had both factors.
+                        tx.execute(
+                            "UPDATE _sessions SET proved_at = ?1, mfa_at = CASE WHEN ?4 THEN ?1 ELSE mfa_at END \
+                             WHERE id = ?2 AND user = ?3 AND ended_at IS NULL",
+                            params![now, session, id.as_str(), enrolled],
+                        )?;
+                        Ok(Reauthed::Proved(left))
                     })
-                    .map(|(_, changed)| changed)
+                    .map(|(_, outcome)| outcome)
                     .map_err(storage)
             })
             .await?;
-        if changed == 0 {
-            return Err(session_ended());
+        match outcome {
+            Reauthed::Proved(left) => {
+                if left.is_some()
+                    && let Some(email) = self.user_view(&user).ok().and_then(|view| view.email)
+                {
+                    self.send_mail(self.notice_mail(MailKind::RecoveryUsed, &email));
+                }
+                Ok(Proof { proved_at: now, valid_until: now.saturating_add(self.step_up_ms()) })
+            }
+            Reauthed::Ended => Err(session_ended()),
+            Reauthed::NoSecondFactor => Err(invalid_code()),
+            Reauthed::Locked(wait) => Err(limited(wait)),
+            Reauthed::Wrong => {
+                self.throttle.fail(LimitClass::A, &address_key);
+                self.throttle.fail(LimitClass::A, &name_key);
+                let method = method.unwrap_or("totp");
+                self.failed_first_factor(&user, method, json!({"purpose": "reauth"}), source_of(request)).await;
+                Err(invalid_code())
+            }
         }
-        Ok(Proof { proved_at: now, valid_until: now.saturating_add(self.step_up_ms()) })
     }
 
     /// The check of a `step` route (spec 19.3): the caller's session proved the user in the last

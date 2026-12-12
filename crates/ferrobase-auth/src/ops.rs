@@ -679,6 +679,46 @@ pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, sourc
     Ok(count)
 }
 
+/// `user.reset_mfa` (`ferrobase auth reset-mfa`, spec 19.4): the TOTP enrolment and the recovery codes of the user go,
+/// each session and pending step ends, each open mail token goes, with the event `mfa.reset` of the actor and the notice
+/// mail `MfaReset` to the user. The CLI may do it to each user, a superuser too. Returns the count of the sessions that
+/// ended.
+///
+/// # Errors
+///
+/// `not_found`, `forbidden` (a user actor, spec 6 and 19.4), `storage`.
+pub fn user_reset_mfa(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<usize> {
+    let id = auth.resolve_user(user)?;
+    user_reset_mfa_from(auth, actor, &id, &cli_source())
+}
+
+/// [`user_reset_mfa`] of the user `id`, with the source of the request in the event (R46). The route checks step-up.
+pub(crate) fn user_reset_mfa_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
+    auth.permit(actor, id, Act::ResetMfa)?;
+    let service = auth.arc()?;
+    auth.admin_write_step();
+    let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+    let (refusal, first) = checked(auth, &actor, &target, Act::ResetMfa);
+    let (_, ended) = auth
+        .db
+        .system_write_checked(first, Vec::new(), move |tx| {
+            let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "mfa_reset", now)?;
+            tx.execute("DELETE FROM _totp WHERE user = ?1", [&target])?;
+            tx.execute("DELETE FROM _recovery_codes WHERE user = ?1", [&target])?;
+            // A change of trust (spec 15.3; plan Correction 29).
+            crate::mail_tokens::revoke_all(tx, &target)?;
+            note_from(tx, "mfa.reset", Some(&target), &actor, now, json!({}), &source)?;
+            Ok(ended)
+        })
+        .map_err(|error| refusal.or(error, storage))?;
+    let count = ended.len();
+    auth.after_end(ended);
+    if let Some(email) = auth.user_view(id).ok().and_then(|view| view.email) {
+        auth.send_mail(auth.notice_mail(crate::mail::MailKind::MfaReset, &email));
+    }
+    Ok(count)
+}
+
 /// `session.token` (`ferrobase auth token`): a session with the method `cli` and the event `token.cli`. The answer
 /// has the refresh token only with `refresh`.
 ///

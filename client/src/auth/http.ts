@@ -72,9 +72,14 @@ export interface SetupArgs {
     username?: string
 }
 
-/** The proof of R8: a password (later tasks add the other factors). */
+/**
+ * The proof of R8: a password, and for a user with TOTP one of a TOTP code and a recovery code (spec 19.3; later
+ * tasks add the other first factors).
+ */
 export interface ReauthProof {
     password: string
+    totp?: string
+    recoveryCode?: string
 }
 
 /** The answer of R8. */

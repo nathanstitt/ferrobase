@@ -660,3 +660,18 @@ async fn revoke_mfa_disabled() {
     assert_eq!((ready["t"].as_str(), &ready["auth"]["mfa"]), (Some("ready"), &json!(false)), "{ready}");
     assert_open(&mut scene, a2).await;
 }
+
+/// Spec 29a, the MFA reset by a superuser (R46): each session of A ends and each of its sockets closes with 4003; B's
+/// socket stays open.
+#[tokio::test]
+async fn revoke_mfa_reset() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let root = scene.auth.make_superuser().await;
+    let token = scene.auth.sign_in(&root).await.access_token;
+    let path = format!("/api/auth/admin/users/{}/mfa-reset", scene.a.id);
+    let reset = scene.auth.http().with_bearer(&token).post(&path, &json!({})).await;
+    assert_eq!(reset.status, 204, "{reset:?}");
+    assert_revoked(&mut scene, a1, 4003, true).await;
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, b).await;
+}
