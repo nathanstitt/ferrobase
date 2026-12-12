@@ -125,24 +125,34 @@ impl Refusal {
     }
 }
 
-/// The actor as it is in `tx` (review 20, item 1): a user actor is read again from its session row, which must not have
-/// ended, and from its user row, which must not be disabled. Another actor stays as it is.
+/// The actor as it is in `tx` at `now` (review 20, item 1): a user actor is read again from its session row, which must
+/// not have ended, and from its user row, which must not be disabled. Another actor stays as it is.
 ///
 /// # Errors
 ///
-/// `session_ended`, `user_disabled`, `storage`.
-pub(crate) fn actor_in(tx: &Connection, actor: &Actor) -> AuthResult<Actor> {
+/// `session_ended`, `invalid_token`, `user_disabled`, `storage`.
+pub(crate) fn actor_in(tx: &Connection, actor: &Actor, now: i64) -> AuthResult<Actor> {
     let Actor::User { id, session, api_token, .. } = actor else { return Ok(actor.clone()) };
-    // An API token actor is read again from its token row, which must not be revoked (spec 22).
-    let sql = if *api_token {
-        "SELECT u.role, u.superuser, u.disabled FROM _api_tokens t JOIN users u ON u.id = t.user \
-         WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL"
+    let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
+    let found: Option<(String, bool, bool)> = if *api_token {
+        // An API token actor is read again from its token row, which must not be revoked or expired (spec 22; the
+        // ruling after Task 28).
+        tx.query_row(
+            "SELECT u.role, u.superuser, u.disabled FROM _api_tokens t JOIN users u ON u.id = t.user \
+             WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?3)",
+            params![session, id.as_str(), now],
+            read,
+        )
     } else {
-        "SELECT u.role, u.superuser, u.disabled FROM _sessions s JOIN users u ON u.id = s.user \
-         WHERE s.id = ?1 AND s.user = ?2 AND s.ended_at IS NULL"
-    };
-    let found: Option<(String, bool, bool)> =
-        tx.query_row(sql, params![session, id.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(storage)?;
+        tx.query_row(
+            "SELECT u.role, u.superuser, u.disabled FROM _sessions s JOIN users u ON u.id = s.user \
+             WHERE s.id = ?1 AND s.user = ?2 AND s.ended_at IS NULL",
+            params![session, id.as_str()],
+            read,
+        )
+    }
+    .optional()
+    .map_err(storage)?;
     match found {
         None if *api_token => Err(AuthError::new("invalid_token", 401, "the API token ended")),
         None => Err(AuthError::new("session_ended", 401, "the session ended")),
@@ -171,12 +181,20 @@ pub(crate) fn target_in(tx: &Connection, id: &str) -> AuthResult<UserRow> {
 /// item 1; the ruling after Task 20): the actor and the target are read again there, so a change of either that
 /// commits between the op's first reads and its write cannot slip through. A user actor must still be a manager or a
 /// superuser ([`Act::Read`]) and pass each act of `acts` on the target. The target must exist; `None` reads none.
+/// `now` is the time of the write: the caller reads its clock inside the write.
 ///
 /// # Errors
 ///
-/// `session_ended`, `user_disabled`, `forbidden`, `not_found`, `storage`.
-pub(crate) fn check_in(settings: &AuthSettings, tx: &Connection, actor: &Actor, target: Option<&str>, acts: &[Act<'_>]) -> AuthResult<()> {
-    let actor = actor_in(tx, actor)?;
+/// `session_ended`, `invalid_token`, `user_disabled`, `forbidden`, `not_found`, `storage`.
+pub(crate) fn check_in(
+    settings: &AuthSettings,
+    tx: &Connection,
+    actor: &Actor,
+    target: Option<&str>,
+    acts: &[Act<'_>],
+    now: i64,
+) -> AuthResult<()> {
+    let actor = actor_in(tx, actor, now)?;
     let row = target.map(|id| target_in(tx, id)).transpose()?;
     if matches!(actor, Actor::User { .. }) {
         allow(settings, &actor, None, Act::Read)?;

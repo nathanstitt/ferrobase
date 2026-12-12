@@ -168,8 +168,9 @@ impl Auth {
         let refusal = Refusal::default();
         let first = {
             let (settings, actor, role, kept) = (self.settings.clone(), actor.clone(), args.role.clone(), refusal.clone());
+            let timer = self.timer.clone();
             move |tx: &Transaction<'_>| {
-                check_in(&settings, tx, &actor, None, &[Act::Invite { role: &role }]).map_err(|error| kept.refuse(error))
+                check_in(&settings, tx, &actor, None, &[Act::Invite { role: &role }], timer.now_ms()).map_err(|error| kept.refuse(error))
             }
         };
         let sent_to = if args.send_mail { email.clone() } else { String::new() };
@@ -242,8 +243,9 @@ impl Auth {
         let refusal = Refusal::default();
         let first = {
             let (settings, actor, id, kept) = (self.settings.clone(), actor.clone(), user.to_string(), refusal.clone());
+            let timer = self.timer.clone();
             move |tx: &Transaction<'_>| {
-                check_in(&settings, tx, &actor, Some(&id), &[Act::Reinvite]).map_err(|error| kept.refuse(error))?;
+                check_in(&settings, tx, &actor, Some(&id), &[Act::Reinvite], timer.now_ms()).map_err(|error| kept.refuse(error))?;
                 if active(tx, &id)? {
                     return Err(kept.refuse(already_active()));
                 }
@@ -285,7 +287,10 @@ impl Auth {
         let refusal = Refusal::default();
         let first = {
             let (settings, actor, id, kept) = (self.settings.clone(), actor.clone(), user.to_string(), refusal.clone());
-            move |tx: &Transaction<'_>| check_in(&settings, tx, &actor, Some(&id), &[Act::Reinvite]).map_err(|error| kept.refuse(error))
+            let timer = self.timer.clone();
+            move |tx: &Transaction<'_>| {
+                check_in(&settings, tx, &actor, Some(&id), &[Act::Reinvite], timer.now_ms()).map_err(|error| kept.refuse(error))
+            }
         };
         let (actor, source, kept, id) = (actor.clone(), source.clone(), refusal.clone(), user.to_string());
         self.admin_write_step();

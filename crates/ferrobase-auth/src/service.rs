@@ -793,7 +793,38 @@ impl Auth {
     /// Ends when each job of [`Auth::after_commit`] that was queued so far has ended: the mails of the flows, and the
     /// lookup of R13. It waits for an event, not for a time.
     pub async fn mails_settled(&self) {
+        self.outbox.lookups_settled().await;
         self.outbox.settled().await;
+    }
+
+    /// Ends when the task of each R22 request so far has stored its row (and queued its mail, if any). It does not wait
+    /// for the mails.
+    pub async fn otp_requests_settled(&self) {
+        self.outbox.lookups_settled().await;
+    }
+
+    /// Runs `work` (the lookup and the row of R22) after the answer, on the blocking pool and outside the mail queue
+    /// (the ruling after Task 28): only a real send enters the queue, so a flood of addresses of no user cannot fill
+    /// it. Class G bounds the requests of one client. With no runtime, `work` runs on the caller's thread. The
+    /// receiver fires when `work` ends, also when it panics.
+    pub(crate) fn after_answer(&self, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, receiver) = tokio::sync::oneshot::channel();
+        let lookup = crate::mail_queue::MailQueue::lookup(&self.outbox);
+        match (tokio::runtime::Handle::try_current(), self.arc()) {
+            (Ok(runtime), Ok(auth)) => {
+                runtime.spawn_blocking(move || {
+                    let _lookup = lookup;
+                    work(&auth);
+                    let _ = done.send(());
+                });
+            }
+            _ => {
+                let _lookup = lookup;
+                work(self);
+                let _ = done.send(());
+            }
+        }
+        receiver
     }
 
     /// Holds the next lookup of R13, in its task after the answer. The first value says that the task reached the

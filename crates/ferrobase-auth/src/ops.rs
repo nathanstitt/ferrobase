@@ -149,7 +149,10 @@ pub(crate) fn checked(
 ) -> (Refusal, impl FnOnce(&Transaction<'_>) -> Result<(), WriteError> + Send + 'static) {
     let refusal = Refusal::default();
     let (settings, actor, target, kept) = (auth.settings.clone(), actor.clone(), target.to_string(), refusal.clone());
-    let first = move |tx: &Transaction<'_>| check_in(&settings, tx, &actor, Some(&target), &[act]).map_err(|error| kept.refuse(error));
+    let timer = auth.timer.clone();
+    let first = move |tx: &Transaction<'_>| {
+        check_in(&settings, tx, &actor, Some(&target), &[act], timer.now_ms()).map_err(|error| kept.refuse(error))
+    };
     (refusal, first)
 }
 
@@ -351,9 +354,10 @@ impl Auth {
         let refusal = Refusal::default();
         let first = {
             let (settings, actor, target, refusal) = (self.settings.clone(), actor.clone(), target.clone(), refusal.clone());
+            let timer = self.timer.clone();
             move |tx: &Transaction<'_>| {
                 let acts = patch_acts(change, given_role.as_deref(), set_superuser);
-                check_in(&settings, tx, &actor, Some(&target), &acts).map_err(|error| refusal.refuse(error))
+                check_in(&settings, tx, &actor, Some(&target), &acts, timer.now_ms()).map_err(|error| refusal.refuse(error))
             }
         };
         let (_, ended) = self

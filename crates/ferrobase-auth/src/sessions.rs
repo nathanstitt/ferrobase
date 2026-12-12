@@ -1114,7 +1114,9 @@ impl Auth {
         let (user, method, now, bound) = (user.to_string(), method.to_string(), self.timer.now_ms(), self.failure_bound());
         let written = self
             .blocking(move |auth| {
-                auth.db.system_write(Vec::new(), move |tx| bound.record_in(tx, &user, &method, detail, &source, now)).map_err(storage)
+                auth.db
+                    .system_write(Vec::new(), move |tx| bound.record_in(tx, Failed::User(&user), &method, detail, &source, now))
+                    .map_err(storage)
             })
             .await;
         if let Err(error) = written {
@@ -1138,13 +1140,24 @@ pub(crate) struct FailureBound {
     window_ms: i64,
 }
 
+/// Whose failure an event of [`FailureBound`] records.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Failed<'a> {
+    /// A known user: the row has the user.
+    User(&'a str),
+    /// The `_otp` row of an address of no user (the ruling after Task 28): the row has no user, and its detail has
+    /// `name`, a keyed hash (the log label) of the row's class A name, never the address.
+    UnknownName(&'a str),
+}
+
 impl FailureBound {
     /// The write of [`Auth::failed_first_factor`] in `tx`, for a caller that writes the event in its own transaction
-    /// (R23, review 27, item 1).
+    /// (R23, review 27, item 1). For [`Failed::UnknownName`] the write is the same, with the bound counted by the
+    /// hash of the name, so a wrong R23 code does the same work for each address.
     pub(crate) fn record_in(
         self,
         tx: &rusqlite::Transaction<'_>,
-        user: &str,
+        failed: Failed<'_>,
         method: &str,
         mut detail: Value,
         source: &Source,
@@ -1152,24 +1165,33 @@ impl FailureBound {
     ) -> Result<(), WriteError> {
         if let Value::Object(map) = &mut detail {
             map.insert("method".into(), Value::from(method));
+            if let Failed::UnknownName(name) = failed {
+                map.insert("name".into(), Value::from(name));
+            }
         }
+        let (key, user, count_sql, last_sql) = match failed {
+            Failed::User(user) => (
+                user,
+                Some(user),
+                "SELECT count(*) FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed' AND at > ?2",
+                "SELECT id FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed_suppressed' AND at > ?2 \
+                 ORDER BY id DESC LIMIT 1",
+            ),
+            Failed::UnknownName(name) => (
+                name,
+                None,
+                "SELECT count(*) FROM _auth_events WHERE user IS NULL AND event = 'sign_in.failed' AND at > ?2 \
+                 AND detail ->> '$.name' = ?1",
+                "SELECT id FROM _auth_events WHERE user IS NULL AND event = 'sign_in.failed_suppressed' AND at > ?2 \
+                 AND detail ->> '$.name' = ?1 ORDER BY id DESC LIMIT 1",
+            ),
+        };
         let FailureBound { limit, window_ms } = self;
-        let recent: i64 = tx.query_row(
-            "SELECT count(*) FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed' AND at > ?2",
-            params![user, now.saturating_sub(window_ms)],
-            |row| row.get(0),
-        )?;
+        let recent: i64 = tx.query_row(count_sql, params![key, now.saturating_sub(window_ms)], |row| row.get(0))?;
         let mut event = "sign_in.failed";
         if recent >= limit {
             // Past the bound, one row of the window counts each further failure (review 10, item 2).
-            let counted: Option<i64> = tx
-                .query_row(
-                    "SELECT id FROM _auth_events WHERE user = ?1 AND event = 'sign_in.failed_suppressed' AND at > ?2 \
-                     ORDER BY id DESC LIMIT 1",
-                    params![user, now.saturating_sub(window_ms)],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let counted: Option<i64> = tx.query_row(last_sql, params![key, now.saturating_sub(window_ms)], |row| row.get(0)).optional()?;
             if let Some(id) = counted {
                 tx.execute(
                     "UPDATE _auth_events SET detail = json_set(detail, '$.count', coalesce(detail ->> '$.count', 0) + 1) WHERE id = ?1",
@@ -1182,7 +1204,7 @@ impl FailureBound {
             }
             event = "sign_in.failed_suppressed";
         }
-        let fields = EventFields { at: now, user: Some(user), actor: None, session: None, api_token: None, source, detail };
+        let fields = EventFields { at: now, user, actor: None, session: None, api_token: None, source, detail };
         record_in(tx, event, fields)
     }
 }

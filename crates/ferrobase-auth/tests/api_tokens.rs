@@ -505,6 +505,59 @@ async fn last_used_hourly() {
     assert_eq!(last_used(list(&auth, &access).await), Some(first + 61 * 60_000), "a use after an hour");
 }
 
+/// R47 with the API token `token` on `target`, started and held after its reads and before its write. Returns the
+/// request and the sender that releases it.
+async fn held_admin_sign_out(auth: &TestAuth, token: &str, target: &str) -> (tokio::task::JoinHandle<Reply>, std::sync::mpsc::Sender<()>) {
+    let (reached, release) = auth.auth().hold_admin_write();
+    let request = {
+        let (http, target) = (auth.http().with_bearer(token), target.to_string());
+        tokio::spawn(async move { http.post(&format!("/api/auth/admin/users/{target}/sign-out"), &json!({})).await })
+    };
+    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("R47 reached its write");
+    (request, release)
+}
+
+/// The ruling after Task 28: the re-read of an API token actor inside the write checks the token's expiry and its
+/// revoke. A token that expires, or that is revoked, while R47 waits before its write is `invalid_token`, and the
+/// target's session stays. The positive control: with no change while it waits, R47 answers 204.
+#[tokio::test]
+async fn the_in_write_actor_checks_expiry_and_revoke() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let target = auth.make_user("member").await;
+    let day = json!({"name": "admin", "scopes": ["admin"], "expiresInDays": 1});
+    let signed = auth.sign_in(&root).await;
+    let control = made(&create(&auth, &signed.access_token, &day).await);
+    let (request, release) = held_admin_sign_out(&auth, &control.token, &target.id).await;
+    release.send(()).expect("R47 waits");
+    let reply = request.await.expect("the request ends");
+    assert_eq!(reply.status, 204, "the positive control: {reply:?}");
+
+    let target_session = auth.sign_in(&target).await;
+    let expiring = made(&create(&auth, &signed.access_token, &day).await);
+    let expires_at = expiring.expires_at.expect("an expiry");
+    let (request, release) = held_admin_sign_out(&auth, &expiring.token, &target.id).await;
+    auth.clock().set(expires_at);
+    release.send(()).expect("R47 waits");
+    let reply = request.await.expect("the request ends");
+    assert_eq!(answer(&reply), (401, "invalid_token".to_string()), "a token that expired before the write: {reply:?}");
+    let renewed = auth.http().post("/api/auth/refresh", &json!({"refreshToken": target_session.refresh_token})).await;
+    assert_eq!(renewed.status, 200, "the target's session stays: {renewed:?}");
+
+    let signed = auth.sign_in(&root).await;
+    let revoked = made(&create(&auth, &signed.access_token, &day).await);
+    let (request, release) = held_admin_sign_out(&auth, &revoked.token, &target.id).await;
+    let gone = auth
+        .http()
+        .with_bearer(&signed.access_token)
+        .send("DELETE", &format!("/api/auth/tokens/{}", revoked.id), Some("application/json"), Vec::new())
+        .await;
+    assert_eq!(gone.status, 204, "R31: {gone:?}");
+    release.send(()).expect("R47 waits");
+    let reply = request.await.expect("the request ends");
+    assert_eq!(answer(&reply), (401, "invalid_token".to_string()), "a token revoked before the write: {reply:?}");
+}
+
 /// Spec 9.2, 22 and 28 `api_token_session_values`: the `ready` of a token's `hello` has `auth: {kind: "api_token", mfa:
 /// false, scopes}` and the user with the role; the `token` frame is `not_allowed`.
 #[tokio::test]

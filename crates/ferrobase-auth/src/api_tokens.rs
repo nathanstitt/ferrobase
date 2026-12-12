@@ -366,13 +366,13 @@ impl Auth {
     ///
     /// `storage`.
     pub fn api_token_actor(&self, caller: &Caller) -> AuthResult<Option<Actor>> {
-        let (id, user) = (caller.session.clone(), caller.user.to_string());
+        let (id, user, now) = (caller.session.clone(), caller.user.to_string(), self.timer.now_ms());
         self.db
             .auth_read(move |conn| {
                 conn.query_row(
                     "SELECT u.superuser, u.role FROM _api_tokens t JOIN users u ON u.id = t.user \
-                     WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL",
-                    params![id, user],
+                     WHERE t.id = ?1 AND t.user = ?2 AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?3)",
+                    params![id, user, now],
                     |row| {
                         Ok(Actor::User {
                             id: UserId::from(user.clone()),

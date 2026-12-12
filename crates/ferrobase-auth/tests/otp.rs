@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use ferrobase_auth::{
-    mail::MailKind,
+    mail::{MAIL_QUEUE, MAIL_WORKERS, MailKind},
     secrets::MacLabel,
     test_support::{Reply, SettingsPatch, TestAuth, TestUser},
     totp,
@@ -455,6 +455,68 @@ async fn otp_verify_does_equal_work() {
     }
     assert!(!steps[0].is_empty(), "the steps are counted");
     assert_eq!(steps[0], steps[1], "the same work for a known and an unknown address");
+}
+
+/// The ruling after Task 28: a wrong R23 code writes the same failure event for an unknown address as for a user's
+/// row: one `sign_in.failed` row with the method `otp`. The row of an unknown address has no user, and its detail holds
+/// a keyed hash of the name, never the address. The positive control: before the wrong code, no such row.
+#[tokio::test]
+async fn otp_verify_writes_the_same_event() {
+    for known in [true, false] {
+        let auth = TestAuth::start(otp_on()).await;
+        let user = auth.make_user("member").await;
+        let email = if known { user.email.clone() } else { "nobody.here@example.com".to_string() };
+        let (id, _) = issued(&request(&auth, &email).await);
+        auth.auth().mails_settled().await;
+        let failed = |auth: &TestAuth| auth.events().into_iter().filter(|event| event.event == "sign_in.failed").collect::<Vec<_>>();
+        assert!(failed(&auth).is_empty(), "known {known}: no event before the code");
+        assert_eq!(answer(&verify(&auth, &id, "000000").await), (401, "invalid_code".to_string()));
+        let events = failed(&auth);
+        assert_eq!(events.len(), 1, "known {known}: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.user, known.then(|| user.id.clone()), "known {known}");
+        assert_eq!(event.detail["method"], "otp", "known {known}");
+        assert!(!event.detail.to_string().contains("nobody"), "no address in the detail: {:?}", event.detail);
+    }
+}
+
+/// The ruling after Task 28: R22 stores the row of an unknown address with no mail job, so a flood of unknown
+/// addresses takes no place in the mail queue. With each mail worker held, each R22 of the flood stores its row, no
+/// job is dropped, and a mail after the flood goes when the workers are free.
+#[tokio::test]
+async fn unknown_otp_requests_take_no_queue_place() {
+    let auth = TestAuth::start(otp_on()).await;
+    let hold = auth.hold_mails();
+    for n in 0..MAIL_WORKERS {
+        auth.auth().send_test_mail(&format!("worker{n}@example.test"));
+    }
+    let reached = hold.reached;
+    let reached = tokio::task::spawn_blocking(move || {
+        for _ in 0..MAIL_WORKERS {
+            reached.recv().expect("a worker reached the mailer");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    let flood = MAIL_QUEUE + 50;
+    for _ in 0..flood {
+        issued(&request(&auth, "nobody@example.test").await);
+    }
+    auth.auth().otp_requests_settled().await;
+    let rows: i64 = auth
+        .database()
+        .auth_read(|conn| conn.query_row("SELECT count(*) FROM _otp WHERE user IS NULL", [], |row| row.get(0)))
+        .expect("a read");
+    assert_eq!(rows, i64::try_from(flood).expect("a count"), "each request stored its row while the workers were held");
+    auth.auth().send_test_mail("legit@example.test");
+    auth.mail_events_settled().await;
+    let dropped: Vec<_> = auth.events().into_iter().filter(|event| event.event == "mail.dropped").collect();
+    assert!(dropped.is_empty(), "{} jobs were dropped", dropped.len());
+    drop(hold.release);
+    drop(reached);
+    let mails = auth.mails().await;
+    assert!(mails.iter().any(|mail| mail.to == "legit@example.test"), "the mail after the flood went");
 }
 
 /// Review 27, item 2 (probe Q4): R12, R5, and a disable then an enable by raw SQL each end the live OTP code. The

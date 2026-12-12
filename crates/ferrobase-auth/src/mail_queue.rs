@@ -54,6 +54,19 @@ pub(crate) struct MailQueue {
     changed: tokio::sync::Notify,
     events_started: AtomicU64,
     events_ended: AtomicU64,
+    lookups_started: AtomicU64,
+    lookups_ended: AtomicU64,
+}
+
+/// One lookup of R22 on the blocking pool, outside the queue (the ruling after Task 28): only a real send takes a place
+/// in the queue. Its drop counts its end, also by a panic, so that [`MailQueue::lookups_settled`] never hangs.
+pub(crate) struct Lookup(Arc<MailQueue>);
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        self.0.lookups_ended.fetch_add(1, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
 }
 
 /// One event write of a dropped job, on the blocking pool (review 23, item 2). Its drop counts its end, also by a
@@ -171,12 +184,28 @@ impl MailQueue {
 
     /// Ends when each event write of [`MailQueue::event_write`] that started so far has ended.
     pub(crate) async fn events_settled(&self) {
+        self.counts_settled(&self.events_started, &self.events_ended).await;
+    }
+
+    /// Counts the start of a lookup of R22; the end is the drop of the value.
+    pub(crate) fn lookup(queue: &Arc<MailQueue>) -> Lookup {
+        queue.lookups_started.fetch_add(1, Ordering::SeqCst);
+        Lookup(queue.clone())
+    }
+
+    /// Ends when each lookup of [`MailQueue::lookup`] that started so far has ended.
+    pub(crate) async fn lookups_settled(&self) {
+        self.counts_settled(&self.lookups_started, &self.lookups_ended).await;
+    }
+
+    /// Ends when `ended` reaches `started`, as it was at the call or later.
+    async fn counts_settled(&self, started: &AtomicU64, ended: &AtomicU64) {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             // Registered before the counts are read, so an end between the read and the wait is not lost.
             changed.as_mut().enable();
-            if self.events_ended.load(Ordering::SeqCst) >= self.events_started.load(Ordering::SeqCst) {
+            if ended.load(Ordering::SeqCst) >= started.load(Ordering::SeqCst) {
                 return;
             }
             changed.await;
