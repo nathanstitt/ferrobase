@@ -273,8 +273,9 @@ struct DevRunArgs {
     /// or run `ferrobase dev device` for the running devices.
     #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
     native: Vec<ferrobase_build::Platform>,
-    /// Also listen on this address of the machine (a private or link-local IP address, never 0.0.0.0), on the same
-    /// port, for a phone on the LAN. Needs --device. The listener answers 403 to each peer that is not a --device.
+    /// Also listen on this address of the machine (a private IP address, never 0.0.0.0 and no IPv6 link-local), on the
+    /// same port, for a phone on the LAN. Needs --device. The listener serves phones only and answers 403 to each peer
+    /// that is not a --device.
     #[arg(long, value_name = "ADDRESS")]
     lan: Option<String>,
     /// A phone that the LAN listener answers (a private or link-local IP address). Give it once for each device, at
@@ -598,6 +599,9 @@ fn main() -> ExitCode {
         Err(error) => Cli::command().error(ErrorKind::ArgumentConflict, error.to_string()).exit(),
     };
     init_tracing(cli.command.default_log_filter());
+    for warning in lan.iter().flat_map(ferrobase::dev::lan::Lan::warnings) {
+        tracing::warn!("{warning}");
+    }
     let json = cli.command.json();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
         let result = runtime.block_on(run(cli.command, lan));

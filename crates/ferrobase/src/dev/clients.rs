@@ -355,8 +355,9 @@ impl Clients {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let mark = self.hello_mark();
+        let phones_only = lists.phones_only();
         upgrade.max_message_size(MAX_CLIENT_FRAME).max_frame_size(MAX_CLIENT_FRAME).on_upgrade(move |socket| async move {
-            self.serve(socket, mark).await;
+            self.serve(socket, mark, phones_only).await;
             drop(slot);
         })
     }
@@ -367,7 +368,7 @@ impl Clients {
     }
 
     /// The task of one socket: `hello`, then the frames of the page and the frames to it, until either side ends.
-    async fn serve(&self, mut socket: WebSocket, mark: u64) {
+    async fn serve(&self, mut socket: WebSocket, mark: u64, phones_only: bool) {
         let hello = tokio::select! {
             text = next_text(&mut socket) => text,
             () = self.hello_limit(mark) => None,
@@ -383,6 +384,10 @@ impl Clients {
         // (in the same time for each wrong value); else the socket closes with 4003 and no frame, and nothing is
         // registered. A platform with no engine cannot come from a bundle of this session either.
         let native = platform != ClientPlatform::Web;
+        if phones_only && !native {
+            close_with(socket, CLOSE_SECRET, "the LAN listener serves phones only").await;
+            return;
+        }
         if native && !secret.is_some_and(|secret| self.secret.matches(secret.expose())) {
             close_with(socket, CLOSE_SECRET, "no session secret").await;
             return;

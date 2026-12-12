@@ -144,14 +144,56 @@ async fn a_peer_that_is_not_listed_gets_403_on_every_path() {
     let h = start(&[OTHER_PEER]).await;
     let lan = h.lan_port.unwrap();
     let reads = file_reads(&h.app);
-    for path in ["/", "/status", "/index.bundle?platform=ios", "/assets/x?platform=ios", "/__ferrobase/dev/payload/2/x", "/api/notes"] {
-        assert_eq!(status(lan, path).await, 403, "GET {path}");
+    // Every form is sent, and the test lists each one that was not refused (an assert in the loop would stop at the
+    // first).
+    let absolute = format!("http://{LOCALHOST}:{lan}/status");
+    let own_origin = format!("http://{LOCALHOST}:{lan}");
+    let mut requests: Vec<(String, Req)> = Vec::new();
+    for path in [
+        "/",
+        "/status",
+        "//status",
+        "/%2e%2e/status",
+        "/index.bundle?platform=ios",
+        "/index.map?platform=ios",
+        "/assets/x?platform=ios",
+        "/__ferrobase/dev/payload/2/x",
+        "/__ferrobase/dev/payload/1/x",
+        "/__ferrobase/dev/client.js",
+        "/__ferrobase/dev/lazy?id=x&client=y",
+        "/api/notes",
+        "/symbolicate",
+        "/open-stack-frame",
+        "/json/list",
+        "/inspector/device",
+        absolute.as_str(),
+    ] {
+        requests.push((format!("GET {path}"), Req::get(path, lan)));
     }
-    let symbolicate = Req::get("/symbolicate", lan).method("POST").send(lan).await;
-    assert_eq!(symbolicate.status, 403, "POST /symbolicate");
+    for (method, path) in [
+        ("POST", "/symbolicate"),
+        ("POST", "/message"),
+        ("POST", "/__ferrobase/dev/ws"),
+        ("POST", "/open-url"),
+        ("OPTIONS", "/"),
+        ("HEAD", "/status"),
+        ("CONNECT", "127.0.0.1:1"),
+    ] {
+        requests.push((format!("{method} {path}"), Req::get(path, lan).method(method)));
+    }
     for path in ["/ws", "/__ferrobase/dev/ws", "/message", "/hot"] {
-        assert_eq!(Req::get(path, lan).upgrade().send(lan).await.status, 403, "upgrade {path}");
+        requests.push((format!("upgrade {path}"), Req::get(path, lan).upgrade()));
+        requests.push((format!("upgrade with its own origin {path}"), Req::get(path, lan).upgrade().with("Origin", &own_origin)));
     }
+    let mut not_refused = Vec::new();
+    for (name, request) in &requests {
+        let got = request.send(lan).await.status;
+        if got != 403 {
+            not_refused.push(format!("{name} -> {got}"));
+        }
+    }
+    assert!(requests.len() >= 30, "{} forms", requests.len());
+    assert!(not_refused.is_empty(), "forms of an unlisted peer that got no 403: {not_refused:?}");
     assert_eq!(file_reads(&h.app), reads, "a refused request read a file");
     // The first `bundle` event is the one of a request that was served: a refused request made none.
     let response = h.get_with("/index.bundle?platform=ios&dev=true", Some("multipart/mixed")).await;
@@ -243,6 +285,51 @@ async fn the_secret_rules_hold_on_the_lan_listener() {
     assert_eq!(status(lan, "/__ferrobase/dev/payload/2/x").await, 403, "a native payload with no secret header");
     let with_secret = Req::get("/__ferrobase/dev/payload/2/x", lan).with("x-ferrobase-dev-secret", head["secret"].as_str().unwrap());
     assert_ne!(with_secret.send(lan).await.status, 403, "the secret of the head line is the key");
+}
+
+/// What a socket does after a `hello`: the first frame (`Some(text)`), the close code (`Err(Some(code))`), or the end.
+async fn first_answer(socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) -> Result<String, Option<u16>> {
+    loop {
+        match tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no answer within the hang guard") {
+            Some(Ok(Message::Close(close))) => return Err(close.map(|close| u16::from(close.code))),
+            Some(Ok(Message::Text(text))) => return Ok(text.to_string()),
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return Err(None),
+        }
+    }
+}
+
+/// Review of Task 29: the LAN listener serves phones only. The device list guards it, and the secret only stops a
+/// client that never had a bundle of this session: a `hello` of a web page (no `platform`) is refused there even
+/// with the right session and build.
+#[tokio::test]
+async fn a_web_hello_is_refused_on_the_lan_listener() {
+    let h = start(&[LOCALHOST]).await;
+    let lan = h.lan_port.unwrap();
+    let (head, _) = h.bundle("ios").await;
+    let hello = json!({ "t": "hello", "client": head["client"], "session": head["session"], "build": 1 });
+    let (mut socket, _) = connect_async(format!("ws://{LOCALHOST}:{lan}/__ferrobase/dev/ws")).await.unwrap();
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let answer = first_answer(&mut socket).await;
+    assert!(answer.is_err(), "a web hello got a frame on the LAN listener: {answer:?}");
+    // The loopback listener still serves a web page.
+    let (mut web, _) = connect_async(format!("ws://{LOCALHOST}:{}/__ferrobase/dev/ws", h.port)).await.unwrap();
+    web.send(Message::text(hello.to_string())).await.unwrap();
+    let answer = first_answer(&mut web).await;
+    assert!(answer.is_ok(), "the web hello was refused on the loopback listener: {answer:?}");
+}
+
+/// A web payload is refused on the LAN listener, also with the secret of a phone.
+#[tokio::test]
+async fn a_web_payload_is_refused_on_the_lan_listener() {
+    let h = start(&[LOCALHOST]).await;
+    let (lan, loopback) = (h.lan_port.unwrap(), h.port);
+    let (head, _) = h.bundle("ios").await;
+    let secret = head["secret"].as_str().unwrap();
+    let on_lan = Req::get("/__ferrobase/dev/payload/1/x", lan).with("x-ferrobase-dev-secret", secret).send(lan).await;
+    assert_eq!(on_lan.status, 403, "the web payload on the LAN listener");
+    // The same path on the loopback listener is a path of a kept web engine with no such file: 404, not 403.
+    assert_eq!(status(loopback, "/__ferrobase/dev/payload/1/x").await, 404);
 }
 
 /// The tests of the sync socket use the example app, which has a backend.

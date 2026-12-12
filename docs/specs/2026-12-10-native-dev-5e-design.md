@@ -266,8 +266,10 @@ The dev server gives the source text of the app, and the sync path gives data. A
 ### The listeners
 
 - The loopback listener (`127.0.0.1:<port>`) always exists (decision D2).
-- `--lan <address>` adds one listener on that address and the same port. The address must be an IP address that an interface of the machine has at start, in a private or link-local range (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10). `0.0.0.0`, `::`, a loopback address, a public address and a name are a usage error.
-- `--lan` needs one or more `--device <IP>` (at most 16). Each is an IP address in a private or link-local range. `--device` with no `--lan`, and `--lan` with no `--device`, are usage errors.
+- `--lan <address>` adds one listener on that address and the same port. The address must be an IP address that an interface of the machine has at start, in a private or IPv4 link-local range (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7). `0.0.0.0`, `::`, a loopback address, a public address and a name are a usage error. An IPv6 link-local address (`fe80::/10`, with or without `%<interface>`) is a usage error with its own message: it cannot bind without a scope id, which the option does not take. Use the private address of the interface.
+- `--lan` needs one or more `--device <IP>` (at most 16). Each is an IP address in a private or link-local range (a device may be `fe80::…`), written with no scope id: `fe80::7%en0` is a usage error that names the scope. `--device` with no `--lan`, and `--lan` with no `--device`, are usage errors.
+- A `--device` that ends in `.0` or `.255`, that is the `--lan` address itself, or that is of the other IP family than `--lan` starts with a warning (it is accepted).
+- **The LAN listener serves phones only.** A web `hello` (one with no `platform`) is refused there (close 4003, no frame), and each web payload (`/__ferrobase/dev/payload/<web engine>/…`) gets 403, also with the secret.
 - The log says at start which address is open and for which devices.
 
 ### The guard
@@ -281,7 +283,7 @@ The guard of 5d spec 17 stays. Its lists now come from the listener that took th
 | `Origin`, when present | `http` or `https`, a host of the Host list, the listener's port | `http` or `https`, the `--lan` address, the listener's port |
 | `Sec-Fetch-Site`, when present | `same-origin` or `none` | The same |
 | Response headers | `Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`, no `Access-Control-Allow-Origin` | The same |
-| The session secret | For `hello` of a native client and for native payloads | The same |
+| The session secret | For `hello` of a native client and for native payloads | The same, and no web `hello` and no web payload at all (phones only) |
 
 - The TLS listeners of section 14 have the same lists, with their own port.
 - The sync upgrade (`/ws`) of `dev` accepts the origins of the same lists, because React Native on Android sends an `Origin` (fact P7). It also has the peer check on the LAN listener: the guard is a layer before each route.
@@ -289,7 +291,7 @@ The guard of 5d spec 17 stays. Its lists now come from the listener that took th
 
 ### Accepted risk
 
-On a hostile network, a device that takes the IP address of a listed phone (ARP) can read the bundle, the assets and the source lines of `/symbolicate`. It cannot open the dev socket or read a patch (the secret), and after part 1c it cannot use the sync path with no sign-in. This is the class of risk that the owner accepted for plain HTTP in development (main design, section 8). The README states it.
+**The device list is the guard of everything on the LAN listener.** The secret is in the head line of each bundle, and the bundle is guarded by the device list only. So the secret stops only a client that never received a bundle of this session. It does not stop a device that takes a listed IP address. On a hostile network, a device that takes the IP address of a listed phone (ARP) can read the bundle, the assets and the source lines of `/symbolicate`, and with the bundle it has the secret, so it can open the dev socket and read a patch as a phone. After part 1c it cannot use the sync path with no sign-in. This is the class of risk that the owner accepted for plain HTTP in development (main design, section 8). The README states it.
 
 A phone whose DHCP address changes needs a new start with the new `--device`.
 

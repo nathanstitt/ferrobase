@@ -31,6 +31,13 @@ impl Lists {
         Lists { port, hosts, peers: None }
     }
 
+    /// True for a LAN listener, which serves phones only: no web `hello` and no web payload (review of Task 29). The
+    /// device list guards it; the session secret does not stop a device that takes a listed address.
+    #[must_use]
+    pub fn phones_only(&self) -> bool {
+        self.peers.is_some()
+    }
+
     /// The origins that the sync upgrade accepts for this listener: `http://<host>:<port>` and `https://<host>:<port>`
     /// of each host.
     #[must_use]

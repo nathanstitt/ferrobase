@@ -1251,11 +1251,15 @@ impl DevSession {
                 let site = shared.site.clone();
                 let secret = shared.secret.clone();
                 let native = shared.native.clone();
+                let phones_only = lists.phones_only();
                 move |ConnectInfo(peer): ConnectInfo<SocketAddr>, method: Method, uri: Uri, headers: HeaderMap| {
                     let site = site.clone();
                     let secret = secret.clone();
                     let native = native.clone();
                     async move {
+                        if phones_only && read_site(&site).is_web_payload(uri.path()) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
                         // The stock React Native paths first (spec 7 of 5e), then the site.
                         if let Some(answer) = native.answer(&method, &uri, &headers, peer.ip()).await {
                             return answer;

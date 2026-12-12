@@ -33,6 +33,14 @@ pub enum LanError {
     /// A `--device` that is not a private or link-local IP address.
     #[error("--device {0}: not a private or link-local IP address")]
     BadDevice(String),
+    /// `--lan` is an IPv6 link-local address (`fe80::/10`).
+    #[error(
+        "--lan {0}: an IPv6 link-local address needs a scope id (the interface) to bind, and this option cannot take one; use a private address of the interface (10/8, 172.16/12, 192.168/16, fc00::/7)"
+    )]
+    LinkLocal(String),
+    /// A `--device` with a scope id (`fe80::7%en0`).
+    #[error("--device {0}: a scope id (the text after %) is not accepted; write the address without it (fe80::7)")]
+    ScopedDevice(String),
     /// More than [`MAX_DEVICES`] different `--device` addresses.
     #[error("--device: at most 16 addresses")]
     TooMany,
@@ -59,6 +67,11 @@ pub fn is_private(address: IpAddr) -> bool {
     }
 }
 
+/// True for the text of an IPv6 address in `fe80::/10`.
+fn is_link_local_v6(text: &str) -> bool {
+    text.parse::<std::net::Ipv6Addr>().is_ok_and(|v6| v6.segments()[0] & 0xffc0 == 0xfe80)
+}
+
 /// The pure part: parses and judges the texts.
 ///
 /// # Errors
@@ -68,6 +81,9 @@ pub fn parse(lan: Option<&str>, devices: &[String], insecure_dev_auth: bool) -> 
     let Some(lan) = lan else {
         return if devices.is_empty() { Ok(None) } else { Err(LanError::NoLan) };
     };
+    if is_link_local_v6(lan.split('%').next().unwrap_or(lan)) {
+        return Err(LanError::LinkLocal(lan.to_string()));
+    }
     let address: IpAddr = lan.parse().map_err(|_| LanError::NotAnAddress(lan.to_string()))?;
     if !is_private(address) {
         return Err(LanError::NotPrivate(address));
@@ -78,6 +94,9 @@ pub fn parse(lan: Option<&str>, devices: &[String], insecure_dev_auth: bool) -> 
     }
     let mut listed: Vec<IpAddr> = Vec::new();
     for text in devices {
+        if text.split_once('%').is_some_and(|(address, _)| address.parse::<IpAddr>().is_ok()) {
+            return Err(LanError::ScopedDevice(text.clone()));
+        }
         let device = text.parse::<IpAddr>().ok().filter(|device| is_private(*device)).ok_or_else(|| LanError::BadDevice(text.clone()))?;
         let device = device.to_canonical();
         if !listed.contains(&device) {
@@ -105,6 +124,31 @@ pub fn check_ours(lan: &Lan) -> Result<(), LanError> {
 }
 
 impl Lan {
+    /// What the developer should look at, for values that are accepted.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for device in &self.devices {
+            if *device == self.address {
+                warnings.push(format!("--device {device} is the address of this listener (--lan): no phone has it, so no phone can connect from it"));
+            } else if device.is_ipv4() != self.address.is_ipv4() {
+                warnings.push(format!(
+                    "--device {device} is of the other IP family than --lan {}: a phone reaches this listener by its own family only",
+                    self.address
+                ));
+            }
+            // The mask is not known here: the last octet of a /24 is the common case.
+            if let IpAddr::V4(v4) = device {
+                match v4.octets()[3] {
+                    0 => warnings.push(format!("--device {device} ends in .0: it looks like the network address of a subnet, not a phone")),
+                    255 => warnings.push(format!("--device {device} ends in .255: it looks like the broadcast address of a subnet, not a phone")),
+                    _ => {}
+                }
+            }
+        }
+        warnings
+    }
+
     /// The lists of the LAN listener for `port`.
     #[must_use]
     pub fn lists(&self, port: u16) -> guard::Lists {
@@ -208,6 +252,45 @@ mod tests {
         for text in ["0.0.0.0", "::", "127.0.0.1", "::1", "8.8.8.8", "100.64.0.1", "2001:db8::1", "::ffff:8.8.8.8"] {
             assert_eq!(parse(Some(text), &texts(&["192.168.1.7"]), false), Err(LanError::NotPrivate(ip(text))), "{text}");
         }
+    }
+
+    /// A link-local IPv6 address needs a scope id to bind, which the option cannot carry: a clear refusal, with or
+    /// without the scope text (`fe80::1%en0`). An IPv4 link-local address has no scope and stays accepted.
+    #[test]
+    fn a_link_local_ipv6_lan_address_is_refused_with_its_own_message() {
+        for text in ["fe80::1", "fe80::1%en0", "fe80::1%1", "febf::1"] {
+            assert_eq!(parse(Some(text), &texts(&["192.168.1.7"]), false), Err(LanError::LinkLocal(text.to_string())), "{text}");
+        }
+        let message = LanError::LinkLocal("fe80::1".into()).to_string();
+        assert!(message.contains("link-local") && message.contains("scope"), "{message}");
+        assert!(parse(Some("169.254.3.4"), &texts(&["192.168.1.7"]), false).is_ok());
+    }
+
+    /// A `--device` with a scope id gets the true reason: the scope, not the range.
+    #[test]
+    fn a_device_with_a_scope_id_is_refused_for_its_scope() {
+        for text in ["fe80::7%en0", "fe80::7%1", "fd00::7%en0"] {
+            assert_eq!(parse(Some("192.168.1.2"), &texts(&[text]), false), Err(LanError::ScopedDevice(text.to_string())), "{text}");
+        }
+        let message = LanError::ScopedDevice("fe80::7%en0".into()).to_string();
+        assert!(message.contains("scope") && !message.contains("not a private"), "{message}");
+        // A link-local device with no scope is a device.
+        assert_eq!(parse(Some("192.168.1.2"), &texts(&["fe80::7"]), false).unwrap().unwrap().devices, [ip("fe80::7")]);
+    }
+
+    /// INFO: these are accepted, with a warning each.
+    #[test]
+    fn odd_devices_get_a_warning_and_stay_accepted() {
+        let lan = |devices: &[&str]| parse(Some("192.168.1.2"), &texts(devices), false).unwrap().unwrap();
+        assert!(lan(&["192.168.1.7"]).warnings().is_empty());
+        for (device, word) in [("192.168.1.0", "network"), ("192.168.1.255", "broadcast"), ("192.168.1.2", "this listener"), ("fd00::7", "family")] {
+            let warnings = lan(&[device]).warnings();
+            assert_eq!(warnings.len(), 1, "{device}: {warnings:?}");
+            assert!(warnings[0].contains(word) && warnings[0].contains(device), "{device}: {warnings:?}");
+        }
+        // The other family: an IPv6 --lan with an IPv4 device.
+        let v6 = parse(Some("fd00::2"), &texts(&["192.168.1.7"]), false).unwrap().unwrap();
+        assert!(v6.warnings()[0].contains("family"), "{:?}", v6.warnings());
     }
 
     #[test]

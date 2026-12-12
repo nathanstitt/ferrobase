@@ -317,6 +317,11 @@ impl DevSite {
         not_found()
     }
 
+    /// True when `path` is under the payload URL of the web engine: a LAN listener refuses it (it serves phones only).
+    pub fn is_web_payload(&self, path: &str) -> bool {
+        self.engines.iter().any(|(platform, slot)| *platform == ClientPlatform::Web && path.starts_with(&payload_url(slot.number, "")))
+    }
+
     /// The kept payload or map whose URL is `path`: the [`payload_url`] of the engine of a platform, with a name of one
     /// part (percent-encoded as in a URL). `Err(FORBIDDEN)` for a path of a native engine with no secret or a wrong
     /// one, before the name is read (a wrong secret cannot learn which files exist); `Err(NOT_FOUND)` for any other

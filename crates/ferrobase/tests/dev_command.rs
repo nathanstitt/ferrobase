@@ -519,7 +519,7 @@ fn a_second_signal_exits_at_once_and_the_stop_closes_the_listener_first() {
     server.child.stdin.take().unwrap().write_all(b"hold\n").unwrap();
     server.wait_stderr(|line| line.contains("test hook: a write is held"));
     signal(&server, "INT");
-    server.wait_stderr(|line| line.contains("stopping: the listener is closed"));
+    server.wait_stderr(|line| line.contains("stopping: the listeners are closed"));
     let refused = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.kind());
     assert_eq!(refused.err(), Some(std::io::ErrorKind::ConnectionRefused), "a connection after the stop started");
     signal(&server, "INT");
