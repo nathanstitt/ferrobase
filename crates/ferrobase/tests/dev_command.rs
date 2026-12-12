@@ -645,6 +645,38 @@ fn native_with_an_unknown_platform_is_a_usage_error() {
     assert!(output.stdout.is_empty(), "a server started: {}", String::from_utf8_lossy(&output.stdout));
 }
 
+/// S9: each bad combination of `--lan` and `--device` is a usage error (exit 2) with the message of its variant, and
+/// no server starts. The binary always has `--insecure-dev-auth` here, so the good combination ends in `InsecureAuth`
+/// (spec 19: part 1c opens it).
+#[test]
+fn the_lan_flags_that_are_refused() {
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let cases: [(&[&str], &str); 8] = [
+        (&["--lan", "192.168.1.2"], "--lan needs one or more --device <IP>"),
+        (&["--device", "192.168.1.7"], "--device needs --lan <address>"),
+        (&["--lan", "my-mac.local", "--device", "192.168.1.7"], "--lan my-mac.local: not an IP address"),
+        (&["--lan", "0.0.0.0", "--device", "192.168.1.7"], "--lan 0.0.0.0: only a private or link-local address"),
+        (&["--lan", "8.8.8.8", "--device", "192.168.1.7"], "--lan 8.8.8.8: only a private or link-local address"),
+        (&["--lan", "192.168.1.2", "--device", "8.8.8.8"], "--device 8.8.8.8: not a private or link-local IP address"),
+        (&["--lan", "192.168.1.2", "--device", "192.168.1.7", "--device", "192.168.1.8"], "--lan cannot be used with --insecure-dev-auth"),
+        (&["--lan", "192.168.1.2", "--device", "192.168.1.7"], "an unverified user id must not be reachable from a network"),
+    ];
+    for (flags, message) in cases {
+        let output = finished(native_command(&app, &data, flags));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {stderr}");
+        assert!(stderr.contains(message), "{flags:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "a server started: {}", String::from_utf8_lossy(&output.stdout));
+    }
+    let many: Vec<String> = (1..=17).flat_map(|n| ["--device".to_string(), format!("192.168.1.{n}")]).collect();
+    let mut flags = vec!["--lan", "192.168.1.200"];
+    flags.extend(many.iter().map(String::as_str));
+    let output = finished(native_command(&app, &data, &flags));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--device: at most 16 addresses"), "{stderr}");
+}
+
 #[test]
 fn the_help_of_native_says_what_it_does_and_has_no_experimental_label() {
     let output = finished(ferrobase(&["dev", "--help"]));

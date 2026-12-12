@@ -273,6 +273,14 @@ struct DevRunArgs {
     /// or run `ferrobase dev device` for the running devices.
     #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
     native: Vec<ferrobase_build::Platform>,
+    /// Also listen on this address of the machine (a private or link-local IP address, never 0.0.0.0), on the same
+    /// port, for a phone on the LAN. Needs --device. The listener answers 403 to each peer that is not a --device.
+    #[arg(long, value_name = "ADDRESS")]
+    lan: Option<String>,
+    /// A phone that the LAN listener answers (a private or link-local IP address). Give it once for each device, at
+    /// most 16. Only with --lan.
+    #[arg(long, value_name = "IP")]
+    device: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -460,6 +468,20 @@ impl Command {
         native.iter().enumerate().find(|(index, platform)| native[..*index].contains(platform)).map(|(_, platform)| *platform)
     }
 
+    /// The LAN listener of `dev` that `--lan` and `--device` ask for (spec 13 of 5e).
+    ///
+    /// # Errors
+    ///
+    /// A refused value; `Ok(None)` for a command with no `--lan`.
+    fn lan(&self) -> Result<Option<ferrobase::dev::lan::Lan>, ferrobase::dev::lan::LanError> {
+        let Command::Dev { command: None, run } = self else { return Ok(None) };
+        let lan = ferrobase::dev::lan::parse(run.lan.as_deref(), &run.device, run.insecure_dev_auth)?;
+        if let Some(lan) = &lan {
+            ferrobase::dev::lan::check_ours(lan)?;
+        }
+        Ok(lan)
+    }
+
     /// The default log filter: `serve`, `dev` and `build` log their start-up at `info`; the other commands
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
@@ -560,10 +582,14 @@ fn main() -> ExitCode {
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
     }
+    let lan = match cli.command.lan() {
+        Ok(lan) => lan,
+        Err(error) => Cli::command().error(ErrorKind::ArgumentConflict, error.to_string()).exit(),
+    };
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
-        let result = runtime.block_on(run(cli.command));
+        let result = runtime.block_on(run(cli.command, lan));
         // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it;
         // this gives it a short time and then ends the process.
         runtime.shutdown_timeout(std::time::Duration::from_millis(200));
@@ -588,7 +614,7 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(command: Command) -> anyhow::Result<Outcome> {
+async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
         Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
@@ -686,7 +712,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             })
         }
         Command::Dev { command: None, run } => {
-            let DevRunArgs { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native } = run;
+            let DevRunArgs { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native, .. } = run;
             if !insecure_dev_auth {
                 bail!(NO_AUTHENTICATION);
             }
@@ -699,6 +725,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 fast_refresh: !no_fast_refresh,
                 watch_poll,
                 native,
+                lan,
                 settings: ferrobase::Settings::default(),
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).

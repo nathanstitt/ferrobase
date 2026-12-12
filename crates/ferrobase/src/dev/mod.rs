@@ -10,6 +10,7 @@ pub mod device;
 pub mod events;
 pub mod frames;
 pub mod guard;
+pub mod lan;
 pub mod multipart;
 pub mod native;
 pub mod native_log;
@@ -57,6 +58,8 @@ pub struct DevArgs {
     pub watch_poll: bool,
     /// The platforms that get a native engine (`--native`), each one time.
     pub native: Vec<ferrobase_build::Platform>,
+    /// The LAN listener (`--lan` and `--device`), checked already by [`lan::parse`] and [`lan::check_ours`].
+    pub lan: Option<lan::Lan>,
     /// The settings of the backend.
     pub settings: Settings,
 }
@@ -215,7 +218,7 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, native, settings } = args;
+    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, native, lan: _, settings } = args;
     tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
