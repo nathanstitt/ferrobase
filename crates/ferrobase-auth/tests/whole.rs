@@ -96,6 +96,34 @@ fn routes_table_is_the_spec() {
     assert!(missing.is_empty() && extra.is_empty(), "missing in ROUTES: {missing:?}; not in spec 12: {extra:?}");
 }
 
+/// The messages of the router's own 404 answers: no route has the path, or the path has no such method.
+const NO_ROUTE: [&str; 2] = ["no route has this path", "no route has this method and path"];
+
+/// Review 36, item 6: the router that the server serves has each route of spec 12, with its method and path; `ROUTES`
+/// alone could name a route that no handler serves. Each request has no bearer and an empty JSON body: an answer of the
+/// route itself (an error of its own) shows that the router took it. The positive control: a path of no route gets the
+/// router's own answer.
+#[tokio::test]
+async fn the_router_serves_each_route_of_the_spec() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let routes = spec_routes();
+    assert_eq!(routes.len(), 53);
+    let message = |reply: &Reply| serde_json::from_slice::<Value>(&reply.body).unwrap_or(Value::Null)["error"]["message"].clone();
+    let mut unserved = Vec::new();
+    for (id, method, path) in &routes {
+        let path = format!("/api/auth{}", path.replace("{id}", "x"));
+        let reply = auth.http().send(method, &path, Some("application/json"), b"{}".to_vec()).await;
+        if NO_ROUTE.iter().any(|text| message(&reply) == *text) {
+            unserved.push(format!("{id} {method} {path}"));
+        }
+    }
+    assert!(unserved.is_empty(), "routes of spec 12 that the router does not serve: {unserved:?}");
+    let control = auth.http().send("GET", "/api/auth/no/such/route", Some("application/json"), b"{}".to_vec()).await;
+    assert_eq!(message(&control), NO_ROUTE[0], "the positive control: {control:?}");
+    let control = auth.http().send("DELETE", "/api/auth/config", Some("application/json"), b"{}".to_vec()).await;
+    assert_eq!(message(&control), NO_ROUTE[1], "the positive control of a method: {control:?}");
+}
+
 /// The text of the test file `name` of this crate.
 fn test_file(name: &str) -> String {
     let path = tests_dir().join(name);
