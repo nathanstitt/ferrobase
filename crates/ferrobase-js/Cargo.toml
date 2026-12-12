@@ -34,14 +34,17 @@ hmac.workspace = true
 ed25519-dalek.workspace = true
 aes-gcm.workspace = true
 zeroize.workspace = true
+# `fetch` (`fetch.rs`, `egress.rs`): the HTTP client (no proxy, no redirects of its own) and the ranges of the egress limits.
+reqwest.workspace = true
+ipnet.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
-# `tests/facts_3b.rs`: the facts of the engine, the HTTP client, the URL parser and the crypto crates of part 3b.
-reqwest.workspace = true
+# `tests/fetch.rs`: the local HTTP servers of the tests of `fetch`.
+axum.workspace = true
 # The tests of the jobs read the job table directly.
 rusqlite.workspace = true
 # The capture of the log events of the tests, with their fields and their spans.

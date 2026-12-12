@@ -26,8 +26,10 @@
 mod after;
 mod bytes;
 mod call;
+mod egress;
 mod engine;
 mod error;
+mod fetch;
 mod jobs;
 mod lease;
 mod pool;
@@ -47,6 +49,7 @@ mod web_natives;
 
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
+pub use egress::EgressSettings;
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};
 pub use lease::Lease;

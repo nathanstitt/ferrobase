@@ -115,6 +115,9 @@ impl ServerCodeSettings {
             after_calls: self.after_hook_concurrency,
             // The guards read `guard` (one op) and `transaction` (one batch).
             guard_limits: self.hooks(),
+            // The flags `--fetch-allow-cidr`, `--fetch-calls` and `--fetch-connections` (ruling 33) come with the settings
+            // of the routes; until then fetch is closed to every non-public address.
+            egress: ferrobase_js::EgressSettings::default(),
         }
     }
 

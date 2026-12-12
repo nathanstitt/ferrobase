@@ -17,7 +17,7 @@ use crate::pool::{Generation, Shared, same_table};
 use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 #[cfg(feature = "test-support")]
 use crate::side::SideKind;
-use crate::side::{FETCHES_PER_CALL, Side, SideContext, StreamTable, refused_in_transaction, side_kind};
+use crate::side::{Side, SideContext, StreamTable, refused_in_transaction, side_kind};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings,
     RuntimeThread, TimeoutOf, TraceContext,
@@ -1342,7 +1342,8 @@ impl Place {
             pool: self.shared.pool.get().cloned().unwrap_or_default(),
             ends,
             streams: StreamTable::default(),
-            fetches: Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_CALL)),
+            fetches: Arc::new(tokio::sync::Semaphore::new(self.shared.egress.per_call())),
+            egress: self.shared.egress.clone(),
         }
     }
 
@@ -1700,7 +1701,7 @@ impl Threads {
                 self.keep_incoming_open(sender);
             }
             let limit = spec["limit"].as_u64().unwrap_or(u64::MAX);
-            streams.add_incoming(Incoming { chunks: receiver, limit, seen: 0 })
+            streams.add_incoming(Incoming::new(receiver, limit))
         };
         format!(r#"{{"stream":{id}}}"#)
     }

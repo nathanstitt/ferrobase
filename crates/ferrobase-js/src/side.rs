@@ -12,6 +12,8 @@ use futures_util::StreamExt;
 use futures_util::future::{AbortHandle, Aborted, abortable};
 use futures_util::stream::FuturesUnordered;
 
+use crate::egress::Egress;
+use crate::fetch;
 use crate::pool::Pool;
 use crate::primitives::error_text;
 
@@ -26,6 +28,8 @@ pub(crate) enum SideKind {
     BodyRead,
     /// A write of a body stream.
     BodyWrite,
+    /// A new stream that the JS writes (`body.outgoing`): the body of a `fetch` request. It waits on nothing.
+    BodyOutgoing,
     /// The answer of a route.
     Respond,
     /// The end of another side request.
@@ -57,6 +61,7 @@ pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
         "fetch" => Some(SideKind::Fetch),
         "body.read" => Some(SideKind::BodyRead),
         "body.write" => Some(SideKind::BodyWrite),
+        "body.outgoing" => Some(SideKind::BodyOutgoing),
         "respond" => Some(SideKind::Respond),
         "cancel" => Some(SideKind::Cancel),
         #[cfg(feature = "test-support")]
@@ -77,6 +82,7 @@ impl SideKind {
             SideKind::Fetch => "fetch",
             SideKind::BodyRead => "body.read",
             SideKind::BodyWrite => "body.write",
+            SideKind::BodyOutgoing => "body.outgoing",
             SideKind::Respond => "respond",
             SideKind::Cancel => "cancel",
             #[cfg(feature = "test-support")]
@@ -92,7 +98,7 @@ impl SideKind {
     pub(crate) fn waits_on_a_peer(self) -> bool {
         match self {
             SideKind::Timer | SideKind::Fetch | SideKind::BodyRead | SideKind::BodyWrite | SideKind::Respond => true,
-            SideKind::Cancel => false,
+            SideKind::Cancel | SideKind::BodyOutgoing => false,
             #[cfg(feature = "test-support")]
             SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing => false,
         }
@@ -118,7 +124,6 @@ pub(crate) fn refused_in_transaction(kind: SideKind) -> String {
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
 /// The most chunks that an `Outgoing` holds that the receiver did not take: the back-pressure of `body.write`.
-#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (fetch upload) makes the first Outgoing"))]
 pub(crate) const OUTGOING_CHUNKS: usize = 4;
 
 /// Why an incoming stream ended early: `too_large` (the limit), `cut` (the peer went away), `aborted`.
@@ -127,10 +132,9 @@ pub(crate) enum StreamError {
     /// The body is larger than its limit, in bytes.
     TooLarge { limit: u64 },
     /// The peer went away.
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (a fetch answer body) is the first producer"))]
     Cut,
     /// The reader or its caller ended the stream.
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (a fetch answer body) is the first producer"))]
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "no producer outside the test server yet"))]
     Aborted,
 }
 
@@ -152,6 +156,30 @@ pub(crate) struct Incoming {
     pub(crate) limit: u64,
     /// The bytes that the stream gave so far.
     pub(crate) seen: u64,
+    /// The task that fills the stream, if there is one (a fetch answer): the end of the stream ends the task, and so
+    /// closes the connection and frees its permit.
+    pump: Option<tokio::task::AbortHandle>,
+}
+
+impl Incoming {
+    /// A stream of `chunks` that gives at most `limit` bytes, filled by the sender of `chunks`.
+    pub(crate) fn new(chunks: tokio::sync::mpsc::Receiver<Result<Bytes, StreamError>>, limit: u64) -> Incoming {
+        Incoming { chunks, limit, seen: 0, pump: None }
+    }
+
+    /// The same stream, with the task that fills it: it is aborted when the stream is dropped.
+    pub(crate) fn pumped_by(mut self, pump: tokio::task::AbortHandle) -> Incoming {
+        self.pump = Some(pump);
+        self
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if let Some(pump) = &self.pump {
+            pump.abort();
+        }
+    }
 }
 
 /// A stream whose bytes go to Rust (a route's answer body, a fetch request body): the JS writes it with `body.write`.
@@ -166,10 +194,6 @@ pub(crate) struct Outgoing {
 /// The consumer end of an [`Outgoing`]. A body is complete only when the JS wrote its end (`body.write` with `end`):
 /// a stream that closes any other way (the writer aborted, the source errored, the call ended or was cut, the JS
 /// dropped it) gives one `Err` (kind `ConnectionAborted`) and then `None`, never a clean end.
-#[cfg_attr(
-    not(feature = "test-support"),
-    expect(dead_code, reason = "Task 7 (fetch upload) and Task 12 (route answer) are the first consumers")
-)]
 pub(crate) struct OutgoingBody {
     chunks: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     complete: Arc<AtomicBool>,
@@ -177,7 +201,6 @@ pub(crate) struct OutgoingBody {
 }
 
 /// A new `Outgoing` that holds at most `OUTGOING_CHUNKS` chunks, and the body that reads it.
-#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (fetch upload) is the first caller"))]
 pub(crate) fn outgoing_channel() -> (Outgoing, OutgoingBody) {
     let (sender, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
     let complete = Arc::new(AtomicBool::new(false));
@@ -186,7 +209,6 @@ pub(crate) fn outgoing_channel() -> (Outgoing, OutgoingBody) {
 
 impl OutgoingBody {
     /// The next chunk; `Some(Err)` once when the body was cut; `None` at the end (complete, or after the cut).
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (fetch upload) and Task 12 are the first callers"))]
     pub(crate) async fn next(&mut self) -> Option<Result<Bytes, std::io::Error>> {
         match self.chunks.recv().await {
             Some(item) => Some(item),
@@ -252,10 +274,11 @@ pub(crate) struct StreamTable {
 
 #[derive(Default)]
 struct Streams {
-    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 adds the first stream, and so the first id"))]
     last: u64,
     incoming: HashMap<u64, Arc<tokio::sync::Mutex<Reading>>>,
     outgoing: HashMap<u64, Outgoing>,
+    /// The consumer ends of the streams of `new_outgoing`, until a `fetch` takes them.
+    bodies: HashMap<u64, OutgoingBody>,
 }
 
 impl StreamTable {
@@ -264,10 +287,6 @@ impl StreamTable {
     }
 
     /// Adds a stream that the JS reads; the id of the stream.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "Task 7 (fetch) and Task 12 (route request body) are the first callers")
-    )]
     pub(crate) fn add_incoming(&self, stream: Incoming) -> u64 {
         let mut streams = self.streams();
         streams.last += 1;
@@ -277,16 +296,25 @@ impl StreamTable {
     }
 
     /// Adds a stream that the JS writes; the id of the stream.
-    #[cfg_attr(
-        not(feature = "test-support"),
-        expect(dead_code, reason = "Task 7 (fetch upload) and Task 12 (route answer) are the first callers")
-    )]
     pub(crate) fn add_outgoing(&self, stream: Outgoing) -> u64 {
         let mut streams = self.streams();
         streams.last += 1;
         let id = streams.last;
         streams.outgoing.insert(id, stream);
         id
+    }
+
+    /// Makes a stream that the JS writes, and keeps its consumer end for [`StreamTable::take_body`]; the id.
+    fn new_outgoing(&self) -> u64 {
+        let (outgoing, body) = outgoing_channel();
+        let id = self.add_outgoing(outgoing);
+        self.streams().bodies.insert(id, body);
+        id
+    }
+
+    /// The consumer end of the stream `id` of `new_outgoing`; `None` when it was taken or never made.
+    pub(crate) fn take_body(&self, id: u64) -> Option<OutgoingBody> {
+        self.streams().bodies.remove(&id)
     }
 
     /// Drops the stream `id` that the JS reads: its sender sees the end of the receiver.
@@ -313,17 +341,16 @@ impl StreamTable {
 /// fetch count of the call.
 pub(crate) struct SideContext {
     pub(crate) clock: Option<Arc<dyn Clock>>,
-    #[allow(dead_code, reason = "Tasks 7 and 12 read it")]
+    #[allow(dead_code, reason = "Task 12 reads it")]
     pub(crate) pool: Weak<Pool>,
-    #[allow(dead_code, reason = "Task 7 reads it")]
+    #[allow(dead_code, reason = "Task 12 reads it")]
     pub(crate) ends: Instant,
     pub(crate) streams: StreamTable,
-    #[allow(dead_code, reason = "Task 7 reads it")]
+    /// The permits of the fetches of this call (`EgressSettings::per_call`).
     pub(crate) fetches: Arc<tokio::sync::Semaphore>,
+    /// The HTTP client of the pool, and its limits.
+    pub(crate) egress: Arc<Egress>,
 }
-
-/// The most fetches that one call has in flight (ruling 18).
-pub(crate) const FETCHES_PER_CALL: usize = 8;
 
 /// A side request in flight: the request that it answers, and its answer.
 type Flying = std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>>;
@@ -384,7 +411,11 @@ impl Side {
             Some(SideKind::Timer) => self.timer(request, text, context),
             Some(SideKind::BodyRead) => self.body_read(request, text, context),
             Some(SideKind::BodyWrite) => self.body_write(request, text, bytes, context),
-            Some(SideKind::Fetch) => self.answer_now(request, unavailable_here("fetch does not work here yet: Task 7 adds it".to_string())),
+            Some(SideKind::Fetch) => self.fetch(request, text, bytes, context),
+            Some(SideKind::BodyOutgoing) => {
+                let stream = context.streams.new_outgoing();
+                self.answer_now(request, format!(r#"{{"stream":{stream}}}"#));
+            }
             Some(SideKind::Respond) => {
                 self.answer_now(request, unavailable_here("respond does not work here yet: Task 12 adds it".to_string()));
             }
@@ -422,6 +453,32 @@ impl Side {
             context.streams.drop_incoming(stream);
         }
         self.answer_now(request, DONE.to_string());
+    }
+
+    /// `{ op: 'fetch', h, method, url, headers, body, redirect }` (see `fetch.rs`): the answer comes when the headers of
+    /// the final response do. A `cancel` of `h` ends it as it ends a body read, and the end of the call drops it.
+    fn fetch(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
+        let (Some(h), Some(json)) = (id_field(text, "h"), request_json(text)) else {
+            self.answer_now(request, unavailable_here("a fetch request has an integer h".to_string()));
+            return;
+        };
+        let prepared = match fetch::Prepared::new(&json, bytes, &context.streams) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                self.answer_now(request, failure.answer());
+                return;
+            }
+        };
+        let (egress, calls, streams) = (context.egress.clone(), context.fetches.clone(), context.streams.clone());
+        let (work, handle) = abortable(async move { fetch::run(&egress, prepared, &calls, &streams).await });
+        self.reads.insert(h, (request, handle));
+        self.read_handles.insert(request, h);
+        self.running.push(Box::pin(async move {
+            match work.await {
+                Ok(answer) => (request, answer, None),
+                Err(Aborted) => (request, CANCELLED.to_string(), None),
+            }
+        }));
     }
 
     /// `{ op: 'timer', h, at }`: answered `{ "fired": true }` when the clock of the call reaches `at` (milliseconds).
@@ -572,7 +629,8 @@ mod tests {
             pool: Weak::new(),
             ends: Instant::now(),
             streams: StreamTable::default(),
-            fetches: Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_CALL)),
+            fetches: Arc::new(tokio::sync::Semaphore::new(8)),
+            egress: Arc::new(Egress::new(&crate::EgressSettings::default()).unwrap()),
         }
     }
 
@@ -625,7 +683,7 @@ mod tests {
     async fn a_read_gives_pieces_and_stops_at_the_limit() {
         let context = context();
         let (sender, chunks) = tokio::sync::mpsc::channel(4);
-        let stream = context.streams.add_incoming(Incoming { chunks, limit: 150_000, seen: 0 });
+        let stream = context.streams.add_incoming(Incoming::new(chunks, 150_000));
         assert!(sender.send(Ok(Bytes::from(vec![7_u8; 100_000]))).await.is_ok());
         assert!(sender.send(Ok(Bytes::from(vec![8_u8; 100_000]))).await.is_ok());
         let mut side = Side::default();

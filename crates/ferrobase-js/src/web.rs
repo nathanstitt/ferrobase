@@ -7,7 +7,7 @@
 
 /// The files of the web script, in the order that they run: `prelude.js` captures the intrinsics, and each later file
 /// may use the ones before it: `streams.js` (the body streams) before `blob.js`, `body.js` (`Headers`, the body mixin)
-/// and `request.js`; `subtle.js` (`crypto.subtle`) comes last. Task 7 adds `fetch.js` after them.
+/// and `request.js`; `subtle.js` (`crypto.subtle`) and `fetch.js` (`fetch`, which uses `Request` and `Response`) come last.
 pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/prelude.js"),
     "\n",
@@ -30,6 +30,8 @@ pub(crate) const SCRIPT: &str = concat!(
     include_str!("web/request.js"),
     "\n",
     include_str!("web/subtle.js"),
+    "\n",
+    include_str!("web/fetch.js"),
 );
 
 /// The text of the module `ferrobase:server`: the JS half of the server module, then the web script.

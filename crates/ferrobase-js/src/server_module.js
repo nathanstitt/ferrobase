@@ -419,9 +419,13 @@ function newSideHandle() {
     return sideHandles
 }
 
-/** The one builder of a side request: `op` and `h` are the first two keys, whatever the order of `fields`. */
+/**
+ * The one builder of a side request: `op` and `h` are the first two keys, whatever the order of `fields`. The request
+ * has no prototype, so that a `toJSON` that app code put on `Object.prototype` cannot rewrite it; its values are
+ * primitives (a field that is an array or an object would be reachable by `Array.prototype.toJSON`).
+ */
 function sideRequest(op, h, fields) {
-    const request = { op, h }
+    const request = { __proto__: null, op, h }
     if (fields !== undefined) {
         const keys = ReflectOwnKeys(fields)
         for (let i = 0; i < keys.length; i++) {
@@ -1185,18 +1189,11 @@ class TextDecoder {
     }
 }
 
-function unavailableGlobal(name) {
-    return function () {
-        throw unavailable(name, 'part 3a of the server has no network and no timers')
-    }
-}
-
 const globals = [
     ['console', console],
     ['crypto', crypto],
     ['TextEncoder', TextEncoder],
     ['TextDecoder', TextDecoder],
-    ['fetch', unavailableGlobal('fetch')],
 ]
 
 for (let i = 0; i < globals.length; i++) {

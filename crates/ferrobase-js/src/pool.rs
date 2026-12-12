@@ -14,6 +14,7 @@ use ferrobase_data::{
 };
 
 use crate::after::{self, Backlog};
+use crate::egress::{Egress, EgressSettings};
 use crate::lease::{Lease, NoRuntime};
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
@@ -67,6 +68,8 @@ pub struct PoolSettings {
     pub after_calls: usize,
     /// `guard` is the limit of the guards of one op; `transaction` is the limit of the guards of one batch.
     pub guard_limits: HookLimits,
+    /// The limits of `fetch`: the open ranges, the fetches of one call, the connections of the process.
+    pub egress: EgressSettings,
 }
 
 impl Default for PoolSettings {
@@ -89,6 +92,7 @@ impl Default for PoolSettings {
             after_backlog: 10_000,
             after_calls: 1,
             guard_limits: HookLimits::default(),
+            egress: EgressSettings::default(),
         };
         settings.after_calls = (shared_threads.saturating_mul(settings.places_of_a_thread()) / 2).max(1);
         settings
@@ -116,6 +120,9 @@ impl PoolSettings {
                 "server_sessions ({}) is not below write_runtimes ({}): one write runtime must stay free for the writes of clients",
                 self.server_sessions, self.write_runtimes
             ));
+        }
+        if self.egress.per_call == 0 || self.egress.connections == 0 {
+            return Some("fetch_calls and fetch_connections must be above 0: no fetch could ever start".to_string());
         }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
@@ -275,6 +282,8 @@ pub(crate) struct Shared {
     pub(crate) pool: OnceLock<Weak<Pool>>,
     /// The `after` runs that wait or run.
     pub(crate) after: Backlog,
+    /// The HTTP client of `fetch` and its limits: one for the pool.
+    pub(crate) egress: Arc<Egress>,
 }
 
 /// A failed load with the stack of its throw mapped through `map`.
@@ -488,6 +497,7 @@ impl Pool {
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         let Loaded { write, shared: shared_threads, generation } = load(bundle, &schema, &settings, &timer, &dispatch, 0)?;
+        let egress = Arc::new(Egress::new(&settings.egress)?);
         let watch = Arc::new(tokio::sync::Notify::new());
         for thread in write.iter().chain(&shared_threads) {
             thread.on_turn(watch.clone());
@@ -515,6 +525,7 @@ impl Pool {
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
             after: Backlog::new(settings.after_backlog, settings.call_limit),
+            egress,
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
