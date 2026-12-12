@@ -194,6 +194,12 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# The fingerprint of an app (`ferrobase-build`, `fingerprint.rs`) hashes each file of its native tree, 100 000 files
+# for the example fixture. SHA-256 with no optimization takes about 30 s of the start of `ferrobase dev --native` on
+# x86 Linux (a machine with no hardware SHA in an unoptimized build), which is more than the hang guard of the tests.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 debug = false
 # Thin LTO: most of the size and speed of fat LTO at a fraction of its link time. No `panic = "abort"`:
