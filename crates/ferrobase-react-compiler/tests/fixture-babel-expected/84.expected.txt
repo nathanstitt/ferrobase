@@ -1,7 +1,7 @@
 import { c as _c } from "react/compiler-runtime";
 import '../global.css';
 import { opensScreens, type UpdateState } from '@ferrobase/client/updates';
-import { Slot } from 'one';
+import { Link, Slot } from 'one';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { failMode, log, logStart } from '../lib/app-log';
@@ -182,7 +182,7 @@ function Body(t0) {
   return t1;
 }
 export default function Layout() {
-  const $ = _c(14);
+  const $ = _c(16);
   const state = useUpdateGate();
   let t0;
   if ($[0] !== state) {
@@ -221,39 +221,62 @@ export default function Layout() {
   if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
     t4 = {
       position: "absolute",
-      bottom: 8,
+      top: 56,
       left: 8,
-      fontSize: 10,
-      color: "#111827"
+      padding: 6,
+      backgroundColor: "#e5e7eb"
     };
     $[6] = t4;
   } else {
     t4 = $[6];
   }
   let t5;
-  if ($[7] !== state) {
-    t5 = stateText(state);
-    $[7] = state;
-    $[8] = t5;
+  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
+    t5 = <Link testID="go-dev" href="/dev" style={t4}><Text style={{
+        fontSize: 10,
+        color: "#111827"
+      }}>dev</Text></Link>;
+    $[7] = t5;
   } else {
-    t5 = $[8];
+    t5 = $[7];
   }
   let t6;
-  if ($[9] !== t5) {
-    t6 = <Text testID="ota-state" style={t4}>{t5}</Text>;
-    $[9] = t5;
-    $[10] = t6;
+  if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
+    t6 = {
+      position: "absolute",
+      bottom: 8,
+      left: 8,
+      fontSize: 10,
+      color: "#111827"
+    };
+    $[8] = t6;
   } else {
-    t6 = $[10];
+    t6 = $[8];
   }
   let t7;
-  if ($[11] !== t2 || $[12] !== t6) {
-    t7 = <View style={t1}>{t2}{t3}{t6}</View>;
-    $[11] = t2;
-    $[12] = t6;
-    $[13] = t7;
+  if ($[9] !== state) {
+    t7 = stateText(state);
+    $[9] = state;
+    $[10] = t7;
   } else {
-    t7 = $[13];
+    t7 = $[10];
   }
-  return t7;
+  let t8;
+  if ($[11] !== t7) {
+    t8 = <Text testID="ota-state" style={t6}>{t7}</Text>;
+    $[11] = t7;
+    $[12] = t8;
+  } else {
+    t8 = $[12];
+  }
+  let t9;
+  if ($[13] !== t2 || $[14] !== t8) {
+    t9 = <View nativeID="MARKER_LAYOUT" style={t1}>{t2}{t3}{t5}{t8}</View>;
+    $[13] = t2;
+    $[14] = t8;
+    $[15] = t9;
+  } else {
+    t9 = $[15];
+  }
+  return t9;
 }

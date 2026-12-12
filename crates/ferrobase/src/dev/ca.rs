@@ -791,8 +791,17 @@ fn read_file(path: &Path, private: bool) -> Result<Option<String>, CaError> {
     Ok(Some(text))
 }
 
+/// A temporary directory that only its owner can open. `check_parents` refuses a parent that the group can write, and
+/// `tempfile` makes a directory with the mode of the process's umask (a umask of 002, as on a build machine, gives 775).
+#[cfg(test)]
+pub(crate) fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::private_tempdir;
     use super::*;
     use std::collections::BTreeSet;
     use std::time::Duration;
@@ -838,7 +847,7 @@ mod tests {
 
     #[test]
     fn the_ca_is_made_one_time_and_read_again() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, first) = ca_in(&tmp);
         let second = DevCa::load_or_create(&dir, now() + days(1)).unwrap();
         assert_eq!(first.cert_der(), second.cert_der());
@@ -850,7 +859,7 @@ mod tests {
 
     #[test]
     fn the_ca_is_a_ca_with_path_length_0_for_730_days() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let cert = parse(ca.cert_der());
         let basic = cert.basic_constraints().unwrap().expect("basicConstraints");
@@ -871,7 +880,7 @@ mod tests {
 
     #[test]
     fn the_ca_has_the_name_constraints() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let cert = parse(ca.cert_der());
         let constraints = cert.name_constraints().unwrap().expect("nameConstraints");
@@ -902,7 +911,7 @@ mod tests {
 
     #[test]
     fn a_certificate_for_a_public_name_does_not_verify() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let at = now() + days(1);
         let good = [
@@ -935,7 +944,7 @@ mod tests {
     /// verifies.
     #[test]
     fn server_certificate_refuses_a_name_outside_the_constraints() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let dns = |text: &str| ServerName::Dns(text.to_string());
         let ip = |text: &str| ServerName::Ip(text.parse().unwrap());
@@ -996,7 +1005,7 @@ mod tests {
     /// as an intermediate, where webpki applies its EKU.
     #[test]
     fn the_ca_has_server_auth_only_so_a_leaf_of_another_usage_does_not_chain() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         let root_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let mut root = CertificateParams::default();
@@ -1040,7 +1049,7 @@ mod tests {
     /// live, so there is no upgrade path.
     #[test]
     fn a_ca_with_no_extended_key_usage_is_made_again() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         let key = KeyPair::from_pem(&std::fs::read_to_string(dir.join("ca.key")).unwrap()).unwrap();
         let mut old = ca_params(now());
@@ -1057,7 +1066,7 @@ mod tests {
     /// CA review, item 4: a server certificate ends no later than the CA.
     #[test]
     fn a_server_certificate_ends_no_later_than_the_ca() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let late = now() + days(700);
         let server = ca.server_certificate(&server_names(None), late).unwrap();
@@ -1073,7 +1082,7 @@ mod tests {
     #[test]
     fn a_parent_that_another_user_can_change_is_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         for mode in [0o777, 0o775, 0o757] {
             let open = tmp.path().join(format!("open-{mode:o}"));
             std::fs::create_dir(&open).unwrap();
@@ -1101,7 +1110,7 @@ mod tests {
     #[test]
     fn an_io_error_of_the_creation_is_not_hidden() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let parent = tmp.path().join("parent");
         std::fs::create_dir(&parent).unwrap();
         let dir = parent.join("dev-ca");
@@ -1122,7 +1131,7 @@ mod tests {
     #[test]
     fn the_stale_temporary_directories_of_this_user_are_removed() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let dir = tmp.path().join("dev-ca");
         let made = |name: &str, mode: u32| {
             let path = tmp.path().join(name);
@@ -1174,7 +1183,7 @@ mod tests {
     #[test]
     fn the_key_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&dir.join("ca.key")), 0o600);
@@ -1191,7 +1200,7 @@ mod tests {
     #[test]
     fn a_directory_that_other_users_can_open_is_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let error = DevCa::load(&dir, now()).expect_err("an error");
@@ -1201,7 +1210,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
@@ -1219,7 +1228,7 @@ mod tests {
 
     #[test]
     fn a_ca_that_ended_is_an_error_that_names_the_command() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         let error = DevCa::load(&dir, now() + days(731)).expect_err("an error");
         assert!(matches!(error, CaError::Ended(..)), "{error}");
@@ -1231,7 +1240,7 @@ mod tests {
 
     #[test]
     fn days_left_is_for_the_warning() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         assert_eq!(ca.days_left(now()), CA_DAYS - 1);
         assert!(ca.days_left(now() + days(700)) < CA_WARN_DAYS);
@@ -1241,7 +1250,7 @@ mod tests {
 
     #[test]
     fn a_server_certificate_is_for_90_days_with_server_auth_and_its_names() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let names = server_names(Some("192.168.1.20".parse().unwrap()));
         let server = ca.server_certificate(&names, now()).unwrap();
@@ -1296,7 +1305,7 @@ mod tests {
 
     #[test]
     fn two_server_certificates_have_two_keys() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let names = server_names(None);
         let one = ca.server_certificate(&names, now()).unwrap();
@@ -1308,7 +1317,7 @@ mod tests {
 
     #[test]
     fn server_certificate_writes_no_file() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         let before = (listing(tmp.path()), listing(&dir), std::fs::read(dir.join("ca.key")).unwrap());
         ca.server_certificate(&server_names(None), now()).unwrap();
@@ -1368,7 +1377,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_directory_with_only_a_leftover_install_file_gets_a_new_ca() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         ca.write_install_file(&dir).unwrap();
         std::fs::remove_file(dir.join(KEY_FILE)).unwrap();
@@ -1384,7 +1393,7 @@ mod tests {
     #[test]
     fn the_install_file_is_private_and_holds_the_checked_pem() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         let elsewhere = tmp.path().join("elsewhere");
         std::fs::write(&elsewhere, "unchanged").unwrap();
@@ -1405,7 +1414,7 @@ mod tests {
     #[test]
     fn the_removal_reads_only_a_certificate_of_our_ca_in_a_private_directory() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         assert_eq!(DevCa::removable_pem(&dir).unwrap().as_deref(), Some(ca.cert_pem()));
         // An ended CA is still ours.
@@ -1454,7 +1463,7 @@ mod tests {
     /// around it is refused, because `dev trust` and the CA download would otherwise hand it out with our CA.
     #[test]
     fn a_ca_file_with_more_than_the_one_certificate_is_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         let one = ca.cert_pem().to_string();
         let other = {
@@ -1479,7 +1488,7 @@ mod tests {
     /// Trust review, item 1: the text that the CA gives out is the certificate encoded again, not the text of the file.
     #[test]
     fn the_pem_of_the_ca_is_the_certificate_encoded_again() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         let canonical = ca.cert_pem().to_string();
         let padded = format!("\r\n\r\n{}\r\n\r\n", canonical.trim_end().replace('\n', "\r\n"));
@@ -1491,7 +1500,7 @@ mod tests {
 
     #[test]
     fn a_damaged_ca_file_is_unreadable_not_a_new_ca() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         std::fs::write(dir.join("ca.pem"), "garbage").unwrap();
         assert!(matches!(DevCa::load(&dir, now()), Err(CaError::Unreadable(..))));
@@ -1501,9 +1510,9 @@ mod tests {
 
     #[test]
     fn a_ca_with_one_file_or_another_key_is_unreadable() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
-        let other_tmp = tempfile::tempdir().unwrap();
+        let other_tmp = private_tempdir();
         let (other, _) = ca_in(&other_tmp);
         std::fs::copy(other.join("ca.pem"), dir.join("ca.pem")).unwrap();
         assert!(matches!(DevCa::load(&dir, now()), Err(CaError::Unreadable(..))), "a certificate of another key");
@@ -1515,7 +1524,7 @@ mod tests {
 
     #[test]
     fn the_key_is_not_in_the_debug_text() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, ca) = ca_in(&tmp);
         let key = std::fs::read_to_string(dir.join("ca.key")).unwrap();
         let body: String = key.lines().filter(|line| !line.starts_with("-----")).collect();
@@ -1529,7 +1538,7 @@ mod tests {
 
     #[test]
     fn remove_deletes_the_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         DevCa::remove(&dir).unwrap();
         assert!(!dir.exists());
@@ -1569,7 +1578,7 @@ mod tests {
             ("ten years", |params| params.not_after = params.not_before + days(3650)),
         ];
         for (form, change) in forms {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = private_tempdir();
             let (dir, _) = ca_in(&tmp);
             let mut params = ca_params(now());
             change(&mut params);
@@ -1585,7 +1594,7 @@ mod tests {
     #[test]
     fn the_fingerprint_is_the_sha_256_of_the_certificate() {
         use sha2::Digest;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (_, ca) = ca_in(&tmp);
         let want: Vec<String> = sha2::Sha256::digest(ca.cert_der()).iter().map(|byte| format!("{byte:02X}")).collect();
         assert_eq!(ca.fingerprint(), want.join(":"));
@@ -1596,7 +1605,7 @@ mod tests {
     /// more than `ca.key` and `ca.pem`; the error names the directory.
     #[test]
     fn a_ca_directory_with_other_files_is_not_deleted() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_tempdir();
         let (dir, _) = ca_in(&tmp);
         let mut old = ca_params(now());
         old.extended_key_usages.clear();

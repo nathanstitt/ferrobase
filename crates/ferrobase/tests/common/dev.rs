@@ -105,10 +105,17 @@ fn link_modules(app: &Path) {
     std::os::unix::fs::symlink(tailwind, modules.join("tailwindcss")).unwrap();
 }
 
+/// A temporary directory that only its owner can open. The development CA refuses a parent that the group can write,
+/// and `tempfile` makes a directory with the mode of the umask (002, as on a build machine, gives 775).
+pub fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap()
+}
+
 /// A copy of `fixture` with the files `added` written into it, and its `node_modules`: the directory, the app and the
 /// path of a data directory (not made).
 pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir();
     let app = dir.path().join("app");
     copy_tree(fixture, &app);
     for (path, text) in added {
@@ -126,7 +133,7 @@ pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, P
 /// `uniwind/uniwind.css`, and the read rule grants only a file inside the app): the directory, the app and the path of
 /// a data directory (not made).
 pub fn copy_native_app(added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
-    copy_native_app_into(tempfile::tempdir().unwrap(), added)
+    copy_native_app_into(private_tempdir(), added)
 }
 
 /// As [`copy_native_app`], into the empty directory `dir`.

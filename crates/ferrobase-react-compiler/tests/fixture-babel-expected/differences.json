@@ -710,7 +710,7 @@
                 "babel: text = `url:${t1}:${t2}`;",
                 "babel: } catch (t0) {",
                 "babel: const error = t0;",
-                "rust: return <View style={{",
+                "rust: return <View nativeID=\"MARKER_DEPFIX\" style={{",
                 "rust: flex: 1,",
                 "rust: alignItems: \"center\",",
                 "rust: justifyContent: \"center\"",
@@ -719,7 +719,7 @@
                 "rust: </View>;",
                 "babel: let t1;",
                 "babel: if ($[2] === Symbol.for(\"react.memo_cache_sentinel\")) {",
-                "babel: t1 = <View style={{",
+                "babel: t1 = <View nativeID=\"MARKER_DEPFIX\" style={{",
                 "babel: flex: 1,",
                 "babel: alignItems: \"center\",",
                 "babel: justifyContent: \"center\"",
@@ -730,7 +730,7 @@
                 "babel: }",
                 "babel: return t1;"
             ],
-            "rust_hash": "a7b8ca1659abb171"
+            "rust_hash": "bc98755a077c79bf"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx": {
@@ -1151,7 +1151,7 @@
                 "rust: setResult(`error:${String(error)}`);",
                 "rust: }",
                 "rust: };",
-                "rust: return <View style={{",
+                "rust: return <View nativeID=\"MARKER_LOCATION\" style={{",
                 "rust: flex: 1,",
                 "rust: alignItems: \"center\",",
                 "rust: justifyContent: \"center\",",
@@ -1200,7 +1200,7 @@
                 "babel: }",
                 "babel: let t3;",
                 "babel: if ($[3] !== result) {",
-                "babel: t3 = <View style={t1}>{t2}<Text testID=\"location-result\">{result}</Text></View>;",
+                "babel: t3 = <View nativeID=\"MARKER_LOCATION\" style={t1}>{t2}<Text testID=\"location-result\">{result}</Text></View>;",
                 "babel: $[3] = result;",
                 "babel: $[4] = t3;",
                 "babel: } else {",
@@ -1208,7 +1208,7 @@
                 "babel: }",
                 "babel: return t3;"
             ],
-            "rust_hash": "5f0f1c2d215a43bf"
+            "rust_hash": "14eaaf64736824ea"
         }
     },
     "e2e-native/fixture/app/queue.tsx": {
@@ -1217,7 +1217,7 @@
             "rust": [6, 15],
             "babel": [6, 15],
             "lines": ["babel: stored;"],
-            "rust_hash": "fd1cc308dd7b1753"
+            "rust_hash": "1ff116c8ad442f7b"
         }
     }
 }

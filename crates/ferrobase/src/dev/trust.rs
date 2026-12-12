@@ -393,7 +393,7 @@ mod tests {
 
     /// A temporary directory and the CA directory in it (not made yet).
     fn ca_dir(name: &str) -> (tempfile::TempDir, PathBuf) {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = crate::dev::ca::private_tempdir();
         let dir = parent.path().join(name);
         (parent, dir)
     }
