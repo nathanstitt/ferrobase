@@ -219,7 +219,8 @@ impl Auth {
             }
             // A change of role and the loss of `superuser` change the trust in the account: each open mail token and
             // the live OTP code of the user go (review 23, item 1), here for each path that wrote the change (final
-            // review of 1c, item 5), as the trigger does it for a disable.
+            // review of 1c, item 5), as the trigger does it for a disable. R43 and the CLI did it already in their own
+            // transaction, so that no token works after their answer.
             "superuser_removed" => self.end_with_row(change, move |auth, tx, now, _| {
                 crate::mail_tokens::revoke_all(tx, user.as_str())?;
                 Ok(auth.ended_in(tx, Which::ImpersonationBy(&user), "superuser_removed", now)?)

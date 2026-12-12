@@ -684,6 +684,41 @@ async fn trust_changes_end_open_mail_tokens() {
     assert_eq!(open_tokens(&auth, &id), 0, "the disable deletes the invite token");
 }
 
+/// Follow-up of item 5 of the final review of 1c: R43 and set-role delete the mail tokens and the OTP code in their own
+/// transaction, so there is no window on the route path. The worker's effect of the change fails one time here (a test
+/// hook): a reset token sent right after the change is still refused, and the OTP code is gone.
+#[tokio::test]
+async fn a_token_after_a_role_change_by_r43_or_set_role_is_refused_before_the_worker() {
+    let auth = TestAuth::start(tinycld().set("auth.otp.enabled", "true")).await;
+    let owner = auth.make_user("owner").await;
+    let owner_token = auth.sign_in(&owner).await.access_token;
+    let cli = Actor::Cli { uid: 0 };
+    for (n, path) in ["R43", "set-role"].into_iter().enumerate() {
+        let user = user_with_email(&auth, "member", &format!("window{n}@example.test")).await;
+        assert_eq!(reset_request(&auth, &user.email).await.status, 202, "{path}");
+        let reset = mailed_token(&auth, &user.email, MailKind::Reset, "fb_reset_").await;
+        let otp = auth.http().post("/api/auth/otp/request", &json!({"email": user.email})).await;
+        assert_eq!(otp.status, 200, "{path}: {otp:?}");
+        assert_eq!(mails_to(&auth, &user.email, MailKind::Otp).await.len(), 1, "{path}: the OTP mail");
+        auth.auth().fail_next_user_change();
+        if path == "R43" {
+            let body = serde_json::to_vec(&json!({"role": "guest"})).expect("JSON");
+            let route = format!("/api/auth/admin/users/{}", user.id);
+            let changed = auth.http().with_bearer(&owner_token).send("PATCH", &route, Some("application/json"), body).await;
+            assert_eq!(changed.status, 200, "{changed:?}");
+        } else {
+            let changed = ferrobase_auth::ops::user_set_role(auth.auth(), &cli, &user.id, "guest");
+            assert!(changed.is_ok(), "{changed:?}");
+        }
+        auth.user_changes_settled().await;
+        let refused = reset_confirm(&auth, &reset, NEW_PASSWORD).await;
+        let found =
+            serde_json::from_slice::<Value>(&refused.body).unwrap_or(Value::Null)["error"]["code"].as_str().unwrap_or_default().to_string();
+        assert_eq!((refused.status, found.as_str()), (400, "invalid_token"), "{path}: a reset token right after the role change");
+        assert_eq!(count(&auth, "SELECT count(*) FROM _otp WHERE user = ?1", &user.id), 0, "{path}: the OTP code");
+    }
+}
+
 /// Final review of 1c, item 5: a change of role on each path (R43, the CLI's set-role, a system write with no auth
 /// function, raw SQL of server code) deletes the open mail tokens and the live OTP code of the user, as R43 did alone
 /// before. Each path goes through the user-change worker, which does it. The positive control: the reset token and the
