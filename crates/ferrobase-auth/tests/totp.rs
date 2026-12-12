@@ -123,6 +123,61 @@ async fn secret_is_sealed() {
     assert_ne!(other.as_slice(), secret.as_slice(), "each secret is new");
 }
 
+/// [`totp::store`] of `secret` for `user` with `confirmed_at`, in one write on the writer: the error code, if any.
+async fn store(auth: &TestAuth, user: &str, secret: &[u8], confirmed_at: Option<i64>) -> Option<String> {
+    let (service, user, secret) = (auth.auth().clone(), UserId::from(user.to_string()), secret.to_vec());
+    tokio::task::spawn_blocking(move || {
+        let database = service.database().clone();
+        database.system_write(Vec::new(), move |tx| {
+            let master = service.master();
+            Ok::<_, WriteError>(
+                totp::store(tx, master.wrap_key(WrapLabel::Totp), &user, &secret, confirmed_at).err().map(|error| error.code),
+            )
+        })
+    })
+    .await
+    .expect("the write ends")
+    .expect("the write")
+    .1
+    .map(str::to_string)
+}
+
+/// Review 24, item 1 (probe T2): an enrolment that is not confirmed never passes a second factor. The positive control:
+/// the same secret, confirmed, passes.
+#[tokio::test]
+async fn an_unconfirmed_enrolment_never_passes() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let secret = totp::new_secret().expect("a secret");
+    assert_eq!(store(&auth, &user.id, secret.as_slice(), None).await, None);
+    let now = auth.clock().now_ms();
+    let step = now.div_euclid(STEP_MS);
+    assert!(!auth.totp_verify(&user.id, &code(secret.as_slice(), step), now).await, "an enrolment that is not confirmed");
+    assert_eq!(store(&auth, &user.id, secret.as_slice(), Some(now)).await, None, "an unconfirmed enrolment can be replaced");
+    assert!(auth.totp_verify(&user.id, &code(secret.as_slice(), step), now).await, "the confirmed enrolment passes");
+}
+
+/// Review 24, item 2 (probe T2): `store` never replaces a confirmed enrolment: it answers `already_enrolled`, and the
+/// stored secret and `confirmed_at` stay.
+#[tokio::test]
+async fn store_never_replaces_a_confirmed_enrolment() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let user = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&user.id).await;
+    let other = totp::new_secret().expect("a secret");
+    for confirmed_at in [None, Some(auth.clock().now_ms())] {
+        assert_eq!(store(&auth, &user.id, other.as_slice(), confirmed_at).await.as_deref(), Some("already_enrolled"));
+    }
+    let id = user.id.clone();
+    let confirmed: Option<i64> = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT confirmed_at FROM _totp WHERE user = ?1", [id], |row| row.get(0)))
+        .expect("the enrolment");
+    assert!(confirmed.is_some(), "the enrolment stays confirmed");
+    let now = auth.clock().now_ms();
+    assert!(auth.totp_verify(&user.id, &code(secret.as_slice(), now.div_euclid(STEP_MS)), now).await, "the old secret stays");
+}
+
 /// Spec 18: the `otpauth://` URL, with the issuer and the account name encoded and the secret in base32 with no padding.
 #[test]
 fn otpauth_url_form() {

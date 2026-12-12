@@ -531,17 +531,33 @@ async fn email_change_dies_at_a_password_reset() {
 async fn trust_changes_end_open_mail_tokens() {
     let auth = TestAuth::start(tinycld()).await;
     let owner = auth.make_user("owner").await;
-    // Another superuser, so that the superuser removal is not refused as the last one.
-    auth.make_superuser().await;
+    // Another superuser, so that the superuser removal is not refused as the last one. It also removes `superuser` by
+    // R43 (review 24, item 5).
+    let root = auth.make_superuser().await;
     let cli = Actor::Cli { uid: 0 };
-    let events = ["R12", "R14", "disable", "R5", "set-password", "R45", "R18", "R47", "end-sessions", "role", "superuser-off", "R10"];
+    let events = [
+        "R12",
+        "R14",
+        "disable",
+        "R5",
+        "set-password",
+        "R45",
+        "R18",
+        "R47",
+        "end-sessions",
+        "role",
+        "set-role",
+        "superuser-off",
+        "R43-superuser-off",
+        "R10",
+    ];
     for (n, event) in events.iter().enumerate() {
         // Class M counts 30 requests of one client address in 15 minutes: each round starts in a new window, with a new
         // access token of the owner.
         auth.clock().advance(Duration::from_secs(16 * 60));
         let owner_token = auth.sign_in(&owner).await.access_token;
         let user = user_with_email(&auth, "member", &format!("trust{n}@example.test")).await;
-        if *event == "superuser-off" {
+        if *event == "superuser-off" || *event == "R43-superuser-off" {
             let granted = ferrobase_auth::ops::user_set_superuser(auth.auth(), &cli, &user.id, true);
             assert!(granted.is_ok(), "{granted:?}");
         }
@@ -605,9 +621,22 @@ async fn trust_changes_end_open_mail_tokens() {
                 assert_eq!(changed.status, 200, "{changed:?}");
                 0
             }
+            "set-role" => {
+                let changed = ferrobase_auth::ops::user_set_role(auth.auth(), &cli, &user.id, "guest");
+                assert!(changed.is_ok(), "{changed:?}");
+                0
+            }
             "superuser-off" => {
                 let removed = ferrobase_auth::ops::user_set_superuser(auth.auth(), &cli, &user.id, false);
                 assert!(removed.is_ok(), "{removed:?}");
+                0
+            }
+            "R43-superuser-off" => {
+                let root_token = auth.sign_in(&root).await.access_token;
+                let body = serde_json::to_vec(&json!({"superuser": false})).expect("JSON");
+                let path = format!("/api/auth/admin/users/{}", user.id);
+                let changed = auth.http().with_bearer(&root_token).send("PATCH", &path, Some("application/json"), body).await;
+                assert_eq!(changed.status, 200, "{changed:?}");
                 0
             }
             _ => {

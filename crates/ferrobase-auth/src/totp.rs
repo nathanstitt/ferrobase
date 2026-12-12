@@ -75,22 +75,106 @@ pub fn otpauth_url(issuer: &str, account: &str, secret: &[u8]) -> String {
     )
 }
 
-/// Writes the enrolment of `user` with `secret`, sealed with `key` (the TOTP sub-key, read on the writer: plan
-/// Correction 22), in `tx`. An older enrolment of the user is replaced. `confirmed_at` is null for an enrolment that is
-/// not complete (spec 18).
+fn already_enrolled() -> AuthError {
+    AuthError::new("already_enrolled", 409, "the user has a complete TOTP enrolment")
+}
+
+/// True when `user` has a complete enrolment (`confirmed_at` is set).
 ///
 /// # Errors
 ///
 /// `storage`.
+pub fn confirmed(tx: &rusqlite::Connection, user: &UserId) -> AuthResult<bool> {
+    tx.query_row("SELECT EXISTS (SELECT 1 FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL)", [user.as_str()], |row| row.get(0))
+        .map_err(storage)
+}
+
+/// Writes the enrolment of `user` with `secret`, sealed with `key` (the TOTP sub-key, read on the writer: plan
+/// Correction 22), in `tx`. An enrolment that is not complete is replaced; a complete one never is (review 24, item 2:
+/// replacing or removing MFA needs the second factor). `confirmed_at` is null for an enrolment that is not complete
+/// (spec 18).
+///
+/// # Errors
+///
+/// `already_enrolled` when the user has a complete enrolment, `storage`.
 pub fn store(tx: &Transaction<'_>, key: &WrapKey, user: &UserId, secret: &[u8], confirmed_at: Option<i64>) -> AuthResult<()> {
+    store_with_step(tx, key, user, secret, confirmed_at, None)
+}
+
+/// [`store`] with the step of the code that completed the enrolment as `last_step`, so that the code does not pass a
+/// second time.
+fn store_with_step(
+    tx: &Transaction<'_>,
+    key: &WrapKey,
+    user: &UserId,
+    secret: &[u8],
+    confirmed_at: Option<i64>,
+    last_step: Option<i64>,
+) -> AuthResult<()> {
+    if confirmed(tx, user)? {
+        return Err(already_enrolled());
+    }
     let sealed = key.seal(TABLE, user.as_str().as_bytes(), secret)?;
-    tx.execute(
-        "INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, ?2, NULL, ?3) \
-         ON CONFLICT (user) DO UPDATE SET secret = excluded.secret, last_step = NULL, confirmed_at = excluded.confirmed_at",
-        params![user.as_str(), sealed, confirmed_at],
-    )
-    .map_err(storage)?;
+    // The `WHERE` holds the rule in the statement too: a complete enrolment is never replaced.
+    let changed = tx
+        .execute(
+            "INSERT INTO _totp (user, secret, last_step, confirmed_at) VALUES (?1, ?2, ?4, ?3) \
+             ON CONFLICT (user) DO UPDATE SET secret = excluded.secret, last_step = excluded.last_step, \
+             confirmed_at = excluded.confirmed_at WHERE _totp.confirmed_at IS NULL",
+            params![user.as_str(), sealed, confirmed_at, last_step],
+        )
+        .map_err(storage)?;
+    if changed != 1 {
+        return Err(already_enrolled());
+    }
     Ok(())
+}
+
+/// The secret of the enrolment of `user` that is not complete (R25 with a bearer made it), opened with `key`.
+///
+/// # Errors
+///
+/// `storage` on a database error, or when the stored secret does not open.
+pub fn unconfirmed_secret(tx: &rusqlite::Connection, key: &WrapKey, user: &UserId) -> AuthResult<Option<Zeroizing<Vec<u8>>>> {
+    let sealed: Option<Vec<u8>> = tx
+        .query_row("SELECT secret FROM _totp WHERE user = ?1 AND confirmed_at IS NULL", [user.as_str()], |row| row.get(0))
+        .optional()
+        .map_err(storage)?;
+    sealed.map(|sealed| key.open(TABLE, user.as_str().as_bytes(), &sealed)).transpose()
+}
+
+/// Completes an enrolment of `user` with `secret` when `code` is the code of the step before, the current step or the
+/// step after `now`: the enrolment is stored as complete, with that step as `last_step`. Returns false for a wrong code.
+///
+/// # Errors
+///
+/// `already_enrolled`, `storage`.
+pub fn confirm(tx: &Transaction<'_>, key: &WrapKey, user: &UserId, secret: &[u8], code: &str, now: i64) -> AuthResult<bool> {
+    let Some(step) = matched_step(secret, code, now, None) else { return Ok(false) };
+    store_with_step(tx, key, user, secret, Some(now), Some(step))?;
+    Ok(true)
+}
+
+/// The step of `code` among the steps now-1, now and now+1 of `secret` that are above `last_step`. The six digits are
+/// compared in constant time with each candidate, and the results are joined with `|`. A text that is not six digits
+/// and a time before 1970 give `None`.
+#[must_use]
+pub fn matched_step(secret: &[u8], code: &str, now: i64, last_step: Option<i64>) -> Option<i64> {
+    let given = digits(code)?;
+    let now_step = u64::try_from(now.div_euclid(STEP_MS)).ok()?;
+    let mut matched = Choice::from(0);
+    let mut step = 0_u64;
+    for candidate in [now_step.checked_sub(1), Some(now_step), now_step.checked_add(1)].into_iter().flatten() {
+        let fresh = last_step.is_none_or(|last| i128::from(candidate) > i128::from(last));
+        let expected = format!("{:06}", code_at(secret, candidate));
+        let hit = expected.as_bytes().ct_eq(&given) & Choice::from(u8::from(fresh));
+        step = u64::conditional_select(&step, &candidate, hit);
+        matched |= hit;
+    }
+    if !bool::from(matched) {
+        return None;
+    }
+    i64::try_from(step).ok()
 }
 
 /// The six digits of `code`, when it is exactly six ASCII digits.
@@ -99,39 +183,29 @@ fn digits(code: &str) -> Option<[u8; DIGITS]> {
     bytes.iter().all(u8::is_ascii_digit).then_some(bytes)
 }
 
-/// Checks `code` for the enrolment of `user` at the time `now` (milliseconds), in `tx` on the writer. It accepts the
-/// steps now-1, now and now+1 when the step is above `last_step`. The six digits are compared in constant time with
-/// each candidate, and the results are joined with `|`. One `UPDATE … WHERE last_step < ?step` decides: two checks of
-/// one code cannot both pass. A user with no enrolment, a time before 1970 and a text that is not six digits give
-/// false. The caller checks `confirmed_at` where it matters.
+/// Checks `code` for the complete enrolment of `user` at the time `now` (milliseconds), in `tx` on the writer. It
+/// accepts the steps now-1, now and now+1 when the step is above `last_step` ([`matched_step`]). One
+/// `UPDATE … WHERE last_step < ?step` decides: two checks of one code cannot both pass. A user with no enrolment, an
+/// enrolment that is not complete (review 24, item 1), a time before 1970 and a text that is not six digits give false.
 ///
 /// # Errors
 ///
 /// `storage` on a database error, or when the stored secret does not open.
 pub fn verify_and_mark(tx: &Transaction<'_>, key: &WrapKey, user: &UserId, code: &str, now: i64) -> AuthResult<bool> {
-    let Some(given) = digits(code) else { return Ok(false) };
-    let Ok(now_step) = u64::try_from(now.div_euclid(STEP_MS)) else { return Ok(false) };
     let row: Option<(Vec<u8>, Option<i64>)> = tx
-        .query_row("SELECT secret, last_step FROM _totp WHERE user = ?1", [user.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row("SELECT secret, last_step FROM _totp WHERE user = ?1 AND confirmed_at IS NOT NULL", [user.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .optional()
         .map_err(storage)?;
     let Some((sealed, last_step)) = row else { return Ok(false) };
     let secret = key.open(TABLE, user.as_str().as_bytes(), &sealed)?;
-    let mut matched = Choice::from(0);
-    let mut step = 0_u64;
-    for candidate in [now_step.checked_sub(1), Some(now_step), now_step.checked_add(1)].into_iter().flatten() {
-        let fresh = last_step.is_none_or(|last| i128::from(candidate) > i128::from(last));
-        let expected = format!("{:06}", code_at(&secret, candidate));
-        let hit = expected.as_bytes().ct_eq(&given) & Choice::from(u8::from(fresh));
-        step = u64::conditional_select(&step, &candidate, hit);
-        matched |= hit;
-    }
-    if !bool::from(matched) {
-        return Ok(false);
-    }
-    let step = i64::try_from(step).map_err(|_| AuthError::storage("a TOTP step is out of range"))?;
+    let Some(step) = matched_step(&secret, code, now, last_step) else { return Ok(false) };
     let changed = tx
-        .execute("UPDATE _totp SET last_step = ?1 WHERE user = ?2 AND (last_step IS NULL OR last_step < ?1)", params![step, user.as_str()])
+        .execute(
+            "UPDATE _totp SET last_step = ?1 WHERE user = ?2 AND confirmed_at IS NOT NULL AND (last_step IS NULL OR last_step < ?1)",
+            params![step, user.as_str()],
+        )
         .map_err(storage)?;
     Ok(changed == 1)
 }
