@@ -60,6 +60,7 @@ rolldown.workspace = true
 ureq = { version = "2", default-features = false }
 # `tests/facts_3b.rs`: a streamed body in and out of an axum handler, read by a client that gives the frames.
 http-body-util.workspace = true
+hyper.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }

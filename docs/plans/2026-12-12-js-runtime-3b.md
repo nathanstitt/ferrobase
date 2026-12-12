@@ -53,6 +53,7 @@ Each ruling closes a question of spec section 19 or a gap that the reading of th
 35. Ruling (new 2026-12-12, pre-flight N14): `tokens` and `codes` in a pool that has no attached key (a unit test with no key, the check of `ferrobase build`) throw `unavailable_here` ("no key is attached") — the check loads the bundle and runs no call, so nothing breaks — none known.
 36. Ruling (new 2026-12-12, pre-flight S9): after the merge of 1c there is one `ShiftedClock`, in `ferrobase-data` (Task 15); 1c's `ferrobase_auth::test_support::ShiftedClock` becomes a re-export of it (its one use that moves the clock back keeps a method `set` that 1c's tests call). Two test servers stay, each for its own reader: 1c's `ferrobase-test` binary (feature `test-support`, never shipped) for 1c's client tests of auth, and 3b's `ferrobase test-server` (release, no `--data`) for app developers — 3a's spec 13 warns against two public types of one name; the two servers have different users — a later merge of the two servers is an addition.
 37. Ruling (new 2026-12-12, pre-flight S20): each compare of a MAC (token, code) goes through one function `mac_eq` (`subtle::ConstantTimeEq`); no test can see a timing difference, so no test claims to; the security review of Task 14 checks with `rg` that no other compare of a MAC value exists — none known.
+38. Ruling (owner, 2026-12-12, fact F48): rquickjs 0.15 has no safe path to read the bytes of an `ArrayBuffer` or of a view (`as_bytes` and `as_slice` are `unsafe fn`), and the other paths cost an extra copy or a JS number per byte. The workspace has exactly one `unsafe`: the function `js_bytes_to_vec` in `crates/ferrobase-js/src/bytes.rs`, with `#[allow(unsafe_code)]`; the lint of `ferrobase-js` is `deny` (the rest of the workspace stays `forbid`). Any other unsafe needs a new owner approval. Task 2 (and each later task) reads bytes from JS only through `js_bytes_to_vec`; Rust-to-JS buffers use `ArrayBuffer::new_copy`, which counts against the memory limit.
 
 ## Global Constraints
 
@@ -208,7 +209,7 @@ async fn a_custom_resolver_decides_each_address_but_not_an_ip_literal() {
 - Modify: `crates/ferrobase-js/src/call.rs` (`CallEvent::Request` gets `bytes`), `runtime.rs` (`native.requestBytes`, `answer_bytes`, the memory count of bytes), `shared.rs` (`Place::attempt` serves side requests at the same time), `engine.rs`, `lease.rs` (a write runtime refuses a side request), `server_module.js`, `lib.rs`, `crates/ferrobase-js/Cargo.toml` (`bytes.workspace = true` or `bytes = "1"`, `futures-util.workspace = true`: the crate has neither today)
 
 **Interfaces:**
-- Consumes: facts F1, F2, F3, F11 to F14, F47, F48; `Place::attempt`, `CutOnDrop`, `serve_outside`, `RuntimeThread::{answer, cut, call_over}`.
+- Consumes: facts F1, F2, F3, F11 to F14, F47, F48 (bytes from JS: `js_bytes_to_vec`, ruling 38); `Place::attempt`, `CutOnDrop`, `serve_outside`, `RuntimeThread::{answer, cut, call_over}`.
 - Produces:
 
 ```rust

@@ -24,6 +24,7 @@
 //! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
 
 mod after;
+mod bytes;
 mod call;
 mod engine;
 mod error;
@@ -40,6 +41,7 @@ mod table;
 mod trace;
 mod watchdog;
 
+pub use bytes::js_bytes_to_vec;
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
 pub use jobs::{JobSettings, Jobs};

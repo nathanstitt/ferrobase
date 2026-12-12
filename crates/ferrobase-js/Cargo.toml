@@ -47,5 +47,38 @@ name = "call_load"
 path = "examples/call_load.rs"
 required-features = ["test-support"]
 
-[lints]
-workspace = true
+# A copy of `[workspace.lints]` (Cargo cannot inherit the table and change one lint), with one change: `unsafe_code` is
+# `deny`, not `forbid`, so that the one function `js_bytes_to_vec` (src/bytes.rs) can `#[allow(unsafe_code)]`. It is
+# the only unsafe of the workspace: the project owner approved it on 2026-12-12 (ruling 38 of the plan of part 3b, fact
+# F48), and any other unsafe needs a new owner approval. Keep the other lints equal to the workspace's.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = "warn"
+missing_docs = "warn"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+ignore_without_reason = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+needless_continue = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+unnested_or_patterns = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+redundant_else = "warn"
+missing_errors_doc = "warn"
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+cast_precision_loss = "warn"
