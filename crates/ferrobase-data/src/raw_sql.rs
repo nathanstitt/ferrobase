@@ -1,26 +1,24 @@
 //! Raw SQL of server code (spec section 6.5): one statement with bound values, under SQLite's authorizer and
 //! progress handler.
 //!
-//! The authorizer is an allow-list: each action that is not named here is refused, so an action that a later
-//! SQLite adds is refused too. It refuses the schema (each `CREATE`, `DROP`, `ALTER`, `REINDEX`, `ANALYZE`), each
-//! `PRAGMA` (also the table-valued `pragma_*` functions), `ATTACH`, `DETACH`, the statements of a transaction and of
-//! a savepoint, a write to a table whose name starts with `_` or `sqlite_` or that is not in `main`, an update of
-//! `_seq` or `_version`, and each function that is not on [`ALLOWED_SQL_FUNCTIONS`]. A statement that the authorizer
-//! does not see at all (an empty text, a comment, `VACUUM`) is refused too. Reads are permitted, also of the
-//! server's tables and of `sqlite_schema`: spec section 15.2 forbids only a raw write to them. Raw SQL cannot set
-//! `_seq` or `_version`: an `INSERT` can name them (SQLite's insert action has no columns), so the commit writes both
-//! for each row that a raw statement made or changed (`crate::stamp`).
+//! The raw layer of the authorizer chain ([`crate::authorizer`]) is an allow-list: each action that is not named here
+//! is refused, so an action that a later SQLite adds is refused too. It refuses the schema (each `CREATE`, `DROP`,
+//! `ALTER`, `REINDEX`, `ANALYZE`), each `PRAGMA` (also the table-valued `pragma_*` functions), `ATTACH`, `DETACH`, the
+//! statements of a transaction and of a savepoint, a write to a table whose name starts with `_` or `sqlite_` or that
+//! is not in `main`, an update of `id`, `_seq` or `_version` in any table, a read of a table whose name starts with
+//! `_auth` (the tables of the auth crate, part 1c), and each function that is not on [`ALLOWED_SQL_FUNCTIONS`]. A
+//! statement that the authorizer does not see at all (an empty text, a comment) is refused too, and `VACUUM` is refused
+//! by its keyword: SQLite asks the authorizer nothing about it (`VACUUM INTO f(x)` shows only the call of `f`). The
+//! other reads are permitted, also of the server's tables and of `sqlite_schema`: spec section 15.2 forbids only a raw
+//! write to them. Raw SQL cannot set `_seq` or `_version`: an `INSERT` can name them (SQLite's insert action has no
+//! columns), so the commit writes both for each row that a raw statement made or changed (`crate::stamp`).
 //!
-//! The authorizer, the progress handler and the limits of `raw_limits` are on from before the statement is prepared
-//! until it is finalized (a [`Fence`] removes them when it is dropped, also on an error or a panic). No statement of
+//! The raw layer, the progress handler and the limits of `raw_limits` are on from before the statement is prepared
+//! until it is finalized (a [`Fence`] takes them off when it is dropped, also on an error or a panic). No statement of
 //! the server is prepared or runs in that time, so the server's own statements never run under them; and a statement
 //! that SQLite prepares again while it runs (after a change of the schema by another connection) is prepared again
-//! under them. A raw statement is always prepared through `Batch`, never taken from the statement cache.
-//!
-//! The cost to the server's statements: SQLite expires each prepared statement of the connection when the authorizer
-//! is set or removed (`sqlite3_set_authorizer`). So after each raw statement, each statement in the cache of the
-//! connection is prepared again by SQLite at its next use, one time. rusqlite has no call that sets the authorizer
-//! without this.
+//! under them. A raw statement is always prepared through `Batch`, never taken from the statement cache. The layers of
+//! the connection (the guard of the auth tables) also judge each action of a raw statement, and they stay after it.
 use std::{
     collections::BTreeSet,
     sync::{
@@ -34,12 +32,13 @@ use std::{
 use rusqlite::{
     Batch, Connection, ErrorCode, Statement,
     fallible_iterator::FallibleIterator as _,
-    hooks::{AuthAction, AuthContext, Authorization, TransactionOperation},
+    hooks::{AuthAction, AuthContext, TransactionOperation},
     limits::Limit as SqlLimit,
     types::{ToSqlOutput, ValueRef},
 };
 
 use crate::{
+    authorizer,
     capture::{Capture, RawMark, check_new_rows, has_net_change},
     database::{
         Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteClaim, WriteError, begin_batch, finish_batch, transaction_gone,
@@ -222,6 +221,28 @@ pub const DENIED_SQL_FUNCTIONS: &[&str] = &["fts3_tokenizer", "fts5", "load_exte
 /// The name of the savepoint of a raw statement on the writer.
 const SAVEPOINT: &str = "raw_sql";
 
+/// The start of the name of each table of the auth crate (part 1c), in lower case: raw SQL reads none of them. The
+/// guard of the auth tables, a layer of the connection, also refuses each private table of 1c by its name.
+const AUTH_TABLE_PREFIX: &str = "_auth";
+
+/// The first keyword of `text`, after white space, comments and empty statements: the keyword of the statement that
+/// `Batch` prepares first. `None` when the text has no keyword there.
+fn first_keyword(text: &str) -> Option<&str> {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if let Some(line) = rest.strip_prefix("--") {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            rest = block.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            break;
+        }
+    }
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
 /// Instructions of SQLite between two calls of the progress handler (the number of the facts of Task 1).
 const PROGRESS_STEP: i32 = 1000;
 
@@ -313,6 +334,8 @@ fn judge(context: &AuthContext<'_>, prepared: bool) -> Result<(), String> {
             let lower = table_name.to_ascii_lowercase();
             if lower.starts_with("pragma_") || lower == "dbstat" {
                 Err(format!("raw SQL cannot read \"{table_name}\": it is a PRAGMA or a view of the file"))
+            } else if lower.starts_with(AUTH_TABLE_PREFIX) {
+                Err(format!("raw SQL cannot read \"{table_name}\": it is a table of the auth crate"))
             } else {
                 Ok(())
             }
@@ -329,7 +352,11 @@ fn judge(context: &AuthContext<'_>, prepared: bool) -> Result<(), String> {
         }
         AuthAction::Update { table_name, column_name } => {
             writable(table_name, context.database_name, context.accessor, prepared)?;
-            if ["_seq", "_version"].iter().any(|system| system.eq_ignore_ascii_case(column_name)) {
+            // The id of a row is its identity for the clients and for the keys of writes: no raw statement changes it,
+            // in any table. The search index keeps its own rows (its triggers and FTS5's own statements).
+            let index = index_trigger_write(table_name, context.accessor) || (prepared && index_shadow_write(table_name));
+            let id = !index && column_name.eq_ignore_ascii_case("id");
+            if id || ["_seq", "_version"].iter().any(|system| system.eq_ignore_ascii_case(column_name)) {
                 return Err(format!("raw SQL cannot update the column \"{column_name}\" of \"{table_name}\""));
             }
             Ok(())
@@ -386,9 +413,11 @@ const MAX_SQL_VALUES: i32 = 1000;
 
 /// The limits of SQLite that the fence sets while a raw statement is prepared and runs, with their values. Each is
 /// put back when the fence is dropped. The other limits stay at their defaults: `EXPR_DEPTH` (1,000),
-/// `COMPOUND_SELECT` (500), `FUNCTION_ARG` (127), `TRIGGER_DEPTH` (1,000; recursive triggers are off), `COLUMN`
-/// (2,000) and `VDBE_OP` are bounded already, and their cost at prepare is bounded by the length of the text;
-/// `ATTACHED` does not apply (`ATTACH` is refused); `WORKER_THREADS` is 0.
+/// `COMPOUND_SELECT` (500), `FUNCTION_ARG` (127), `COLUMN` (2,000) and `VDBE_OP` are bounded already, and their cost at
+/// prepare is bounded by the length of the text; `TRIGGER_DEPTH` (1,000): recursive triggers are ON on the writer (the
+/// search indexes need them, part 1d), so a trigger of a migration that writes its own table can fire again up to this
+/// depth; raw SQL cannot make a trigger (`CreateTrigger` is refused), and the progress handler stops the statement at
+/// its end at any depth; `ATTACHED` does not apply (`ATTACH` is refused); `WORKER_THREADS` is 0.
 fn raw_limits() -> [(SqlLimit, i32); 4] {
     let bytes = |count: usize| i32::try_from(count).unwrap_or(i32::MAX);
     [
@@ -401,18 +430,22 @@ fn raw_limits() -> [(SqlLimit, i32); 4] {
     ]
 }
 
-/// The authorizer, the progress handler and the limits of `raw_limits` on a connection while it lives. The drop
-/// removes the two handlers and puts each limit back, also when the owner returns early or panics.
+/// The raw layer of the authorizer chain, the progress handler and the limits of `raw_limits` on a connection while it
+/// lives. The drop takes the raw layer off the chain (and no other layer: the layers of the connection, such as the
+/// guard of the auth tables, stay), removes the progress handler and puts each limit back, also when the owner returns
+/// early or panics.
 struct Fence<'c> {
     conn: &'c Connection,
     seen: Arc<Mutex<Seen>>,
+    /// The raw layer on the authorizer chain of this thread; its drop takes the layer off.
+    _layer: authorizer::Pushed,
     /// Each limit that the fence changed, with the value that it had before.
     limits: Vec<(SqlLimit, i32)>,
 }
 
 impl<'c> Fence<'c> {
-    /// Installs the authorizer, a progress handler that stops a statement at `end` on the clock of `timer`, and the
-    /// limits of `raw_limits`.
+    /// Pushes the raw layer on the authorizer chain, and installs a progress handler that stops a statement at `end` on
+    /// the clock of `timer`, and the limits of `raw_limits`.
     ///
     /// # Errors
     ///
@@ -421,19 +454,16 @@ impl<'c> Fence<'c> {
     fn install(conn: &'c Connection, end: Instant, timer: Arc<dyn HookTimer>) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
-        conn.authorizer(Some(move |context: AuthContext<'_>| {
+        let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
-            match judge(&context, seen.prepared) {
-                Ok(()) => Authorization::Allow,
-                Err(message) => {
-                    seen.denied.get_or_insert(message);
-                    Authorization::Deny
-                }
-            }
+            judge(context, seen.prepared).inspect_err(|message| {
+                seen.denied.get_or_insert_with(|| message.clone());
+            })
         }));
+        authorizer::clear_last_refusal();
         conn.progress_handler(PROGRESS_STEP, Some(move || timer.now() >= end));
-        let mut fence = Fence { conn, seen, limits: Vec::new() };
+        let mut fence = Fence { conn, seen, _layer: layer, limits: Vec::new() };
         for (limit, value) in raw_limits() {
             let before = conn.set_limit(limit, value).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
             fence.limits.push((limit, before));
@@ -455,7 +485,7 @@ impl<'c> Fence<'c> {
 
 impl Drop for Fence<'_> {
     fn drop(&mut self) {
-        self.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        // The raw layer leaves the chain with the field `_layer`, after this body.
         self.conn.progress_handler(PROGRESS_STEP, None::<fn() -> bool>);
         for (limit, before) in self.limits.drain(..).rev() {
             // SQLite refuses no value that it gave back for a valid category; a failure leaves nothing to do here.
@@ -530,6 +560,11 @@ pub(crate) fn prepare_raw<'c>(
     if text.contains('\0') {
         return Err(forbidden("the text holds a NUL byte: SQLite would ignore the text after it"));
     }
+    // SQLite asks the authorizer nothing about `VACUUM`: `VACUUM INTO f(x)` shows only the call of `f`, and it would copy
+    // the database to a file.
+    if first_keyword(text).is_some_and(|keyword| keyword.eq_ignore_ascii_case("vacuum")) {
+        return Err(forbidden("raw SQL cannot run VACUUM"));
+    }
     let fence = Fence::install(conn, end.at, timer.clone())?;
     let mut batch = Batch::new(conn, text);
     let first = batch.next();
@@ -540,13 +575,18 @@ pub(crate) fn prepare_raw<'c>(
     let mut statement = match first {
         Ok(Some(statement)) => statement,
         Ok(None) => return Err(forbidden("one statement for each call: the text has no statement")),
+        // A layer of the connection (the guard of the auth tables) refused an action that the raw layer allowed.
+        Err(error) if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) => {
+            return Err(forbidden(authorizer::take_last_refusal().unwrap_or_else(|| "the authorizer refused the statement".to_string())));
+        }
         Err(error) => return Err(stopped_read(stopped, &error).unwrap_or_else(|| prepare_error(&error, end.limit))),
     };
     if !matches!(batch.next(), Ok(None)) {
         return Err(forbidden("one statement for each call: the text has more after its first statement"));
     }
     if actions == 0 {
-        // An empty text or a comment has no statement; `VACUUM` has no action that the authorizer sees.
+        // An empty text or a comment has no statement. A connection whose authorizer is not the chain (its raw layer saw
+        // nothing) is refused here too: no raw statement runs unchecked.
         return Err(forbidden("one statement for each call: the text has no statement that the authorizer can check"));
     }
     let count = statement.parameter_count();

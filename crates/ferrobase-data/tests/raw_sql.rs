@@ -831,28 +831,96 @@ fn a_raw_insert_gets_the_commits_seq_and_a_version_above_its_tombstone() {
     assert_eq!(fx.seq_of("n1"), i64::try_from(fx.last().seq).unwrap());
 }
 
-/// An update of the id is a delete of the old id (with its tombstone) and a create of the new one.
+/// Final review of 3a, item 2: an update of `id` is refused in any table (a collection, a table of the app, in each
+/// spelling), and nothing changes. A row gets a new id only by a delete and a create.
 #[test]
-fn an_update_of_the_id_is_a_delete_and_a_create() {
+fn an_update_of_the_id_is_refused_in_any_table() {
     let fx = open();
-    fx.rows("DELETE FROM app_lines", &[]);
-    fx.rows("UPDATE app_notes SET id = ? WHERE id = ?", &[SqlValue::Text(test_id("n9")), SqlValue::Text(test_id("n1"))]);
-    let commit = fx.last();
-    assert_eq!(commit.changes.len(), 2, "{:?}", commit.changes);
-    assert!(
-        commit
-            .changes
-            .iter()
-            .any(|change| change.new.is_none() && change.old.row().is_some_and(|row| row.get("id") == Some(&text(&test_id("n1")))))
-    );
-    assert!(
-        commit
-            .changes
-            .iter()
-            .any(|change| change.old == OldRow::Absent
-                && change.new.as_ref().is_some_and(|row| row.get("id") == Some(&text(&test_id("n9")))))
-    );
-    assert_eq!(fx.tombstone("notes", "n1"), Some(i64::try_from(commit.seq).unwrap()));
+    fx.db
+        .with_writer(|conn| conn.execute_batch("CREATE TABLE extra (id TEXT PRIMARY KEY, a TEXT); INSERT INTO extra VALUES ('x', 'y')"))
+        .unwrap()
+        .unwrap();
+    let before = dump(&fx.db);
+    for text in
+        ["UPDATE app_notes SET id = ? WHERE id = ?", "UPDATE app_notes SET \"ID\" = ? WHERE id = ?", "UPDATE extra SET id = ? WHERE a = ?"]
+    {
+        let error = fx.refused(text, &[SqlValue::Text(test_id("n9")), SqlValue::Text(test_id("n1"))]);
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+        assert!(error.message.to_ascii_lowercase().contains("\"id\""), "{text}: {}", error.message);
+    }
+    assert_eq!(dump(&fx.db), before);
+    assert_eq!(fx.commits().len(), 1);
+}
+
+/// Final review of 3a, item 7: `VACUUM` is refused by its keyword. SQLite asks the authorizer nothing about it, and
+/// `VACUUM INTO f(x)` shows the authorizer only the call of `f`: it used to copy the database to the file.
+#[test]
+fn vacuum_into_a_file_is_refused_and_writes_no_file() {
+    let fx = open();
+    let target = fx._dir.path().join("copy.sqlite");
+    let path = target.to_str().unwrap().to_string();
+    let texts = [
+        ("VACUUM INTO lower(?)".to_string(), vec![SqlValue::Text(path.clone())]),
+        (format!("VACUUM INTO trim('{path}')"), Vec::new()),
+        (format!(" -- a comment\n /* and one more */ ; vacuum main INTO trim('{path}')"), Vec::new()),
+    ];
+    for (text, params) in &texts {
+        let error = fx.refused(text, params);
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+        assert!(error.message.contains("VACUUM"), "{text}: {}", error.message);
+        assert!(!target.exists(), "{text} wrote the database to a file");
+    }
+}
+
+/// Final review of 3a, item 8: raw SQL reads no table of the auth crate (a name that starts with `_auth`, in each
+/// spelling); the other server tables stay readable (spec 15.2).
+#[test]
+fn a_read_of_a_table_of_the_auth_crate_is_refused() {
+    let fx = open();
+    fx.db.with_writer(|conn| conn.execute_batch("CREATE TABLE _auth_tokens (hash TEXT PRIMARY KEY, user TEXT)")).unwrap().unwrap();
+    for text in [
+        "SELECT hash FROM _auth_tokens",
+        "SELECT count(*) AS n FROM \"_AUTH_TOKENS\"",
+        "SELECT id FROM app_notes WHERE id IN (SELECT user FROM _auth_tokens)",
+    ] {
+        let error = fx.refused(text, &[]);
+        assert_eq!(error.code, "forbidden_sql", "{text}: {}", error.message);
+        assert!(error.message.to_ascii_lowercase().contains("_auth_tokens"), "{text}: {}", error.message);
+    }
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM _writes", &[]).len(), 1);
+}
+
+/// Final review of 3a, item 2: the layers of the connection (the guard of the auth tables of part 1c is one) stay
+/// after a raw statement, and they judge the raw statement too. The fence pushes and takes off only its own layer; it
+/// used to replace the authorizer of the connection and clear it at its drop.
+#[test]
+fn a_layer_of_the_connection_stays_after_a_raw_statement_and_judges_it() {
+    use rusqlite::hooks::AuthAction;
+    let fx = open();
+    fx.db
+        .with_writer(|conn| {
+            conn.execute_batch("CREATE TABLE secret (a TEXT)").unwrap();
+            ferrobase_data::authorizer::install(
+                conn,
+                vec![Box::new(|context: &rusqlite::hooks::AuthContext<'_>| match context.action {
+                    AuthAction::CreateTable { table_name } => Err(format!("the outer layer refuses the table {table_name}")),
+                    AuthAction::Read { table_name: "secret", .. } => Err("the outer layer refuses secret".to_string()),
+                    _ => Ok(()),
+                })],
+            );
+        })
+        .unwrap();
+    let create =
+        |table: &'static str| fx.db.with_writer(move |conn| conn.execute_batch(&format!("CREATE TABLE {table} (a)")).is_ok()).unwrap();
+    assert!(!create("z1"), "the outer layer refuses before a raw statement");
+    fx.rows("UPDATE app_notes SET title = ? WHERE id = ?", &[SqlValue::Text("two".into()), SqlValue::Text(test_id("n1"))]);
+    assert_eq!(fx.refused("SELECT 1 FROM nothing_here", &[]).code, "storage");
+    assert!(!create("z2"), "the outer layer still refuses after a raw write and a raw refusal");
+    // A write runs on the writer, whose layer this is (a read alone runs on a reader).
+    let error = fx.refused("UPDATE app_notes SET title = (SELECT a FROM secret)", &[]);
+    assert_eq!(error.code, "forbidden_sql", "{}", error.message);
+    assert!(error.message.contains("the outer layer refuses secret"), "{}", error.message);
+    assert!(!create("z3"), "the outer layer still refuses after its own refusal of a raw statement");
 }
 
 /// A delete with no `WHERE` (which SQLite can run with no row-by-row delete) is captured row by row.
@@ -872,16 +940,16 @@ fn a_delete_of_every_row_is_captured_row_by_row() {
 #[test]
 fn a_raw_write_that_leaves_a_row_that_its_schema_cannot_hold_is_refused() {
     let fx = open();
-    // `n2` has no line, so a change of its id breaks no relation.
     fx.db.write_as(&Authority::Full, vec![note("n2", "two")]).unwrap();
     let before = dump(&fx.db);
+    // An update of the id is refused before it runs (`an_update_of_the_id_is_refused_in_any_table`).
     for (text, field) in [
         ("INSERT INTO app_notes (id, title) VALUES ('not-a-ulid', 'x')", "id"),
         ("INSERT INTO app_notes (id, title) VALUES (lower(?), 'x')", "id"),
         ("INSERT INTO app_notes (id, title) VALUES (42, 'x')", "id"),
         ("UPDATE app_notes SET score = 1e999", "score"),
         ("UPDATE app_notes SET title = CAST(x'ff' AS TEXT)", "title"),
-        ("UPDATE app_notes SET id = 'bad' WHERE id = ?", "id"),
+        ("INSERT OR REPLACE INTO app_notes (id, title) VALUES ('bad', ?)", "id"),
     ] {
         let params: Vec<SqlValue> = if text.contains('?') { vec![SqlValue::Text(test_id("n2"))] } else { Vec::new() };
         let error = fx.refused(text, &params);

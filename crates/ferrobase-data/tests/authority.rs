@@ -451,6 +451,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ),
     ("connection::open_with_flags", Bound::Unruled("opens a raw connection (read only for the shape checks); not for serving clients")),
     ("connection::open_in_memory", Bound::Unruled("opens a scratch connection that holds no row of the app")),
+    (
+        "authorizer::install",
+        Bound::Unruled("sets the layers of the authorizer chain of a connection: it reads and writes no row, it can only refuse more"),
+    ),
     ("search::indexed_tables", Bound::NoRows),
     (
         "search::rebuild_index",
