@@ -3,7 +3,7 @@
 // event (the ready line, the exit of a command), never on a time.
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -34,6 +34,49 @@ function exampleApp(): string {
     return app
 }
 
+/** One mail of the capture file `<data>/captured-mail.jsonl` (1c spec section 15.1). */
+export interface CapturedMail {
+    to: string
+    kind: string
+    subject: string
+    text: string
+    link: string | null
+}
+
+/** The mails of the capture file `file`, the oldest first; none while the file is missing. */
+function capturedMails(file: string): CapturedMail[] {
+    if (!existsSync(file)) return []
+    return readFileSync(file, 'utf8')
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line) => JSON.parse(line) as CapturedMail)
+}
+
+/**
+ * The last mail to `to` (of `kind`, when given) in the capture file of the data directory `data`: at once, or when the
+ * server writes it. The wait is on the change events of the directory, never on a time.
+ */
+function lastMailIn(data: string, to: string, kind?: string): Promise<CapturedMail> {
+    const file = join(data, 'captured-mail.jsonl')
+    const find = () => capturedMails(file).filter((mail) => mail.to === to && (kind === undefined || mail.kind === kind)).at(-1)
+    return new Promise((resolveMail, rejectMail) => {
+        const watcher = watch(data)
+        const check = () => {
+            const mail = find()
+            if (mail === undefined) return
+            watcher.close()
+            resolveMail(mail)
+        }
+        watcher.on('change', check)
+        watcher.on('error', (error) => {
+            watcher.close()
+            rejectMail(error)
+        })
+        // After the watch starts: a mail written before it is found here, one written after it fires an event.
+        check()
+    })
+}
+
 /** The answer of a `--json` command of `ferrobase auth`. */
 export type CliAnswer = { ok: true; result: Record<string, unknown> } | { ok: false; error: { code: string; message: string } }
 
@@ -48,6 +91,13 @@ export interface AuthServer {
     createUser(name: string, role?: string): Promise<string>
     /** A new session of the user by `ferrobase auth token --user <id> --json`: its access token. */
     tokenFor(userId: string): Promise<string>
+    /**
+     * Invites a user named `name` (id `testId(name)`, email `<name>@example.test`) by
+     * `ferrobase auth create-user --invite --json`: the id, the invite token and its link (null with no template).
+     */
+    invite(name: string, role?: string): Promise<{ id: string; token: string; link: string | null }>
+    /** The last mail to `to` (of `kind`, when given), from `<data>/captured-mail.jsonl`: at once, or when it comes. */
+    lastMail(to: string, kind?: string): Promise<CapturedMail>
     /** Runs `ferrobase auth <args> --data <dir> --json` and gives its answer. */
     cli(args: readonly string[], stdin?: string): Promise<CliAnswer>
     /** Moves the server's clock by `ms` (`POST /api/auth/_test/clock`) and gives the new time. */
@@ -146,6 +196,17 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
             if (typeof result.accessToken !== 'string') throw new Error('ferrobase auth token gave no access token')
             return result.accessToken
         },
+        async invite(name, role = 'member') {
+            const id = testId(name)
+            const result = await ok(['create-user', '--email', `${name}@example.test`, '--role', role, '--id', id, '--name', name, '--invite'])
+            const invite = result.invite
+            if (typeof invite !== 'object' || invite === null || !('token' in invite) || typeof invite.token !== 'string') {
+                throw new Error('ferrobase auth create-user --invite gave no invite token')
+            }
+            const link = 'link' in invite && typeof invite.link === 'string' ? invite.link : null
+            return { id, token: invite.token, link }
+        },
+        lastMail: (to, kind) => lastMailIn(data, to, kind),
         cli,
         stderr: () => log.text(),
         untilStderr: (text) => log.until(text),

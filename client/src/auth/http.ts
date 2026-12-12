@@ -53,6 +53,25 @@ export interface AuthConfig {
     setupRequired: boolean
 }
 
+/** R19: what the accept page of an invite shows. */
+export interface InviteView {
+    email: string | null
+    name: string
+    signInWith: 'email' | 'username'
+    username: string | null
+    providers: { id: string; kind: string; name: string }[]
+}
+
+/** The body of R21: the first superuser. `id` is a ULID that the client makes (`newId()`). */
+export interface SetupArgs {
+    token: string
+    id: string
+    email: string
+    name: string
+    password: string
+    username?: string
+}
+
 /** The proof of R8: a password (later tasks add the other factors). */
 export interface ReauthProof {
     password: string

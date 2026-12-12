@@ -8,11 +8,13 @@
 
 import type { Connection } from '../connection.ts'
 import { FerrobaseError } from '../protocol.ts'
+import { type AccountHelpers, accountHelpers } from './account.ts'
 import {
     type AuthConfig,
     callRoute,
     errorCodeOf,
     type EventPage,
+    type InviteView,
     type PendingAnswer,
     type Proof,
     type ReauthProof,
@@ -20,6 +22,7 @@ import {
     type SessionAnswer,
     type SessionRow,
     type SessionView,
+    type SetupArgs,
     type SignedIn,
     type UserView,
 } from './http.ts'
@@ -32,6 +35,7 @@ export type {
     AuthConfig,
     EventPage,
     EventRow,
+    InviteView,
     PendingAnswer,
     Proof,
     ReauthProof,
@@ -39,9 +43,11 @@ export type {
     SessionKind,
     SessionRow,
     SessionView,
+    SetupArgs,
     SignedIn,
     UserView,
 } from './http.ts'
+export { tokenFromLocation } from './account.ts'
 export type { TokenReason } from './link.ts'
 export { REFRESH_LOCK } from './refresh.ts'
 export type { AuthState } from './state.ts'
@@ -149,7 +155,7 @@ export interface CreateAuthOptions {
     storageTimeoutMs?: number
 }
 
-export interface Auth {
+export interface Auth extends AccountHelpers {
     /** `unknown` until the first refresh answers, then `signedOut`, `pending` (a pending step) or `signedIn`. */
     readonly state: AuthState
     /** The user of the last session answer. */
@@ -542,6 +548,32 @@ export function createAuth(options: CreateAuthOptions): Auth {
         return sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } })).accessToken
     }
 
+    // Keeps the answer of a route that signs a user in (R2, R20, R21; a request that began at the generation `began`):
+    // a pending step, or a session. A sign-out (or another sign-in) that came while the request ran wins: the answer is
+    // dropped (review of Task 18).
+    async function signedInWith(answer: unknown, began: number): Promise<SignedIn> {
+        const dropped = () => new FerrobaseError('signed_out', 'A sign-out or another sign-in came while the sign-in ran')
+        if (began !== generation) throw dropped()
+        if (isObject(answer) && isObject(answer.pending)) {
+            const pending = answer.pending as unknown as PendingAnswer
+            store.update({ state: 'pending', pending })
+            return { pending }
+        }
+        const session = sessionAnswerOf(answer)
+        // A refresh or a `token` frame answer of the session before this one is dropped.
+        generation += 1
+        const mine = generation
+        await inOrder(async () => {
+            if (mine === generation) await plainStorage.set(signedOutKey, null)
+        })
+        if (mine !== generation) throw dropped()
+        markedSignedOut = false
+        if (!(await accept(session, mine))) throw dropped()
+        return { session }
+    }
+
+    const helpers = accountHelpers({ route, authed, signedInWith, generation: () => generation })
+
     const made: Auth = {
         get state() {
             return store.fields.state
@@ -628,28 +660,9 @@ export function createAuth(options: CreateAuthOptions): Auth {
         },
         async signIn(name, password) {
             const began = generation
-            const answer = await route({ method: 'POST', path: '/sign-in', body: { name, password } })
-            // A sign-out (or another sign-in) that came while the request ran wins: this answer is dropped (review of
-            // Task 18).
-            const dropped = () => new FerrobaseError('signed_out', 'A sign-out or another sign-in came while the sign-in ran')
-            if (began !== generation) throw dropped()
-            if (isObject(answer) && isObject(answer.pending)) {
-                const pending = answer.pending as unknown as PendingAnswer
-                store.update({ state: 'pending', pending })
-                return { pending }
-            }
-            const session = sessionAnswerOf(answer)
-            // A refresh or a `token` frame answer of the session before this one is dropped.
-            generation += 1
-            const mine = generation
-            await inOrder(async () => {
-                if (mine === generation) await plainStorage.set(signedOutKey, null)
-            })
-            if (mine !== generation) throw dropped()
-            markedSignedOut = false
-            if (!(await accept(session, mine))) throw dropped()
-            return { session }
+            return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
         },
+        ...helpers,
         async signOut() {
             const bearer = access?.token
             // The stored token is read with the server call, in the background: the local sign-out waits for no store

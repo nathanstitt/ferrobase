@@ -19,7 +19,15 @@ if [ -n "$(ls -A "$EMPTY")" ]; then
     echo "error: the PATH directory is not empty" >&2
     exit 1
 fi
-DATA="$(mktemp -d)"
+# FERROBASE_E2E_DATA (set by playwright.config.ts): the data directory has a path that the specs know, so that a spec
+# can run `ferrobase auth --data` against this server (e2e/invite.spec.ts). It is made new at each start.
+if [ -n "${FERROBASE_E2E_DATA:-}" ]; then
+    rm -rf "$FERROBASE_E2E_DATA"
+    mkdir -m 700 "$FERROBASE_E2E_DATA"
+    DATA="$FERROBASE_E2E_DATA"
+else
+    DATA="$(mktemp -d)"
+fi
 # The ruling after Task 20: the server and the CLI of the tests never use the real home. HOME and XDG_RUNTIME_DIR are
 # a directory of this run in /tmp (a short path, so that a control socket fits below it).
 TEST_HOME="$(mktemp -d /tmp/fbhome.XXXXXX)"
@@ -45,6 +53,9 @@ fi
 # Not `exec`: when the server stops, its exit status goes to stderr, which Playwright prints. A server that the kernel
 # kills at its start (a damaged binary) writes nothing itself, and "exited early" alone does not tell why.
 status=0
+# The invite link opens the example's invite page (e2e/invite.spec.ts). A mail template has the origin of the public
+# URL (1c spec 15.2).
+set -- --set "auth.urls.invite=http://127.0.0.1:$PORT/invite#token={token}" "$@"
 env -i HOME="$TEST_HOME" XDG_RUNTIME_DIR="$TEST_HOME/run" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --public-url "http://127.0.0.1:$PORT" "$@" || status=$?
 echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
 exit "$status"
