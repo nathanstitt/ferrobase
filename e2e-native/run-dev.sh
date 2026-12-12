@@ -129,7 +129,7 @@ echo "== the release binary"
 echo "== the debug binary's record"
 # The record of build-binaries.sh (lib/record.sh) must equal the record of the sources: the fingerprint and, on
 # Android, the files of the debug network overlay, which are no input of the fingerprint.
-RV=$(env PATH=/usr/bin:/bin "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM") \
+RV=$(env PATH=/usr/bin:/bin "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM" --configuration debug) \
     || fail_setup "cannot compute the fingerprint of the fixture"
 mkdir -p "$HERE/out"
 binary_record "$PLATFORM" "$RV" "$FIXTURE/e2e-network/debug" debug > "$HERE/out/run-dev-$PLATFORM.record" \

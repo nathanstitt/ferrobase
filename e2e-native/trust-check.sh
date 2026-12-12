@@ -14,8 +14,8 @@
 #
 # Usage (macOS; the caller's CARGO_HOME is used):
 #   env CARGO_HOME=... JAVA_HOME=<JDK 17> e2e-native/trust-check.sh ios
-#   env CARGO_HOME=... JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> FERROBASE_E2E_AVD=<AVD, no Play Store> \
-#       e2e-native/trust-check.sh android
+#   env CARGO_HOME=... JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> [FERROBASE_E2E_AVD=<AVD, no Play Store>] \
+#       e2e-native/trust-check.sh android      (default AVD: ferrobase_e2e_google_apis)
 # The CA is made by `dev --tls` in a temporary FERROBASE_DEV_CA_DIR, so the CA of the user is not touched.
 # Checks: the host with the CA (curl --cacert: 200) and with no trust store entry (curl: a certificate error); the
 # device before the install (`[fixture] dev-tls-failed`) and after it (`[fixture] dev-tls 200`).
@@ -29,6 +29,12 @@ case "$PLATFORM" in
 esac
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Android: the AVD of this check is `ferrobase_e2e_google_apis` (a google_apis system image, no Play Store: a Play Store
+# image refuses `adb root`, which this check needs). Make it once with
+#   sdkmanager --install "system-images;android-35;google_apis;arm64-v8a"
+#   avdmanager create avd -n ferrobase_e2e_google_apis -k "system-images;android-35;google_apis;arm64-v8a" -d medium_phone
+# FERROBASE_E2E_AVD names another AVD.
+export FERROBASE_E2E_AVD="${FERROBASE_E2E_AVD:-ferrobase_e2e_google_apis}"
 # shellcheck source=lib/lock.sh
 source "$HERE/lib/lock.sh"
 device_lock "$PLATFORM" "$@"
@@ -95,7 +101,7 @@ done
 [ -e "$DEBUG_BINARY" ] && [ -f "$DEBUG_BINARY.record" ] \
     || fail_setup "no debug binary $DEBUG_BINARY with its record: run e2e-native/build-binaries.sh $PLATFORM debug"
 (cd "$REPO" && cargo build --release -p ferrobase) || fail_setup "the build of target/release/ferrobase failed"
-RV=$(env PATH=/usr/bin:/bin "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM") \
+RV=$(env PATH=/usr/bin:/bin "$FB" fingerprint --app "$FIXTURE" --platform "$PLATFORM" --configuration debug) \
     || fail_setup "cannot compute the fingerprint of the fixture"
 mkdir -p "$HERE/out"
 binary_record "$PLATFORM" "$RV" "$FIXTURE/e2e-network/debug" debug > "$HERE/out/trust-check-$PLATFORM.record" \
