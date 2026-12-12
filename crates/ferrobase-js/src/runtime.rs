@@ -1175,7 +1175,8 @@ impl State {
     /// `[text, buffer]`: the JSON text of the outcome (`"ok": false` with `error` and `message` for a failure) and an
     /// `ArrayBuffer` of the result bytes, or `null`. It is synchronous: each operation is bounded by its input.
     fn subtle<'js>(&self, ctx: &Ctx<'js>, op: &str, json: &str, view: &Value<'js>) -> rquickjs::Result<rquickjs::Array<'js>> {
-        let data = self.bytes_of("subtle", ctx, view)?.unwrap_or_default();
+        // The buffer can be a key: it is overwritten when this call of the native ends.
+        let data = zeroize::Zeroizing::new(self.bytes_of("subtle", ctx, view)?.unwrap_or_default());
         let request: serde_json::Value =
             serde_json::from_str(json).map_err(|error| native_error("subtle", &format!("the request is not JSON: {error}")))?;
         let outcome = crate::web_crypto::run(&mut self.keys.borrow_mut(), op, &request, &data);

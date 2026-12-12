@@ -62,6 +62,8 @@ fn server(body: &str) -> Server {
         shared_call_memory_bytes: CALL_MEMORY,
         shared_thread_memory_bytes: 4 * CALL_MEMORY,
         after_calls: 4,
+        // Runtimes are reused across calls, so the tests of the key lifetime see a runtime that serves many calls.
+        idle_runtimes: 2,
         ..PoolSettings::default()
     };
     let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
@@ -503,4 +505,72 @@ fn generate_key_then_sign_and_verify_round_trips() {
             "missingLength": "OperationError",
         }))
     );
+}
+
+/// F1 (fix round 1, C1): a key lives as long as its `CryptoKey`, not as long as its runtime. 2000 calls, each with its own
+/// import, all succeed on runtimes that serve many calls (more than the old cap of 1024 keys for each runtime).
+#[test]
+fn many_calls_that_import_a_key_each_all_succeed_on_reused_runtimes() {
+    let server = server(
+        "jobs.define('f1', () => attempt(async () => {
+    const key = await subtle.importKey('raw', utf8('key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+    return (await subtle.sign('HMAC', key, utf8('x'))).byteLength
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let failures: Vec<String> = (0..2000)
+        .filter_map(|_| {
+            let got = match within_guard(&server.job(&runtime, "f1"), "f1") {
+                Ok(text) => text,
+                Err(error) => panic!("f1 failed: {error:?}"),
+            };
+            (got != r#"{"ok":32}"#).then_some(got)
+        })
+        .collect();
+    assert_eq!(failures.first(), None, "{} of 2000 calls failed", failures.len());
+}
+
+/// F2: a key that the script keeps in a module variable works in a later call, also after many other keys came and went
+/// (their slots are reused), and a forged object is not a key.
+#[test]
+fn a_kept_key_survives_the_churn_of_other_keys_and_a_forged_handle_reaches_nothing() {
+    let server = server(
+        "let kept
+let uses = 0
+jobs.define('f2', () => attempt(async () => {
+    const algorithm = { name: 'HMAC', hash: 'SHA-256' }
+    kept ??= await subtle.importKey('raw', utf8('Jefe'), algorithm, false, ['sign'])
+    uses++
+    for (let i = 0; i < 1100; i++) {
+        const other = await subtle.importKey('raw', utf8('other' + i), algorithm, false, ['sign'])
+        await subtle.sign('HMAC', other, utf8('x'))
+    }
+    const failure = async (work) => { try { await work(); return 'no error' } catch (e) { return e.name } }
+    const forged = Object.create(CryptoKey.prototype)
+    return {
+        mac: hex(await subtle.sign('HMAC', kept, utf8('what do ya want for nothing?'))),
+        uses,
+        forged: await failure(() => subtle.sign('HMAC', forged, utf8('x'))),
+        plain: await failure(() => subtle.sign('HMAC', { id: [0, 0] }, utf8('x'))),
+        array: await failure(() => subtle.sign('HMAC', [0, 0], utf8('x'))),
+    }
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let mut most_uses = 0;
+    for _ in 0..12 {
+        let got = match within_guard(&server.job(&runtime, "f2"), "f2") {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            Err(error) => panic!("f2 failed: {error:?}"),
+        };
+        let ok = &got["ok"];
+        assert_eq!(ok["mac"], "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "{got}");
+        for member in ["forged", "plain", "array"] {
+            assert_eq!(ok[member], "TypeError", "{member}: {got}");
+        }
+        most_uses = most_uses.max(ok["uses"].as_u64().unwrap());
+    }
+    assert!(most_uses > 1, "no runtime served two calls, so the kept key was not used in a later call");
 }

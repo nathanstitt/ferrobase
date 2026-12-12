@@ -6,6 +6,15 @@
 const subtleKeyIds = new WeakMapConstructor()
 let subtleConstructing = false
 
+// The life of a key in Rust is the life of its `CryptoKey`: when the engine frees the object, this cleanup frees the key
+// (its held value is the id, never the key object). A stale id does nothing in Rust.
+const subtleRegistry = new FinalizationRegistry((id) => {
+    try {
+        native.subtle('release', JSONStringify({ key: id }), undefined)
+    } catch {}
+})
+const subtleRegister = uncurry(FinalizationRegistry.prototype.register)
+
 /** The error of Rust's answer: a `TypeError`, or the `DOMException` of that name. */
 function subtleError(name, message) {
     return name === 'TypeError' ? new TypeErrorConstructor(message) : domException(message, name)
@@ -120,6 +129,7 @@ function subtleMakeKey(descriptor) {
     subtleConstructing = true
     const key = new CryptoKey(descriptor)
     WeakMapSet(subtleKeyIds, key, descriptor.id)
+    subtleRegister(subtleRegistry, key, descriptor.id)
     return key
 }
 
@@ -140,7 +150,7 @@ class SubtleCrypto {
         let bytes
         if (request.format === 'jwk') {
             if (keyData === null || typeof keyData !== 'object') throw new TypeErrorConstructor('the key data of a jwk must be an object')
-            request.jwk = { kty: keyData.kty, k: keyData.k, alg: keyData.alg, ext: keyData.ext, key_ops: keyData.key_ops }
+            request.jwk = { kty: keyData.kty, k: keyData.k, alg: keyData.alg, use: keyData.use, ext: keyData.ext, key_ops: keyData.key_ops }
         } else {
             bytes = subtleSource(keyData, 'the key data')
         }
@@ -203,7 +213,8 @@ function subtleSeal(op, algorithm, key, data) {
     const request = { alg: subtleAlgorithm(algorithm), key: subtleKeyId(key) }
     const iv = algorithm !== null && typeof algorithm === 'object' ? algorithm.iv : undefined
     const additional = algorithm !== null && typeof algorithm === 'object' ? algorithm.additionalData : undefined
-    const ivBytes = iv === undefined ? new Uint8ArrayConstructor(0) : subtleSource(iv, 'the iv')
+    if (iv === undefined) throw new TypeErrorConstructor('the iv of AES-GCM is required')
+    const ivBytes = subtleSource(iv, 'the iv')
     const aadBytes = additional === undefined ? new Uint8ArrayConstructor(0) : subtleSource(additional, 'the additionalData')
     request.ivlen = TypedArrayLength(ivBytes)
     request.aadlen = TypedArrayLength(aadBytes)

@@ -33,6 +33,7 @@ sha2.workspace = true
 hmac.workspace = true
 ed25519-dalek.workspace = true
 aes-gcm.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }

@@ -5,6 +5,11 @@
 //! bytes go out only through `exportKey` of an extractable key. Each rule of the standard (the algorithm, the usages, the
 //! extractable flag) is checked here, so a JS object that server code forges cannot skip one.
 //!
+//! The life of a key is the life of its `CryptoKey`: `subtle.js` registers each `CryptoKey` in a `FinalizationRegistry`,
+//! and its cleanup calls the operation `release`, which frees the slot and zeroizes the bytes. An id is `[slot,
+//! generation]`: a slot that is free again has a new generation, so a stale id never reaches another key. (An rquickjs
+//! `#[class]` that owns the key would need the `unsafe impl JsLifetime` of its derive, which ruling 38 does not allow.)
+//!
 //! The algorithms are the ones of ruling 16: SHA-1, SHA-256, SHA-384 and SHA-512 digests, HMAC, AES-GCM (128, 192 and 256
 //! bits, a 12-byte IV, a 128-bit tag) and Ed25519. Each other algorithm is a `NotSupportedError`. The compare of an HMAC
 //! and the check of a GCM tag are the constant-time ones of `hmac` (`verify_slice`) and `aes-gcm`; this module compares no
@@ -13,15 +18,16 @@
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Digest;
+use zeroize::Zeroize;
 
-/// The most keys that one runtime holds.
+/// The most live keys that one runtime holds (a key that its `CryptoKey` no longer holds is freed, so it does not count).
 const MAX_KEYS: usize = 1024;
-/// The most bytes of key material that one runtime holds, all keys together. The memory limit of the call does not see
-/// the table, so this bounds it.
+/// The most bytes of live key material that one runtime holds, all keys together. The memory limit of the call does not
+/// see the table, so this bounds it.
 const MAX_KEY_BYTES: usize = 4 * 1024 * 1024;
 /// The longest key that `generateKey` makes, in bytes.
 const MAX_GENERATED_BYTES: usize = 64 * 1024;
@@ -216,41 +222,99 @@ struct Key {
     usages: Vec<String>,
 }
 
-/// The keys of one runtime. It is dropped with the runtime.
+/// The bytes of a key are overwritten when its entry is freed or the runtime is dropped.
+impl Drop for Material {
+    fn drop(&mut self) {
+        match self {
+            Material::Hmac { secret, .. } | Material::Aes { secret } => secret.zeroize(),
+            Material::Ed25519Private { seed } => seed.zeroize(),
+            Material::Ed25519Public { .. } => {}
+        }
+    }
+}
+
+/// The id `[slot, generation]` in `request.key`.
+fn key_id(request: &Value) -> Option<(usize, u32)> {
+    let id = request.get("key")?.as_array().filter(|id| id.len() == 2)?;
+    Some((usize::try_from(id[0].as_u64()?).ok()?, u32::try_from(id[1].as_u64()?).ok()?))
+}
+
+/// One entry of the table. `generation` goes up each time that the entry is freed.
+#[derive(Default)]
+struct Slot {
+    generation: u32,
+    key: Option<Key>,
+}
+
+/// The live keys of one runtime, by `[slot, generation]`.
 #[derive(Default)]
 pub(crate) struct KeyTable {
-    keys: Vec<Key>,
+    slots: Vec<Slot>,
+    /// The slots that are free and may be used again.
+    free: Vec<usize>,
+    live: usize,
     bytes: usize,
 }
 
 impl KeyTable {
+    /// True when `count` more keys of `bytes` bytes together fit.
+    fn has_room(&self, count: usize, bytes: usize) -> bool {
+        self.live + count <= MAX_KEYS && self.bytes + bytes <= MAX_KEY_BYTES
+    }
+
     /// Adds a key; gives its descriptor for `CryptoKey`.
     fn insert(&mut self, material: Material, extractable: bool, usages: Vec<String>) -> Outcome<Value> {
         let size = material.size();
-        if self.keys.len() >= MAX_KEYS || self.bytes + size > MAX_KEY_BYTES {
-            return fail("OperationError", "this call holds too many keys");
+        if !self.has_room(1, size) {
+            return fail("OperationError", "this runtime holds too many live keys");
         }
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(Slot::default());
+            self.slots.len() - 1
+        });
+        let entry = &mut self.slots[slot];
         let descriptor = json!({
-            "id": self.keys.len(),
+            "id": [slot, entry.generation],
             "type": material.type_name(),
             "extractable": extractable,
             "algorithm": material.algorithm_json(),
             "usages": usages,
         });
+        entry.key = Some(Key { material, extractable, usages });
+        self.live += 1;
         self.bytes += size;
-        self.keys.push(Key { material, extractable, usages });
         Ok(descriptor)
+    }
+
+    /// Frees the key of the id `[slot, generation]` and zeroizes it. An id that is stale or was never given does nothing.
+    fn release(&mut self, id: (usize, u32)) {
+        let Some(slot) = self.slots.get_mut(id.0).filter(|slot| slot.generation == id.1) else {
+            return;
+        };
+        let Some(key) = slot.key.take() else {
+            return;
+        };
+        self.live -= 1;
+        self.bytes -= key.material.size();
+        // A slot whose generation cannot go up again is retired, so that no id of it can ever match a new key.
+        if let Some(next) = slot.generation.checked_add(1) {
+            slot.generation = next;
+            self.free.push(id.0);
+        }
+    }
+
+    /// The key of the id in `request.key`, a pair `[slot, generation]`. A stale or forged id is a `TypeError`.
+    fn lookup(&self, request: &Value) -> Outcome<&Key> {
+        key_id(request)
+            .and_then(|(slot, generation)| self.slots.get(slot).filter(|slot| slot.generation == generation))
+            .and_then(|slot| slot.key.as_ref())
+            .ok_or_else(|| Fail { name: "TypeError", message: "the key is not a CryptoKey of this runtime".to_string() })
     }
 
     /// The key that the request names, when it is of `algorithm` and has `usage`. A key of another algorithm, or without
     /// the usage, is an `InvalidAccessError`.
     fn key_for(&self, request: &Value, algorithm: Algorithm, usage: &str) -> Outcome<&Key> {
-        let key = request
-            .get("key")
-            .and_then(Value::as_u64)
-            .and_then(|id| usize::try_from(id).ok())
-            .and_then(|id| self.keys.get(id))
-            .ok_or_else(|| Fail { name: "TypeError", message: "the key is not a CryptoKey of this call".to_string() })?;
+        let key = self.lookup(request)?;
         if key.material.algorithm() != algorithm {
             return fail("InvalidAccessError", format!("the key is not a {} key", algorithm.name()));
         }
@@ -297,6 +361,7 @@ pub(crate) fn run(table: &mut KeyTable, op: &str, request: &Value, data: &[u8]) 
         "verify" => verify(table, request, data),
         "encrypt" => encrypt(table, request, data, true),
         "decrypt" => encrypt(table, request, data, false),
+        "release" => release(table, request),
         _ => fail("NotSupportedError", format!("the operation {op} is not supported")),
     }
 }
@@ -433,6 +498,10 @@ fn jwk_secret(request: &Value, algorithm: Algorithm, alg: &Value, extractable: b
             return Err(data_error("the alg of the JWK does not match the algorithm"));
         }
     }
+    let wanted_use = if algorithm == Algorithm::Hmac { "sig" } else { "enc" };
+    if jwk.get("use").is_some_and(|usage| usage.as_str() != Some(wanted_use)) {
+        return Err(data_error("the use of the JWK does not match the algorithm"));
+    }
     if extractable && jwk.get("ext").is_some_and(|ext| ext.as_bool() == Some(false)) {
         return Err(data_error("the JWK says ext false but the key is to be extractable"));
     }
@@ -442,12 +511,7 @@ fn jwk_secret(request: &Value, algorithm: Algorithm, alg: &Value, extractable: b
 
 fn export_key(table: &KeyTable, request: &Value) -> Outcome<Reply> {
     let format = text(request, "format")?;
-    let key = request
-        .get("key")
-        .and_then(Value::as_u64)
-        .and_then(|id| usize::try_from(id).ok())
-        .and_then(|id| table.keys.get(id))
-        .ok_or_else(|| Fail { name: "TypeError", message: "the key is not a CryptoKey of this call".to_string() })?;
+    let key = table.lookup(request)?;
     if !key.extractable {
         return fail("InvalidAccessError", "the key is not extractable");
     }
@@ -461,6 +525,14 @@ fn export_key(table: &KeyTable, request: &Value) -> Outcome<Reply> {
             fail("NotSupportedError", format!("the format {format} is not supported for a {} key", material.algorithm().name()))
         }
     }
+}
+
+/// Frees the key of a `CryptoKey` that JS collected. It never fails: a stale id does nothing.
+fn release(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
+    if let Some(id) = key_id(request) {
+        table.release(id);
+    }
+    Ok(Reply::json(json!({})))
 }
 
 fn jwk_json(secret: &[u8], alg: &str, key: &Key) -> Value {
@@ -503,6 +575,10 @@ fn generate_key(table: &mut KeyTable, request: &Value) -> Outcome<Reply> {
             if private_usages.is_empty() {
                 return fail("SyntaxError", "an Ed25519 key pair needs the usage sign");
             }
+            // Both keys or none: a private key whose public key did not fit would stay with no `CryptoKey` to free it.
+            if !table.has_room(2, 64) {
+                return fail("OperationError", "this runtime holds too many live keys");
+            }
             let private = table.insert(Material::Ed25519Private { seed }, extractable, private_usages)?;
             let public = table.insert(Material::Ed25519Public { point: point_of(&seed) }, true, public_usages)?;
             Ok(Reply::json(json!({ "keyPair": { "publicKey": public, "privateKey": private } })))
@@ -532,7 +608,7 @@ fn verify(table: &KeyTable, request: &Value, data: &[u8]) -> Outcome<Reply> {
     let valid = match &key.material {
         Material::Hmac { hash, secret } => hash.hmac(secret, message, Some(signature))?.first() == Some(&1),
         Material::Ed25519Public { point } => match (VerifyingKey::from_bytes(point), Signature::from_slice(signature)) {
-            (Ok(public), Ok(signature)) => public.verify(message, &signature).is_ok(),
+            (Ok(public), Ok(signature)) => public.verify_strict(message, &signature).is_ok(),
             _ => false,
         },
         _ => return not_supported(algorithm.name()),
@@ -621,7 +697,44 @@ fn base64url_decode(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, base64url_encode};
+    use super::{KeyTable, MAX_KEYS, Material, base64url_decode, base64url_encode};
+    use serde_json::{Value, json};
+
+    fn aes(table: &mut KeyTable) -> Value {
+        let usages = vec!["encrypt".to_string()];
+        table.insert(Material::Aes { secret: vec![7; 16] }, false, usages).unwrap()["id"].clone()
+    }
+
+    /// A freed slot is used again with a new generation: the old id reaches nothing, also not the new key.
+    #[test]
+    fn a_stale_id_never_reaches_the_key_that_reuses_its_slot() {
+        let mut table = KeyTable::default();
+        let old = aes(&mut table);
+        assert!(table.lookup(&json!({ "key": old })).is_ok());
+        table.release((0, 0));
+        assert!(table.lookup(&json!({ "key": old })).is_err());
+        let new = aes(&mut table);
+        assert_eq!(new, json!([0, 1]));
+        assert!(table.lookup(&json!({ "key": old })).is_err());
+        assert!(table.lookup(&json!({ "key": new })).is_ok());
+        table.release((0, 0));
+        assert!(table.lookup(&json!({ "key": new })).is_ok(), "a release with a stale id freed a live key");
+        for forged in [json!([0]), json!([0, 0, 0]), json!(0), json!([-1, 1]), json!([5, 0]), json!("0,1")] {
+            assert!(table.lookup(&json!({ "key": forged })).is_err(), "{forged}");
+        }
+    }
+
+    /// The cap counts live keys: freed keys make room.
+    #[test]
+    fn freed_keys_make_room_under_the_cap() {
+        let mut table = KeyTable::default();
+        for _ in 0..MAX_KEYS {
+            aes(&mut table);
+        }
+        assert!(table.insert(Material::Aes { secret: vec![7; 16] }, false, vec![]).is_err());
+        table.release((3, 0));
+        assert_eq!(aes(&mut table), json!([3, 1]));
+    }
 
     #[test]
     fn base64url_round_trips_and_refuses_bad_text() {
