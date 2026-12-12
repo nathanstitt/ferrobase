@@ -65,6 +65,12 @@ pub struct Harness {
     /// The port of the second ("LAN") listener of a test that set `options.lan`.
     pub lan_port: Option<u16>,
     lan_server: Option<JoinHandle<()>>,
+    /// The port of the HTTPS listener of a test that started with [`Harness::start_on_tls`].
+    pub tls_port: Option<u16>,
+    tls_server: Option<JoinHandle<()>>,
+    /// The port of the HTTPS twin of the "LAN" listener (with `options.lan` and TLS).
+    pub lan_tls_port: Option<u16>,
+    lan_tls_server: Option<JoinHandle<()>>,
     sockets: std::sync::atomic::AtomicU64,
 }
 
@@ -344,6 +350,7 @@ impl Harness {
             native: Vec::new(),
             lan: None,
             lan_port: None,
+            tls: None,
         }
     }
 
@@ -420,6 +427,18 @@ impl Harness {
 
     /// A session on the app `app` (made already) and the data directory `data`.
     pub async fn start_on(app: &Path, data: &Path, dirs: Vec<tempfile::TempDir>, edit: impl FnOnce(&mut SessionOptions)) -> Harness {
+        Harness::start_on_tls(app, data, dirs, None, edit).await
+    }
+
+    /// As [`Harness::start_on`]; with `tls` (the CA certificate as PEM, and a server certificate), an HTTPS listener on
+    /// another loopback port with the lists of the loopback listener and its own port, as `ferrobase dev --tls` binds.
+    pub async fn start_on_tls(
+        app: &Path,
+        data: &Path,
+        dirs: Vec<tempfile::TempDir>,
+        tls: Option<(String, ferrobase::dev::ca::ServerCertificate)>,
+        edit: impl FnOnce(&mut SessionOptions),
+    ) -> Harness {
         let app = app.canonicalize().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -434,9 +453,36 @@ impl Harness {
         let lan_port = lan_listener.as_ref().map(|tcp| tcp.local_addr().unwrap().port());
         options.lan_port = lan_port;
         let lan_lists = options.lan.as_ref().zip(lan_port).map(|(lan, port)| lan.lists(port));
+        let (tls_listener, certificate) = match tls {
+            Some((ca_pem, certificate)) => {
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let tls_port = tcp.local_addr().unwrap().port();
+                options.tls = Some(ferrobase::dev::session::SessionTls { port: tls_port, ca_pem });
+                (Some(tcp), Some(certificate))
+            }
+            None => (None, None),
+        };
+        let tls_port = options.tls.as_ref().map(|tls| tls.port);
+        let lan = options.lan.clone();
         let (sender, source) = ChannelSource::new();
         let session = DevSession::start(options, Box::new(source)).await.unwrap();
         let lan_server = lan_listener.zip(lan_lists).map(|(tcp, lists)| session.serve_on(tcp, lists));
+        let config = certificate.map(|certificate| ferrobase::dev::tls::server_config(certificate).unwrap());
+        let tls_server = tls_listener.zip(config.clone()).map(|(tcp, config)| {
+            let lists = session.loopback_lists_on(tcp.local_addr().unwrap().port());
+            session.serve_tls_on(ferrobase::dev::tls::TlsListener::with_config(tcp, config), lists)
+        });
+        // With `options.lan` too, the HTTPS twin of the "LAN" listener: a third loopback port with the LAN lists.
+        let mut lan_tls_port = None;
+        let lan_tls_server = match (config, &lan) {
+            (Some(config), Some(lan)) => {
+                let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = tcp.local_addr().unwrap().port();
+                lan_tls_port = Some(port);
+                Some(session.serve_tls_on(ferrobase::dev::tls::TlsListener::with_config(tcp, config), lan.lists(port)))
+            }
+            _ => None,
+        };
         let events = session.events();
         let clients = session.clients();
         let turns = session.turns();
@@ -483,6 +529,10 @@ impl Harness {
             server,
             lan_port,
             lan_server,
+            tls_port,
+            tls_server,
+            lan_tls_port,
+            lan_tls_server,
             sockets: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -493,8 +543,8 @@ impl Harness {
         let run = self.run.take().unwrap();
         tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
         self.server.abort();
-        if let Some(lan_server) = &self.lan_server {
-            lan_server.abort();
+        for extra in self.lan_server.iter().chain(&self.tls_server).chain(&self.lan_tls_server) {
+            extra.abort();
         }
         std::mem::take(&mut self.dirs)
     }
@@ -606,6 +656,18 @@ impl Harness {
             .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
             .collect();
         (status, headers)
+    }
+
+    /// The status and the whole answer (head and body) of a request of the text `head` on the loopback listener.
+    pub async fn raw_text(&self, head: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        stream.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        tokio::time::timeout(HANG_GUARD, stream.read_to_end(&mut answer)).await.expect("no answer within the hang guard").unwrap();
+        let text = String::from_utf8_lossy(&answer).to_string();
+        let status = text.split(' ').nth(1).unwrap_or_else(|| panic!("no status: {text:?}")).parse().unwrap();
+        (status, text)
     }
 
     /// The session id and the build number of the page that `GET /` gives.

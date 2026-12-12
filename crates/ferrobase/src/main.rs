@@ -282,6 +282,14 @@ struct DevRunArgs {
     /// most 16. Only with a LAN address.
     #[arg(long, value_name = "IP")]
     device: Vec<String>,
+    /// Also serve HTTPS and WSS, beside each HTTP listener, with a certificate of the development CA of this user (made
+    /// on first use). A phone or a browser trusts the CA after `ferrobase dev trust`, or after it installs the CA from
+    /// the caUrl of the ready line. A debug binary still loads its bundle over HTTP.
+    #[arg(long)]
+    tls: bool,
+    /// The port of each HTTPS listener (0 is a free port). Only with --tls.
+    #[arg(long, value_name = "N", requires = "tls")]
+    tls_port: Option<u16>,
     /// Lets `--lan` start with `--insecure-dev-auth`, for the in-process tests of the LAN listener. This flag exists only
     /// in a build with the feature `test-support`: a release build has no such flag (CI checks `dev --help` and the
     /// usage error of the flag on each target).
@@ -727,7 +735,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
             })
         }
         Command::Dev { command: None, run } => {
-            let DevRunArgs { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native, .. } = run;
+            let DevRunArgs { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native, tls, tls_port, .. } = run;
             if !insecure_dev_auth {
                 bail!(NO_AUTHENTICATION);
             }
@@ -741,6 +749,7 @@ async fn run(command: Command, lan: Option<ferrobase::dev::lan::Lan>) -> anyhow:
                 watch_poll,
                 native,
                 lan,
+                tls: tls.then(|| tls_port.unwrap_or(ferrobase::dev::tls::DEFAULT_TLS_PORT)),
                 settings: ferrobase::Settings::default(),
             };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).

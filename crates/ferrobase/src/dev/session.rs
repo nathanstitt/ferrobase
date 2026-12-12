@@ -90,6 +90,17 @@ pub struct SessionOptions {
     /// of the hub name this port for the LAN address. `None`: the port of the loopback listener.
     #[cfg(feature = "test-support")]
     pub lan_port: Option<u16>,
+    /// The HTTPS listeners of `--tls` (spec 14 of 5e), or none. The caller binds them before the start.
+    pub tls: Option<SessionTls>,
+}
+
+/// The HTTPS listeners of a session (`--tls`): one beside each HTTP listener, on one port.
+#[derive(Debug, Clone)]
+pub struct SessionTls {
+    /// The port of each HTTPS listener (bound already, so never 0).
+    pub port: u16,
+    /// The certificate of the development CA, as PEM text (never the key): the answer of [`super::tls::CA_PATH`].
+    pub ca_pem: String,
 }
 
 /// The threads of the backend of one session (rulings after Task 29): a start or a stop of a backend whose future a stop
@@ -649,6 +660,8 @@ struct Shared {
     lazy: mpsc::Sender<LazyRequest>,
     /// The native engines and the stock React Native paths (5e).
     native: NativeRoutes,
+    /// The CA certificate (PEM) of `--tls`; `None`: [`super::tls::CA_PATH`] is 404.
+    ca_pem: Option<Arc<str>>,
 }
 
 /// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
@@ -753,6 +766,10 @@ pub struct DevSession {
     port: u16,
     /// The URL of the LAN listener, for the `ready` event.
     lan_url: Option<String>,
+    /// The port of the HTTPS listeners (`--tls`), for the `ready` event.
+    tls_port: Option<u16>,
+    /// The host of the LAN listener (an IP literal, in brackets for IPv6), for the HTTPS address of the LAN.
+    lan_host: Option<String>,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
@@ -949,6 +966,7 @@ impl DevSession {
             lan,
             #[cfg(feature = "test-support")]
             lan_port,
+            tls,
         } = options;
         #[cfg(not(feature = "test-support"))]
         let lan_port = None::<u16>;
@@ -969,7 +987,12 @@ impl DevSession {
         // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
         // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
         let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port.unwrap_or(port)));
-        let listeners: Vec<Lists> = std::iter::once(lists.clone()).chain(lan_lists.clone()).collect();
+        // The HTTPS listeners have the lists of their HTTP twins with the TLS port (spec 13 of 5e).
+        let tls_lists = tls.iter().flat_map(|tls| {
+            let loopback = Lists { port: tls.port, ..lists.clone() };
+            std::iter::once(loopback).chain(lan.as_ref().map(|lan| lan.lists(tls.port)))
+        });
+        let listeners: Vec<Lists> = std::iter::once(lists.clone()).chain(lan_lists.clone()).chain(tls_lists).collect();
         settings.sync.allowed_origins = guard::sync_origins_of(&listeners)
             .iter()
             .map(|origin| AllowedOrigin::parse(origin).with_context(|| format!("the sync origin {origin}")))
@@ -1021,6 +1044,7 @@ impl DevSession {
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             lazy,
             native,
+            ca_pem: tls.as_ref().map(|tls| Arc::from(tls.ca_pem.as_str())),
         };
         let mut dev = DevSession {
             app,
@@ -1066,6 +1090,8 @@ impl DevSession {
             natives: NativeSide::default(),
             port,
             lan_url: lan_lists.as_ref().and_then(|lists| lists.hosts.first().map(|host| format!("http://{host}:{}", lists.port))),
+            tls_port: tls.as_ref().map(|tls| tls.port),
+            lan_host: lan_lists.as_ref().and_then(|lists| lists.hosts.first().cloned()),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -1238,6 +1264,16 @@ impl DevSession {
             )
             .route("/__ferrobase/dev/client.js", get(shell))
             .route(
+                super::tls::CA_PATH,
+                get({
+                    let ca_pem = shared.ca_pem.clone();
+                    move || {
+                        let ca_pem = ca_pem.clone();
+                        async move { ca_certificate(ca_pem.as_deref()) }
+                    }
+                }),
+            )
+            .route(
                 "/__ferrobase/dev/lazy",
                 get({
                     let lazy = shared.lazy.clone();
@@ -1297,6 +1333,22 @@ impl DevSession {
         })
     }
 
+    /// The lists of the loopback listener with the port `port`: the lists of its HTTPS twin (spec 13 of 5e).
+    #[must_use]
+    pub fn loopback_lists_on(&self, port: u16) -> Lists {
+        Lists { port, ..(*self.shared.lists).clone() }
+    }
+
+    /// Serves the router of `lists` on the HTTPS listener `listener` (a test hook).
+    #[cfg(feature = "test-support")]
+    pub fn serve_tls_on(&self, listener: super::tls::TlsListener, lists: Lists) -> tokio::task::JoinHandle<()> {
+        let router = self.router_for(lists);
+        let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        })
+    }
+
     /// The `ready` event for the address `url`.
     #[must_use]
     pub fn ready(&self, url: &str) -> Event {
@@ -1310,8 +1362,8 @@ impl DevSession {
             native: self.native_ready(),
             addresses: self.addresses(),
             lan_url: self.lan_url.clone(),
-            tls_url: None,
-            ca_url: None,
+            tls_url: self.tls_port.map(|port| format!("https://127.0.0.1:{port}")),
+            ca_url: self.tls_port.map(|_| format!("{url}{}", super::tls::CA_PATH)),
         }
     }
 
@@ -1332,6 +1384,13 @@ impl DevSession {
         }
         if let Some(url) = &self.lan_url {
             addresses.push(Address { target: "lan", url: url.clone() });
+        }
+        // The HTTPS twins (spec 14 of 5e): the loopback one and the LAN one.
+        if let Some(tls_port) = self.tls_port {
+            addresses.push(Address { target: "tls", url: format!("https://127.0.0.1:{tls_port}") });
+            if let Some(host) = &self.lan_host {
+                addresses.push(Address { target: "lan-tls", url: format!("https://{host}:{tls_port}") });
+            }
         }
         addresses
     }
@@ -2299,6 +2358,22 @@ async fn shell() -> Response {
         DEV_SHELL,
     )
         .into_response()
+}
+
+/// `GET /__ferrobase/dev/ca.pem`: the certificate of the development CA (never its key) with `--tls`, else 404. A
+/// phone installs it by hand from this URL (spec 14 of 5e).
+fn ca_certificate(ca_pem: Option<&str>) -> Response {
+    match ca_pem {
+        Some(pem) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/x-pem-file")),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            ],
+            pem.to_string(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// The answer of the lazy path for a route that did not compile (Task 26). The page has the `error` frame (the overlay

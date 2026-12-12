@@ -868,3 +868,77 @@ fn dev_with_no_subcommand_still_needs_app_and_data() {
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("--app") && stderr.contains("--data"), "{stderr}");
 }
+
+#[test]
+fn tls_port_with_no_tls_is_a_usage_error() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.args(["--tls-port", "9443"]);
+    let output = finished(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--tls-port") && stderr.contains("--tls"), "{stderr}");
+    assert!(output.stdout.is_empty(), "a server started: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+/// `ferrobase dev --tls --tls-port 0` of `app` on `data`, with the CA in `ca`.
+fn tls_dev(app: &Path, data: &Path, ca: &Path) -> DevServer {
+    let mut command = dev_command(app, data);
+    command.args(["--tls", "--tls-port", "0"]).env("FERROBASE_DEV_CA_DIR", ca);
+    start_dev_command(command)
+}
+
+/// The status and the whole answer of a GET of `path` over TLS to `port`, with the CA of `ca_pem` as the only root.
+fn https_get(ca_pem: &str, port: u16, path: &str) -> (u16, String) {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(ca_pem.as_bytes()).unwrap()).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(ferrobase::dev::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let connection = rustls::ClientConnection::new(std::sync::Arc::new(config), name).unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    // A close with no close_notify is an error after the answer; the bytes before it are the answer.
+    let _ = stream.read_to_end(&mut answer);
+    let text = String::from_utf8_lossy(&answer).to_string();
+    let status = text.split(' ').nth(1).unwrap_or_else(|| panic!("no status: {text:?}")).parse().unwrap();
+    (status, text)
+}
+
+#[test]
+fn the_ready_line_has_the_tls_url_and_the_ca_url() {
+    let (_dir, app, data) = dev_copy();
+    let ca = tempfile::tempdir().unwrap();
+    let server = tls_dev(&app, &data, &ca.path().join("ca"));
+    let ready = &server.ready;
+    let tls_url = ready["tlsUrl"].as_str().unwrap_or_else(|| panic!("no tlsUrl: {ready}"));
+    assert!(tls_url.starts_with("https://127.0.0.1:"), "{ready}");
+    assert_eq!(ready["caUrl"], json!(format!("{}/__ferrobase/dev/ca.pem", server.url)), "{ready}");
+    assert!(ready["addresses"].as_array().unwrap().contains(&json!({"target": "tls", "url": tls_url})), "{ready}");
+    let (status, body) = raw(server.port(), &get_head(server.port(), "/__ferrobase/dev/ca.pem"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, std::fs::read_to_string(ca.path().join("ca/ca.pem")).unwrap());
+}
+
+#[test]
+fn tls_port_0_takes_a_free_port() {
+    let (_dir, app, data) = dev_copy();
+    let ca = tempfile::tempdir().unwrap();
+    let server = tls_dev(&app, &data, &ca.path().join("ca"));
+    let tls_url = server.ready["tlsUrl"].as_str().unwrap_or_else(|| panic!("no tlsUrl: {}", server.ready)).to_string();
+    let port: u16 = tls_url.rsplit(':').next().unwrap().parse().unwrap();
+    assert_ne!(port, 0);
+    assert_ne!(port, server.port());
+    let pem = std::fs::read_to_string(ca.path().join("ca/ca.pem")).unwrap();
+    // The dev fixture has no native engine, so `/status` is 404: the page is the check.
+    let (status, text) = https_get(&pem, port, "/");
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("name=\"ferrobase-dev\""), "{text}");
+}

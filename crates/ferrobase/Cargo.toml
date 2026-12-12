@@ -49,6 +49,9 @@ time.workspace = true
 # The read of the development CA: its end date and its public key (the version that `rcgen` uses; the tests also read
 # the extensions of a certificate with it).
 x509-parser.workspace = true
+# The HTTPS listener of `dev --tls` (`dev/tls.rs`): TLS 1.2 and 1.3 with the provider `ring`.
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 # The peak resident size of the process for `ferrobase build` (`resource`), and the user id that owns the directory of
 # the development CA (`user`): safe wrappers of `getrusage` and `getuid`, so that the workspace's
