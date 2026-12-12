@@ -918,6 +918,10 @@ fn with_session(
 
 /// The text of the answer to a request: a JSON object with one key that names the kind of the reply.
 pub(crate) fn reply_text(reply: &TxReply) -> String {
+    // A page of KV rows is written straight from the rows, with no copy of them in a `Value` tree.
+    if let TxReply::Kv(KvAnswer::Keys { rows, more }) = reply {
+        return keys_text(rows, *more);
+    }
     let value = match reply {
         TxReply::Record(record) => record.as_ref().map_or(Ok(Value::Null), serde_json::to_value).map(|record| json!({ "record": record })),
         TxReply::Records(records) => serde_json::to_value(records).map(|records| json!({ "records": records })),
@@ -942,8 +946,31 @@ fn kv_answer(answer: &KvAnswer) -> Value {
         KvAnswer::Value(value) => json!({ "value": value }),
         KvAnswer::Set(done) => json!({ "set": done }),
         KvAnswer::Deleted(done) => json!({ "deleted": done }),
-        KvAnswer::Keys(rows) => json!({ "keys": rows.iter().map(|(key, value)| json!([key, value])).collect::<Vec<Value>>() }),
+        KvAnswer::Keys { rows, more } => json!({ "keys": rows, "more": more }),
     }
+}
+
+/// The answer text of a page of KV rows: `{"keys":[[key,value],…],"more":bool}`; each value is JSON text, so it is a string here.
+fn keys_text(rows: &[(String, String)], more: bool) -> String {
+    let mut text = String::from("{\"keys\":[");
+    for (place, (key, value)) in rows.iter().enumerate() {
+        if place > 0 {
+            text.push(',');
+        }
+        text.push('[');
+        for (part, item) in [key, value].into_iter().enumerate() {
+            if part > 0 {
+                text.push(',');
+            }
+            match serde_json::to_string(item) {
+                Ok(item) => text.push_str(&item),
+                Err(cause) => return error_text(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))),
+            }
+        }
+        text.push(']');
+    }
+    text.push_str(if more { "],\"more\":true}" } else { "],\"more\":false}" });
+    text
 }
 
 /// The answer text of a refusal.

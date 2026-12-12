@@ -250,12 +250,16 @@ declare module 'ferrobase:server' {
         set(key: string, value: unknown, options?: { readonly ttl?: number; readonly ifAbsent?: boolean }): Promise<boolean>
         /** Deletes the row of `key`; true when a live row was deleted. */
         delete(key: string): Promise<boolean>
-        /** The live rows whose key starts with `prefix` and sorts after `after`, in key order; `limit` is 1 to 1,000 (the default). */
+        /**
+         * A page of the live rows whose key starts with `prefix` and sorts after `after`, in key order; `limit` is 1 to 1,000
+         * (the default). A page stops once its keys and values hold 4 MiB (it has at least one row): then, or when `limit`
+         * ended it with rows left, `more` is true and `cursor` (the last key) is the `after` of the next page.
+         */
         list<T = unknown>(options?: {
             readonly prefix?: string
             readonly after?: string
             readonly limit?: number
-        }): Promise<{ key: string; value: T }[]>
+        }): Promise<{ key: string; value: T }[] & { readonly more: boolean; readonly cursor: string | null }>
     }
 
     /** The database with full authority. */

@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{
-    CollectionName, Database, DbError, HookTable, KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_TTL_MS, MAX_KV_VALUE_BYTES,
-    Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, User, test_id,
+    CollectionName, Database, DbError, HookTable, KvAnswer, KvOp, MAX_KV_KEY_BYTES, MAX_KV_LIST, MAX_KV_LIST_BYTES, MAX_KV_TTL_MS,
+    MAX_KV_VALUE_BYTES, Options, Origin, PackageName, QueryError, Schema, TestClock, TxHandle, TxReply, TxRequest, User, test_id,
 };
 use scripted::Scripted;
 
@@ -85,7 +85,7 @@ impl Fx {
 
     fn keys(&self, op: KvOp) -> Vec<String> {
         match self.kv(op) {
-            KvAnswer::Keys(rows) => rows.into_iter().map(|(key, _)| key).collect(),
+            KvAnswer::Keys { rows, .. } => rows.into_iter().map(|(key, _)| key).collect(),
             other => panic!("a list gave {other:?}"),
         }
     }
@@ -107,6 +107,10 @@ impl Fx {
     fn begin(&self) -> TxHandle {
         self.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
     }
+}
+
+fn page(rows: &[(&str, &str)], more: bool) -> KvAnswer {
+    KvAnswer::Keys { rows: rows.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(), more }
 }
 
 fn tx_kv(tx: &TxHandle, op: KvOp) -> KvAnswer {
@@ -185,7 +189,7 @@ fn list_gives_keys_with_the_prefix_in_order_after_the_cursor_and_skips_expired_r
     assert_eq!(fx.keys(list("\u{10FFFF}", None, 100)), Vec::<String>::new());
     assert_eq!(fx.keys(list("a", Some("zzz"), 100)), Vec::<String>::new());
     // The values come with the keys.
-    assert_eq!(fx.kv(list("b", None, 10)), KvAnswer::Keys(vec![("b1".to_string(), "1".to_string())]));
+    assert_eq!(fx.kv(list("b", None, 10)), page(&[("b1", "1")], false));
 }
 
 #[test]
@@ -357,11 +361,8 @@ fn the_rows_of_one_package_are_not_seen_by_another() {
     assert_eq!(fx.kv(get("beta", "shared")), KvAnswer::Value(Some("2".into())));
     assert_eq!(fx.kv(get("alpha", "only-beta")), KvAnswer::Value(None));
     let list_of = |package: &str| KvOp::List { package: package.into(), prefix: String::new(), after: None, limit: 10 };
-    assert_eq!(fx.kv(list_of("alpha")), KvAnswer::Keys(vec![("shared".to_string(), "1".to_string())]));
-    assert_eq!(
-        fx.kv(list_of("beta")),
-        KvAnswer::Keys(vec![("only-beta".to_string(), "3".to_string()), ("shared".to_string(), "2".to_string())])
-    );
+    assert_eq!(fx.kv(list_of("alpha")), page(&[("shared", "1")], false));
+    assert_eq!(fx.kv(list_of("beta")), page(&[("only-beta", "3"), ("shared", "2")], false));
     // A delete and an if-absent set of one package leave the other's row.
     assert_eq!(fx.kv(KvOp::Delete { package: "alpha".into(), key: "only-beta".into() }), KvAnswer::Deleted(false));
     assert_eq!(
@@ -372,10 +373,7 @@ fn the_rows_of_one_package_are_not_seen_by_another() {
     // The same inside a transaction.
     let tx = fx.begin();
     assert_eq!(tx_kv(&tx, get("alpha", "shared")), KvAnswer::Value(Some("1".into())));
-    assert_eq!(
-        tx_kv(&tx, list_of("alpha")),
-        KvAnswer::Keys(vec![("only-beta".to_string(), "9".to_string()), ("shared".to_string(), "1".to_string())])
-    );
+    assert_eq!(tx_kv(&tx, list_of("alpha")), page(&[("only-beta", "9"), ("shared", "1")], false));
 }
 
 #[test]
@@ -384,12 +382,79 @@ fn no_client_frame_reads_kv() {
     fx.kv(set("app", "k", "1"));
     let alice = User { id: test_id("alice").into(), role: "member".into() };
     // The name of the table is not a collection, in any form that a `sub` can carry.
-    for name in ["_kv", "app/_kv", "kv", "app/kv"] {
-        // A text that is not even a collection name never reaches the database.
+    // A name with a leading underscore is not a collection name at all, so no frame can carry it.
+    for name in ["_kv", "app/_kv"] {
+        assert!(CollectionName::parse(name).is_err(), "{name} parses");
+    }
+    for name in ["kv", "app/kv"] {
         let Ok(collection) = CollectionName::parse(name) else { continue };
         match fx.db.query(&alice, &collection, None) {
             Err(QueryError::UnknownCollection(unknown)) => assert_eq!(unknown, collection),
             other => panic!("{name}: expected unknown_collection, got {other:?}"),
         }
     }
+}
+
+/// The value text of `size` bytes: a JSON string.
+fn big(size: usize) -> String {
+    format!("\"{}\"", "x".repeat(size - 2))
+}
+
+#[test]
+fn a_list_stops_at_the_byte_cap_and_the_pages_give_each_row_once() {
+    let fx = open();
+    let value = big(MAX_KV_VALUE_BYTES);
+    for number in 0..1000 {
+        fx.kv(set("app", &format!("k{number:04}"), &value));
+    }
+    let KvAnswer::Keys { rows, more } = fx.kv(list("", None, MAX_KV_LIST)) else { panic!("not a list") };
+    let bytes: usize = rows.iter().map(|(key, value)| key.len() + value.len()).sum();
+    assert!(more, "the first page stops before the end");
+    assert_eq!(MAX_KV_LIST_BYTES, 4 * 1024 * 1024);
+    assert!(bytes >= MAX_KV_LIST_BYTES && bytes < MAX_KV_LIST_BYTES.saturating_add(MAX_KV_VALUE_BYTES + MAX_KV_KEY_BYTES), "{bytes}");
+    assert_eq!(rows.len(), 64, "64 rows of 64 KiB hold 4 MiB");
+    // The pages together: each key once, in order.
+    let mut seen = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let KvAnswer::Keys { rows, more } = fx.kv(list("", after.as_deref(), MAX_KV_LIST)) else { panic!("not a list") };
+        after = rows.last().map(|(key, _)| key.clone());
+        seen.extend(rows.into_iter().map(|(key, _)| key));
+        if !more {
+            break;
+        }
+    }
+    let want: Vec<String> = (0..1000).map(|number| format!("k{number:04}")).collect();
+    assert_eq!(seen, want);
+}
+
+#[test]
+fn a_page_under_the_cap_has_more_false_and_a_page_at_the_limit_has_more_true() {
+    let fx = open();
+    for key in ["a", "b", "c"] {
+        fx.kv(set("app", key, "1"));
+    }
+    assert_eq!(fx.kv(list("", None, 3)), page(&[("a", "1"), ("b", "1"), ("c", "1")], false));
+    assert_eq!(fx.kv(list("", None, 10)), page(&[("a", "1"), ("b", "1"), ("c", "1")], false));
+    assert_eq!(fx.kv(list("", None, 2)), page(&[("a", "1"), ("b", "1")], true));
+    assert_eq!(fx.kv(list("", Some("b"), 2)), page(&[("c", "1")], false));
+    assert_eq!(fx.kv(list("zz", None, 2)), page(&[], false));
+    // One row above the cap is still given: a page has at least one row.
+    let one = big(MAX_KV_VALUE_BYTES);
+    fx.kv(set("app", "d", &one));
+    let KvAnswer::Keys { rows, more } = fx.kv(list("d", None, 5)) else { panic!("not a list") };
+    assert_eq!((rows.len(), more), (1, false));
+}
+
+#[test]
+fn a_kv_write_that_changes_nothing_does_not_commit_the_transaction() {
+    let fx = open();
+    fx.kv(set("app", "k", "1"));
+    let seq = fx.seq();
+    let tx = fx.begin();
+    assert_eq!(tx_kv(&tx, set_with("k", "2", None, true)), KvAnswer::Set(false));
+    assert_eq!(tx_kv(&tx, KvOp::Delete { package: "app".into(), key: "absent".into() }), KvAnswer::Deleted(false));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(u64::try_from(seq).unwrap()));
+    assert_eq!(fx.seq(), seq, "a write that changed nothing took no number");
+    assert_eq!(fx.value("k").as_deref(), Some("1"));
 }

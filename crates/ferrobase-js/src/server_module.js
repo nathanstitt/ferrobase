@@ -465,7 +465,11 @@ async function kvDelete(key) {
     return (await ask(kvRequest('kv.delete', 'delete', { key: kvKey(key) }))).deleted
 }
 
-/** `kv.list({ prefix, after, limit })`: `[{ key, value }]` in key order; `limit` is 1 to 1,000 (1,000 when it is not given). */
+/**
+ * `kv.list({ prefix, after, limit })`: a page `[{ key, value }]` in key order; `limit` is 1 to 1,000 (1,000 when it is not
+ * given). A page stops once its keys and values hold 4 MiB (it has at least one row): its `more` is true when a live row
+ * is left, and its `cursor` is the last key, for the `after` of the next page.
+ */
 async function kvList(options) {
     kvOptions('kv.list', options)
     const prefix = options === undefined || options.prefix === undefined ? null : options.prefix
@@ -479,6 +483,10 @@ async function kvList(options) {
     const answer = await ask(kvRequest('kv.list', 'list', { prefix, after, limit }))
     const rows = []
     for (let i = 0; i < answer.keys.length; i++) append(rows, { key: answer.keys[i][0], value: JSONParse(answer.keys[i][1]) })
+    // The page: `more` says that a live row is left, and `cursor` (the last key) is the `after` of the next page.
+    const cursor = rows.length === 0 ? null : rows[rows.length - 1].key
+    ReflectDefineProperty(rows, 'more', { __proto__: null, value: answer.more === true, enumerable: false })
+    ReflectDefineProperty(rows, 'cursor', { __proto__: null, value: cursor, enumerable: false })
     return rows
 }
 

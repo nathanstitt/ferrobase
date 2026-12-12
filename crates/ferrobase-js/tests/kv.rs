@@ -530,3 +530,66 @@ async fn a_tojson_of_the_app_cannot_change_a_database_request() {
         server.db.read_for_tests(|conn| conn.prepare("SELECT payload FROM _jobs")?.query_map([], |r| r.get(0))?.collect()).unwrap();
     assert_eq!(payloads, [r#"{"list":[1,{"z":2}]}"#]);
 }
+
+/// Controller ruling (Task 8 review, I1): a list stops once its keys and values hold 4 MiB, with `more` and the `cursor`
+/// (the last key) for the next page; the pages give each row once, and the call stays inside its memory limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_page_stops_at_the_byte_cap_and_paging_gives_each_row_once() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        jobs.define('fill', async ({ payload }) => {
+            const value = 'x'.repeat(64 * 1024 - 2)
+            for (let i = payload.from; i < payload.to; i++) await kv.set(`k${String(i).padStart(4, '0')}`, value)
+        })
+        jobs.define('first', async () => {
+            const page = await kv.list()
+            return [page.length, page.more, page.cursor, Object.keys(page).length]
+        })
+        jobs.define('all', async () => {
+            const keys = []
+            const sizes = []
+            let after
+            for (;;) {
+                const page = await kv.list({ after })
+                sizes.push(page.length)
+                for (const row of page) keys.push(row.key)
+                if (!page.more) break
+                after = page.cursor
+            }
+            return { keys: keys.length, first: keys[0], last: keys[keys.length - 1], sorted: keys.every((key, i) => i === 0 || keys[i - 1] < key), sizes }
+        })
+        jobs.define('small', async () => {
+            const page = await kv.list({ prefix: 'k000', limit: 100 })
+            return [page.length, page.more, page.cursor, (await kv.list({ prefix: 'nothing' })).cursor]
+        })
+        ",
+    );
+    // 200 values of 64 KiB: 3 pages (64, 64, 72 rows).
+    for from in (0..200).step_by(100) {
+        server.run("fill", &format!("{{\"from\":{from},\"to\":{}}}", from + 100)).await;
+    }
+    assert_eq!(server.run("first", "{}").await, r#"[64,true,"k0063",64]"#);
+    let all: serde_json::Value = serde_json::from_str(&server.run("all", "{}").await).unwrap();
+    assert_eq!(all["keys"], 200);
+    assert_eq!((all["first"].clone(), all["last"].clone(), all["sorted"].clone()), ("k0000".into(), "k0199".into(), true.into()));
+    let sizes: Vec<u64> = all["sizes"].as_array().unwrap().iter().map(|size| size.as_u64().unwrap()).collect();
+    assert_eq!(sizes.iter().sum::<u64>(), 200);
+    assert!(sizes[..sizes.len() - 1].iter().all(|size| *size == 64), "{sizes:?}");
+    assert_eq!(server.run("small", "{}").await, r#"[10,false,"k0009",null]"#);
+}
+
+/// M4 of the review: KV in an `after` hook (a call outside a transaction on a shared thread).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_in_an_after_hook_is_its_own_write() {
+    let server = server_with(
+        SCHEMA,
+        r"
+        hooks.after('notes/notes', 'create', async ({ record }) => { await kv.set(`after:${record.title}`, record.title) })
+        jobs.define('j', async () => { await db.create('notes/notes', { title: 'a' }) })
+        ",
+    );
+    server.run("j", "{}").await;
+    server.pool.settled().await;
+    assert_eq!(server.kv_rows(), vec![row("after:a", "\"a\"")]);
+}

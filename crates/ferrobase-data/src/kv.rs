@@ -19,6 +19,9 @@ pub const MAX_KV_KEY_BYTES: usize = 512;
 pub const MAX_KV_VALUE_BYTES: usize = 64 * 1024;
 /// The most keys that one list gives.
 pub const MAX_KV_LIST: usize = 1000;
+/// The bytes of keys and values after which a list stops adding rows (a ruling of Task 8): the answer is held in memory
+/// outside the limit of the call, so it is a page, and the caller goes on with `after`.
+pub const MAX_KV_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// The longest time to live: 30 days.
 pub const MAX_KV_TTL_MS: i64 = 30 * 86_400_000;
 
@@ -93,8 +96,15 @@ pub enum KvAnswer {
     Set(bool),
     /// The answer of `Delete`: true when a live row was deleted.
     Deleted(bool),
-    /// The answer of `List`: (key, JSON text of the value), in key order.
-    Keys(Vec<(String, String)>),
+    /// The answer of `List`.
+    Keys {
+        /// (key, JSON text of the value), in key order. A list stops once its rows hold [`MAX_KV_LIST_BYTES`] of keys and
+        /// values (it has at least one row, when one is live).
+        rows: Vec<(String, String)>,
+        /// True when a live row is left after the last of `rows` (the limit or the byte cap ended the list): the next page
+        /// starts after the last key.
+        more: bool,
+    },
 }
 
 fn refused(field: &str, message: String) -> DbError {
@@ -209,14 +219,26 @@ pub(crate) fn apply_on(conn: &Connection, op: &KvOp, now_ms: i64) -> Result<KvAn
                      AND (?4 IS NULL OR key > ?4) AND (expires_at IS NULL OR expires_at > ?5) ORDER BY key LIMIT ?6",
                 )
                 .map_err(|error| storage(&error))?;
-            let limit = i64::try_from(*limit).unwrap_or(i64::MAX);
-            let rows = statement
-                .query_map(params![package, prefix, upper, after, now_ms, limit], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
-                .map_err(|error| storage(&error))?
-                .collect::<Result<Vec<(String, String)>, _>>()
-                .map_err(|error| storage(&error))?;
-            // A prefix of only U+10FFFF has no upper bound: each text at or after it starts with it, and this holds it.
-            Ok(KvAnswer::Keys(rows.into_iter().filter(|(key, _)| key.starts_with(prefix.as_str())).collect()))
+            // One row more than the page tells a page that ends at the limit from the last one.
+            let wanted = *limit;
+            let limit = i64::try_from(wanted.saturating_add(1)).unwrap_or(i64::MAX);
+            let mut found = statement.query(params![package, prefix, upper, after, now_ms, limit]).map_err(|error| storage(&error))?;
+            // A prefix of only U+10FFFF has no upper bound: each text at or after it starts with it.
+            let mut rows = Vec::new();
+            let mut bytes = 0_usize;
+            let mut more = false;
+            while let Some(row) = found.next().map_err(|error| storage(&error))? {
+                // The row after a full page is not read into memory: only its existence counts.
+                if rows.len() == wanted || bytes >= MAX_KV_LIST_BYTES {
+                    more = true;
+                    break;
+                }
+                let (key, value): (String, String) =
+                    (row.get(0).map_err(|error| storage(&error))?, row.get(1).map_err(|error| storage(&error))?);
+                bytes += key.len() + value.len();
+                rows.push((key, value));
+            }
+            Ok(KvAnswer::Keys { rows, more })
         }
     }
 }

@@ -241,7 +241,9 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let now = self.w.clock.now_ms();
         match crate::kv::apply_on(self.w.conn, op, now) {
             Ok(answer) => {
-                if op.writes() {
+                // A set that did not set and a delete that found no live row changed nothing: they are no change of the
+                // transaction.
+                if matches!(answer, crate::kv::KvAnswer::Set(true) | crate::kv::KvAnswer::Deleted(true)) {
                     self.w.batch.kv_written += 1;
                 }
                 TxReply::Kv(answer)
