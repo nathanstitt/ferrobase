@@ -4,10 +4,11 @@
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { createHmac } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, rmSync, watch } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { feedStdin } from './child-stdin.ts'
 import { testId } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -54,28 +55,28 @@ function capturedMails(file: string): CapturedMail[] {
 }
 
 /**
- * The last mail to `to` (of `kind`, when given) in the capture file of the data directory `data`: at once, or when the
- * server writes it. The wait is on the change events of the directory, never on a time.
+ * The last mail to `to` (of `kind`, when given) in the capture file of the data directory `data` of the server at
+ * `url`, after each mail task that the server started so far has ended (`POST /api/auth/_test/mails-settled`, the
+ * test route of `ferrobase-test`). The wait is on that event of the server: an event of the file system can be lost
+ * (the wait for one hung on macOS in CI), and a mail that does not come is an error at once.
  */
-function lastMailIn(data: string, to: string, kind?: string): Promise<CapturedMail> {
-    const file = join(data, 'captured-mail.jsonl')
-    const find = () => capturedMails(file).filter((mail) => mail.to === to && (kind === undefined || mail.kind === kind)).at(-1)
-    return new Promise((resolveMail, rejectMail) => {
-        const watcher = watch(data)
-        const check = () => {
-            const mail = find()
-            if (mail === undefined) return
-            watcher.close()
-            resolveMail(mail)
-        }
-        watcher.on('change', check)
-        watcher.on('error', (error) => {
-            watcher.close()
-            rejectMail(error)
-        })
-        // After the watch starts: a mail written before it is found here, one written after it fires an event.
-        check()
+async function lastMailIn(url: string, data: string, to: string, kind?: string): Promise<CapturedMail> {
+    const settled = await fetch(`${url}/api/auth/_test/mails-settled`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
     })
+    if (!settled.ok) {
+        throw new Error(`the mail tasks of the server did not settle: ${settled.status} ${await settled.text()}`)
+    }
+    const file = join(data, 'captured-mail.jsonl')
+    const mail = capturedMails(file)
+        .filter((each) => each.to === to && (kind === undefined || each.kind === kind))
+        .at(-1)
+    if (mail === undefined) {
+        throw new Error(`no mail to ${to}${kind === undefined ? '' : ` of the kind ${kind}`} after each mail task of the server ended`)
+    }
+    return mail
 }
 
 /** The answer of a `--json` command of `ferrobase auth`. */
@@ -101,7 +102,10 @@ export interface AuthServer {
      * `ferrobase auth create-user --invite --json`: the id, the invite token and its link (null with no template).
      */
     invite(name: string, role?: string): Promise<{ id: string; token: string; link: string | null }>
-    /** The last mail to `to` (of `kind`, when given), from `<data>/captured-mail.jsonl`: at once, or when it comes. */
+    /**
+     * The last mail to `to` (of `kind`, when given), from `<data>/captured-mail.jsonl`, after each mail task of the
+     * server ended; rejects when there is none then.
+     */
     lastMail(to: string, kind?: string): Promise<CapturedMail>
     /** Runs `ferrobase auth <args> --data <dir> --json` and gives its answer. */
     cli(args: readonly string[], stdin?: string): Promise<CliAnswer>
@@ -183,7 +187,7 @@ export function run(binary: string, args: readonly string[], stdin?: string): Pr
             }
             resolveRun({ code, stdout })
         })
-        child.stdin?.end(stdin ?? '')
+        feedStdin(child, stdin, rejectRun)
     })
 }
 
@@ -245,7 +249,7 @@ export async function startAuthServer(options: { release?: boolean; set?: readon
             const link = 'link' in invite && typeof invite.link === 'string' ? invite.link : null
             return { id, token: invite.token, link }
         },
-        lastMail: (to, kind) => lastMailIn(data, to, kind),
+        lastMail: (to, kind) => lastMailIn(`http://127.0.0.1:${port}`, data, to, kind),
         cli,
         stderr: () => log.text(),
         untilStderr: (text) => log.until(text),

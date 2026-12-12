@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { feedStdin } from './child-stdin.ts'
 import { testId } from './helpers.ts'
 
 const repo = resolve(import.meta.dirname, '../..')
@@ -84,7 +85,7 @@ function run(args: readonly string[], stdin?: string): Promise<string> {
             }
             resolveRun(stdout)
         })
-        child.stdin?.end(stdin ?? '')
+        feedStdin(child, stdin, rejectRun)
     })
 }
 
