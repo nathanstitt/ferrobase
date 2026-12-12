@@ -616,6 +616,55 @@ async fn a_disable_revokes_api_tokens() {
     assert_eq!(me(&auth, &made.token).await.status, 200, "the positive control");
 }
 
+/// Review 29 (probe A7): a disable and an enable in one transaction (the stale path of the change worker), and before
+/// the worker writes the revoke time: (a) a trim keeps the row with `revoked_at = 0`, and (b) with the row gone, the
+/// socket of the token still closes with 4003, because the stale path closes the token sockets of the user. In both
+/// cases the token is refused after it. The positive control (probe A8): the same path with no trim closes the socket.
+#[tokio::test]
+async fn a_stale_disable_closes_token_sockets() {
+    for case in ["no trim", "trim", "row gone"] {
+        let auth = TestAuth::start(SettingsPatch::default()).await;
+        let user = auth.make_user("member").await;
+        let (_, made) = token_of(&auth, &user, &["read"]).await;
+        let (mut client, ready) = auth.socket(&made.token).await;
+        assert_eq!(ready["t"], "ready", "{case}: {ready}");
+        let (reached, release) = auth.auth().hold_user_change_end();
+        let uid = user.id.clone();
+        auth.database()
+            .system_write(Vec::new(), move |tx| {
+                tx.execute("UPDATE users SET disabled = 1 WHERE id = ?1", [&uid])?;
+                tx.execute("UPDATE users SET disabled = 0 WHERE id = ?1", [&uid])?;
+                Ok::<(), WriteError>(())
+            })
+            .expect("the disable and the enable");
+        tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the worker is held");
+        let waiting = || {
+            auth.database()
+                .auth_read(|conn| conn.query_row("SELECT count(*) FROM _api_tokens WHERE revoked_at = 0", [], |row| row.get::<_, i64>(0)))
+                .expect("a read")
+        };
+        assert_eq!(waiting(), 1, "{case}: the trigger revoked the token");
+        match case {
+            "trim" => {
+                auth.auth().trim().expect("the trim");
+                assert_eq!(waiting(), 1, "{case}: the trim keeps a row that waits for its revoke time");
+            }
+            "row gone" => {
+                auth.database()
+                    .system_write(Vec::new(), |tx| {
+                        tx.execute("DELETE FROM _api_tokens WHERE revoked_at = 0", [])?;
+                        Ok::<(), WriteError>(())
+                    })
+                    .expect("the delete");
+                assert_eq!(waiting(), 0, "{case}");
+            }
+            _ => {}
+        }
+        release.send(()).expect("the worker waits");
+        assert_ended(&auth, &mut client, &made.token, "invalid_token").await;
+    }
+}
+
 /// Spec 9.2, 22 and 28 `api_token_session_values`: the `ready` of a token's `hello` has `auth: {kind: "api_token", mfa:
 /// false, scopes}` and the user with the role; the `token` frame is `not_allowed`.
 #[tokio::test]

@@ -130,6 +130,9 @@ pub trait Sockets: Send + Sync {
     fn end_user(&self, user: &UserId);
     /// Closes the connections of the API token with 4003.
     fn end_api_token(&self, id: &str);
+    /// Closes each connection of the user that an API token opened, with 4003; the connections of sessions stay
+    /// (review 29: the stale path of a disable).
+    fn end_user_api_tokens(&self, user: &UserId);
     /// Closes each connection of the user with 4004: the client connects again with a current token.
     fn refresh_user(&self, user: &UserId);
     /// Closes the connections of these sessions with 4004.
@@ -144,6 +147,7 @@ impl Sockets for NoSockets {
     fn end_sessions(&self, _sessions: &[String]) {}
     fn end_user(&self, _user: &UserId) {}
     fn end_api_token(&self, _id: &str) {}
+    fn end_user_api_tokens(&self, _user: &UserId) {}
     fn refresh_user(&self, _user: &UserId) {}
     fn refresh_sessions(&self, _sessions: &[String]) {}
 }

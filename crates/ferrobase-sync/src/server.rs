@@ -1011,6 +1011,15 @@ impl Sockets for Hub {
         self.close_where(END, |index| ids_of(&index.by_token, id));
     }
 
+    fn end_user_api_tokens(&self, user: &UserId) {
+        self.close_where(END, |index| {
+            ids_of(&index.by_user, user)
+                .into_iter()
+                .filter(|id| index.feeds.get(id).is_some_and(|feed| matches!(feed.binding, Binding::ApiToken(_))))
+                .collect()
+        });
+    }
+
     fn refresh_user(&self, user: &UserId) {
         self.close_where(REFRESH, |index| ids_of(&index.by_user, user));
     }
@@ -1038,6 +1047,12 @@ impl Sockets for std::sync::Weak<Hub> {
     fn end_api_token(&self, id: &str) {
         if let Some(hub) = self.upgrade() {
             hub.end_api_token(id);
+        }
+    }
+
+    fn end_user_api_tokens(&self, user: &UserId) {
+        if let Some(hub) = self.upgrade() {
+            hub.end_user_api_tokens(user);
         }
     }
 

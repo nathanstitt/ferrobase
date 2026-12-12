@@ -189,6 +189,11 @@ impl Auth {
                 let reason = if change.kind == "deleted" { "deleted" } else { "disabled" };
                 // The trigger revoked the API tokens of the user (review 28, item 2). Their sockets close also when
                 // the user is enabled again by now, as the sockets of the old sessions do.
+                // On the stale path the token sockets also close by user (review 29): a row that a trim or another
+                // path removed first cannot leave a socket of a revoked token open. The sessions' sockets stay.
+                if stale {
+                    self.sockets.end_user_api_tokens(&user);
+                }
                 for id in self.disable_revoked_tokens(&user)? {
                     self.sockets.end_api_token(&id);
                 }

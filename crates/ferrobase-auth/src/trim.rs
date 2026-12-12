@@ -214,10 +214,12 @@ impl Auth {
                 ] {
                     report.tokens_deleted += tx.execute(sql, [now])?;
                 }
+                // A row of a disable waits for the change worker, which closes its sockets and writes the revoke time
+                // (review 29): the trim keeps it until then, and the normal retention counts from that time.
                 report.api_tokens_deleted = tx.execute(
-                    "DELETE FROM _api_tokens WHERE (expires_at IS NOT NULL AND expires_at <= ?1) \
-                     OR (revoked_at IS NOT NULL AND revoked_at <= ?1)",
-                    [api_cut],
+                    "DELETE FROM _api_tokens WHERE (revoked_at IS NULL OR revoked_at <> ?2) \
+                     AND ((expires_at IS NOT NULL AND expires_at <= ?1) OR (revoked_at IS NOT NULL AND revoked_at <= ?1))",
+                    params![api_cut, crate::schema::DISABLE_REVOKED],
                 )?;
                 report.events_deleted = tx.execute("DELETE FROM _auth_events WHERE at <= ?1", [event_cut])?;
                 report.marks_deleted = tx.execute("DELETE FROM _impersonation_commits WHERE at <= ?1", [event_cut])?;
