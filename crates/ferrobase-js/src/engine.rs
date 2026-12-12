@@ -39,7 +39,9 @@ pub(crate) const ENTRY: &str = "server/index.js";
 const MODULE: &str = "ferrobase:server";
 
 /// The JS half of `ferrobase:server`.
-const SERVER_MODULE: &str = include_str!("server_module.js");
+// The timers are part of the module text: they use its captured intrinsics and its helpers (plan 3b, Task 3). Task 4
+// replaces this with the web script.
+const SERVER_MODULE: &str = concat!(include_str!("server_module.js"), "\n", include_str!("web/timers.js"));
 
 /// The call id that `RuntimeThread::running` gives while a write runtime that is made again loads the bundle. The pool
 /// gives its calls ids from 1.
@@ -935,6 +937,7 @@ impl Engine {
         unit.arm(Some(deadline), turn_end, None, false);
         unit.state.call.set(Some(id));
         unit.state.budget.set(budget);
+        *unit.state.clock.borrow_mut() = self.calls.get(&top).and_then(|call| call.begun.clock.clone());
         self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
         let ran = unit.run(action).await;
         let stopped = unit.fired();

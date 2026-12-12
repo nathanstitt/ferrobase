@@ -1,17 +1,14 @@
 //! The side requests of a call on a shared thread (plan 3b, ruling 11): the requests that are served at the same time
 //! as each other request of the call (fetch, the timers, the body streams). The requests of the database primitive keep
 //! their order (`shared.rs`); a side request never waits for one of them, and none waits for another.
-use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use ::bytes::Bytes;
-use ferrobase_data::Database;
+use ferrobase_data::Clock;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use serde_json::json;
 
 use crate::pool::Pool;
 use crate::primitives::error_text;
@@ -38,11 +35,12 @@ pub(crate) enum SideKind {
 }
 
 /// True when `text` is a side request: a JSON object whose `op` is `timer`, `fetch`, `body.read`, `body.write`,
-/// `respond` or `cancel` (and in a build with the feature `test-support` `test.echo`). Task 2 serves only `cancel` and
-/// refuses the others with `unavailable_here`; Tasks 3, 5, 7 and 12 add their kinds.
+/// `respond` or `cancel` (and in a build with the feature `test-support` `test.echo`). `Side` serves `cancel` and
+/// `timer` and refuses the others with `unavailable_here`; Tasks 5, 7 and 12 add their kinds.
 ///
-/// The JS half writes `op` as the first key of each request, so the text begins `{"op":"<op>"`: this reads only that
-/// part, and the text of a database request is not parsed.
+/// The JS half builds each side request with one function (`sideRequest` in `server_module.js`), which writes `op` as
+/// the first key, so the text begins `{"op":"<op>"`: this reads only that part, and the text of a database request is
+/// not parsed.
 pub(crate) fn side_kind(text: &str) -> Option<SideKind> {
     let rest = text.strip_prefix("{\"op\":\"")?;
     let op = rest.get(..rest.find('"')?)?;
@@ -87,7 +85,7 @@ impl SideKind {
     /// The message of a refusal while a kind is not built yet.
     fn not_built(self) -> &'static str {
         match self {
-            SideKind::Timer => "Task 3 adds the timers",
+            SideKind::Timer => "the timers are built",
             SideKind::Fetch => "Task 5 adds fetch",
             SideKind::BodyRead | SideKind::BodyWrite => "Task 5 adds the body streams",
             SideKind::Respond => "Task 12 adds the answer of a route",
@@ -128,11 +126,12 @@ pub(crate) struct Incoming;
 #[allow(dead_code, reason = "declared here for Task 5, which fills it")]
 pub(crate) struct Outgoing;
 
-/// What a side request may use: the database (for its clock), the pool, the end of the call, the streams and the fetch
-/// count of the call.
-#[allow(dead_code, reason = "Tasks 3, 5, 7 and 12 read these fields; Task 2 makes the context and serves only `cancel`")]
+/// What a side request may use: the clock of the database (the clock itself, not the database or the pool: an attempt
+/// does not keep an `Arc` of the pool, whose drop joins the threads), the pool, the end of the call, the streams and the
+/// fetch count of the call.
+#[allow(dead_code, reason = "Tasks 5, 7 and 12 read the other fields; the timers read `clock`")]
 pub(crate) struct SideContext {
-    pub(crate) database: Option<Arc<Database>>,
+    pub(crate) clock: Option<Arc<dyn Clock>>,
     pub(crate) pool: Weak<Pool>,
     pub(crate) ends: Instant,
     pub(crate) streams: StreamTable,
@@ -143,27 +142,77 @@ pub(crate) struct SideContext {
 pub(crate) const FETCHES_PER_CALL: usize = 8;
 
 /// A side request in flight: the request that it answers, and its answer.
-type Flying = Pin<Box<dyn Future<Output = (u64, String, Option<Bytes>)> + Send>>;
+type Flying = std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send>>;
+
+/// The answer of a side request: (request, text, bytes).
+type Answer = (u64, String, Option<Bytes>);
+
+const FIRED: &str = r#"{"fired":true}"#;
+const CANCELLED: &str = r#"{"cancelled":true}"#;
+const DONE: &str = r#"{"done":true}"#;
 
 /// The side requests of one attempt that are in flight.
 #[derive(Default)]
 pub(crate) struct Side {
+    /// The kinds that run as a future of their own. No kind builds one yet (Task 5 adds `fetch`).
     running: FuturesUnordered<Flying>,
-    /// The answers that are ready at once (a refusal, the answer of a `cancel`), in order.
-    ready: VecDeque<(u64, String, Option<Bytes>)>,
+    /// The answers that are ready at once (a refusal, the answer of a `cancel`, a request that a `cancel` ended), in order.
+    ready: VecDeque<Answer>,
+    /// The timers in flight, by (`at`, request): the timers that are due are answered in that order, so the timers of
+    /// one time end in the order of their creation, and a timer of an earlier time ends first.
+    timers: BTreeMap<(i64, u64), u64>,
+    /// The key in `timers` of each handle `h` of the JS half that a `cancel` can end.
+    handles: HashMap<u64, (i64, u64)>,
+    /// The clock of the timers (the clock of the call's database).
+    clock: Option<Arc<dyn Clock>>,
+}
+
+/// The JSON integer `field` of the request text `text`.
+fn integer_field(text: &str, field: &str) -> Option<i64> {
+    serde_json::from_str::<serde_json::Value>(text).ok()?.get(field)?.as_i64()
 }
 
 impl Side {
     /// Starts the side request `request` with the text `text` and the buffer `bytes`. Its answer comes from `next`.
-    /// `cancel` is answered at once: `{ "done": true }`. Each other kind is refused with `unavailable_here` until its
-    /// task builds it.
-    pub(crate) fn start(&mut self, request: u64, text: &str, _bytes: Option<Bytes>, _context: &SideContext) {
-        let answer = match side_kind(text) {
-            Some(SideKind::Cancel) => json!({ "done": true }).to_string(),
-            Some(kind) => unavailable_here(format!("{} does not work here yet: {}", kind.name(), kind.not_built())),
-            None => unavailable_here("the request is not a side request".to_string()),
+    /// `timer` waits for the clock of the call; `cancel` ends the request with its handle, and is answered at once:
+    /// `{ "done": true }`. Each other kind is refused with `unavailable_here` until its task builds it.
+    pub(crate) fn start(&mut self, request: u64, text: &str, _bytes: Option<Bytes>, context: &SideContext) {
+        match side_kind(text) {
+            Some(SideKind::Cancel) => self.cancel(request, text),
+            Some(SideKind::Timer) => self.timer(request, text, context),
+            Some(kind) => {
+                self.answer_now(request, unavailable_here(format!("{} does not work here yet: {}", kind.name(), kind.not_built())));
+            }
+            None => self.answer_now(request, unavailable_here("the request is not a side request".to_string())),
+        }
+    }
+
+    /// `{ op: 'cancel', h }`: ends the request in flight whose handle is `h`; its promise gets `{ "cancelled": true }`. A
+    /// handle that is not in flight (its request was answered) is not an error: the answer is `{ "done": true }` too.
+    fn cancel(&mut self, request: u64, text: &str) {
+        let key = integer_field(text, "h").and_then(|h| u64::try_from(h).ok()).and_then(|h| self.handles.remove(&h));
+        if let Some(key) = key
+            && self.timers.remove(&key).is_some()
+        {
+            self.ready.push_back((key.1, CANCELLED.to_string(), None));
+        }
+        self.answer_now(request, DONE.to_string());
+    }
+
+    /// `{ op: 'timer', h, at }`: answered `{ "fired": true }` when the clock of the call reaches `at` (milliseconds).
+    fn timer(&mut self, request: u64, text: &str, context: &SideContext) {
+        let h = integer_field(text, "h").and_then(|h| u64::try_from(h).ok());
+        let (Some(h), Some(at)) = (h, integer_field(text, "at")) else {
+            self.answer_now(request, unavailable_here("a timer request has an integer h and an integer at".to_string()));
+            return;
         };
-        self.ready.push_back((request, answer, None));
+        let Some(clock) = context.clock.clone() else {
+            self.answer_now(request, unavailable_here("timers do not work here: no database is attached to the pool".to_string()));
+            return;
+        };
+        self.clock = Some(clock);
+        self.timers.insert((at, request), h);
+        self.handles.insert(h, (at, request));
     }
 
     /// Answers `request` at once with `text`.
@@ -171,17 +220,36 @@ impl Side {
         self.ready.push_back((request, text, None));
     }
 
-    /// The next answer: (request, text, bytes). It waits while no side request is in flight and no answer is ready.
-    pub(crate) async fn next(&mut self) -> Option<(u64, String, Option<Bytes>)> {
-        if let Some(answer) = self.ready.pop_front() {
-            return Some(answer);
+    /// The next answer: (request, text, bytes). `None` at once when no side request is in flight and no answer is ready.
+    ///
+    /// Cancel safe: it changes no state before it returns an answer.
+    pub(crate) async fn next(&mut self) -> Option<Answer> {
+        loop {
+            if let Some(answer) = self.ready.pop_front() {
+                return Some(answer);
+            }
+            let Some((&(at, request), &h)) = self.timers.first_key_value() else {
+                return self.running.next().await;
+            };
+            let clock = self.clock.clone()?;
+            if clock.now_ms() >= at {
+                self.timers.remove(&(at, request));
+                self.handles.remove(&h);
+                return Some((request, FIRED.to_string(), None));
+            }
+            // A clock can wake a waiter early (`SystemClock` computes its wait once): the loop reads the time again.
+            tokio::select! {
+                Some(answer) = self.running.next() => return Some(answer),
+                () = clock.sleep_until(at) => {}
+            }
         }
-        self.running.next().await
     }
 
-    /// Drops each future in flight (at the end of the attempt).
+    /// Drops each request in flight (at the end of the attempt). A dropped request gets no answer and no event.
     pub(crate) fn clear(&mut self) {
         self.running.clear();
         self.ready.clear();
+        self.timers.clear();
+        self.handles.clear();
     }
 }

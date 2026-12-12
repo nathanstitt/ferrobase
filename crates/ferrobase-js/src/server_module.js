@@ -406,6 +406,31 @@ const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use c
 // the call's own (its writer scope).
 let openTransactions = 0
 
+// The kind of the call that ran last in this runtime: `guard`, `before`, `beforeCommit`, `after` or `job`. A write
+// runtime holds hooks only, a shared runtime holds `after` and `job` calls only, so this is the kind of the running call.
+let callKind = null
+
+// The handle of a side request (plan 3b, ruling 11) is new in the runtime. A side request is `{ op, h, ...fields }` with
+// `op` first: Rust tells a side request from a database request by the prefix `{"op":"<op>"` of its text (`side_kind`).
+let sideHandles = 0
+
+function newSideHandle() {
+    sideHandles += 1
+    return sideHandles
+}
+
+/** The one builder of a side request: `op` and `h` are the first two keys, whatever the order of `fields`. */
+function sideRequest(op, h, fields) {
+    const request = { op, h }
+    if (fields !== undefined) {
+        const keys = ReflectOwnKeys(fields)
+        for (let i = 0; i < keys.length; i++) {
+            if (keys[i] !== 'op' && keys[i] !== 'h') defineValue(request, keys[i], fields[keys[i]])
+        }
+    }
+    return request
+}
+
 // True while the call is a job run (a job with a job id): only its writes have keys (plan 2, Task 2B). `runCall` sets
 // it for each call of the runtime.
 let jobRun = false
@@ -894,6 +919,8 @@ async function runCall(kind, index, input) {
     jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     jobRunId = jobRun ? context.job.id : null
     runIds = new MapConstructor()
+    callKind = kind
+    resetTimers()
     nextOrder = 0
     newIdCount = 0
     txScope = null
@@ -1170,10 +1197,6 @@ const globals = [
     ['TextEncoder', TextEncoder],
     ['TextDecoder', TextDecoder],
     ['fetch', unavailableGlobal('fetch')],
-    ['setTimeout', unavailableGlobal('setTimeout')],
-    ['setInterval', unavailableGlobal('setInterval')],
-    ['clearTimeout', unavailableGlobal('clearTimeout')],
-    ['clearInterval', unavailableGlobal('clearInterval')],
 ]
 
 for (let i = 0; i < globals.length; i++) {
@@ -1191,25 +1214,24 @@ delete globalThis.performance
 // - flag(name): true while the test sets the flag `name`.
 // - panic(): a panic in a native function.
 // - leak(): keeps a JS value of the runtime in Rust, in a cell that the drop of the runtime does not clear.
-// - side(op): the side request `{ op, h }` (`h` is a handle that is new in the runtime); a promise of the JSON text of
-//   its answer, or a throw of the `FerrobaseError` of its refusal.
+// - side(op, fields): the side request `{ op, h, ...fields }` (`h` is `fields.h`, or a handle that is new in the
+//   runtime); a promise of the JSON text of its answer, or a throw of the `FerrobaseError` of its refusal.
 // - echoBytes(view, { hold, answerBytes }): the request `{ op: 'test.echo', h }` with the bytes of `view` (`undefined`
 //   for none) through `native.requestBytes`; the test server answers with the same bytes, or `answerBytes` zero bytes,
 //   after the gate `hold` opens. A promise of `[text, ArrayBuffer | null]`.
 if (native.test !== undefined) {
     const test = native.test
-    let sideHandle = 0
     const testObject = ObjectFreeze({
-        async side(op) {
-            sideHandle += 1
-            return JSONStringify(await ask({ op: StringConstructor(op), h: sideHandle }))
+        async side(op, fields) {
+            // A test names the handle that a `cancel` ends (`h` of `fields`); else the handle is new.
+            const h = fields !== undefined && typeof fields.h === 'number' ? fields.h : newSideHandle()
+            return JSONStringify(await ask(sideRequest(StringConstructor(op), h, fields)))
         },
         echoBytes(view, options) {
-            sideHandle += 1
-            const message = { op: 'test.echo', h: sideHandle }
-            if (options !== undefined && options.hold !== undefined) message.hold = StringConstructor(options.hold)
-            if (options !== undefined && options.answerBytes !== undefined) message.answer_bytes = options.answerBytes
-            return native.requestBytes(JSONStringify(message), view)
+            const fields = {}
+            if (options !== undefined && options.hold !== undefined) fields.hold = StringConstructor(options.hold)
+            if (options !== undefined && options.answerBytes !== undefined) fields.answer_bytes = options.answerBytes
+            return native.requestBytes(JSONStringify(sideRequest('test.echo', newSideHandle(), fields)), view)
         },
         wait(name) {
             return native.request('wait:' + StringConstructor(name))

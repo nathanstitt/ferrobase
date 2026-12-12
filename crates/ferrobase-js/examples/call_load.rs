@@ -219,6 +219,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         deadline: Instant::now() + Duration::from_secs(3600),
         events: events.into(),
         trace: ferrobase_js::TraceContext::capture(),
+        clock: None,
     };
     if thread.begin(call).is_err() {
         eprintln!("the runtime thread ended");

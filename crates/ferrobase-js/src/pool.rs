@@ -740,6 +740,19 @@ impl Pool {
         );
     }
 
+    /// Blocks until the text of `count` requests of the shared calls holds `part`, in all. For the requests whose handle
+    /// (`h`) the test does not know: `"op":"timer"`.
+    ///
+    /// # Panics
+    ///
+    /// The requests did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_requests_containing_for_tests(&self, part: &str, count: usize) {
+        let made = || self.shared.threads.seen().iter().filter(|seen| seen.contains(part)).count();
+        let reached = self.shared.changes.wait_until(|| made() >= count, WAIT_GUARD);
+        assert!(reached, "wait_for_requests_containing_for_tests: {} requests hold {part}, not {count}, in {WAIT_GUARD:?}", made());
+    }
+
     /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.
     ///
     /// # Panics

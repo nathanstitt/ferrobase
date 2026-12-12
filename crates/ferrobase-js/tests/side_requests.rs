@@ -276,7 +276,7 @@ fn each_side_request_but_cancel_in_db_transaction_is_unavailable_here() {
 const refusals = async () => {
     const seen = []
     for (const op of ['timer', 'fetch', 'body.read', 'body.write', 'respond']) {
-        try { await __test.side(op); seen.push([op, 'answered']) } catch (error) { seen.push([op, error.code, error.message]) }
+        try { await __test.side(op, { at: 0 }); seen.push([op, 'answered']) } catch (error) { seen.push([op, error.code, error.message]) }
     }
     return seen
 }
@@ -297,10 +297,9 @@ jobs.define('outside', async () => (await refusals())[0])
         assert!(message.contains("the single writer") && message.contains(op), "{message}");
     }
     assert_eq!(inside["cancel"], serde_json::json!({ "done": true }));
-    // The twin: outside the transaction the timer is not refused for the writer (Task 3 builds the timers).
+    // The twin: outside the transaction the timer works (the clock of the database is at the real time, so `at: 0` is due).
     let outside = json(&server.run("outside").unwrap());
-    assert_eq!(outside[1], "unavailable_here");
-    assert!(!outside[2].as_str().unwrap().contains("the single writer"), "{outside}");
+    assert_eq!(outside, serde_json::json!(["timer", "answered"]));
 }
 
 /// S6: no side answer reaches a call after its end. A request that the test server holds is answered after its call

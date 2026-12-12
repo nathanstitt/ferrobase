@@ -602,10 +602,10 @@ impl RuntimeThread {
     ///
     /// The thread ended.
     pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone> {
-        let CallStart { id, parent, target, input, origin: _, deadline, events, trace } = call;
+        let CallStart { id, parent, target, input, origin: _, deadline, events, trace, clock } = call;
         // The owner holds the channel, so that it disconnects when the thread is abandoned.
         self.control.state().senders.insert(id, events);
-        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace }));
+        let sent = self.message(Message::Begin(Begun { id, parent, target, input, deadline, trace, clock }));
         if sent.is_err() {
             self.control.forget(id);
         }
@@ -870,8 +870,9 @@ pub(crate) struct Open {
     pub(crate) reject: Persistent<Function<'static>>,
     /// True for a request of `native.requestBytes`: its promise resolves with `[text, buffer]`.
     pub(crate) pair: bool,
-    /// True for a timer: it is no work in flight when the promise of the call settles (ruling 17).
-    timer: bool,
+    /// True for a timer, and for the `cancel` of a request: it is no work in flight when the promise of the call settles
+    /// (ruling 17; a `cancel` is answered at once, so a call that clears a timer and returns ends clean).
+    quiet: bool,
 }
 
 /// The open requests of a runtime, by call and request.
@@ -908,6 +909,8 @@ pub(crate) struct State {
     entry: RefCell<Option<Persistent<Function<'static>>>>,
     /// The original getters of `DataView.prototype`, taken before any script ran (`set_natives`).
     views: RefCell<Option<crate::bytes::SavedGetters>>,
+    /// The clock of the call whose JS runs now (`CallStart::clock`), for `native.nowMs()`.
+    pub(crate) clock: RefCell<Option<Arc<dyn ferrobase_data::Clock>>>,
     /// The maker of the ids of `newId()`: they go up within the runtime.
     ids: RefCell<ferrobase_data::UlidMaker>,
     control: Arc<Control>,
@@ -993,6 +996,7 @@ impl State {
             requests: RefCell::default(),
             entry: RefCell::default(),
             views: RefCell::default(),
+            clock: RefCell::default(),
             ids: RefCell::default(),
             control,
         }
@@ -1175,14 +1179,14 @@ impl State {
             return Err(native_error(function, "a primitive does not work while the entry module loads"));
         }
         let (call, request) = self.new_request(function)?;
-        let timer = crate::side::side_kind(&text) == Some(crate::side::SideKind::Timer);
+        let quiet = matches!(crate::side::side_kind(&text), Some(crate::side::SideKind::Timer | crate::side::SideKind::Cancel));
         // The text counts against the memory limit of the call while Rust holds it (final review of 3a, item 3). Over
         // the limit it is dropped here, and the call ends `OutOfMemory`.
         if !self.control.queue_request(call, request, text, bytes) {
             return Err(native_error(function, "the call is over its memory limit"));
         }
         let (promise, resolve, reject) = ctx.promise()?;
-        let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, timer };
+        let open = Open { resolve: Persistent::save(ctx, resolve), reject: Persistent::save(ctx, reject), pair, quiet };
         self.requests.borrow_mut().insert((call, request), open);
         Ok(promise)
     }
@@ -1197,10 +1201,10 @@ impl State {
         self.requests.borrow().range((call, 0)..=(call, u64::MAX)).next().is_some()
     }
 
-    /// True when the call `call` has an open request that is work in flight: each but a timer (ruling 17). A call that
-    /// settles with one open ends `Floating`.
+    /// True when the call `call` has an open request that is work in flight: each but a timer and a `cancel` (ruling
+    /// 17). A call that settles with one open ends `Floating`.
     pub(crate) fn has_work_in_flight(&self, call: u64) -> bool {
-        self.requests.borrow().range((call, 0)..=(call, u64::MAX)).any(|(_, open)| !open.timer)
+        self.requests.borrow().range((call, 0)..=(call, u64::MAX)).any(|(_, open)| !open.quiet)
     }
 
     /// Takes an open request.
@@ -1289,6 +1293,19 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
         "jobId",
         Function::new(ctx.clone(), |job: String, label: String| {
             ferrobase_data::job_ulid(&job, &label).ok_or_else(|| native_error("newId", "the id of the job run is not a ULID"))
+        })?,
+    )?;
+    // The time of the timers: the clock of the call's database, so that a `TestClock` moves them. With no clock (a write
+    // runtime, or a pool with no database) it is the time of the system, as `Date.now()` gives it; a read here cannot be
+    // changed by server code, which can replace `Date.now`.
+    let times = state.clone();
+    natives.set(
+        "nowMs",
+        Function::new(ctx.clone(), move || -> i64 {
+            match times.clock.borrow().as_ref() {
+                Some(clock) => clock.now_ms(),
+                None => ferrobase_data::Clock::now_ms(&ferrobase_data::SystemClock),
+            }
         })?,
     )?;
     let calls = state.clone();

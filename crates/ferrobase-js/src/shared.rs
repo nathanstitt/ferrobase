@@ -1142,6 +1142,7 @@ impl Place {
             },
         };
         let id = shared.call_id();
+        let clock = self.database_clock();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let start = CallStart {
@@ -1154,6 +1155,7 @@ impl Place {
             events: EventSink::Tokio(sender),
             // The caller polls `run` in the span of the call (`ferrobase.after`, `ferrobase.job`).
             trace: TraceContext::capture(),
+            clock: clock.clone(),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),
@@ -1174,7 +1176,7 @@ impl Place {
         // The side requests of the call that are in flight (ruling 11). Declared after `guard`, so that its drop (the
         // futures in flight) comes before the cut of the call, and no side answer reaches a call after its end.
         let mut side = Side::default();
-        let context = self.side_context(deadline);
+        let context = self.side_context(deadline, clock);
         // The events that came while a request of the database primitive waited, and that the call serves after it:
         // the database requests of one call keep their order (fact F2).
         let mut later: VecDeque<CallEvent> = VecDeque::new();
@@ -1299,6 +1301,11 @@ impl Place {
         in_transaction: bool,
         (request, text, bytes): (u64, String, Option<bytes::Bytes>),
     ) {
+        // The test server records each side request (a `test.echo` is recorded by `serve`).
+        #[cfg(feature = "test-support")]
+        if matches!(side_kind(&text), Some(kind) if kind != SideKind::TestEcho) {
+            self.shared.threads.note_for_tests(&text, &self.shared.changes);
+        }
         match side_kind(&text) {
             #[cfg(feature = "test-support")]
             Some(SideKind::TestEcho) => self.serve(call, request, &text, bytes),
@@ -1311,16 +1318,26 @@ impl Place {
     }
 
     /// What the side requests of an attempt of this place use.
-    fn side_context(&self, ends: Instant) -> SideContext {
+    fn side_context(&self, ends: Instant, clock: Option<Arc<dyn ferrobase_data::Clock>>) -> SideContext {
         SideContext {
-            // The clock of the database is for the timers (Task 3). The `Arc` of the pool is not taken here: its drop
-            // can be the last one, and it joins the threads (see `primitive`).
-            database: None,
+            clock,
             pool: self.shared.pool.get().cloned().unwrap_or_default(),
             ends,
             streams: StreamTable::default(),
             fetches: Arc::new(tokio::sync::Semaphore::new(FETCHES_PER_CALL)),
         }
+    }
+
+    /// The clock of the database that is attached to the pool; `None` before an attach. It is the clock itself, not the
+    /// database or the pool, that an attempt keeps: the pool `Arc` taken here is dropped at once, on a helper thread when
+    /// it is the last one (its drop joins the threads; see `primitive`).
+    fn database_clock(&self) -> Option<Arc<dyn ferrobase_data::Clock>> {
+        let pool = self.shared.pool.get().and_then(Weak::upgrade)?;
+        let clock = pool.database().map(|database| database.clock());
+        if Arc::strong_count(&pool) == 1 {
+            drop_later(&self.shared, pool);
+        }
+        clock
     }
 
     /// The call of the place has started: it is no longer a call that a thread end puts back at the head. A count at the

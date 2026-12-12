@@ -128,6 +128,7 @@ impl Driver {
             events: events.into(),
             // The context of the test thread: the events of the turns of the call go to its capture.
             trace: ferrobase_js::TraceContext::capture(),
+            clock: None,
         }
     }
 
