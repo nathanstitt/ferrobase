@@ -261,6 +261,56 @@ fn first_keyword(text: &str) -> Option<&str> {
     (end > 0).then(|| &rest[..end])
 }
 
+/// True when `text` holds the keyword `REPLACE` (`REPLACE INTO`, `INSERT OR REPLACE`, `UPDATE OR REPLACE`): a word
+/// `replace` in any letter case, outside text values, quoted names and comments, that is not a call of the function
+/// `replace(…)`. SQLite gives the authorizer no action for the conflict mode of a statement, so the text is read.
+fn has_replace_keyword(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &text[at..];
+        let skip_to = |closing: &str, from: usize| rest[from..].find(closing).map_or(text.len(), |end| at + from + end + closing.len());
+        match bytes[at] {
+            b'\'' => at = skip_to("'", 1),
+            b'"' => at = skip_to("\"", 1),
+            b'`' => at = skip_to("`", 1),
+            b'[' => at = skip_to("]", 1),
+            b'-' if rest.starts_with("--") => at = skip_to("\n", 2),
+            b'/' if rest.starts_with("/*") => at = skip_to("*/", 2),
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
+                let after = past_space_and_comments(&rest[end..]);
+                if rest[..end].eq_ignore_ascii_case("replace") && !after.starts_with('(') {
+                    return true;
+                }
+                at += end;
+            }
+            _ => at += rest.chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    false
+}
+
+/// `text` after its leading white space and comments.
+fn past_space_and_comments(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if let Some(line) = rest.strip_prefix("--") {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            rest = block.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            return rest;
+        }
+    }
+}
+
+/// The refusal of a replace of a `users` row (follow-up of item 4 of the final review of 1c).
+const REPLACE_OF_A_USER: &str = "raw SQL cannot replace a row of users (REPLACE, INSERT OR REPLACE, UPDATE OR REPLACE): a \
+     replace deletes the old row first, and with it the user's credentials and sessions. Change a user with INSERT ... \
+     ON CONFLICT (id) DO UPDATE SET ..., or remove one with DELETE";
+
 /// Instructions of SQLite between two calls of the progress handler (the number of the facts of Task 1).
 const PROGRESS_STEP: i32 = 1000;
 
@@ -300,6 +350,8 @@ struct Seen {
     /// The statement of server code was prepared and checked: an action that comes now is of a statement that SQLite or
     /// a module (FTS5) prepares while the statement runs, not of the text of server code.
     prepared: bool,
+    /// The statement of server code itself (no trigger) inserts or updates a row of `users`.
+    writes_users: bool,
 }
 
 /// Whether raw SQL may write the table `table` of the database `database`: a table of `main` whose name does not
@@ -494,6 +546,12 @@ impl<'c> Fence<'c> {
         let layer = authorizer::push(Box::new(move |context: &AuthContext<'_>| {
             let mut seen = sink.lock().unwrap_or_else(PoisonError::into_inner);
             seen.actions += 1;
+            if let AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } = context.action
+                && context.accessor.is_none()
+                && table_name.eq_ignore_ascii_case(crate::guard::USERS_TABLE)
+            {
+                seen.writes_users = true;
+            }
             judge(context, seen.prepared, auth_triggers).inspect_err(|message| {
                 seen.denied.get_or_insert_with(|| message.clone());
             })
@@ -506,6 +564,11 @@ impl<'c> Fence<'c> {
             fence.limits.push((limit, before));
         }
         Ok(fence)
+    }
+
+    /// True when the statement of server code inserts or updates a row of `users` (`Seen::writes_users`).
+    fn writes_users(&self) -> bool {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner).writes_users
     }
 
     /// The count of actions so far and the first refusal.
@@ -609,6 +672,11 @@ pub(crate) fn prepare_raw<'c>(
     let (actions, denied) = fence.seen();
     if let Some(message) = denied {
         return Err(forbidden(message));
+    }
+    // With the auth guard, a replace of a `users` row would delete the user's private rows through the delete trigger
+    // (`recursive_triggers` is on): raw SQL changes a user with an upsert, and removes one with a delete.
+    if !auth_triggers.is_empty() && fence.writes_users() && has_replace_keyword(text) {
+        return Err(forbidden(REPLACE_OF_A_USER));
     }
     let mut statement = match first {
         Ok(Some(statement)) => statement,
@@ -889,6 +957,32 @@ mod tests {
         let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, title TEXT)").unwrap();
         conn
+    }
+
+    /// The keyword `REPLACE` is found in each form of a replace, and not in a call of `replace(…)`, a text value, a
+    /// quoted name or a comment.
+    #[test]
+    fn the_replace_keyword_is_found_only_as_a_keyword() {
+        for text in [
+            "REPLACE INTO users VALUES (1)",
+            "insert or replace into users values (1)",
+            "INSERT OR /* x */ REPLACE INTO users VALUES (1)",
+            "UPDATE OR\nREPLACE users SET a = 1",
+            "WITH v AS (SELECT 1) REPLACE INTO users SELECT * FROM v",
+        ] {
+            assert!(has_replace_keyword(text), "{text}");
+        }
+        for text in [
+            "UPDATE users SET name = replace(name, 'a', 'b')",
+            "UPDATE users SET name = REPLACE /* call */ (name, 'a', 'b')",
+            "UPDATE users SET name = 'replace' WHERE id = 1",
+            "UPDATE users SET \"replace\" = 1",
+            "INSERT INTO users VALUES (1) -- or replace",
+            "INSERT INTO users VALUES (1) ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            "UPDATE users SET name = 'it''s replace'",
+        ] {
+            assert!(!has_replace_keyword(text), "{text}");
+        }
     }
 
     /// A raw read whose stop flag a round set while no statement ran (spec section 8.10: such a read is not

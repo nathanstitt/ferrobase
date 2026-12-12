@@ -407,6 +407,36 @@ fn raw_sql_inserts_and_upserts_a_user() {
     assert_eq!(given(&changes), [(id("ann"), "role".to_string())]);
 }
 
+/// Follow-up of item 4 of the final review of 1c: raw SQL refuses a replace of a `users` row (`REPLACE`, `INSERT OR
+/// REPLACE`, `UPDATE OR REPLACE`): a replace deletes the old row first, and with it the user's credentials. The message
+/// names `ON CONFLICT DO UPDATE` as the way. The user and the credentials stay, and no change reaches auth. The positive
+/// control: a replace of a row of an app table works.
+#[test]
+fn raw_sql_refuses_a_replace_of_a_user() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let mallory = id("mallory");
+    for sql in [
+        format!("REPLACE INTO users (id, name, role) VALUES ('{mallory}', 'M', 'admin')"),
+        format!("INSERT OR REPLACE INTO users (id, name, role) VALUES ('{mallory}', 'M', 'admin')"),
+        format!("insert /* a comment */ or\n replace into users (id, name) VALUES ('{mallory}', 'M')"),
+        format!("UPDATE OR REPLACE users SET name = 'M' WHERE id = '{mallory}'"),
+    ] {
+        let answer = server_sql(&db, &sql);
+        let refused = answer.as_ref().err().is_some_and(|error| error.contains("ON CONFLICT") && error.contains("DO UPDATE"));
+        assert!(refused, "raw SQL replaced a user: {sql}: {answer:?}");
+    }
+    assert!(exists(&db, "mallory"));
+    let user = mallory.clone();
+    let private: i64 =
+        db.auth_read(move |c| c.query_row("SELECT count(*) FROM _credentials WHERE user = ?1", [user], |r| r.get(0))).expect("read");
+    assert_eq!(private, 1, "the credentials stay");
+    assert_eq!(given(&changes), []);
+    raw_batch(&db, "CREATE TABLE tags (id TEXT PRIMARY KEY, name TEXT)").expect("an app table");
+    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'replace')"), Ok(0), "a replace of an app row");
+    assert_eq!(server_sql(&db, "REPLACE INTO tags VALUES ('a', 'again')"), Ok(0), "a replace of an app row");
+}
+
 /// Final review of 1c, item 4 (spec 5.5, ruling R-f): raw SQL of server code changes a role and deletes a user. The
 /// statements of the auth triggers (the change rows, the delete of the private rows) pass the raw layer, and each change
 /// reaches auth. A write of a server table by a trigger that is not an auth trigger stays refused, and its refusal names
