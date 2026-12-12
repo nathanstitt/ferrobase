@@ -304,7 +304,9 @@ Decision D4: part 5e builds the base. A debug binary still loads its bundle over
 - One CA for each user of the machine, in `<config>/ferrobase/dev-ca/` (`ca.pem`, `ca.key`). `<config>` is `~/Library/Application Support` on macOS and `$XDG_CONFIG_HOME` or `~/.config` on Linux. `FERROBASE_DEV_CA_DIR` names another directory (the tests use it).
 - The directory has the mode 0700 and the key file 0600. The command refuses a key file that another user can read.
 - The CA is made on first use, by `dev --tls` or `dev trust`, in Rust (`rcgen`). The key is ECDSA P-256.
-- Valid for 730 days. `basicConstraints` CA with path length 0; key usage `keyCertSign`.
+- Valid for 730 days. `basicConstraints` CA with path length 0; key usage `keyCertSign`; extended key usage `serverAuth` only, so a platform that applies the EKU of a CA (Apple, Windows, Firefox) refuses an S/MIME or a code-signing certificate that the CA key signs (CA review). A CA of an older form (no such EKU) is made again at the next start, with a warning that `dev trust` must run again: nothing is live, so there is no upgrade path.
+- Each parent of the CA directory must belong to the user or root, with no write access for other users (unless it has the sticky bit). Parents that the command makes have the mode 0700. A server certificate ends no later than the CA, and the CA refuses to sign a name outside its name constraints.
+- A start removes the temporary directories that an interrupted creation of the CA left (`.dev-ca.<16 hex>.tmp`), only when the user owns one with the mode 0700 and it is not a link.
 - **Name constraints** (critical), permitted: the DNS names `localhost` and `local` (so each `.local` name); the IP ranges 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, ::1/128, fc00::/7, fe80::/10. A certificate of this CA for a public name is not valid.
 - A CA that ends in less than 30 days gives a warning at each start. A CA that ended is an error that names `ferrobase dev trust --remove`.
 
@@ -320,7 +322,7 @@ Decision D4: part 5e builds the base. A debug binary still loads its bundle over
 ### `ferrobase dev trust`
 
 - It makes the CA when it does not exist, and installs the certificate:
-  - the host: on macOS `security add-trusted-cert -r trustRoot -k <login keychain> ca.pem` (the system asks the user); on Linux it prints the commands of the distribution and runs none (they need root);
+  - the host: on macOS `security add-trusted-cert -r trustRoot -p ssl -k <login keychain> ca.pem` (the system asks the user; `-p ssl`: the CA is trusted for TLS only, and it goes into no other trust store); on Linux it prints the commands of the distribution and runs none (they need root);
   - each booted iOS simulator: `xcrun simctl keychain <udid> add-root-cert ca.pem`;
   - each running Android emulator: `adb -s <serial> push ca.pem /sdcard/Download/ferrobase-dev-ca.pem`, and it prints the steps in the Settings app (a stock image installs a user CA only through its UI).
 - `--remove` takes the certificate out of the host store and of each booted simulator, and deletes the CA directory.

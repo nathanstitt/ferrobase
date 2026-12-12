@@ -1466,7 +1466,7 @@ pub fn trust(args: &TrustArgs, dir: &Path, macos: bool, login_keychain: &Path, r
 ```
 
   The calls (exact argument lists):
-  - host, macOS, install: `security ["add-trusted-cert", "-r", "trustRoot", "-k", <login keychain>, <ca.pem>]`; remove: `security ["remove-trusted-cert", <ca.pem>]`.
+  - host, macOS, install: `security ["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", <login keychain>, <ca.pem>]` (TLS only, and only the trust stores for TLS: CA review of Task 31, item 2); remove: `security ["remove-trusted-cert", <ca.pem>]`.
   - simulator, install: `xcrun ["simctl", "keychain", <udid>, "add-root-cert", <ca.pem>]`; remove: no simctl command takes one root out, so the result has `ok: true`, the action `skip`, and the message "erase the simulator's trust with: xcrun simctl keychain <udid> reset".
   - emulator, install: `adb ["-s", <serial>, "push", <ca.pem>, "/sdcard/Download/ferrobase-dev-ca.pem"]`, and the message with the steps in the Settings app; remove: `adb ["-s", <serial>, "shell", "rm", "-f", "/sdcard/Download/ferrobase-dev-ca.pem"]`.
   - `--remove` then calls `DevCa::remove(dir)`, also when a device step failed (the result list still has the failure, and the exit code is 1).
