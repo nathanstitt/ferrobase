@@ -354,7 +354,7 @@ struct TestRequests {
     /// The attempts that stop there now.
     held_ends: usize,
     /// The receiver of the last `Outgoing` that `__test.outgoing()` made: the test reads the chunks that the JS wrote.
-    outgoing: Option<tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>>,
+    outgoing: Option<crate::side::OutgoingBody>,
     /// The `body.write` requests (call, request) that wait for their answer (`track_write`).
     writes: HashSet<(u64, u64)>,
     /// The senders of the `Incoming` streams that `__test.incoming(chunks, { open: true })` made: kept so that the stream
@@ -1636,13 +1636,13 @@ impl Threads {
     }
 
     /// Takes the receiver of the last test `Outgoing` (the test reads it, then puts it back).
-    pub(crate) fn take_outgoing(&self) -> Option<tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>> {
+    pub(crate) fn take_outgoing(&self) -> Option<crate::side::OutgoingBody> {
         self.state().tests.outgoing.take()
     }
 
-    /// Keeps `receiver` as the receiver of the last test `Outgoing`.
-    pub(crate) fn keep_outgoing(&self, receiver: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) {
-        self.state().tests.outgoing = Some(receiver);
+    /// Keeps `body` as the consumer of the last test `Outgoing`.
+    pub(crate) fn keep_outgoing(&self, body: crate::side::OutgoingBody) {
+        self.state().tests.outgoing = Some(body);
     }
 
     /// Remembers the `body.write` request `request` of `call`: its answer is recorded as `answer:body.write`, so a test
@@ -1659,6 +1659,11 @@ impl Threads {
         }
     }
 
+    /// The sender of the last test `Incoming` that stays open.
+    pub(crate) fn last_incoming_open(&self) -> Option<tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>> {
+        self.state().tests.incoming_open.last().cloned()
+    }
+
     /// Keeps the sender of a test `Incoming` that stays open.
     pub(crate) fn keep_incoming_open(&self, sender: tokio::sync::mpsc::Sender<Result<bytes::Bytes, crate::side::StreamError>>) {
         self.state().tests.incoming_open.push(sender);
@@ -1671,11 +1676,11 @@ impl Threads {
     /// stream does not end after its chunks). `test.outgoing` makes a channel of `OUTGOING_CHUNKS` chunks, whose receiver
     /// the test reads with `Pool::outgoing_chunk_for_tests`.
     pub(crate) fn test_stream(&self, kind: SideKind, text: &str, streams: &StreamTable) -> String {
-        use crate::side::{Incoming, OUTGOING_CHUNKS, Outgoing, StreamError};
+        use crate::side::{Incoming, StreamError, outgoing_channel};
         let id = if kind == SideKind::TestOutgoing {
-            let (chunks, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
-            self.keep_outgoing(receiver);
-            streams.add_outgoing(Outgoing { chunks })
+            let (outgoing, body) = outgoing_channel();
+            self.keep_outgoing(body);
+            streams.add_outgoing(outgoing)
         } else {
             let spec: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
             let chunks = spec["chunks"].as_array().cloned().unwrap_or_default();

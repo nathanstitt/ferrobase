@@ -316,19 +316,10 @@ impl<T> Drop for OnItsThread<T> {
 }
 
 /// The limit of a stop of a backend: [`STOP_LIMIT`] from the call of [`Limit::start`], or the test hook of the session.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Limit {
     #[cfg(feature = "test-support")]
     hook: tokio::sync::watch::Sender<StopLimit>,
-}
-
-impl Default for Limit {
-    fn default() -> Limit {
-        Limit {
-            #[cfg(feature = "test-support")]
-            hook: tokio::sync::watch::Sender::new(StopLimit::Time),
-        }
-    }
 }
 
 impl Limit {
@@ -476,9 +467,10 @@ impl StartHookRun {
 
 /// The limit of a stop under the test hooks.
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum StopLimit {
     /// The product's limit: [`STOP_LIMIT`].
+    #[default]
     Time,
     /// The test took the limit: a stop waits until the test fires it, with no time limit.
     Taken,

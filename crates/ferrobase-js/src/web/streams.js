@@ -424,9 +424,21 @@ class ReadableStreamAsyncIterator {
 /** The sinks of Rust: `pipeTo` takes only these. A sink is a plain frozen object that holds the id of an `Outgoing`. */
 const outgoingSinks = new WeakMapConstructor()
 
-/** A sink for `pipeTo` that writes to the `Outgoing` stream `id` of Rust. */
+/** Cuts the `Outgoing` stream `id` of Rust: its consumer sees a cut body, never a complete one. Never throws. */
+async function abortOutgoing(id) {
+    try {
+        await bodyRequest('body.write', { stream: id, abort: true }, undefined)
+    } catch {
+        // The stream is cut already when the request fails.
+    }
+}
+
+/**
+ * A sink for `pipeTo` that writes to the `Outgoing` stream `id` of Rust. `abort()` cuts the stream. Only a `pipeTo`
+ * that finishes cleanly ends it complete; any other close is a cut for the consumer.
+ */
 function outgoingSink(id) {
-    const sink = ObjectFreeze({ __proto__: null })
+    const sink = ObjectFreeze({ __proto__: null, abort: () => abortOutgoing(id) })
     WeakMapSet(outgoingSinks, sink, id)
     return sink
 }
@@ -442,7 +454,11 @@ async function writePieces(id, view) {
     }
 }
 
-/** Reads `stream` to its end into the `Outgoing` stream `id`, and ends it. A write that fails cancels the source. */
+/**
+ * Reads `stream` to its end into the `Outgoing` stream `id`, and ends it. A write that fails cancels the source. Any
+ * failure cuts the `Outgoing` before the promise rejects, so a route that catches the rejection and goes on still gives
+ * a cut body.
+ */
 async function pipeToOutgoing(state, id) {
     const record = acquireReader(state, 'ReadableStream.pipeTo')
     try {
@@ -457,6 +473,9 @@ async function pipeToOutgoing(state, id) {
             }
         }
         await bodyRequest('body.write', { stream: id, end: true }, undefined)
+    } catch (error) {
+        await abortOutgoing(id)
+        throw error
     } finally {
         releaseReader(record)
     }

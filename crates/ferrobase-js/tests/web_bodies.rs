@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use ferrobase_data::{Database, Durability, Options, PackageName, Schema};
-use ferrobase_js::{CallError, Pool, PoolSettings};
+use ferrobase_js::{CallError, OutgoingEvent, Pool, PoolSettings};
 use support::{CALL_MEMORY, TestTimer, bundle, tokio_runtime, within_guard};
 
 const SCHEMA: &str = r#"{
@@ -382,9 +382,10 @@ fn an_outgoing_stream_writes_with_back_pressure() {
     for _ in 0..10 {
         // The note comes before the read, so a write that the log shows answered after k notes had k chunks to take.
         server.pool.note_for_tests("test:read");
-        chunks.push(server.pool.outgoing_chunk_for_tests().expect("a chunk"));
+        let OutgoingEvent::Chunk(chunk) = server.pool.outgoing_event_for_tests() else { panic!("a chunk") };
+        chunks.push(chunk);
     }
-    assert_eq!(server.pool.outgoing_chunk_for_tests(), None, "the end of the stream");
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Complete, "the end of the stream");
     assert_eq!(chunks, (1..=10u8).map(|n| vec![n]).collect::<Vec<_>>());
     assert_eq!(result(&job, "pipe"), ok(serde_json::json!("piped")));
     let seen = server.pool.requests_for_tests();
@@ -403,6 +404,115 @@ fn an_outgoing_stream_writes_with_back_pressure() {
         }
     }
     assert_eq!(answered, 11, "ten chunks and the end: {seen:?}");
+}
+
+/// I1: the source of `pipeTo` errors after one chunk. The call goes on (it waits for a promise that the test never
+/// settles), so only the abort that the JS sent can cut the body: the consumer sees the chunk, then a cut.
+#[test]
+fn a_source_that_errors_cuts_the_outgoing_body() {
+    let server = server(
+        "jobs.define('cut', () => attempt(async () => {
+    const sink = await __test.outgoing()
+    let n = 0
+    const source = new ReadableStream({
+        pull(c) {
+            n += 1
+            if (n === 1) c.enqueue(new Uint8Array([1]))
+            else c.error(new Error('source failed'))
+        },
+    }, { highWaterMark: 0 })
+    const piped = await failure(() => source.pipeTo(sink))
+    // An open stream that is never read to its end keeps the call open, so only the abort can cut the body.
+    await (await __test.incoming([], { open: true })).getReader().read()
+    return piped
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let _job = server.job(&runtime, "cut");
+    server.pool.wait_for_requests_containing_for_tests(r#""op":"body.read""#, 1);
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Chunk(vec![1]));
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Cut);
+}
+
+/// I1: `sink.abort()` cuts the body at once, also while the call goes on.
+#[test]
+fn a_sink_abort_cuts_the_outgoing_body() {
+    let server = server(
+        "jobs.define('cut', () => attempt(async () => {
+    const sink = await __test.outgoing()
+    await sink.abort(new Error('stop'))
+    await (await __test.incoming([], { open: true })).getReader().read()
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let _job = server.job(&runtime, "cut");
+    server.pool.wait_for_requests_containing_for_tests(r#""op":"body.read""#, 1);
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Cut);
+}
+
+/// I1: a route that catches the rejection of `pipeTo` and ends `Done` still gives a cut body.
+#[test]
+fn a_caught_pipe_rejection_and_a_clean_end_is_still_a_cut_body() {
+    let server = server(
+        "jobs.define('caught', () => attempt(async () => {
+    const sink = await __test.outgoing()
+    const source = new ReadableStream({ pull(c) { c.error(new Error('source failed')) } }, { highWaterMark: 0 })
+    try {
+        await source.pipeTo(sink)
+    } catch {}
+    return 'done'
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "caught");
+    assert_eq!(result(&job, "caught"), ok(serde_json::json!("done")));
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Cut);
+}
+
+/// I1: a body whose pipe finished is complete, and a call that ends with its sink never ended is cut.
+#[test]
+fn a_normal_close_is_complete_and_an_unended_sink_is_cut() {
+    let server = server(
+        "jobs.define('closed', () => attempt(async () => {
+    const sink = await __test.outgoing()
+    const source = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([7])); c.close() } })
+    await source.pipeTo(sink)
+    return 'closed'
+}))
+jobs.define('unended', () => attempt(async () => {
+    await __test.outgoing()
+    return 'unended'
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "closed");
+    assert_eq!(result(&job, "closed"), ok(serde_json::json!("closed")));
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Chunk(vec![7]));
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Complete);
+    let job = server.job(&runtime, "unended");
+    assert_eq!(result(&job, "unended"), ok(serde_json::json!("unended")));
+    assert_eq!(server.pool.outgoing_event_for_tests(), OutgoingEvent::Cut);
+}
+
+/// Minor 8: an `Incoming` that the call never reads and never cancels is released when the call ends (its sender sees
+/// the receiver gone), not held until the pool goes away.
+#[test]
+fn an_incoming_that_is_never_read_is_released_at_call_end() {
+    let server = server(
+        "jobs.define('ignored', () => attempt(async () => {
+    await __test.incoming([1, 2], { open: true })
+    return 'ignored'
+}))
+",
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "ignored");
+    assert_eq!(result(&job, "ignored"), ok(serde_json::json!("ignored")));
+    assert!(server.pool.incoming_released_for_tests(), "the receiver was not dropped at the end of the call");
 }
 
 /// A stream that is not a sink of Rust cannot take `pipeTo`: `WritableStream` is not in this server.

@@ -154,6 +154,20 @@ impl PoolError {
     }
 }
 
+/// What the consumer of a test `Outgoing` sees next (`Pool::outgoing_event_for_tests`).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutgoingEvent {
+    /// A chunk of the body.
+    Chunk(Vec<u8>),
+    /// The body ended complete: its writer wrote the end.
+    Complete,
+    /// The body was cut: its writer aborted or did not end it.
+    Cut,
+    /// Nothing came in [`WAIT_GUARD`].
+    Waiting,
+}
+
 /// The state of the pool, for tests and for the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolCounts {
@@ -696,25 +710,42 @@ impl Pool {
         self.shared.threads.note_for_tests(text, &self.shared.changes);
     }
 
-    /// The next chunk that the JS wrote to the last `Outgoing` of `__test.outgoing()`; `None` when the JS ended the
-    /// stream (or no `Outgoing` was made). It waits for the chunk.
+    /// Waits until the receiver of the last open `Incoming` of `__test.incoming(chunks, { open: true })` is dropped:
+    /// true when it was (the call released the stream), false when it was not in [`WAIT_GUARD`].
     ///
     /// # Panics
     ///
-    /// No chunk came in [`WAIT_GUARD`], or the stream gave an error.
+    /// No open `Incoming` was made, or the runtime of the wait did not start.
     #[cfg(feature = "test-support")]
-    pub fn outgoing_chunk_for_tests(&self) -> Option<Vec<u8>> {
-        let mut receiver = self.shared.threads.take_outgoing()?;
-        let waited = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
-            Ok(runtime) => runtime.block_on(async { tokio::time::timeout(WAIT_GUARD, receiver.recv()).await }),
-            Err(error) => panic!("outgoing_chunk_for_tests: no runtime: {error}"),
+    #[must_use]
+    pub fn incoming_released_for_tests(&self) -> bool {
+        let Some(sender) = self.shared.threads.last_incoming_open() else {
+            panic!("incoming_released_for_tests: no open Incoming was made")
         };
-        let Ok(chunk) = waited else { panic!("outgoing_chunk_for_tests: no chunk came in {WAIT_GUARD:?}") };
-        self.shared.threads.keep_outgoing(receiver);
-        match chunk {
-            Some(Ok(bytes)) => Some(bytes.to_vec()),
-            Some(Err(error)) => panic!("outgoing_chunk_for_tests: the stream gave an error: {error}"),
-            None => None,
+        match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime.block_on(async { tokio::time::timeout(WAIT_GUARD, sender.closed()).await }).is_ok(),
+            Err(error) => panic!("incoming_released_for_tests: no runtime: {error}"),
+        }
+    }
+
+    /// The next event of the last `Outgoing` of `__test.outgoing()`, as its consumer sees it. It waits for the event.
+    ///
+    /// # Panics
+    ///
+    /// No `Outgoing` was made, or the runtime of the wait did not start.
+    #[cfg(feature = "test-support")]
+    pub fn outgoing_event_for_tests(&self) -> OutgoingEvent {
+        let Some(mut body) = self.shared.threads.take_outgoing() else { panic!("outgoing_event_for_tests: no Outgoing was made") };
+        let waited = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+            Ok(runtime) => runtime.block_on(async { tokio::time::timeout(WAIT_GUARD, body.next()).await }),
+            Err(error) => panic!("outgoing_event_for_tests: no runtime: {error}"),
+        };
+        self.shared.threads.keep_outgoing(body);
+        match waited {
+            Err(_) => OutgoingEvent::Waiting,
+            Ok(Some(Ok(bytes))) => OutgoingEvent::Chunk(bytes.to_vec()),
+            Ok(Some(Err(_))) => OutgoingEvent::Cut,
+            Ok(None) => OutgoingEvent::Complete,
         }
     }
 

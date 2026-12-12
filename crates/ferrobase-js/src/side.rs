@@ -2,6 +2,7 @@
 //! as each other request of the call (fetch, the timers, the body streams). The requests of the database primitive keep
 //! their order (`shared.rs`); a side request never waits for one of them, and none waits for another.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
@@ -117,6 +118,7 @@ pub(crate) fn refused_in_transaction(kind: SideKind) -> String {
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
 /// The most chunks that an `Outgoing` holds that the receiver did not take: the back-pressure of `body.write`.
+#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (fetch upload) makes the first Outgoing"))]
 pub(crate) const OUTGOING_CHUNKS: usize = 4;
 
 /// Why an incoming stream ended early: `too_large` (the limit), `cut` (the peer went away), `aborted`.
@@ -125,8 +127,10 @@ pub(crate) enum StreamError {
     /// The body is larger than its limit, in bytes.
     TooLarge { limit: u64 },
     /// The peer went away.
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (a fetch answer body) is the first producer"))]
     Cut,
     /// The reader or its caller ended the stream.
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (a fetch answer body) is the first producer"))]
     Aborted,
 }
 
@@ -151,8 +155,48 @@ pub(crate) struct Incoming {
 }
 
 /// A stream whose bytes go to Rust (a route's answer body, a fetch request body): the JS writes it with `body.write`.
+/// Make it with [`outgoing_channel`]: the consumer reads the other end, an [`OutgoingBody`], which tells a complete
+/// body from a cut one.
+#[derive(Clone)]
 pub(crate) struct Outgoing {
-    pub(crate) chunks: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    chunks: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    complete: Arc<AtomicBool>,
+}
+
+/// The consumer end of an [`Outgoing`]. A body is complete only when the JS wrote its end (`body.write` with `end`):
+/// a stream that closes any other way (the writer aborted, the source errored, the call ended or was cut, the JS
+/// dropped it) gives one `Err` (kind `ConnectionAborted`) and then `None`, never a clean end.
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(dead_code, reason = "Task 7 (fetch upload) and Task 12 (route answer) are the first consumers")
+)]
+pub(crate) struct OutgoingBody {
+    chunks: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    complete: Arc<AtomicBool>,
+    cut_given: bool,
+}
+
+/// A new `Outgoing` that holds at most `OUTGOING_CHUNKS` chunks, and the body that reads it.
+#[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (fetch upload) is the first caller"))]
+pub(crate) fn outgoing_channel() -> (Outgoing, OutgoingBody) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
+    let complete = Arc::new(AtomicBool::new(false));
+    (Outgoing { chunks: sender, complete: complete.clone() }, OutgoingBody { chunks: receiver, complete, cut_given: false })
+}
+
+impl OutgoingBody {
+    /// The next chunk; `Some(Err)` once when the body was cut; `None` at the end (complete, or after the cut).
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 (fetch upload) and Task 12 are the first callers"))]
+    pub(crate) async fn next(&mut self) -> Option<Result<Bytes, std::io::Error>> {
+        match self.chunks.recv().await {
+            Some(item) => Some(item),
+            None if self.complete.load(Ordering::Acquire) || self.cut_given => None,
+            None => {
+                self.cut_given = true;
+                Some(Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "the body was cut: its writer did not end it")))
+            }
+        }
+    }
 }
 
 /// An `Incoming` and what a read keeps between two answers: the rest of a chunk that was larger than `CHUNK_BYTES`, and
@@ -208,9 +252,10 @@ pub(crate) struct StreamTable {
 
 #[derive(Default)]
 struct Streams {
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "Task 7 adds the first stream, and so the first id"))]
     last: u64,
     incoming: HashMap<u64, Arc<tokio::sync::Mutex<Reading>>>,
-    outgoing: HashMap<u64, tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>>,
+    outgoing: HashMap<u64, Outgoing>,
 }
 
 impl StreamTable {
@@ -219,6 +264,10 @@ impl StreamTable {
     }
 
     /// Adds a stream that the JS reads; the id of the stream.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "Task 7 (fetch) and Task 12 (route request body) are the first callers")
+    )]
     pub(crate) fn add_incoming(&self, stream: Incoming) -> u64 {
         let mut streams = self.streams();
         streams.last += 1;
@@ -228,11 +277,15 @@ impl StreamTable {
     }
 
     /// Adds a stream that the JS writes; the id of the stream.
+    #[cfg_attr(
+        not(feature = "test-support"),
+        expect(dead_code, reason = "Task 7 (fetch upload) and Task 12 (route answer) are the first callers")
+    )]
     pub(crate) fn add_outgoing(&self, stream: Outgoing) -> u64 {
         let mut streams = self.streams();
         streams.last += 1;
         let id = streams.last;
-        streams.outgoing.insert(id, stream.chunks);
+        streams.outgoing.insert(id, stream);
         id
     }
 
@@ -245,11 +298,11 @@ impl StreamTable {
         self.streams().incoming.get(&id).cloned()
     }
 
-    fn writer(&self, id: u64) -> Option<tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>> {
+    fn writer(&self, id: u64) -> Option<Outgoing> {
         self.streams().outgoing.get(&id).cloned()
     }
 
-    /// Ends the stream `id` that the JS writes: its receiver sees the end of the stream.
+    /// Closes the stream `id` that the JS writes. Its body is complete only if `complete` was set before.
     fn finish_outgoing(&self, id: u64) {
         self.streams().outgoing.remove(&id);
     }
@@ -335,7 +388,12 @@ impl Side {
             Some(SideKind::Respond) => {
                 self.answer_now(request, unavailable_here("respond does not work here yet: Task 12 adds it".to_string()));
             }
-            Some(kind) => self.answer_now(request, unavailable_here(format!("{} is not served by the side requests", kind.name()))),
+            // The test kinds are served by the test server of the pool, not by `Side`. Listed, so that a new kind
+            // without an arm does not compile in either build.
+            #[cfg(feature = "test-support")]
+            Some(kind @ (SideKind::TestEcho | SideKind::TestIncoming | SideKind::TestOutgoing)) => {
+                self.answer_now(request, unavailable_here(format!("{} is not served by the side requests", kind.name())));
+            }
             None => self.answer_now(request, unavailable_here("the request is not a side request".to_string())),
         }
     }
@@ -404,16 +462,24 @@ impl Side {
         }));
     }
 
-    /// `{ op: 'body.write', h, stream, end }` with one chunk: `{ "done": true }` when the receiver took the chunk (the
-    /// channel holds `OUTGOING_CHUNKS` chunks, so a write waits when the receiver is slow), or
-    /// `{ "error": { "code": "cut" } }` when the receiver is gone. `end` closes the stream after the chunk.
+    /// `{ op: 'body.write', h, stream, end, abort }` with one chunk: `{ "done": true }` when the receiver took the chunk
+    /// (the channel holds `OUTGOING_CHUNKS` chunks, so a write waits when the receiver is slow), or
+    /// `{ "error": { "code": "cut" } }` when the receiver is gone. `end` completes the body after the chunk. `abort`
+    /// closes the stream at once with no chunk and no `end`: its body is cut (see [`OutgoingBody`]), as it is when the
+    /// call ends with the stream still open.
     fn body_write(&mut self, request: u64, text: &str, bytes: Option<Bytes>, context: &SideContext) {
         let (Some(stream), Some(spec)) = (id_field(text, "stream"), request_json(text)) else {
             self.answer_now(request, unavailable_here("a body.write request has an integer stream".to_string()));
             return;
         };
-        let end = spec.get("end").and_then(serde_json::Value::as_bool) == Some(true);
-        let Some(sender) = context.streams.writer(stream) else {
+        let flag = |name: &str| spec.get(name).and_then(serde_json::Value::as_bool) == Some(true);
+        let (end, abort) = (flag("end"), flag("abort"));
+        if abort {
+            context.streams.finish_outgoing(stream);
+            self.answer_now(request, DONE.to_string());
+            return;
+        }
+        let Some(Outgoing { chunks: sender, complete }) = context.streams.writer(stream) else {
             self.answer_now(request, error_answer("cut"));
             return;
         };
@@ -424,6 +490,9 @@ impl Side {
                 _ => !sender.is_closed(),
             };
             if end {
+                if taken {
+                    complete.store(true, Ordering::Release);
+                }
                 streams.finish_outgoing(stream);
             }
             (request, if taken { DONE.to_string() } else { error_answer("cut") }, None)
@@ -516,8 +585,8 @@ mod tests {
     #[tokio::test]
     async fn the_fifth_write_waits_until_the_receiver_takes_a_chunk() {
         let context = context();
-        let (chunks, mut receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
-        let stream = context.streams.add_outgoing(Outgoing { chunks });
+        let (outgoing, mut receiver) = outgoing_channel();
+        let stream = context.streams.add_outgoing(outgoing);
         let mut side = Side::default();
         for request in 1..=5 {
             side.start(request, &write(stream), Some(Bytes::from_static(b"x")), &context);
@@ -527,7 +596,7 @@ mod tests {
             answered.push(answer.0);
         }
         assert_eq!(answered, [1, 2, 3, 4]);
-        assert!(receiver.recv().await.is_some());
+        assert!(receiver.next().await.is_some());
         assert_eq!(side.next().await.map(|answer| answer.0), Some(5));
     }
 
@@ -535,8 +604,8 @@ mod tests {
     #[tokio::test]
     async fn a_write_to_a_gone_receiver_is_cut_and_an_end_closes_the_stream() {
         let context = context();
-        let (chunks, receiver) = tokio::sync::mpsc::channel(OUTGOING_CHUNKS);
-        let stream = context.streams.add_outgoing(Outgoing { chunks });
+        let (outgoing, receiver) = outgoing_channel();
+        let stream = context.streams.add_outgoing(outgoing);
         drop(receiver);
         let mut side = Side::default();
         side.start(1, &write(stream), Some(Bytes::from_static(b"x")), &context);

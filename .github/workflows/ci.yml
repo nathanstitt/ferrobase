@@ -75,6 +75,12 @@ jobs:
               if: matrix.part == 'rest'
               env:
                   CARGO_BUILD_WARNINGS: deny
+            # The feature set that ships: no `--all-targets`, so no dev-dependency turns on `test-support` (the self
+            # dev-dependency of ferrobase-js and ferrobase unifies it into every lint of the lib in the step above).
+            - run: cargo clippy --workspace --lib --bins -- -D warnings
+              if: matrix.part == 'rest'
+              env:
+                  CARGO_BUILD_WARNINGS: deny
             - uses: pnpm/action-setup@v4
               if: matrix.part != 'sync'
               with:
