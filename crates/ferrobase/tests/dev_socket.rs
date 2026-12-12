@@ -44,13 +44,15 @@ impl Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let secret = Arc::new(SessionSecret::new().unwrap());
-        let (clients, events) = Clients::new(SESSION.to_string(), Lists::loopback(port, false), secret);
+        let (clients, events) = Clients::new(SESSION.to_string(), secret);
         let handler = clients.clone();
+        let lists = Arc::new(Lists::loopback(port, false));
         let router = Router::new().route(
             "/__ferrobase/dev/ws",
             get(move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                 let clients = handler.clone();
-                async move { clients.upgrade(headers, peer.ip(), upgrade).await }
+                let lists = lists.clone();
+                async move { clients.upgrade(&lists, headers, peer.ip(), upgrade).await }
             }),
         );
         tokio::spawn(async move { axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await });

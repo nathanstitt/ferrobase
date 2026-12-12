@@ -281,6 +281,12 @@ struct DevRunArgs {
     /// most 16. Only with --lan.
     #[arg(long, value_name = "IP")]
     device: Vec<String>,
+    /// Lets `--lan` start with `--insecure-dev-auth`, for the in-process tests of the LAN listener. This flag exists only
+    /// in a build with the feature `test-support`: a release build has no such flag (CI checks `dev --help` and the
+    /// usage error of the flag on each target).
+    #[cfg(feature = "test-support")]
+    #[arg(long, hide = true)]
+    test_allow_lan_with_dev_auth: bool,
 }
 
 #[derive(Subcommand)]
@@ -475,7 +481,12 @@ impl Command {
     /// A refused value; `Ok(None)` for a command with no `--lan`.
     fn lan(&self) -> Result<Option<ferrobase::dev::lan::Lan>, ferrobase::dev::lan::LanError> {
         let Command::Dev { command: None, run } = self else { return Ok(None) };
-        let lan = ferrobase::dev::lan::parse(run.lan.as_deref(), &run.device, run.insecure_dev_auth)?;
+        #[cfg(feature = "test-support")]
+        let insecure_dev_auth = run.insecure_dev_auth && !run.test_allow_lan_with_dev_auth;
+        // Until part 1c, a `--lan` start always ends here: the thin slice has no sign-in (spec 19).
+        #[cfg(not(feature = "test-support"))]
+        let insecure_dev_auth = run.insecure_dev_auth;
+        let lan = ferrobase::dev::lan::parse(run.lan.as_deref(), &run.device, insecure_dev_auth)?;
         if let Some(lan) = &lan {
             ferrobase::dev::lan::check_ours(lan)?;
         }

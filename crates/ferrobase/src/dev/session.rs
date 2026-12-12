@@ -48,6 +48,7 @@ use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
 use super::events::{Address, BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
+use super::lan::Lan;
 use super::native_sockets::{MessageQuery, StockSockets};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
@@ -83,6 +84,12 @@ pub struct SessionOptions {
     pub threads: BackendThreads,
     /// The platforms that get a native engine (`--native`, spec 6 of 5e), sorted, with no duplicate.
     pub native: Vec<Platform>,
+    /// The LAN listener (`--lan` and `--device`, spec 13 of 5e), or none. The caller binds it on the same port.
+    pub lan: Option<Lan>,
+    /// The port of the LAN listener when a test binds it on a port of its own (a second loopback port): the sync origins
+    /// of the hub name this port for the LAN address. `None`: the port of the loopback listener.
+    #[cfg(feature = "test-support")]
+    pub lan_port: Option<u16>,
 }
 
 /// The threads of the backend of one session (rulings after Task 29): a start or a stop of a backend whose future a stop
@@ -744,6 +751,8 @@ pub struct DevSession {
     natives: NativeSide,
     /// The port of the listener, for the addresses of the `ready` event.
     port: u16,
+    /// The URL of the LAN listener, for the `ready` event.
+    lan_url: Option<String>,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<TurnRecord>>>,
@@ -928,7 +937,21 @@ impl DevSession {
     /// The app directory or the data directory cannot be used, the data directory is locked, the backend does not
     /// load or start, or no session id can be made.
     pub async fn start(options: SessionOptions, source: Box<dyn ChangeSource>) -> anyhow::Result<DevSession> {
-        let SessionOptions { app, data, dev_users, fast_refresh, mut settings, port, threads, native } = options;
+        let SessionOptions {
+            app,
+            data,
+            dev_users,
+            fast_refresh,
+            mut settings,
+            port,
+            threads,
+            native,
+            lan,
+            #[cfg(feature = "test-support")]
+            lan_port,
+        } = options;
+        #[cfg(not(feature = "test-support"))]
+        let lan_port = None::<u16>;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
         let platforms = native::platforms(&native)?;
         let lock = Arc::new(lock_data_dir(&data)?);
@@ -945,7 +968,9 @@ impl DevSession {
         // The hub has one list, so it gets the union of the lists of the listeners (Task 17); the guard of each listener
         // applies its own list first. Each start of a backend, also a restart of the backend procedure, takes these
         // settings, so each new hub has the list. `dev` has no `--allow-origin`: the list replaces the settings' own.
-        settings.sync.allowed_origins = guard::sync_origins_of(std::slice::from_ref(&lists))
+        let lan_lists = lan.as_ref().map(|lan| lan.lists(lan_port.unwrap_or(port)));
+        let listeners: Vec<Lists> = std::iter::once(lists.clone()).chain(lan_lists.clone()).collect();
+        settings.sync.allowed_origins = guard::sync_origins_of(&listeners)
             .iter()
             .map(|origin| AllowedOrigin::parse(origin).with_context(|| format!("the sync origin {origin}")))
             .collect::<anyhow::Result<_>>()?;
@@ -955,7 +980,7 @@ impl DevSession {
         let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         let stop_limit = Limit::default();
         let secret = Arc::new(secret);
-        let (clients, client_events) = Clients::new(session.clone(), lists.clone(), secret.clone());
+        let (clients, client_events) = Clients::new(session.clone(), secret.clone());
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
         let events = broadcast::channel(EVENTS).0;
         #[cfg(feature = "test-support")]
@@ -1040,6 +1065,7 @@ impl DevSession {
             lazy_failed: BTreeMap::new(),
             natives: NativeSide::default(),
             port,
+            lan_url: lan_lists.as_ref().and_then(|lists| lists.hosts.first().map(|host| format!("http://{host}:{}", lists.port))),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
             #[cfg(feature = "test-support")]
@@ -1146,8 +1172,15 @@ impl DevSession {
     /// `into_make_service_with_connect_info::<SocketAddr>()`. A request with no peer is refused with 500 (a server that
     /// was not made so), never let in.
     pub fn router(&self) -> Router {
+        self.router_for((*self.shared.lists).clone())
+    }
+
+    /// The router of one listener whose lists are `lists`: the guard of that listener applies its own peers, hosts and
+    /// origins to each request, also to the dev socket and to `/ws` (spec 13 of 5e). The routers of the listeners share
+    /// the session.
+    pub fn router_for(&self, lists: Lists) -> Router {
         let shared = self.shared.clone();
-        let lists = shared.lists.clone();
+        let lists = Arc::new(lists);
         Router::new()
             .route(
                 "/ws",
@@ -1163,9 +1196,11 @@ impl DevSession {
                 "/__ferrobase/dev/ws",
                 get({
                     let clients = shared.clients.clone();
+                    let lists = lists.clone();
                     move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
                         let clients = clients.clone();
-                        async move { clients.upgrade(headers, peer.ip(), upgrade).await }
+                        let lists = lists.clone();
+                        async move { clients.upgrade(&lists, headers, peer.ip(), upgrade).await }
                     }
                 }),
             )
@@ -1249,6 +1284,15 @@ impl DevSession {
             }))
     }
 
+    /// Serves the router of `lists` on `tcp` (a second listener of a test, spec 13 of 5e). A test hook.
+    #[cfg(feature = "test-support")]
+    pub fn serve_on(&self, tcp: tokio::net::TcpListener, lists: Lists) -> tokio::task::JoinHandle<()> {
+        let router = self.router_for(lists);
+        tokio::spawn(async move {
+            let _ = axum::serve(tcp, router.into_make_service_with_connect_info::<SocketAddr>()).await;
+        })
+    }
+
     /// The `ready` event for the address `url`.
     #[must_use]
     pub fn ready(&self, url: &str) -> Event {
@@ -1261,7 +1305,7 @@ impl DevSession {
             state: self.first,
             native: self.native_ready(),
             addresses: self.addresses(),
-            lan_url: None,
+            lan_url: self.lan_url.clone(),
             tls_url: None,
             ca_url: None,
         }
@@ -1281,6 +1325,9 @@ impl DevSession {
                 }
                 ClientPlatform::Web => {}
             }
+        }
+        if let Some(url) = &self.lan_url {
+            addresses.push(Address { target: "lan", url: url.clone() });
         }
         addresses
     }

@@ -677,6 +677,93 @@ fn the_lan_flags_that_are_refused() {
     assert!(stderr.contains("--device: at most 16 addresses"), "{stderr}");
 }
 
+/// A private address that an interface of this machine has: the address of the route to the outside, else the one that CI
+/// gives (`ci.yml`: a dummy interface on Linux, an alias of `lo0` on macOS). A test that needs it fails with no address.
+#[cfg(unix)]
+fn private_address() -> std::net::IpAddr {
+    // A UDP connect sends no packet: it only picks the address of the interface of the route.
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let routed = probe.connect("192.0.2.1:9").and_then(|()| probe.local_addr()).map(|addr| addr.ip());
+    let candidates = routed.into_iter().chain(["10.77.0.1".parse().unwrap()]);
+    candidates
+        .filter(|address| ferrobase::dev::lan::is_private(*address))
+        .find(|address| UdpSocket::bind((*address, 0)).is_ok())
+        .expect("this test needs a private address: add one (ci.yml does) or join a network")
+}
+
+/// The TCP sockets in the state LISTEN of the process `pid`, as the system tells it (`lsof`), sorted.
+#[cfg(unix)]
+fn listening_sockets(pid: u32) -> Vec<String> {
+    let output = Command::new("lsof")
+        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid.to_string()])
+        .output()
+        .expect("this test needs the program lsof");
+    let mut sockets: Vec<String> =
+        String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| line.strip_prefix('n')).map(ToString::to_string).collect();
+    sockets.sort();
+    sockets
+}
+
+/// `ferrobase dev` with the test flag that lets `--lan` start with `--insecure-dev-auth` (feature `test-support` only).
+#[cfg(unix)]
+fn lan_command(app: &Path, data: &Path, port: &str, more: &[&str]) -> Command {
+    let mut command = ferrobase(&[
+        "dev",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        port,
+        "--insecure-dev-auth",
+        "--test-allow-lan-with-dev-auth",
+    ]);
+    command.args(more);
+    command
+}
+
+/// S10: two listening sockets, the loopback address and the LAN address, on one port; none is `0.0.0.0` or `::`. The
+/// line of `ready` has `lanUrl`, and the log has the one line of the listener. (Windows has no `lsof`; its CI job has no
+/// private address either, see `ci.yml`.)
+#[cfg(unix)]
+#[test]
+fn the_listeners_are_loopback_and_the_lan_address_only() {
+    let lan = private_address();
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let lan_text = lan.to_string();
+    let server = start_dev_command(lan_command(&app, &data, "0", &["--lan", &lan_text, "--device", "10.9.9.9"]));
+    let port = server.port();
+    assert_eq!(server.ready["lanUrl"], format!("http://{lan}:{port}"), "{}", server.ready);
+    assert!(server.ready["addresses"].as_array().unwrap().contains(&json!({"target": "lan", "url": format!("http://{lan}:{port}")})));
+    // Each address opens (the guard answers 403 to a peer that is not a device; the connection still opens).
+    TcpStream::connect(("127.0.0.1", port)).unwrap();
+    TcpStream::connect((lan, port)).unwrap();
+    let mut expected = vec![format!("127.0.0.1:{port}"), format!("{lan}:{port}")];
+    expected.sort();
+    assert_eq!(listening_sockets(server.child.id()), expected, "exactly the loopback and the LAN address, no wildcard");
+    let log = server.stop();
+    let line = format!("the LAN listener {lan}:{port} answers only 10.9.9.9");
+    assert_eq!(log.iter().filter(|text| text.contains("the LAN listener")).count(), 1, "{}", log.join("\n"));
+    assert!(log.iter().any(|text| text.contains(&line)), "{}", log.join("\n"));
+}
+
+/// A `--lan` address that no socket can take on the port is a start failure that names it (exit 1).
+#[cfg(unix)]
+#[test]
+fn a_lan_address_that_cannot_be_bound_is_a_start_failure() {
+    let lan = private_address();
+    // Another socket holds the LAN address on that port; the loopback address is free.
+    let holder = std::net::TcpListener::bind((lan, 0)).unwrap();
+    let port = holder.local_addr().unwrap().port().to_string();
+    let (_dir, app, data) = dev::copy_native_app(&[]);
+    let lan_text = lan.to_string();
+    let output = finished(lan_command(&app, &data, &port, &["--lan", &lan_text, "--device", "10.9.9.9"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(&format!("cannot listen on {lan}:{port}")), "{stderr}");
+    assert!(output.stdout.is_empty(), "a server started: {}", String::from_utf8_lossy(&output.stdout));
+}
+
 #[test]
 fn the_help_of_native_says_what_it_does_and_has_no_experimental_label() {
     let output = finished(ferrobase(&["dev", "--help"]));

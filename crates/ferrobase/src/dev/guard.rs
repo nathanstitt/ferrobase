@@ -237,6 +237,29 @@ mod tests {
         assert_eq!(check(&site, &lists, ip("192.168.1.7")), Err(StatusCode::FORBIDDEN));
     }
 
+    /// S2: a request of a listed peer to a LAN listener names the LAN address and the port of the listener in `Host`,
+    /// and in `Origin`. The loopback names, the emulator host, another name and no `Host` are refused.
+    #[test]
+    fn the_lan_host_must_be_the_lan_address() {
+        let lists = lan();
+        let peer = ip("192.168.1.7");
+        assert_eq!(check(&with_host("192.168.1.2:4320"), &lists, peer), Ok(()));
+        for host in
+            ["localhost:4320", "127.0.0.1:4320", "[::1]:4320", "10.0.2.2:4320", "evil.example:4320", "192.168.1.2:4321", "192.168.1.2"]
+        {
+            assert_eq!(check(&with_host(host), &lists, peer), Err(StatusCode::FORBIDDEN), "Host: {host}");
+        }
+        assert_eq!(check(&HeaderMap::new(), &lists, peer), Err(StatusCode::FORBIDDEN), "no Host");
+        for origin in ["http://localhost:4320", "http://10.0.2.2:4320", "http://evil.example:4320", "http://192.168.1.2:4321"] {
+            let map = headers(&[(header::HOST, "192.168.1.2:4320"), (header::ORIGIN, origin)]);
+            assert_eq!(check(&map, &lists, peer), Err(StatusCode::FORBIDDEN), "Origin: {origin}");
+        }
+        // An IPv6 LAN address is a host in brackets.
+        let v6 = Lists { port: PORT, hosts: vec!["[fd00::2]".into()], peers: Some(vec![ip("fd00::7")]) };
+        assert_eq!(check(&with_host("[fd00::2]:4320"), &v6, ip("fd00::7")), Ok(()));
+        assert_eq!(check(&with_host("[fd00::3]:4320"), &v6, ip("fd00::7")), Err(StatusCode::FORBIDDEN));
+    }
+
     /// A dual-stack socket gives an IPv4 peer as an IPv4-mapped IPv6 address: it is the listed IPv4 address.
     #[test]
     fn an_ipv4_mapped_peer_is_compared_as_ipv4() {

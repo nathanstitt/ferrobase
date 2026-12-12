@@ -103,6 +103,20 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part != 'sync'
               working-directory: e2e-native/fixture
+            # The test `the_listeners_are_loopback_and_the_lan_address_only` (`crates/ferrobase/tests/dev_command.rs`)
+            # needs a private address on an interface; a runner can have none. It fails with no address, so this step
+            # gives one: a dummy interface on Linux and an alias of `lo0` on macOS. (The tests are `cfg(unix)`: there is
+            # no Windows job.)
+            - name: A private address for the LAN listener test
+              if: matrix.part == 'rest'
+              run: |
+                  if [ "$RUNNER_OS" = "Linux" ]; then
+                      sudo ip link add dummy0 type dummy
+                      sudo ip addr add 10.77.0.1/24 dev dummy0
+                      sudo ip link set dummy0 up
+                  else
+                      sudo ifconfig lo0 alias 10.77.0.1
+                  fi
             # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
             # part fails, so no part can pass with no tests.
             - name: cargo test
@@ -177,6 +191,24 @@ jobs:
               run: |
                   if grep -n '__eh_frame' cargo-release.log; then
                       echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
+                      exit 1
+                  fi
+            # The flag `--test-allow-lan-with-dev-auth` lets the LAN listener start with the unverified user id of
+            # `--insecure-dev-auth`. It exists only in a build with the feature `test-support`; a Rust test cannot prove
+            # that a release build has no such flag (the tests turn the feature on), so this step does.
+            - name: The release binary has no test-only flag
+              run: |
+                  if target/release/ferrobase dev --help | grep -q -- '--test-allow-lan-with-dev-auth'; then
+                      echo "error: the release binary lists the test-only flag" >&2
+                      exit 1
+                  fi
+                  set +e
+                  target/release/ferrobase dev --app . --data . --insecure-dev-auth --test-allow-lan-with-dev-auth 2> usage.txt
+                  code=$?
+                  set -e
+                  cat usage.txt
+                  if [ "$code" != 2 ] || ! grep -q -- '--test-allow-lan-with-dev-auth' usage.txt; then
+                      echo "error: the release binary does not refuse the test-only flag as an unknown argument (exit $code)" >&2
                       exit 1
                   fi
             # The binary of the product, for the client and browser tests of this platform, with its SHA-256. A job that

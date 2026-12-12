@@ -62,6 +62,9 @@ pub struct Harness {
     /// Ends when the loop asks the caller to close its listener (after the stop).
     listener_closed: Option<oneshot::Receiver<()>>,
     server: JoinHandle<()>,
+    /// The port of the second ("LAN") listener of a test that set `options.lan`.
+    pub lan_port: Option<u16>,
+    lan_server: Option<JoinHandle<()>>,
     sockets: std::sync::atomic::AtomicU64,
 }
 
@@ -339,6 +342,8 @@ impl Harness {
             port,
             threads: BackendThreads::default(),
             native: Vec::new(),
+            lan: None,
+            lan_port: None,
         }
     }
 
@@ -420,8 +425,18 @@ impl Harness {
         let port = listener.local_addr().unwrap().port();
         let mut options = Harness::options(&app, data, port);
         edit(&mut options);
+        // With `options.lan`, the "LAN" listener of a test is a second loopback port, bound before the start so that
+        // the sync origins of the hub can name it. Its lists have the host of `lan.address` and the peers `lan.devices`.
+        let lan_listener = match options.lan {
+            Some(_) => Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()),
+            None => None,
+        };
+        let lan_port = lan_listener.as_ref().map(|tcp| tcp.local_addr().unwrap().port());
+        options.lan_port = lan_port;
+        let lan_lists = options.lan.as_ref().zip(lan_port).map(|(lan, port)| lan.lists(port));
         let (sender, source) = ChannelSource::new();
         let session = DevSession::start(options, Box::new(source)).await.unwrap();
+        let lan_server = lan_listener.zip(lan_lists).map(|(tcp, lists)| session.serve_on(tcp, lists));
         let events = session.events();
         let clients = session.clients();
         let turns = session.turns();
@@ -466,6 +481,8 @@ impl Harness {
             signal: Some(signal),
             listener_closed: Some(listener_closed),
             server,
+            lan_port,
+            lan_server,
             sockets: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -476,6 +493,9 @@ impl Harness {
         let run = self.run.take().unwrap();
         tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
         self.server.abort();
+        if let Some(lan_server) = &self.lan_server {
+            lan_server.abort();
+        }
         std::mem::take(&mut self.dirs)
     }
 

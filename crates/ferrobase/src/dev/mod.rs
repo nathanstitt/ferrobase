@@ -140,6 +140,23 @@ where
     }
 }
 
+/// The server of `router` on `tcp`: it stops taking connections at the stop. The receiver tells when its socket is gone.
+fn serve_until_stop(
+    tcp: tokio::net::TcpListener,
+    addr: SocketAddr,
+    stop: watch::Receiver<bool>,
+    router: axum::Router,
+) -> (impl std::future::Future<Output = std::io::Result<()>>, oneshot::Receiver<()>) {
+    let (closed, on_closed) = oneshot::channel();
+    let listener = UntilStop { inner: Some(ferrobase_sync::server::listener(tcp)), addr, stop, closed: Some(closed) };
+    // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
+    // no other listener of ours: the tap does nothing more.
+    let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+    // The guard reads the peer of each connection (spec 13 of 5e).
+    let serve = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>());
+    (std::future::IntoFuture::into_future(serve), on_closed)
+}
+
 /// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
 /// once with the code of the first signal. A stop in order that cannot end (a held write, a build that does not end)
 /// then does not hold the developer (review 26).
@@ -218,7 +235,7 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, native, lan: _, settings } = args;
+    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, native, lan, settings } = args;
     tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
@@ -233,8 +250,30 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
+    // The LAN listener binds one address of the machine, never `0.0.0.0`, on the port of the loopback listener. A bind
+    // that fails is a start failure that names the address.
+    let lan_tcp = match &lan {
+        Some(lan) => {
+            let lan_addr = SocketAddr::new(lan.address, port);
+            let tcp = tokio::net::TcpListener::bind(lan_addr).await.with_context(|| format!("cannot listen on {lan_addr}"))?;
+            Some((tcp, lan_addr))
+        }
+        None => None,
+    };
     let started_native = !native.is_empty();
-    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone(), native };
+    let options = SessionOptions {
+        app,
+        data,
+        dev_users,
+        fast_refresh,
+        settings,
+        port,
+        threads: threads.clone(),
+        native,
+        lan: lan.clone(),
+        #[cfg(feature = "test-support")]
+        lan_port: None,
+    };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {
@@ -258,14 +297,27 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     if started_native {
         log_native_help(port);
     }
+    if let Some(lan) = &lan {
+        let devices = lan.devices.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        tracing::info!("the LAN listener {} answers only {devices}", SocketAddr::new(lan.address, port));
+    }
     tokio::spawn(print_events(events));
-    let router = session.router();
     let (stop_listener, stop) = watch::channel(false);
-    let (closed, on_closed) = oneshot::channel();
-    let listener = UntilStop { inner: Some(ferrobase_sync::server::listener(tcp)), addr, stop, closed: Some(closed) };
-    // axum gives the peer address (`ConnectInfo<SocketAddr>`, for the guard) of a `TapIo` listener of any kind, and of
-    // no other listener of ours: the tap does nothing more.
-    let listener = axum::serve::ListenerExt::tap_io(listener, |_| {});
+    let (serve_loopback, on_closed) = serve_until_stop(tcp, addr, stop.clone(), session.router());
+    // The LAN listener has the router of its own lists: the guard applies the devices, the LAN host and the LAN origin.
+    let (serve_lan, on_lan_closed) = match (&lan, lan_tcp) {
+        (Some(lan), Some((tcp, lan_addr))) => {
+            let (serve, closed) = serve_until_stop(tcp, lan_addr, stop, session.router_for(lan.lists(port)));
+            (Some(serve), Some(closed))
+        }
+        _ => (None, None),
+    };
+    let serve_lan = async move {
+        match serve_lan {
+            Some(serve) => serve.await,
+            None => std::future::pending().await,
+        }
+    };
     let first_signal = {
         let mut interrupt = interrupt.clone();
         async move {
@@ -274,13 +326,20 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     };
     let close_listener = async move {
         stop_listener.send_replace(true);
-        // The listener tells when its socket is gone; a listener that is gone already has nothing to close.
+        // Each listener tells when its socket is gone; a listener that is gone already has nothing to close.
         let _ = on_closed.await;
-        tracing::info!("stopping: the listener is closed");
+        if let Some(on_lan_closed) = on_lan_closed {
+            let _ = on_lan_closed.await;
+        }
+        tracing::info!("stopping: the listeners are closed");
     };
     tokio::select! {
-        // The guard reads the peer of each connection (spec 13 of 5e).
-        served = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()) => {
+        served = async {
+            tokio::select! {
+                served = serve_loopback => served,
+                served = serve_lan => served,
+            }
+        } => {
             // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
             // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
             // serve loop has no exit today, so no test reaches this branch.)

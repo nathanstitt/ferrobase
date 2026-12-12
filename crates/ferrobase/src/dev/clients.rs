@@ -130,8 +130,6 @@ pub fn is_client_id(text: &str) -> bool {
 /// The dev sockets of a session.
 pub struct Clients {
     session: String,
-    /// What the listener accepts, for the checks of an upgrade (`guard::check`).
-    lists: guard::Lists,
     /// The session secret, which a native `hello` must give (spec 9 of 5e).
     secret: Arc<SessionSecret>,
     /// The state of the engine of each platform that has one: a `hello` is checked against the state of its own
@@ -190,15 +188,16 @@ impl Drop for Slot {
 }
 
 impl Clients {
-    /// The sockets of the session `session` with the secret `secret` on the listener of `lists`, with web build 1 and
-    /// no error (and no native engine until [`Clients::set_state`] gives one), and the receiver of their events.
+    /// The sockets of the session `session` with the secret `secret`, with web build 1 and no error (and no native
+    /// engine until [`Clients::set_state`] gives one), and the receiver of their events. The sockets of all listeners
+    /// of a session share one set; each upgrade is checked against the lists of its own listener
+    /// ([`Clients::upgrade`]).
     #[must_use]
-    pub fn new(session: String, lists: guard::Lists, secret: Arc<SessionSecret>) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
+    pub fn new(session: String, secret: Arc<SessionSecret>) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
         let (events, receiver) = mpsc::channel(CLIENT_EVENTS);
         let web = PageState { build: 1, error: None, route_errors: BTreeMap::new() };
         let clients = Clients {
             session,
-            lists,
             secret,
             state: watch::Sender::new(BTreeMap::from([(ClientPlatform::Web, web)])),
             pages: Mutex::default(),
@@ -342,10 +341,11 @@ impl Clients {
         let _ = self.sockets.subscribe().wait_for(|open| *open == count).await;
     }
 
-    /// The handler of `GET /__ferrobase/dev/ws`: 403 for a request that `guard::check` refuses (with the lists of the
-    /// listener and the `peer` address of the connection), 503 when [`MAX_DEV_SOCKETS`] sockets are open.
-    pub async fn upgrade(self: Arc<Self>, headers: HeaderMap, peer: IpAddr, upgrade: WebSocketUpgrade) -> Response {
-        if let Err(status) = guard::check(&headers, &self.lists, peer) {
+    /// The handler of `GET /__ferrobase/dev/ws`: 403 for a request that `guard::check` refuses (with the `lists` of the
+    /// listener that took the connection and the `peer` address of the connection), 503 when [`MAX_DEV_SOCKETS`]
+    /// sockets are open.
+    pub async fn upgrade(self: Arc<Self>, lists: &guard::Lists, headers: HeaderMap, peer: IpAddr, upgrade: WebSocketUpgrade) -> Response {
+        if let Err(status) = guard::check(&headers, lists, peer) {
             return status.into_response();
         }
         if *self.closing.borrow() {
@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn a_native_hello_with_the_build_of_its_engine_gets_ready_when_the_web_build_differs() {
         let secret = Arc::new(SessionSecret::new().unwrap());
-        let (clients, _events) = Clients::new("s".into(), guard::Lists::loopback(1, false), secret);
+        let (clients, _events) = Clients::new("s".into(), secret);
         clients.set_state(ClientPlatform::Web, state(5));
         clients.set_state(ClientPlatform::Ios, state(3));
         let answer = |platform, build| clients.hello_build(platform, build).map(|state| state.build);
