@@ -443,7 +443,8 @@ async fn provider_remove_needs_force_for_an_only_method() {
             (gh, "1", "gh", &with_password.id),
             (gh, "2", "gh", &only.id),
             (gh, "3", "gh", &two.id),
-            ("https://other.test", "3", "gh2", &two.id),
+            // A working link names the issuer of its provider (review 34, item 1).
+            (gh, "33", "gh2", &two.id),
             (gh, "4", "gh", &only_too.id),
         ],
     );
@@ -587,6 +588,82 @@ async fn provider_change_that_ends_an_only_method_needs_force() {
     assert_eq!(mail_tokens(&auth, &only.id), 0, "the open mail tokens went");
     let changed = auth.events().into_iter().rev().find(|event| event.event == "provider.changed").expect("the event");
     assert_eq!((changed.detail["forced"].clone(), changed.detail["onlyMethod"].clone()), (json!(true), json!(2)), "{changed:?}");
+}
+
+/// The links of `provider`.
+fn links_of(auth: &TestAuth, provider: &str) -> i64 {
+    let provider = provider.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT count(*) FROM _oauth_identities WHERE provider = ?1", [provider], |row| row.get(0)))
+        .expect("the links")
+}
+
+/// Review 34, item 1 (probes P14a and P14b). A link counts as a sign-in method only when its issuer is the issuer of
+/// its provider and the provider is enabled. A change of the issuer or the kind of a provider deletes its links that
+/// the change makes stale, in the same write, under the same force guard. So a stale link never keeps R53 or R38
+/// from the guard: the last working link of a user stays.
+#[tokio::test]
+async fn a_stale_link_is_no_sign_in_method() {
+    let (auth, provider, bearer) = admin(SettingsPatch::default()).await;
+    for id in ["gh", "gh2", "gh3"] {
+        let body = json!({"kind": "github", "name": id, "clientId": "c", "clientSecret": "s", "enabled": true});
+        assert_eq!(put(&auth, &bearer, id, &body).await.status, 200);
+    }
+    let no_password = || ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() };
+    let user = auth.make_user_with(no_password()).await;
+    let other = auth.make_user_with(no_password()).await;
+    let gh = "https://github.com";
+    // `other` has a working link of gh3 and a link of gh2 that names an old issuer of gh2 (it is stale already).
+    link(
+        &auth,
+        &[
+            (gh, "1", "gh", &user.id),
+            (gh, "2", "gh2", &user.id),
+            (gh, "3", "gh3", &other.id),
+            ("https://old.example.test", "4", "gh2", &other.id),
+        ],
+    );
+
+    // A new kind and issuer of gh: the link of gh of `user` is stale. `user` keeps gh2, so no force is needed.
+    let reissued = json!({"id": "gh", "kind": "oidc", "issuer": provider.issuer(), "clientId": "c"});
+    let set = auth.control(&json!({"v": 1, "op": "provider.set", "args": reissued})).await;
+    assert_eq!(set["ok"], true, "{set}");
+    assert_eq!(links_of(&auth, "gh"), 0, "the change deleted the stale link");
+
+    // R38: the link of gh2 is the last working link of `user`.
+    let token = session_of(&auth, &user.id).await;
+    let me = auth.http().with_bearer(&token).get("/api/auth/me").await.json();
+    let identity = me["identities"].as_array().expect("identities").iter().find(|row| row["provider"] == "gh2").expect("gh2")["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let caller = ferrobase_auth::service::Caller {
+        user: ferrobase_data::UserId::from(user.id.clone()),
+        session: me["session"]["id"].as_str().expect("a session").to_string(),
+        kind: ferrobase_sync::auth::SessionKind::User,
+        scopes: None,
+    };
+    let unlinked = auth.auth().identity_unlink(&caller, &identity).expect_err("the last working link");
+    assert_eq!(unlinked.code, "last_sign_in_method", "P14b");
+
+    // R53 of gh2 without force: it is the only working method of `user`.
+    let remove = |id: &'static str, query: &'static str| {
+        let (auth, bearer) = (&auth, &bearer);
+        async move {
+            let path = format!("/api/auth/admin/providers/{id}{query}");
+            auth.http().with_bearer(bearer).send("DELETE", &path, Some("application/json"), Vec::new()).await
+        }
+    };
+    let refused = remove("gh2", "").await;
+    assert_eq!(refused.status, 409, "P14a: {refused:?}");
+    assert_eq!(code(&refused), "last_sign_in_method", "P14a");
+    // R53 of gh3: the stale link of gh2 of `other` is no method, so gh3 is its only one.
+    let refused = remove("gh3", "").await;
+    assert_eq!(refused.status, 409, "a stale link counted: {refused:?}");
+    assert_eq!(code(&refused), "last_sign_in_method");
+    // The positive control: with force both go.
+    assert_eq!(remove("gh2", "?force=true").await.status, 204);
+    assert_eq!(remove("gh3", "?force=true").await.status, 204);
 }
 
 /// The count of the open flows of `provider`.

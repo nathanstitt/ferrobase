@@ -62,6 +62,18 @@ fn read_db(data: &Path) -> rusqlite::Connection {
         .expect("the database")
 }
 
+/// Writes a link of `user` to the `github` provider `provider`, with the subject `subject`. The test cannot run a
+/// provider flow against the binary, so it writes the row as a provider sign-in would.
+fn link_github(data: &Path, user: &str, provider: &str, subject: &str) {
+    let conn = ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .expect("the database");
+    conn.execute(
+        "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) VALUES ('https://github.com', ?1, ?2, ?3, 1)",
+        [subject, provider, user],
+    )
+    .expect("the link");
+}
+
 /// The bytes of each file of the database directory.
 fn database_bytes(data: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(data.join("db"))
@@ -423,7 +435,13 @@ fn cli_provider() {
         assert_eq!(run(with(&["--disabled"]))["enabled"], false, "{path}");
         assert_eq!(run(with(&[]))["enabled"], false, "{path}: a new secret keeps it off");
         assert_eq!(run(with(&["--enabled"]))["enabled"], true, "{path}");
-        // Review 33, item 1: `provider set --force` (a disable that ends an only method needs it).
+        // Review 34, item 2: gh2 becomes the only sign-in method of an invited user (no password).
+        let email = format!("linked-{}@example.test", path.replace(' ', "-"));
+        let invited = ok(&auth(data, &["create-user", "--email", &email, "--role", "member", "--invite", "--json"], ""));
+        link_github(data, invited["user"]["id"].as_str().expect("an id"), "gh2", &email);
+        // Review 33, item 1: a disable that ends an only method needs `provider set --force`.
+        let refused = |args: Vec<String>| failed(&auth(data, &args.iter().map(String::as_str).collect::<Vec<_>>(), ""));
+        assert_eq!(refused(with(&["--disabled"])), "last_sign_in_method", "{path}");
         assert_eq!(run(with(&["--disabled", "--force"]))["enabled"], false, "{path}");
         assert_eq!(run(with(&["--enabled"]))["enabled"], true, "{path}");
         let listed = ok(&auth(data, &["provider", "list", "--json"], ""));
@@ -432,7 +450,8 @@ fn cli_provider() {
         assert!(!listed.to_string().contains("MARK"), "{path}: {listed}");
         assert_eq!(ok(&auth(data, &["provider", "remove", "gh", "--json"], "")), json!({}), "{path}");
         assert_eq!(failed(&auth(data, &["provider", "remove", "gh", "--json"], "")), "not_found", "{path}");
-        // `--force` removes a provider that is the only sign-in method of a user (the ruling after Task 32).
+        // gh2 is the only sign-in method of the invited user: a remove needs `--force` (the ruling after Task 32).
+        assert_eq!(failed(&auth(data, &["provider", "remove", "gh2", "--json"], "")), "last_sign_in_method", "{path}");
         assert_eq!(ok(&auth(data, &["provider", "remove", "gh2", "--force", "--json"], "")), json!({}), "{path}");
         let empty = ok(&auth(data, &["provider", "list", "--json"], ""));
         assert_eq!(empty["providers"], json!([]), "{path}");

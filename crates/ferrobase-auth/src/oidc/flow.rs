@@ -960,10 +960,11 @@ impl Auth {
                     .query_row("SELECT password IS NOT NULL FROM _credentials WHERE user = ?1", [&user], |row| row.get(0))
                     .optional()?
                     .unwrap_or(false);
-                // Only a link of an ENABLED provider is another sign-in method (review 33, item 2).
+                // Only a working link is another sign-in method: its provider is enabled (review 33, item 2), and its
+                // issuer is the provider's issuer (review 34, item 1).
                 let others: i64 = tx.query_row(
                     "SELECT count(*) FROM _oauth_identities i JOIN _oauth_providers p ON p.id = i.provider \
-                     WHERE i.user = ?1 AND p.enabled = 1 AND NOT (i.issuer = ?2 AND i.subject = ?3)",
+                     WHERE i.user = ?1 AND p.enabled = 1 AND i.issuer = p.issuer AND NOT (i.issuer = ?2 AND i.subject = ?3)",
                     [&user, &issuer, &subject],
                     |row| row.get(0),
                 )?;

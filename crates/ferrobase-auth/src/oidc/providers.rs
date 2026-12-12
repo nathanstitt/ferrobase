@@ -132,8 +132,8 @@ pub struct ProviderArgs {
     /// True when absent.
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// A disable, or a new issuer, of a provider that is the only sign-in method of a user is refused unless `force`
-    /// (review 33, item 1), as R53.
+    /// A disable, a new issuer or a new kind of a provider that is the only sign-in method of a user is refused unless
+    /// `force` (review 33, item 1; review 34, item 1), as R53.
     #[serde(default)]
     pub force: bool,
 }
@@ -216,7 +216,8 @@ struct Checked {
     scopes: Option<String>,
     /// `None`: the stored value, else true.
     enabled: Option<bool>,
-    /// A disable or a new issuer may end the only sign-in method of a user (review 33, item 1).
+    /// A disable, a new issuer or a new kind may end the only sign-in method of a user (review 33, item 1; review 34,
+    /// item 1).
     force: bool,
 }
 
@@ -298,13 +299,15 @@ fn into_provider(
 
 const COLUMNS: &str = "id, kind, name, issuer, client_id, scopes, enabled";
 
-/// The users for whom the provider `?1` is the only sign-in method: an identity of it, no password, and no identity of
-/// another ENABLED provider (review 33, item 2: a link of a disabled provider signs nobody in). A constant text; the
-/// provider is bound.
-const ONLY_METHOD_USERS: &str = "SELECT DISTINCT i.user FROM _oauth_identities i WHERE i.provider = ?1 \
+/// The users for whom the provider `?1` is the only sign-in method: a working link of it, no password, and no working
+/// link of another provider. A link works only when its provider is enabled (review 33, item 2) and its issuer is the
+/// provider's issuer (review 34, item 1: a link of an old issuer signs nobody in). A constant text; the provider is
+/// bound.
+const ONLY_METHOD_USERS: &str = "SELECT DISTINCT i.user FROM _oauth_identities i JOIN _oauth_providers p ON p.id = i.provider \
+     WHERE i.provider = ?1 AND p.enabled = 1 AND i.issuer = p.issuer \
      AND NOT EXISTS (SELECT 1 FROM _credentials c WHERE c.user = i.user AND c.password IS NOT NULL) \
-     AND NOT EXISTS (SELECT 1 FROM _oauth_identities o JOIN _oauth_providers p ON p.id = o.provider \
-     WHERE o.user = i.user AND o.provider <> ?1 AND p.enabled = 1)";
+     AND NOT EXISTS (SELECT 1 FROM _oauth_identities o JOIN _oauth_providers q ON q.id = o.provider \
+     WHERE o.user = i.user AND o.provider <> ?1 AND q.enabled = 1 AND o.issuer = q.issuer)";
 
 /// Why [`lose_only_method`] failed.
 enum Lost {
@@ -430,9 +433,10 @@ impl Auth {
                 let scopes = scopes.or_else(|| same_kind.map(|stored| stored.scopes.clone())).unwrap_or_else(|| default_scopes(kind));
                 let apple = apple.or_else(|| same_kind.and_then(|stored| stored.apple.clone()));
                 let enabled = enabled.or_else(|| existing.as_ref().map(|stored| stored.enabled)).unwrap_or(true);
-                // A disable, or a new issuer (its links then name the old one), ends the method of each user whose only
-                // sign-in method the provider is: the guard of R53 (review 33, item 1).
-                let ends_method = existing.as_ref().is_some_and(|stored| (stored.enabled && !enabled) || stored.issuer != issuer);
+                // A disable, or a new issuer or kind (its links are then stale), ends the method of each user whose only
+                // sign-in method the provider is: the guard of R53 (review 33, item 1; review 34, item 1).
+                let stale_links = existing.as_ref().is_some_and(|stored| stored.issuer != issuer || stored.kind != kind.text());
+                let ends_method = stale_links || existing.as_ref().is_some_and(|stored| stored.enabled && !enabled);
                 let (only, ended) = if ends_method {
                     lose_only_method(&auth, tx, &id, force, now).map_err(|error| match error {
                         Lost::Refused(error) => kept.refuse(error),
@@ -473,7 +477,10 @@ impl Auth {
                      apple = excluded.apple, scopes = excluded.scopes, enabled = excluded.enabled, updated_at = excluded.updated_at",
                     params![id, kind.text(), name, issuer, client_id, sealed, apple, scopes, enabled, now],
                 )?;
-                let detail = json!({"provider": id, "forced": force, "onlyMethod": only});
+                // A link names the issuer of its provider at the link: after a new issuer or kind no link of the provider
+                // works, so each goes in this write (review 34, item 1). The guard above has counted their users.
+                let removed_links = if stale_links { tx.execute("DELETE FROM _oauth_identities WHERE provider = ?1", [&id])? } else { 0 };
+                let detail = json!({"provider": id, "forced": force, "onlyMethod": only, "staleLinks": removed_links});
                 note_from(tx, "provider.changed", None, &actor, now, detail, &source)?;
                 Ok((Provider { id, kind, name, issuer, client_id, scopes, enabled }, ended))
             });
