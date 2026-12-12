@@ -30,6 +30,9 @@ globalThis.FakeSocket = class FakeSocket {
 globalThis.WebSocket = FakeSocket;
 globalThis.timers = [];
 globalThis.setTimeout = function (run, ms) { timers.push({ run, ms }); return timers.length; };
+// The ids that `clearTimeout` got (a timer id is its place in `timers`, from 1).
+globalThis.clearedTimers = [];
+globalThis.clearTimeout = function (id) { clearedTimers.push(id); };
 globalThis.fetches = [];
 globalThis.answers = {};
 // A URL in `holds` answers when its promise settles (a fetch that hangs has a promise that never does).
@@ -1206,6 +1209,19 @@ async fn a_patch_that_hangs_fails_the_update_with_a_reload() {
     let reloads = live.phone.json("reloads");
     assert!(reloads[0].as_str().unwrap().contains("did not load"), "{reloads}");
     assert_eq!(live.phone.json("__loop"), "0,1", "a patch ran that was late");
+    live.dev.close().await.unwrap();
+}
+
+/// Review 27, item 3: a load that succeeds clears its time limit, so no timer of the limit stays for each patch.
+#[tokio::test]
+async fn a_load_that_succeeds_clears_its_time_limit() {
+    let live = Live::start(&widget(2, "")).await;
+    let frame = live.update(&widget(3, ""), 5, 200, None).await;
+    live.phone.frame(0, &frame);
+    assert_eq!(live.last_applied(), serde_json::json!({ "t": "applied", "build": 5, "result": "refresh" }));
+    let ids = live.phone.json(&format!("timers.map((timer, index) => (timer.ms === {LOAD_MS} ? index + 1 : 0)).filter((id) => id > 0)"));
+    assert_eq!(ids.as_array().map(Vec::len), Some(1), "one limit for the one load: {ids}");
+    assert_eq!(live.phone.json("clearedTimers"), ids, "the limit of the load was not cleared");
     live.dev.close().await.unwrap();
 }
 

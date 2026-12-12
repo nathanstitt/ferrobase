@@ -163,6 +163,8 @@ interface FerrobaseNativeParts {
     WebSocket: new (url: string) => FerrobaseNativeSocket
     fetch: (url: string, init: { headers: Record<string, string> }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>
     setTimeout: (run: () => void, ms: number) => unknown
+    /** Ends a timer of `setTimeout`. */
+    clearTimeout: (timer: unknown) => void
     /** The dev server of the bundle (`getDevServer().url`). */
     origin: string
     console: Record<FerrobaseLogLevel, (...args: unknown[]) => void>

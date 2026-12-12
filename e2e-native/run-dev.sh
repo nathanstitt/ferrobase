@@ -308,6 +308,8 @@ if old not in text:
     sys.exit(1)
 open(path, 'w', encoding='utf-8').write(text.replace(old, new, 1))
 PY
+    # The hash of the text that the runner wrote: a reset after a kill keeps a file that a developer changed since.
+    fixture_record "$FIXTURE" "$1" || fail_setup "edit: the hash of $1 was not recorded"
 }
 
 # fixture_restore: the files that the flow changed go back, and the route that it added goes away.
@@ -488,6 +490,7 @@ flow_route() {
     marker added
     fixture_mark "$FIXTURE" app/extra.tsx || fail_setup "the marker of app/extra.tsx was not written"
     cp "$HERE/dev-files/extra.tsx" "$FIXTURE/app/extra.tsx"
+    fixture_record "$FIXTURE" app/extra.tsx || fail_setup "the hash of app/extra.tsx was not recorded"
     built app/extra.tsx reload
     reconnected
     maestro dev-route.yaml after 1

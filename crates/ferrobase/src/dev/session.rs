@@ -984,6 +984,7 @@ impl DevSession {
             warned: Arc::default(),
             stock,
             maps,
+            symbolicate_gates: super::symbolicate::SymbolicateGates::default(),
             #[cfg(feature = "test-support")]
             hooks: native_hooks.clone(),
         };

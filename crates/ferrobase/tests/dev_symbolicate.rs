@@ -14,7 +14,7 @@ use axum::{
     response::Response,
 };
 use dev::{Harness, SharedNative, body, shared_ios};
-use ferrobase::dev::symbolicate::{MAX_STACK_FRAMES, MAX_SYMBOLICATE_BODY, StackFrame, symbolicate};
+use ferrobase::dev::symbolicate::{KeptMap, MAX_STACK_FRAMES, MAX_SYMBOLICATE_BODY, StackFrame, symbolicate};
 use ferrobase::test_hooks::file_reads;
 use ferrobase_build::Platform;
 use serde_json::{Value, json};
@@ -170,9 +170,9 @@ async fn a_frame_cannot_name_a_file_to_read() {
 /// no code frame; the first frame of a file that can show source gives the code frame.
 #[test]
 fn a_hidden_source_of_a_map_gives_a_mapped_frame_and_no_code_frame() {
-    let map: Arc<str> = Arc::from(
+    let map = KeptMap::new(Arc::from(
         r#"{"version":3,"sources":[".env.local","../outside.ts","app/x.tsx"],"sourcesContent":["SECRET=1\n","secret\n","let a = 1\n"],"names":[],"mappings":"AAAA;ACAA;ACAA"}"#,
-    );
+    ));
     let at = |line: u32| StackFrame {
         file: Some("http://h/index.bundle".into()),
         line_number: Some(line),
@@ -198,13 +198,30 @@ fn a_frame_with_no_map_or_no_place_comes_back_as_it_is() {
         StackFrame { file: None, line_number: None, column: None, method_name: Some("m".into()), collapse: None },
         StackFrame { file: Some("http://h/index.bundle".into()), line_number: None, column: None, method_name: None, collapse: None },
     ];
-    let map: Arc<str> = Arc::from(r#"{"version":3,"sources":["app/x.tsx"],"sourcesContent":["a\n"],"names":[],"mappings":"AAAA"}"#);
+    let map = KeptMap::new(Arc::from(r#"{"version":3,"sources":["app/x.tsx"],"sourcesContent":["a\n"],"names":[],"mappings":"AAAA"}"#));
     let answer = symbolicate(frames.clone(), |file| file.starts_with("http").then(|| map.clone()));
     assert_eq!(answer.stack, frames);
     assert!(answer.code_frame.is_none());
     // A map that is no map is no map.
-    let broken = symbolicate(frames.clone(), |_| Some(Arc::from("not json")));
+    let broken = symbolicate(frames.clone(), |_| Some(KeptMap::new(Arc::from("not json"))));
     assert_eq!(broken.stack, frames);
+}
+
+/// Review 27: many requests at the same time for one bundle parse its map one time.
+#[tokio::test]
+async fn parallel_requests_parse_the_map_of_a_bundle_one_time() {
+    let h = Harness::start_native(&[Platform::Ios], &[], |_| {}).await;
+    let (_, text) = h.bundle("ios").await;
+    let (line, column) = place_of(&text, "\"compiled-report\"");
+    let stack = json!({"stack": [frame(&bundle_url(h.port), line, column)]}).to_string();
+    let responses = futures_util::future::join_all((0..8).map(|_| h.request(post(stack.clone())))).await;
+    for response in responses {
+        let (status, value) = answer(response).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["stack"][0]["file"], "app/memo.tsx", "{value}");
+    }
+    assert_eq!(h.native_hooks.symbolicate_parses(), 1);
+    h.stop().await;
 }
 
 #[tokio::test]

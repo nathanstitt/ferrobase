@@ -78,6 +78,27 @@ check "a route with no marker makes the reset fail" "$([ "$?" != 0 ] && echo 0 |
 check "and the file stays" "$([ -e "$FIX/app/extra.tsx" ] && echo 0 || echo 1)"
 rm -f "$FIX/app/extra.tsx"
 
+# Review 27, item 2: the runner records the hash of its edit. A run that was killed leaves the marker; when the developer
+# changed the file after that, the reset refuses, names the file, and keeps the edit.
+fixture_mark "$FIX" lib/dev-helper.ts
+echo "runner edit" > "$FIX/lib/dev-helper.ts"
+fixture_record "$FIX" lib/dev-helper.ts
+echo "developer edit after the kill" > "$FIX/lib/dev-helper.ts"
+MESSAGE=$(fixture_reset "$FIX" 2>&1 > /dev/null)
+STATUS=$?
+check "a file changed after the kill makes the reset fail" "$([ "$STATUS" != 0 ] && echo 0 || echo 1)"
+check "the message names the file and the change after the kill" "$([[ "$MESSAGE" == *"lib/dev-helper.ts"* && "$MESSAGE" == *"changed after"* ]] && echo 0 || echo 1)"
+check "the edit after the kill is kept" "$([ "$(cat "$FIX/lib/dev-helper.ts")" = "developer edit after the kill" ] && echo 0 || echo 1)"
+check "the marker of the refused file is gone" "$([ -z "$(ls "$(fixture_markers "$FIX")" 2> /dev/null)" ] && echo 0 || echo 1)"
+git -C "$FIX" checkout -- lib/dev-helper.ts
+
+# A file that still has the text of the runner's edit is restored.
+fixture_mark "$FIX" lib/dev-helper.ts
+echo "runner edit" > "$FIX/lib/dev-helper.ts"
+fixture_record "$FIX" lib/dev-helper.ts
+fixture_reset "$FIX" > /dev/null 2>&1
+check "a recorded edit that nobody changed is restored" "$([ "$?" = 0 ] && [ "$(cat "$FIX/lib/dev-helper.ts")" = "original lib/dev-helper.ts" ] && echo 0 || echo 1)"
+
 # The runner marks, edits, restores, and unmarks: the next reset has nothing to do.
 fixture_mark "$FIX" app/dev.tsx
 echo "edit" > "$FIX/app/dev.tsx"

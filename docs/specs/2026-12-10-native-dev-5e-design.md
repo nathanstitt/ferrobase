@@ -536,7 +536,7 @@ Out of part 5e (decision G2). Each item names where it can go.
 | `FERROBASE_DEVICE_LOCK_DIR` | Environment (runners) | `~/Library/Caches/ferrobase` | The directory of the device lock | 1 |
 | `FERROBASE_E2E_IOS_DEVICE`, the Android variables of `e2e-native/lib/android.sh` | Environment (runners) | As 5b | The device of a run | 5b |
 
-Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot`; 64 KiB for a frame; 16 KiB for a `log` message; 256 queued `log` frames; 1 MiB and 500 frames for `/symbolicate`; 4 kept bundle maps for each platform; 64 kept patches for each engine; 10 s between progress parts; 16 `--device` values; 730 days (CA); 90 days (server certificate).
+Constants (no flag): 32 sockets for each of the dev socket, `/message` and `/hot`; 64 KiB for a frame; 16 KiB for a `log` message; 256 queued `log` frames; 1 MiB and 500 frames for `/symbolicate`; 4 kept bundle maps for each platform; 64 kept patches for each engine; 10 s between progress parts; 10 s for the load of a patch in the native shell (`LOAD_MS`; the timer ends when the load ends); one `/symbolicate` request at a time for each platform; 16 `--device` values; 730 days (CA); 90 days (server certificate).
 
 ## 26. Decisions
 

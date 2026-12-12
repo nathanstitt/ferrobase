@@ -373,8 +373,10 @@ function start(parts) {
         // A fetch that hangs would stop the chain of frames for ever: after `LOAD_MS` the load fails, the update ends with a
         // reload, and a patch that comes later is not run.
         let late = false;
+        /** @type {unknown} */
+        let timer;
         const limit = new Promise((_, reject) => {
-            parts.setTimeout(() => {
+            timer = parts.setTimeout(() => {
                 late = true;
                 reject(new Error('load timed out after ' + LOAD_MS + ' ms ' + full));
             }, LOAD_MS);
@@ -397,7 +399,8 @@ function start(parts) {
                 }
                 return (0, eval)(code + '\n//# sourceURL=' + full);
             });
-        return Promise.race([loaded, limit]);
+        // The limit ends with the load, whatever its end: no timer stays for each patch.
+        return Promise.race([loaded, limit]).finally(() => parts.clearTimeout(timer));
     }
 
     /**
@@ -583,6 +586,7 @@ start({
     WebSocket: /** @type {FerrobaseNativeParts['WebSocket']} */ (/** @type {unknown} */ (globalThis.WebSocket)),
     fetch: /** @type {FerrobaseNativeParts['fetch']} */ (/** @type {unknown} */ (globalThis.fetch)),
     setTimeout: (run, ms) => globalThis.setTimeout(run, ms),
+    clearTimeout: (timer) => globalThis.clearTimeout(/** @type {ReturnType<typeof globalThis.setTimeout>} */ (timer)),
     origin: server.url,
     console: /** @type {FerrobaseNativeParts['console']} */ (/** @type {unknown} */ (console)),
     one: /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (One)),

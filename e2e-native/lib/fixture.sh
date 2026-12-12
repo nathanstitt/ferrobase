@@ -26,6 +26,16 @@ fixture_mark() {
     mkdir -p "$markers" && echo "$2" > "$markers/$(echo "$2" | tr '/' '%')"
 }
 
+# fixture_record <fixture dir> <file>: the runner finished a change of <file>. The marker gets the hash of the text that
+# the runner wrote, so the reset can tell the runner's edit from an edit that a developer made after a kill. Call it
+# after each change.
+fixture_record() {
+    local markers hash
+    markers=$(fixture_markers "$1") || return 1
+    hash=$(git -C "$1" hash-object -- "$1/$2") || return 1
+    printf '%s\n%s\n' "$2" "$hash" > "$markers/$(echo "$2" | tr '/' '%')"
+}
+
 # fixture_unmark <fixture dir> <file>: <file> is restored. Call it after the restore.
 fixture_unmark() {
     local markers
@@ -37,11 +47,24 @@ fixture_unmark() {
 # A file that the runner edits and that differs from HEAD with no marker is the edit of a developer: the function says
 # so and returns 1, and the run must not start.
 fixture_reset() {
-    local dir="$1" markers marker file status=0
+    local dir="$1" markers marker file recorded current status=0 refused=" "
     markers=$(fixture_markers "$dir") || return 1
     for marker in "$markers"/*; do
         [ -e "$marker" ] || continue
-        file=$(cat "$marker")
+        file=$(sed -n 1p "$marker")
+        recorded=$(sed -n 2p "$marker")
+        # A marker with a hash: the file must still have the runner's text. Else the developer changed it after the kill,
+        # and the restore would discard that edit.
+        if [ -n "$recorded" ] && [ -e "$dir/$file" ]; then
+            current=$(git -C "$dir" hash-object -- "$dir/$file") || return 1
+            if [ "$current" != "$recorded" ]; then
+                echo "the fixture file $file was changed after the last run of the runner stopped: your edit is kept; commit, stash or restore it, then run again" >&2
+                refused+="$file "
+                status=1
+                rm -f "$marker"
+                continue
+            fi
+        fi
         if [[ " ${FIXTURE_ADDED_FILES[*]} " == *" $file "* ]]; then
             rm -f "$dir/$file"
         else
@@ -50,12 +73,14 @@ fixture_reset() {
         rm -f "$marker"
     done
     for file in "${FIXTURE_EDITED_FILES[@]}"; do
+        [[ "$refused" == *" $file "* ]] && continue
         if ! git -C "$dir" diff --quiet HEAD -- "$file"; then
             echo "the fixture file $file differs from HEAD and no run of the runner changed it: commit, stash or restore your edit, then run again" >&2
             status=1
         fi
     done
     for file in "${FIXTURE_ADDED_FILES[@]}"; do
+        [[ "$refused" == *" $file "* ]] && continue
         if [ -e "$dir/$file" ]; then
             echo "the fixture has the file $file, which only a flow of the runner adds: remove it, then run again" >&2
             status=1

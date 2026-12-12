@@ -107,6 +107,13 @@ impl NativeHooks {
         self.kept(NativeMaps::patch_maps)
     }
 
+    /// How many times a kept map was parsed for `/symbolicate`, all together.
+    #[must_use]
+    pub fn symbolicate_parses(&self) -> usize {
+        let Some(maps) = self.maps.get() else { return 0 };
+        maps.lock().unwrap_or_else(PoisonError::into_inner).parses()
+    }
+
     fn kept(&self, read: impl FnOnce(&NativeMaps) -> Vec<Arc<str>>) -> Vec<String> {
         let Some(maps) = self.maps.get() else { return Vec::new() };
         let maps = maps.lock().unwrap_or_else(PoisonError::into_inner);

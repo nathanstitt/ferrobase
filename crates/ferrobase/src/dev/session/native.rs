@@ -43,7 +43,7 @@ use crate::dev::native_sockets::StockSockets;
 use crate::dev::rules::{Action, Decision, Facts, PageUpdate, decide};
 use crate::dev::secret::SessionSecret;
 use crate::dev::site::DevSite;
-use crate::dev::symbolicate::{MAX_STACK_FRAMES, MAX_SYMBOLICATE_BODY, NativeMaps, SymbolicateRequest, symbolicate};
+use crate::dev::symbolicate::{MAX_STACK_FRAMES, MAX_SYMBOLICATE_BODY, NativeMaps, SymbolicateGates, SymbolicateRequest, symbolicate};
 use crate::static_files::{content_type, lookup_key};
 #[cfg(feature = "test-support")]
 use crate::test_hooks::NativeHooks;
@@ -188,11 +188,23 @@ pub(super) struct NativeRoutes {
     pub(super) stock: Arc<StockSockets>,
     /// The maps for `/symbolicate`; the native worker adds the maps of the patches.
     pub(super) maps: Arc<Mutex<NativeMaps>>,
+    /// One permit for each platform for the work of `/symbolicate`.
+    pub(super) symbolicate_gates: SymbolicateGates,
     #[cfg(feature = "test-support")]
     pub(super) hooks: NativeHooks,
 }
 
 /// `response` with `Cache-Control: no-store` and the headers of the guard.
+fn json_answer<T: serde::Serialize>(value: &T) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(text) => finish(([(header::CONTENT_TYPE, "application/json")], text).into_response()),
+        Err(error) => {
+            tracing::error!(%error, "an answer of the dev server cannot be written as JSON");
+            finish(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
 fn finish(mut response: Response) -> Response {
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -297,6 +309,13 @@ impl NativeRoutes {
             return bad("the stack has more than 500 frames");
         }
         let maps = self.maps.clone();
+        // One request of a platform at a time (Review 27): a phone that sends many stacks cannot hold many threads and
+        // many copies of a large map. A peer that loaded no bundle has no map and needs no gate.
+        let platform = maps.lock().unwrap_or_else(PoisonError::into_inner).last_platform(peer);
+        let _turn = match platform {
+            Some(platform) => self.symbolicate_gates.of(platform).acquire_owned().await.ok(),
+            None => None,
+        };
         // Reading a map of many megabytes is work for a thread of its own, not for the loop.
         let work = tokio::task::spawn_blocking(move || {
             symbolicate(request.stack, |file| maps.lock().unwrap_or_else(PoisonError::into_inner).for_frame(peer, file))
@@ -308,8 +327,7 @@ impl NativeRoutes {
                 return finish(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         };
-        let text = serde_json::to_vec(&answer).unwrap_or_default();
-        finish(([(header::CONTENT_TYPE, "application/json")], text).into_response())
+        json_answer(&answer)
     }
 
     /// `GET /<name>.bundle` (spec 7).
@@ -1039,7 +1057,25 @@ impl DevSession {
 
 #[cfg(test)]
 mod tests {
-    use super::style_module_runs_first;
+    use axum::http::StatusCode;
+
+    use super::{json_answer, style_module_runs_first};
+
+    /// A value that cannot be written as JSON.
+    struct Unwritable;
+
+    impl serde::Serialize for Unwritable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot be written"))
+        }
+    }
+
+    /// Review 27: an answer that cannot be written is 500, never an empty 200.
+    #[test]
+    fn an_answer_that_cannot_be_written_is_500() {
+        assert_eq!(json_answer(&Unwritable).status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(json_answer(&serde_json::json!({"a": 1})).status(), StatusCode::OK);
+    }
 
     fn ids(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|id| (*id).to_string()).collect()
