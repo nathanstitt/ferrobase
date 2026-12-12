@@ -13,8 +13,8 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc::Receiver;
 
-use common::{Server, dev_users, example_copy, ferrobase};
-use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
+use common::{PUBLIC_URL, Server, connect_as, example_copy, ferrobase};
+use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 use serde_json::{Value, json};
 
 /// A server of `app` on `data` with `more` arguments, JSON logs on stderr and held limits, and the receiver of each
@@ -28,12 +28,13 @@ fn serve(app: &Path, data: &Path, more: &[&str]) -> (Server, Receiver<Value>, St
         data.to_str().unwrap(),
         "--port",
         "0",
-        "--insecure-dev-auth",
+        "--public-url",
+        PUBLIC_URL,
         "--test-held-limits",
         "--log-format",
         "json",
     ]);
-    command.args(dev_users()).args(more).env("RUST_LOG", "ferrobase=info");
+    command.args(more).env("RUST_LOG", "ferrobase=info");
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
     let (sent, lines) = std::sync::mpsc::channel();
@@ -82,9 +83,9 @@ fn set_server_code(app: &Path, code: &str) {
     std::fs::write(app.join("server/index.ts"), code).unwrap();
 }
 
-/// A write of a note with `title` by alice; the write result.
-async fn write_note(server: &Server, id: &str, title: &str) -> Value {
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+/// A write of a note with `title` by alice (a user of the server on `data`); the write result.
+async fn write_note(server: &Server, data: &Path, id: &str, title: &str) -> Value {
+    let (mut alice, _) = connect_as(server.port(), data, "alice", None).await;
     let ops = json!([{ "op": "insert", "collection": "notes/notes", "row": { "id": test_id(id), "title": title, "private": false, "owner": test_id("alice") } }]);
     tokio::time::timeout(HANG_GUARD, alice.write(id, ops)).await.expect("no write result")
 }
@@ -110,7 +111,7 @@ async fn sighup_builds_again_and_serves_the_new_web_files_and_the_new_server_cod
     let data = tempfile::tempdir().unwrap();
     let (server, lines, first_id) = serve(app.path(), data.path(), &[]);
     let old_scripts = entry_scripts(&server);
-    assert_eq!(rejected_reason(&write_note(&server, "n1", " ").await), Some("title_required"));
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("title_required"));
     set_server_code(app.path(), &rejecting("reloaded_hook"));
     let page = app.path().join("app/index.tsx");
     let text = std::fs::read_to_string(&page).unwrap();
@@ -120,7 +121,7 @@ async fn sighup_builds_again_and_serves_the_new_web_files_and_the_new_server_cod
     assert_eq!(event["fields"]["event"], "reloaded", "{event}");
     let new_id = event["fields"]["build_id"].as_str().unwrap();
     assert_ne!(new_id, first_id, "{event}");
-    assert_eq!(rejected_reason(&write_note(&server, "n2", "a note").await), Some("reloaded_hook"));
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n2", "a note").await), Some("reloaded_hook"));
     assert_ne!(entry_scripts(&server), old_scripts, "the index page names the entry of the old build");
 }
 
@@ -141,7 +142,7 @@ async fn sighup_with_prebuilt_reads_the_directory_again() {
     let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
     assert_eq!(event["fields"]["event"], "reloaded", "{event}");
     assert_ne!(event["fields"]["build_id"].as_str().unwrap(), first_id, "{event}");
-    assert_eq!(rejected_reason(&write_note(&server, "n1", "a note").await), Some("prebuilt_again"));
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", "a note").await), Some("prebuilt_again"));
 }
 
 #[tokio::test]
@@ -155,7 +156,7 @@ async fn a_build_that_fails_keeps_the_old_build() {
     assert_eq!(event["fields"]["event"], "reload_failed", "{event}");
     assert_eq!(event["level"], "ERROR", "{event}");
     assert_eq!(event["fields"]["code"], "build", "{event}");
-    assert_eq!(rejected_reason(&write_note(&server, "n1", " ").await), Some("title_required"), "the old hook does not run");
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", " ").await), Some("title_required"), "the old hook does not run");
 }
 
 #[tokio::test]
@@ -173,7 +174,11 @@ async fn a_changed_schema_is_refused_with_schema_changed() {
     let event = next_event(&lines, &["reloaded", "reload_failed", "schema_changed"]);
     assert_eq!(event["fields"]["event"], "schema_changed", "{event}");
     assert_eq!(event["level"], "ERROR", "{event}");
-    assert_eq!(rejected_reason(&write_note(&server, "n1", " ").await), Some("title_required"), "the code of the refused build serves");
+    assert_eq!(
+        rejected_reason(&write_note(&server, data.path(), "n1", " ").await),
+        Some("title_required"),
+        "the code of the refused build serves"
+    );
 }
 
 /// S5 (Review Focus 1; plan 2, E6): two signals in a row run two reloads, one after the other, and the last build
@@ -197,7 +202,7 @@ async fn two_signals_in_a_row_run_two_reloads_one_after_the_other_and_the_last_b
     let seq = |event: &Value, name: &str| event["fields"][name].as_u64().unwrap_or_else(|| panic!("no {name}: {event}"));
     assert!(seq(&first, "started_seq") < seq(&first, "ended_seq"), "{first}");
     assert!(seq(&second, "started_seq") > seq(&first, "ended_seq"), "the second reload started before the first ended: {first} {second}");
-    assert_eq!(rejected_reason(&write_note(&server, "n1", "a note").await), Some("hook_b"));
+    assert_eq!(rejected_reason(&write_note(&server, data.path(), "n1", "a note").await), Some("hook_b"));
 }
 
 /// Review 7 of 3a, item 7: the handler of `SIGHUP` is the first step of `main`, before the arguments and the log. A
@@ -217,12 +222,13 @@ fn a_sighup_before_the_arguments_are_read_is_kept_and_reloads_after_ready() {
         data.path().to_str().unwrap(),
         "--port",
         "0",
-        "--insecure-dev-auth",
+        "--public-url",
+        PUBLIC_URL,
         "--test-held-limits",
         "--log-format",
         "json",
     ]);
-    command.args(dev_users()).env("RUST_LOG", "ferrobase=info").env("FERROBASE_TEST_HOLD_MAIN", "1");
+    command.env("RUST_LOG", "ferrobase=info").env("FERROBASE_TEST_HOLD_MAIN", "1");
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut held = String::new();

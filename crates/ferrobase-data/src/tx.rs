@@ -456,6 +456,14 @@ pub(crate) fn serve_transaction(
         Stop::Commit(..) | Stop::Rollback(_) => None,
     };
     let Writing { batch, .. } = w;
+    // A transaction that commits writes the mark of its origin in its own transaction (ruling 3 of the merge of 3a into
+    // 1c): the transaction of an `after` run or of a job run that an impersonation write caused.
+    let refused = match (&stop, refused) {
+        (Stop::Commit(..), None) if crate::jobs::commits(feed, &batch) => {
+            crate::database::origin_mark(origin, tools.marks).and_then(|mark| crate::database::write_mark(&tx, mark, batch.seq, at)).err()
+        }
+        (_, refused) => refused,
+    };
     log_slow(&batch.clock, &limits, origin);
     match (stop, refused) {
         (Stop::Commit(reply, _, keyed), Some(error)) => {
@@ -651,7 +659,7 @@ mod tests {
     }
 
     fn origin() -> Origin {
-        Origin { request_id: "unit".into(), caller: None, depth: 0, chain: Vec::new() }
+        Origin { request_id: "unit".into(), caller: None, depth: 0, chain: Vec::new(), mark: None }
     }
 
     fn begin(db: &Database) -> TxHandle {
@@ -659,7 +667,7 @@ mod tests {
     }
 
     fn queued(db: &Database, id: &str) -> Receiver<Result<Written, WriteError>> {
-        db.enqueue_write(Authority::Full, origin(), vec![note(id)], None, None, false).unwrap()
+        db.enqueue_write(Authority::Full, origin(), vec![note(id)], None, None, (false, None)).unwrap()
     }
 
     fn titles(reply: TxReply) -> Vec<Value> {

@@ -26,7 +26,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, createFerrobaseCollection, type FerrobaseError, RATE_RETRY_MS, type Row } from '../src/index.ts'
 import { SubsetRows } from '../src/subset-rows.ts'
-import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
 import { nameOf, testId, untilChanged } from './helpers.ts'
 
@@ -1188,7 +1188,7 @@ describe('today\'s adapter on a fake socket', () => {
     function setup() {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error) })
         connections.push(connection)
         const socket = (): FakeSocket => {
             const found = fakes.sockets.at(-1)
@@ -1415,7 +1415,7 @@ describe('item 7: the order of frames that the client sends, today', () => {
 
     function open() {
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random: () => 0.5, now: () => Date.now(), onProtocolError: () => {} })
         connections.push(connection)
         const socket = () => fakes.sockets[0] as FakeSocket
         socket().fireOpen()

@@ -6,7 +6,7 @@
 use ferrobase_data::User;
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
-    test_support::{Client, SEARCH_SCHEMA, TestServer, start, start_with_config, test_id},
+    test_support::{Client, SEARCH_SCHEMA, TestAuthenticator, TestServer, start, start_with_config, test_id},
 };
 use serde_json::{Value, json};
 
@@ -20,7 +20,7 @@ const TASKS: &str = "notes/tasks";
 const TEXT: &str = "secretword";
 
 fn bob() -> User {
-    User { id: test_id("bob").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("bob"), "member")
 }
 
 /// A server with the projects `p1` and `p2`.
@@ -174,7 +174,7 @@ async fn the_json_of_the_spec_parses_and_the_snapshot_has_snippets() {
 async fn a_hello_with_protocol_5_is_refused_with_min_6_and_max_6() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 5, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
     assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");

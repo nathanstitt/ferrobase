@@ -52,7 +52,7 @@ fn name(collection: &str) -> CollectionName {
 
 /// The user whose id is `test_id(name)`.
 fn user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn text(value: &str) -> Value {

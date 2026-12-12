@@ -24,7 +24,7 @@
 use std::time::{Duration, Instant};
 
 use ferrobase_data::search::{Analyzer, SearchIndex, engine};
-use ferrobase_data::{Direction, Nulls, OrderTerm, Scalar, User, window_range};
+use ferrobase_data::{Direction, Nulls, OrderTerm, Scalar, window_range};
 use rusqlite::{Connection, StatementStatus, ToSql, params, types::Value};
 
 #[path = "support/fts_fixture.rs"]
@@ -180,7 +180,7 @@ fn range(order: &Order, form: Range, end: &Value) -> (String, Vec<Value>) {
     match form {
         Range::Product => {
             let term = OrderTerm { field: order.field.to_string(), direction: order.direction, nulls: Nulls::Last };
-            let user = User { id: "u1".into(), role: "member".into() };
+            let user = ferrobase_data::test_user("u1", "member");
             let (text, values) = window_range(&term, &scalar).to_sql(&user);
             let values = values
                 .into_iter()

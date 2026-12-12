@@ -47,7 +47,7 @@ const SCHEMA: &str = r#"{
 }"#;
 
 fn carol() -> User {
-    User { id: test_id("carol").into(), role: "admin".into() }
+    ferrobase_data::test_user(test_id("carol"), "admin")
 }
 
 /// A server with the admin `carol`, and the staff rows `s1` (alice, salary 10) and `s2` (bob, salary 100).

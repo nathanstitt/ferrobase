@@ -1,0 +1,75 @@
+[package]
+name = "ferrobase-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The test helpers of the auth crate (a test server with a clock that the test moves), for its tests and the tests of
+# the crates that serve it. Later tasks add to it.
+test-support = ["dep:tempfile", "dep:ferrobase-migrate", "dep:futures-util", "ferrobase-sync/test-support", "ferrobase-data/test-support"]
+# The test route `POST /api/auth/_test/echo` of the test server (`TestAuth`), for the tests of the HTTP layer. Only the
+# tests of this crate turn it on. The router of the binary never has the route, and the binary `ferrobase-test` is
+# never built with this feature.
+test-routes = ["test-support"]
+
+[dependencies]
+ferrobase-data = { path = "../ferrobase-data" }
+# The timer (`Timer`) and the hub, whose list of allowed origins the HTTP guard shares with the WebSocket upgrade.
+ferrobase-sync = { path = "../ferrobase-sync" }
+rusqlite.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+# HMAC-SHA-1 of TOTP (RFC 6238, spec 18).
+sha1.workspace = true
+chacha20poly1305.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+data-encoding.workspace = true
+ipnet.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tokio.workspace = true
+# The password hash (spec 13), and NFKC of names and passwords (spec 5.3).
+argon2.workspace = true
+unicode-normalization.workspace = true
+# The embedded list of common passwords is zlib data (spec 13; NOTICE has its source).
+miniz_oxide.workspace = true
+# The ASCII form of the domain of an email (spec 5.3).
+idna.workspace = true
+# The requests to a provider (spec 20.3): HTTPS only, no redirect, a body limit, the time limit of the timer.
+reqwest.workspace = true
+# The ID token checks and the JWK sets of the providers (spec 20.3).
+jsonwebtoken.workspace = true
+tempfile = { workspace = true, optional = true }
+ferrobase-migrate = { path = "../ferrobase-migrate", optional = true }
+# The streamed body of the test provider (a body with no length).
+futures-util = { workspace = true, optional = true }
+
+# The key file: an open with `O_NOFOLLOW`, and the effective user id, with no unsafe code here.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"] }
+
+[dev-dependencies]
+# The tests of this crate use its test helpers.
+ferrobase-auth = { path = ".", features = ["test-support", "test-routes"] }
+# `TestClock`: a clock that only the test moves.
+ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+# The core `users` table as the generator makes it, and the shape check that skips the auth triggers (ruling R-g).
+ferrobase-migrate = { path = "../ferrobase-migrate" }
+# `test_id`: the fixed ULIDs of the test users.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+tempfile.workspace = true
+# The log lines of a test (the warning of the capture mailer).
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

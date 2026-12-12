@@ -6,6 +6,8 @@ import { createInterface } from 'node:readline'
 import { type Browser, expect, type Page, test, type WebSocket } from '@playwright/test'
 import { contextList } from './contexts'
 import { type Proxy, startProxy } from './proxy'
+import { createUsers, signIn, tokenFor, type UserName } from './sign-in'
+import { testHome } from './test-home'
 import { testId } from './test-id'
 
 // Reconnect in the browser (design 2a, section 15, "Browser"). Alice's page loads through a TCP proxy
@@ -58,8 +60,8 @@ test.afterEach(async ({}, testInfo) => {
     proxy = undefined
 })
 
-/** Opens a page of the user named `user` (its id is `testId(user)`) at `base` in its own context, and records its errors and its WebSocket frames. */
-async function open(browser: Browser, base: string, user: string): Promise<Opened> {
+/** Opens a page of the user named `user` at `base` in its own context (the page signs in), and records its errors and its WebSocket frames. */
+async function open(browser: Browser, base: string, user: UserName): Promise<Opened> {
     const page = await (await contexts.newContext(browser)).newPage()
     const errors: string[] = []
     const sockets: Socket[] = []
@@ -77,7 +79,7 @@ async function open(browser: Browser, base: string, user: string): Promise<Opene
         socket.on('framereceived', ({ payload }) => entry.received.push(JSON.parse(String(payload)) as Frame))
         sockets.push(entry)
     })
-    await page.goto(`${base}/?user=${testId(user)}`)
+    await signIn(page, user, base)
     await expect(page.getByTestId('notes-count')).toBeVisible()
     return { page, errors, sockets }
 }
@@ -302,6 +304,7 @@ test('the First five list is right after a cut while Bob adds a note that sorts 
 test.describe('a sync problem after the first load', () => {
     // A server of its own: the test writes more than 10 000 notes, which the shared server must not hold.
     const ownPort = port + 7
+    const binary = join(import.meta.dirname, '..', 'target/release/ferrobase')
     let server: ChildProcess
     let work: string
 
@@ -310,8 +313,11 @@ test.describe('a sync problem after the first load', () => {
         work = mkdtempSync(join(tmpdir(), 'ferrobase-reconnect-'))
         const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
         const root = join(import.meta.dirname, '..')
-        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--insecure-dev-auth', '--dev-user', testId('alice'), '--dev-user', testId('bob')]
-        server = spawn(join(root, 'target/release/ferrobase'), args, { env: { HOME: process.env.HOME, PATH: emptyPath }, stdio: ['ignore', 'pipe', 'pipe'] })
+        const env = { ...testHome(), PATH: emptyPath }
+        createUsers(binary, join(work, 'data'), env, ['alice', 'bob'])
+        // `serve` needs the dev flag until plan Task 19; the pages and Bob's socket sign in with tokens.
+        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--public-url', `http://localhost:${ownPort}`]
+        server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
         let log = ''
         server.stderr!.on('data', (chunk) => (log += chunk))
         await new Promise<void>((resolve, reject) => {
@@ -345,7 +351,7 @@ test.describe('a sync problem after the first load', () => {
             })
         socket.addEventListener('message', (event) => frames.push(JSON.parse(String(event.data))))
         await new Promise((resolve) => socket.addEventListener('open', resolve, { once: true }))
-        socket.send(JSON.stringify({ t: 'hello', protocol: 6, userId: testId('bob') }))
+        socket.send(JSON.stringify({ t: 'hello', protocol: 6, token: tokenFor(binary, join(work, 'data'), 'bob') }))
         await next((frame) => frame.t === 'ready')
         for (let batch = 0; batch * 1000 < count; batch += 1) {
             const size = Math.min(1000, count - batch * 1000)

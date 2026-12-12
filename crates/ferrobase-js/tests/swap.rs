@@ -371,7 +371,7 @@ impl Server {
     }
 
     fn enqueue(&self, name: &str) {
-        let origin = Origin { request_id: "swap-test".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: "swap-test".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let job = NewJob { name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap();
     }
@@ -385,7 +385,7 @@ impl Server {
         ]
         .into();
         let op = ferrobase_data::Op::Insert { collection: CollectionName::parse("notes/notes").unwrap(), row };
-        let origin = Origin { request_id: "swap-write".to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: "swap-write".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         self.db.write_keyed_with(&Authority::Full, origin, None, vec![op], None).unwrap();
     }
 

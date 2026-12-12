@@ -3,21 +3,163 @@
   "collections": {
     "users": {
       "fields": {
+        "name": {
+          "type": "text",
+          "required": true,
+          "default": ""
+        },
         "role": {
           "type": "text",
           "required": true,
-          "default": "member"
+          "default": "member",
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "email": {
+          "type": "text",
+          "required": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "username": {
+          "type": "text",
+          "required": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "email_verified": {
+          "type": "bool",
+          "required": true,
+          "default": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "disabled": {
+          "type": "bool",
+          "required": true,
+          "default": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "superuser": {
+          "type": "bool",
+          "required": true,
+          "default": false,
+          "read": {
+            "_or": [
+              {
+                "id": {
+                  "_eq": {
+                    "_user": "id"
+                  }
+                }
+              },
+              {
+                "_user": {
+                  "role": {
+                    "_in": [
+                      "$managerRoles"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
         }
       },
       "indexes": [],
       "rules": {
-        "read": {
-          "id": {
-            "_eq": {
-              "_user": "id"
-            }
-          }
-        },
+        "read": {},
         "create": null,
         "update": null,
         "delete": null

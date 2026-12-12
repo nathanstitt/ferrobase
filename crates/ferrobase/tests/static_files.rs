@@ -10,8 +10,7 @@ use std::{
     sync::OnceLock,
 };
 
-use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
-use ferrobase_sync::test_support::{Client, test_id};
+use common::{EXAMPLE, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
@@ -65,7 +64,7 @@ fn prebuilt_copy() -> tempfile::TempDir {
 struct Started {
     server: Server,
     ready: serde_json::Value,
-    _data: tempfile::TempDir,
+    data: tempfile::TempDir,
 }
 
 fn serve_prebuilt_command(app: &Path, dir: &Path, data: &Path) -> std::process::Command {
@@ -85,7 +84,7 @@ fn start_prebuilt_with(app: &Path, dir: &Path) -> Started {
         panic!("no ready line: {line:?}; stderr: {stderr}")
     });
     let url = ready["url"].as_str().unwrap().to_string();
-    Started { server: Server { child, url }, ready, _data: data }
+    Started { server: Server { child, url }, ready, data }
 }
 
 fn start_prebuilt(dir: &Path) -> Started {
@@ -109,13 +108,23 @@ impl Reply {
 
 /// A raw HTTP request, because a client library cleans up `..` before it sends the path.
 fn request(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> Reply {
+    request_with_body(server, method, path, headers, b"")
+}
+
+/// [`request`] with a body; a body that is not empty gets its `Content-Length`.
+fn request_with_body(server: &Server, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
     let mut text = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (name, value) in headers {
         text.push_str(&format!("{name}: {value}\r\n"));
     }
+    if !body.is_empty() {
+        text.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     text.push_str("\r\n");
-    stream.write_all(text.as_bytes()).unwrap();
+    let mut bytes = text.into_bytes();
+    bytes.extend_from_slice(body);
+    stream.write_all(&bytes).unwrap();
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
@@ -340,7 +349,7 @@ fn a_path_that_is_not_in_the_manifest_never_reads_the_directory() {
 fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     let started = start_prebuilt(prebuilt());
     let index = get(&started.server, "/").body;
-    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com", "/.env"] {
+    for path in ["/some/route", "/notes/7", "/some/route/", "/a.b/c", "/users/john.doe", "/files/v1.2", "/u/a@b.com", "/.well-known/x"] {
         let reply = navigate(&started.server, path);
         assert_eq!(reply.status, 200, "{path}");
         assert_eq!(reply.body, index, "{path}");
@@ -358,6 +367,61 @@ fn a_navigation_gets_the_index_and_a_missing_file_gets_404() {
     }
     // The fallback is for GET and HEAD of a page.
     assert_eq!(request(&started.server, "HEAD", "/some/route", &[("Accept", "text/html")]).status, 200);
+}
+
+/// Spec 24.1: each path with a part that starts with `.` is 404, with no page fallback, except `.well-known/` in the
+/// root, which keeps its answer.
+#[test]
+fn dot_paths_are_not_found() {
+    let started = start_prebuilt(prebuilt());
+    let index = get(&started.server, "/").body;
+    for path in ["/.env", "/x/.env", "/.git/config", "/.git", "/x/.hidden/y", "/.env/"] {
+        for reply in [
+            navigate(&started.server, path),
+            get(&started.server, path),
+            request(&started.server, "HEAD", path, &[("Accept", "text/html")]),
+        ] {
+            assert_eq!(reply.status, 404, "{path}");
+            assert_ne!(reply.body, index, "{path}");
+        }
+    }
+    // The positive controls: `.well-known/` in the root keeps the page fallback, and a part with a dot that is not
+    // its first character is a route.
+    for path in ["/.well-known/x", "/x/env", "/x/a.env"] {
+        let reply = navigate(&started.server, path);
+        assert_eq!((reply.status, reply.body == index), (200, true), "{path}");
+    }
+}
+
+/// The build copies no `.env` of the app directory and none of `public/`.
+///
+/// A guard, not a test of a change: the build never copied these files, so no code change of part 1c makes it pass,
+/// and it was never seen red. It stays so that a later change of the build that copies a dot file fails here.
+#[test]
+fn build_does_not_copy_env() {
+    let app = example_copy();
+    std::fs::write(app.path().join(".env"), "FERROBASE_X=1\n").unwrap();
+    let public = app.path().join("public");
+    std::fs::create_dir_all(public.join(".well-known")).unwrap();
+    std::fs::write(public.join(".env"), "FERROBASE_Y=1\n").unwrap();
+    std::fs::write(public.join(".well-known/ok.txt"), "ok\n").unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", out.path().to_str().unwrap()]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut files = Vec::new();
+    let mut dirs = vec![out.path().to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                files.push(path.strip_prefix(out.path()).unwrap().to_string_lossy().into_owned());
+            }
+        }
+    }
+    assert!(files.iter().any(|file| file == ".well-known/ok.txt"), "the walk does not see the output: {files:?}");
+    assert!(!files.iter().any(|file| file.rsplit('/').next().is_some_and(|name| name.starts_with(".env"))), "{files:?}");
 }
 
 #[test]
@@ -379,7 +443,7 @@ fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
     assert!(plain.status >= 400, "{}", plain.status);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let _alice = Client::connect(started.server.port(), &test_id("alice")).await;
+        let _alice = connect_as(started.server.port(), started.data.path(), "alice", None).await;
     });
 }
 
@@ -506,6 +570,167 @@ fn a_build_at_start_is_served_by_the_same_handler() {
     assert!(index.header("etag").is_some());
     assert_eq!(navigate(&server, "/some/route").body, index.body);
     assert_eq!(get(&server, "/assets/nope.js").status, 404);
+}
+
+/// The texts of the inline scripts of `html` (a `<script>` with no `src`), read by the test on its own.
+fn inline_scripts(html: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<script") {
+        let after = &rest[start..];
+        let open_end = after.find('>').expect("the end of the tag");
+        let tag = &after[..open_end];
+        let body = &after[open_end + 1..];
+        let close = body.find("</script>").expect("a close tag");
+        if !tag.contains(" src=") {
+            found.push(body[..close].to_string());
+        }
+        rest = &body[close..];
+    }
+    found
+}
+
+fn csp_hash(script: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("'sha256-{}'", data_encoding::BASE64.encode(&Sha256::digest(script.as_bytes())))
+}
+
+/// The sources of `directive` in a policy.
+fn directive<'a>(policy: &'a str, directive: &str) -> Vec<&'a str> {
+    policy
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix(directive).filter(|rest| rest.starts_with(' ')))
+        .unwrap_or_else(|| panic!("no {directive} in {policy}"))
+        .split_whitespace()
+        .collect()
+}
+
+fn start_prebuilt_args(dir: &Path, args: &[&str]) -> Started {
+    let data = tempfile::tempdir().unwrap();
+    let mut command = serve_prebuilt_command(Path::new(EXAMPLE), dir, data.path());
+    command.args(args);
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| {
+        let mut stderr = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+        panic!("no ready line: {line:?}; stderr: {stderr}")
+    });
+    let url = ready["url"].as_str().unwrap().to_string();
+    Started { server: Server { child, url }, ready, data }
+}
+
+/// Spec 11.2 and spec 28 `html_headers`: the policy, `X-Frame-Options` and `Referrer-Policy` on each HTML answer (the
+/// index and the page fallback), not on another file; `http.csp` adds a source; the policy holds the hash of each
+/// inline script of the built `index.html` (fact B9), and another script text gives another policy.
+#[test]
+fn html_headers() {
+    let index = std::fs::read_to_string(prebuilt().join("index.html")).unwrap();
+    let scripts = inline_scripts(&index);
+    assert_eq!(scripts.len(), 4, "fact B9: four inline scripts in {index}");
+    let started = start_prebuilt(prebuilt());
+    let mut policy = String::new();
+    for reply in [get(&started.server, "/"), get(&started.server, "/index.html"), navigate(&started.server, "/notes/some/page")] {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("x-frame-options"), Some("DENY"));
+        assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
+        policy = reply.header("content-security-policy").expect("a policy").to_string();
+    }
+    let script_src = directive(&policy, "script-src");
+    assert_eq!(script_src[0], "'self'");
+    for script in &scripts {
+        assert!(script_src.contains(&csp_hash(script).as_str()), "{script:?}: {policy}");
+    }
+    assert_eq!(script_src.len(), 5, "'self' and the four hashes: {policy}");
+    assert_eq!(directive(&policy, "default-src"), ["'self'"]);
+    assert_eq!(directive(&policy, "style-src"), ["'self'", "'unsafe-inline'"]);
+    assert_eq!(directive(&policy, "img-src"), ["'self'", "data:", "blob:"]);
+    assert_eq!(directive(&policy, "font-src"), ["'self'", "data:"]);
+    assert_eq!(directive(&policy, "connect-src"), ["'self'", "ws://localhost"], "the ws origin of the public URL");
+    assert_eq!(directive(&policy, "object-src"), ["'none'"]);
+    assert_eq!(directive(&policy, "base-uri"), ["'self'"]);
+    assert_eq!(directive(&policy, "form-action"), ["'self'"]);
+    assert_eq!(directive(&policy, "frame-ancestors"), ["'none'"]);
+    assert!(!policy.contains("'unsafe-eval'"), "{policy}");
+    // Not on another file: an asset, a public file, a 304 of an asset.
+    let asset = get(&started.server, &format!("/{}", hashed_script(prebuilt())));
+    for reply in [asset, get(&started.server, "/logo.png")] {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("content-security-policy"), None);
+        assert_eq!(reply.header("x-frame-options"), None);
+    }
+    drop(started);
+
+    // `http.csp` adds a source.
+    let added = start_prebuilt_args(prebuilt(), &["--set", r#"http.csp={"img-src":["https://images.example.com"]}"#]);
+    let policy = get(&added.server, "/").header("content-security-policy").unwrap().to_string();
+    assert_eq!(directive(&policy, "img-src"), ["'self'", "data:", "blob:", "https://images.example.com"]);
+    drop(added);
+
+    // `'unsafe-inline'` for `script-src` stops the start and names the key.
+    let data = tempfile::tempdir().unwrap();
+    let mut command = serve_prebuilt_command(Path::new(EXAMPLE), prebuilt(), data.path());
+    command.args(["--set", r#"http.csp={"script-src":["'unsafe-inline'"]}"#]);
+    let output = exit_output(&mut command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("http.csp") && stderr.contains("script-src"), "{stderr}");
+
+    // Another script text gives another policy, with the hash of the new text.
+    let changed = prebuilt_copy();
+    let new_index = index.replacen("globalThis['__vxrnIsSPA'] = true", "globalThis['__vxrnIsSPA'] = !0", 1);
+    assert_ne!(new_index, index, "the test changes one script");
+    std::fs::write(changed.path().join("index.html"), &new_index).unwrap();
+    let sha256 = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(new_index.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    rewrite_manifest(changed.path(), |m| {
+        m["files"]["index.html"] = serde_json::json!({"bytes": new_index.len(), "sha256": sha256});
+    });
+    let started = start_prebuilt(changed.path());
+    let new_policy = get(&started.server, "/").header("content-security-policy").unwrap().to_string();
+    assert_ne!(new_policy, policy);
+    let new_scripts = inline_scripts(&new_index);
+    for script in &new_scripts {
+        assert!(directive(&new_policy, "script-src").contains(&csp_hash(script).as_str()), "{script:?}: {new_policy}");
+    }
+    assert!(!directive(&new_policy, "script-src").contains(&csp_hash(&scripts[1]).as_str()), "the old hash is gone");
+}
+
+/// Spec 11: each path below `/api/` that no route takes is 404 JSON, not the page fallback; `/api/auth` comes before
+/// the static site.
+#[test]
+fn api_paths_are_json_404() {
+    let started = start_prebuilt(prebuilt());
+    for path in ["/api/nothing", "/api/auth/nothing", "/api"] {
+        let reply = navigate(&started.server, path);
+        assert_eq!(reply.status, 404, "{path}");
+        assert!(reply.header("content-type").is_some_and(|v| v.starts_with("application/json")), "{path}");
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["error"]["code"], "not_found", "{path}");
+        assert_eq!(reply.header("content-security-policy"), None, "{path}");
+    }
+    // The positive control: a client route still gets the page.
+    assert_eq!(navigate(&started.server, "/apix").status, 200);
+}
+
+/// The binary never serves the test route of the auth crate. The tests of this crate build the binary with the
+/// feature `test-support` of `ferrobase-auth` and without `test-routes`, as the binary `ferrobase-test` is built; in a
+/// build of the whole workspace both features are on, and the route must still be absent.
+#[test]
+fn the_binary_has_no_test_route() {
+    let started = start_prebuilt(prebuilt());
+    for path in ["/api/auth/_test/echo", "/api/auth/_test/echo/01J0000000000000000000000A"] {
+        let reply =
+            request_with_body(&started.server, "POST", path, &[("Content-Type", "application/json")], br#"{"name":"alice@example.test"}"#);
+        assert_eq!(reply.status, 404, "{path}: {}", reply.text());
+        let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        // `not_found` also shows that the request passed the guard (a refused request has another code).
+        assert_eq!(body["error"]["code"], "not_found", "{path}");
+    }
 }
 
 #[test]

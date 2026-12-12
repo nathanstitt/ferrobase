@@ -6,13 +6,14 @@
 //! `commits` makes it a change of its transaction (plan 2, E10). The statements are constants with bound values.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::database::{Batch, Feed, WriteError, write_storage};
+use crate::database::{Batch, CommitMark, Feed, WriteError, write_storage};
 use crate::session::{DbError, Origin};
 
 /// The most bytes of the payload of a job: 256 KiB.
 pub const MAX_JOB_PAYLOAD: usize = 256 * 1024;
 
-/// The table of spec 11.1, copied exactly.
+/// The table of spec 11.1, with the impersonation mark of the write that enqueued the job (`mark_session`,
+/// `mark_actor`, `mark_user`: all three or none; ruling 3 of the merge of 3a into 1c).
 pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -24,7 +25,11 @@ pub(crate) const JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS _jobs (
     origin TEXT,
     error TEXT,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    mark_session TEXT,
+    mark_actor TEXT,
+    mark_user TEXT,
+    CHECK ((mark_session IS NULL) = (mark_actor IS NULL) AND (mark_actor IS NULL) = (mark_user IS NULL))
 ) STRICT;
 CREATE INDEX IF NOT EXISTS _jobs_due ON _jobs (state, run_at);
 CREATE UNIQUE INDEX IF NOT EXISTS _jobs_key ON _jobs (name, key) WHERE key IS NOT NULL AND state = 'waiting';";
@@ -69,11 +74,23 @@ pub(crate) fn enqueue_on(conn: &Connection, job: &NewJob, origin: &Origin, now_m
         });
     }
     let run_at = now_ms.saturating_add(job.delay_ms);
+    let mark = origin.mark.as_ref();
     let added = conn
         .execute(
-            "INSERT OR IGNORE INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'waiting', 0, ?5, ?6, ?7, ?7)",
-            params![id, job.name, job.payload, job.key, run_at, origin.request_id, now_ms],
+            "INSERT OR IGNORE INTO _jobs (id, name, payload, key, state, attempts, run_at, origin, created_at, updated_at, \
+             mark_session, mark_actor, mark_user) VALUES (?1, ?2, ?3, ?4, 'waiting', 0, ?5, ?6, ?7, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                job.name,
+                job.payload,
+                job.key,
+                run_at,
+                origin.request_id,
+                now_ms,
+                mark.map(|mark| mark.session.as_str()),
+                mark.map(|mark| mark.actor.as_str()),
+                mark.map(|mark| mark.user.as_str()),
+            ],
         )
         .map_err(|error| storage(&error))?;
     if added > 0 {
@@ -110,6 +127,9 @@ pub struct ClaimedJob {
     pub attempts: u32,
     /// The request id of the enqueue.
     pub origin: Option<String>,
+    /// The impersonation mark of the write that enqueued the job (`Origin::mark`): each write of its runs carries it.
+    /// `None` for a job that no impersonation write enqueued.
+    pub mark: Option<CommitMark>,
 }
 
 /// How a run of a job ends (spec 11.4).
@@ -154,7 +174,15 @@ pub(crate) enum JobAnswer {
 /// The claim of spec 11.3, a constant: the due waiting job with the lowest `run_at`, then id.
 const CLAIM: &str = "UPDATE _jobs SET state = 'running', attempts = attempts + 1, updated_at = ?1 \
      WHERE id = (SELECT id FROM _jobs WHERE state = 'waiting' AND run_at <= ?1 ORDER BY run_at, id LIMIT 1) \
-     RETURNING id, name, payload, attempts, origin";
+     RETURNING id, name, payload, attempts, origin, mark_session, mark_actor, mark_user";
+
+/// The mark of a claimed row: its three columns, all set or none (the table's `CHECK`).
+fn mark_of(session: Option<String>, actor: Option<String>, user: Option<String>) -> Option<CommitMark> {
+    match (session, actor, user) {
+        (Some(session), Some(actor), Some(user)) => Some(CommitMark { session, actor: actor.into(), user: user.into() }),
+        _ => None,
+    }
+}
 
 /// The error that a recovered row at its limit gets: the stop of the server cut its last run.
 const STOPPED_AT_LIMIT: &str = "server_stopped: the server stopped during the last attempt";
@@ -170,7 +198,14 @@ pub(crate) fn serve(conn: &mut Connection, now_ms: i64, command: JobCommand) -> 
         JobCommand::Claim => {
             let claimed = tx
                 .query_row(CLAIM, [now_ms], |row| {
-                    Ok(ClaimedJob { id: row.get(0)?, name: row.get(1)?, payload: row.get(2)?, attempts: row.get(3)?, origin: row.get(4)? })
+                    Ok(ClaimedJob {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        payload: row.get(2)?,
+                        attempts: row.get(3)?,
+                        origin: row.get(4)?,
+                        mark: mark_of(row.get(5)?, row.get(6)?, row.get(7)?),
+                    })
                 })
                 .optional()
                 .map_err(write_storage)?;

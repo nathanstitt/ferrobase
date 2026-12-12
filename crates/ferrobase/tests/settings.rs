@@ -12,10 +12,10 @@ use std::process::{Child, Stdio};
 use std::time::Duration;
 
 use clap::Parser;
-use common::{Server, dev_users, example_copy, ferrobase};
+use common::{PUBLIC_URL, Server, connect_as, example_copy, ferrobase};
 use ferrobase::{ServerCodeFlags, ServerCodeSettings};
 use ferrobase_js::{PoolSettings, RuntimeSettings};
-use ferrobase_sync::test_support::{Client, HANG_GUARD, test_id};
+use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 use serde_json::json;
 
 const MIB: usize = 1024 * 1024;
@@ -267,7 +267,8 @@ fn jobs_with_no_server_session_refuse_the_start() {
         data.path().to_str().unwrap(),
         "--port",
         "0",
-        "--insecure-dev-auth",
+        "--public-url",
+        PUBLIC_URL,
         "--write-runtimes",
         "1",
     ])
@@ -456,9 +457,8 @@ fn example_with_looping_hook() -> tempfile::TempDir {
 
 /// `serve` of `app` on `data` with stderr piped and `more` arguments: no `--test-held-limits` unless `more` has it.
 fn spawn_serve(app: &Path, data: &Path, more: &[&str], rust_log: &str) -> (Server, BufReader<std::process::ChildStderr>) {
-    let mut command =
-        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
-    command.args(dev_users()).args(more).env("RUST_LOG", rust_log);
+    let mut command = common::serve_command_public(app, data, PUBLIC_URL);
+    command.args(more).env("RUST_LOG", rust_log);
     let mut child: Child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
@@ -515,7 +515,7 @@ async fn log_format_json_writes_one_object_for_each_event_with_its_spans() {
     let data = tempfile::tempdir().unwrap();
     let (server, stderr) =
         spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     let written = tokio::time::timeout(HANG_GUARD, alice.write("w1", note("n1", "a note"))).await.expect("no write result");
     assert_eq!(written["ok"], true, "{written}");
     let line = line_where(stderr, |line| line.contains("the hook of the settings test"));
@@ -539,7 +539,7 @@ async fn log_format_json_has_the_end_of_a_span_with_its_outcome_and_duration() {
     let data = tempfile::tempdir().unwrap();
     let (server, stderr) =
         spawn_serve(app.path(), data.path(), &["--test-held-limits", "--log-format", "json"], "ferrobase::server_code=info");
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     let written = tokio::time::timeout(HANG_GUARD, alice.write("w1", note("n1", "a note"))).await.expect("no write result");
     assert_eq!(written["ok"], true, "{written}");
     let line = line_where(stderr, |line| {
@@ -616,22 +616,21 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     let (sent, url) = tokio::sync::oneshot::channel::<String>();
     let settings = ferrobase::Settings {
         server_code: settings_of(&["--hook-limit-ms", "20"]),
+        auth: ferrobase::AuthStart { flags: vec![("http.publicUrl".to_string(), PUBLIC_URL.to_string())], env_file: None },
         test: ferrobase::TestSeams { timer: Some(timer.clone()), ..ferrobase::TestSeams::default() },
         ..ferrobase::Settings::default()
     };
     let (app_dir, data_dir) = (app.path().to_path_buf(), data.path().to_path_buf());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = runtime.spawn(async move {
-        let users: Vec<ferrobase::dev_users::DevUser> =
-            ["alice", "bob"].iter().map(|name| ferrobase::dev_users::DevUser::parse(&test_id(name)).unwrap()).collect();
         let serve = ferrobase::Serve {
             app_dir: &app_dir,
             data: &data_dir,
             port: 0,
-            dev_users: &users,
             source_maps: false,
             prebuilt: None,
             settings,
+            auth: ferrobase::AuthServe::product(),
         };
         let ends = ferrobase::Ends {
             stop: async move {
@@ -649,7 +648,7 @@ fn the_writer_ends_a_hook_at_the_hook_limit_of_the_flag_on_a_held_timer() {
     let looped = runtime.block_on(async {
         let url = tokio::time::timeout(HANG_GUARD, url).await.expect("the server is ready").unwrap();
         let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
-        let mut alice = Client::connect(port, &test_id("alice")).await;
+        let (mut alice, _) = connect_as(port, data.path(), "alice", None).await;
         let write = tokio::spawn(async move { alice.write("w1", note("n1", "loop")).await });
         // The hook logs before its loop: the writer has set the deadline of the hook from the timer.
         let ran = tokio::task::spawn_blocking(move || hook_ran.recv_timeout(HANG_GUARD)).await.unwrap();

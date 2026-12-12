@@ -13,6 +13,7 @@ pub mod connection;
 pub mod database;
 pub mod expand;
 pub mod expr;
+pub mod guard;
 mod jobs;
 pub mod keys;
 pub mod names;
@@ -37,10 +38,11 @@ pub use aggregate::{
 };
 pub use authority::{Authority, CheckOperation};
 pub use database::{
-    Change, Clock, Commit, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION,
-    Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options,
-    QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteClaim, WriteError,
-    WriterEnd, WriterError, WriterPanicked, WriterWatch, replace_database_id, timer_is_held,
+    Change, Clock, Commit, CommitMark, DEFAULT_FAILED_JOB_RETENTION, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING,
+    DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op,
+    OpenError, Options, QueryError, RequestFault, Resume, ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport,
+    UserChange, WriteClaim, WriteError, WriterEnd, WriterError, WriterPanicked, WriterWatch, database_file, replace_database_id,
+    timer_is_held,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use database::{FrozenTimer, TestClock};
@@ -48,7 +50,8 @@ pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
-pub use expr::{Expr, ExprError};
+pub use expr::{Expr, ExprError, SessionField};
+pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use jobs::{ClaimedJob, JobEnd, MAX_JOB_ERROR, MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
@@ -60,7 +63,11 @@ pub use order::{
 };
 pub use raw_sql::{ALLOWED_SQL_FUNCTIONS, DENIED_SQL_FUNCTIONS, MAX_SQL_RESULT_BYTES, MAX_SQL_TEXT_BYTES, SqlRow, SqlValue};
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
-pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
+#[cfg(any(test, feature = "test-support"))]
+pub use scalar::test_user;
+pub use scalar::{
+    MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, SessionKindValue, SessionValues, StoredValueError, User, Value,
+};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError, index_name};
 pub use search::{
     Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,

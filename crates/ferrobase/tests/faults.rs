@@ -325,7 +325,7 @@ fn f3_a_reject_in_the_middle_of_a_batch() {
 }
 
 fn origin() -> ferrobase_data::Origin {
-    ferrobase_data::Origin { request_id: "faults".to_string(), caller: None, depth: 0, chain: Vec::new() }
+    ferrobase_data::Origin { request_id: "faults".to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None }
 }
 
 /// Enqueues the job `work` of the fixture with the payload `spec`, outside any write.
@@ -593,7 +593,7 @@ async fn three_places(log: Arc<Capturing>, then: &str) -> ThreePlaces {
 /// outcome `out_of_memory`; C takes the place of B and runs one time. The held client write commits. The other calls of
 /// the thread end as they would alone: the `after` run and A finish with no `after_hook_lost` event and with the attempt 1.
 /// After 10 s of the clock, B runs again with the attempt 2. No shared thread was made again.
-/// Ends by: `idle()`, `settled()` and the frame.
+/// Ends by: `idle()`, `settled()`, the count of ended runs and the frame.
 /// Mutation: the memory limit ends each started call of the thread (the rule of the first plan) → A has the attempt 2 and
 /// the log has `after_hook_lost`.
 #[test]
@@ -617,6 +617,10 @@ fn f10_a_job_that_uses_all_memory_of_its_runtime() {
         built.pool.open_for_tests("a");
         built.pool.open_for_tests("f10-after");
         settled(&built).await;
+        // `settled()` waits for the `after` runs only: A writes its row on its own, so the test waits for its end too.
+        tokio::time::timeout(HANG_GUARD, built.jobs.ended_for_tests(3))
+            .await
+            .unwrap_or_else(|_| panic!("A did not end: {:?} {:?}", loud(&log), job_states(&built)));
         assert!(events(&log, "after_hook_lost").is_empty(), "{:?}", loud(&log));
         assert_eq!(attempts_of(&built, "a"), [1]);
         assert_eq!(attempts_of(&built, "after-f10"), [1]);

@@ -9,10 +9,10 @@ import { type Connection, connect, createFerrobaseCollection, type FerrobaseErro
 import { Recovery } from '../src/recovery.ts'
 import { registryOf } from '../src/registry.ts'
 import { type CollectionWrite, SubsetRows } from '../src/subset-rows.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
 import { FrameGate } from './frame-gate.ts'
-import { nameOf, testId, untilChanged } from './helpers.ts'
+import { connectAs, nameOf, testId, untilChanged } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const NOTES = 'expand/notes'
@@ -132,7 +132,7 @@ describe('a load or an unload inside a store write, on a fake socket', () => {
     function setup(wrap: (connection: Connection) => Connection = (connection) => connection) {
         const fakes = fakeSockets()
         const reported: FerrobaseError[] = []
-        const real = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error), random: () => 0.5 })
+        const real = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, onProtocolError: (error) => reported.push(error), random: () => 0.5 })
         connections.push(real)
         const connection = wrap(real)
         const socket = (): FakeSocket => {
@@ -749,7 +749,7 @@ describe('a load or an unload inside a store write, against the real server', ()
     function open(user: string) {
         const gate = new FrameGate()
         const reported: FerrobaseError[] = []
-        const connection = connect({ url: server.wsUrl, userId: testId(user), webSocketFactory: gate.factory, onProtocolError: (error) => reported.push(error) })
+        const connection = connectAs(server, testId(user), { webSocketFactory: gate.factory, onProtocolError: (error) => reported.push(error) })
         connections.push(connection)
         const authors = createFerrobaseCollection({ connection, package: 'expand', collection: schema.authors })
         const notes = createFerrobaseCollection({ connection, package: 'expand', collection: schema.notes })
@@ -768,7 +768,7 @@ describe('a load or an unload inside a store write, against the real server', ()
     }
 
     it('a subscription that ends inside its own change callback during the write of its snapshot, and one during the write of a live change: no handler_failed, no recovery, the unsubs go out, the stores end empty', async () => {
-        const writer = connect({ url: server.wsUrl, userId: testId('bob') })
+        const writer = connectAs(server, testId('bob'))
         connections.push(writer)
         await writer.write([{ op: 'insert', collection: NOTES, row: { id: testId('n1'), title: 'one' } }])
         const alice = open('alice')

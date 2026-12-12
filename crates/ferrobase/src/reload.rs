@@ -215,14 +215,17 @@ pub(crate) struct ServeSource {
     pub(crate) ledger: Vec<(String, String, String)>,
     /// The number of the last reload build.
     pub(crate) builds: AtomicU64,
+    /// The start-time settings of auth (1c): the manager roles of the core rules, and the policy of the HTML answers of
+    /// the new site (its inline scripts can differ).
+    pub(crate) auth: ferrobase_auth::settings::AuthSettings,
 }
 
 impl ServeSource {
     async fn candidate(&self) -> Result<Candidate, Refusal> {
-        let app = App::load(&self.app_dir).await.map_err(|error| Refusal::new("app", &error))?;
+        let app = App::load(&self.app_dir, &self.auth.manager_roles).await.map_err(|error| Refusal::new("app", &error))?;
         let schema_version = crate::schema_version::schema_version(&app.compiled, &self.ledger);
         let (loaded, dir) = match &self.prebuilt {
-            Some(dir) => (crate::load_build(dir).await.map_err(|error| Refusal::new("verify", &error))?, None),
+            Some(dir) => (crate::load_build(dir, &self.auth).await.map_err(|error| Refusal::new("verify", &error))?, None),
             None => {
                 if let crate::types_command::ServeTypes::NotWritten(error) = crate::types_command::write_types_for_serve(&app) {
                     tracing::warn!("the generated types of the server code could not be written ({error:#})");
@@ -237,7 +240,7 @@ impl ServeSource {
                     remove_dir(Some(&out));
                     return Err(Refusal::new("build", &error));
                 }
-                match crate::load_build(&out).await {
+                match crate::load_build(&out, &self.auth).await {
                     Ok(loaded) => (loaded, Some(out)),
                     Err(error) => {
                         remove_dir(Some(&out));

@@ -1,8 +1,16 @@
 //! The sync protocol over a real WebSocket, against a test server.
 use std::time::Duration;
 
-use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_buffer, start_with_pool, test_id};
+use ferrobase_sync::{
+    auth::CLOSE_AUTH,
+    test_support::{Client, TestAuthenticator, TestServer, start, start_with_commit_buffer, start_with_pool, test_id},
+};
 use serde_json::{Value, json};
+
+/// The token of the test user `name` ([`TestAuthenticator::token`]).
+fn token(name: &str) -> String {
+    TestAuthenticator::token(&test_id(name))
+}
 
 const SCHEMA: &str = r#"{
     "formatVersion": 5,
@@ -59,7 +67,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -174,7 +182,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -214,10 +222,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice"), "other": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "token": token("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -800,8 +808,9 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
     );
 }
 
-async fn hello_error(client: &mut Client, user: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 6, "userId": user})).await;
+/// Sends `hello` with `token` and returns the first answer.
+async fn hello_error(client: &mut Client, token: &str) -> Value {
+    client.send(json!({"t": "hello", "protocol": 6, "token": token})).await;
     client.next().await
 }
 
@@ -814,7 +823,7 @@ async fn a_hello_whose_read_a_stop_round_stopped_gets_server_busy_with_a_fixed_m
     for script in [&[true][..], &[false, true]] {
         server.database.script_reads_for_tests(script);
         let mut client = Client::connect_raw(server.port).await;
-        let error = hello_error(&mut client, &test_id("alice")).await;
+        let error = hello_error(&mut client, &token("alice")).await;
         assert_eq!(
             (error["t"].as_str(), error["code"].as_str(), error["message"].as_str()),
             (Some("error"), Some("server_busy"), Some("the server is busy; connect again")),
@@ -822,17 +831,17 @@ async fn a_hello_whose_read_a_stop_round_stopped_gets_server_busy_with_a_fixed_m
         );
     }
     let mut client = Client::connect_raw(server.port).await;
-    assert_eq!(hello_error(&mut client, &test_id("alice")).await["t"], "ready");
+    assert_eq!(hello_error(&mut client, &token("alice")).await["t"], "ready");
 }
 
 #[tokio::test]
-async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() {
+async fn a_hello_with_the_token_of_a_user_not_in_users_gets_invalid_token_and_the_socket_closes() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    let error = hello_error(&mut client, &test_id("mallory")).await;
-    assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("unknown_user")), "{error}");
+    let error = hello_error(&mut client, &token("mallory")).await;
+    assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_token")), "{error}");
     assert_eq!(server.hub.connection_count(), 0);
-    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_AUTH));
     // Before a hello, the other messages are not_ready.
     let mut client = Client::connect_raw(server.port).await;
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
@@ -842,53 +851,34 @@ async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() 
         .send(json!({"t": "write", "id": "w1", "key": "0123456789abcdef", "ops": insert(&test_id("n1"), "a", &test_id("mallory"), false)}))
         .await;
     assert_eq!(client.next().await["code"], "not_ready");
-    let ready = hello_error(&mut client, &test_id("alice")).await;
+    let ready = hello_error(&mut client, &token("alice")).await;
     assert_eq!(ready["t"], "ready", "{ready}");
     assert_eq!(server.hub.connection_count(), 1);
 }
 
+/// A token that does not verify gets `invalid_token`: a short message, with no control characters and none of the
+/// sent text (a token is a secret, and the text can hold a terminal escape), then close 4002.
 #[tokio::test]
-async fn the_unknown_user_message_is_short_and_has_no_control_characters() {
+async fn an_invalid_token_gets_a_short_message_that_holds_none_of_the_sent_text() {
     let server = serve().await;
-    let mut client = Client::connect_raw(server.port).await;
-    let id = test_id("nobody");
-    let error = hello_error(&mut client, &id).await;
-    assert_eq!(error["code"], "unknown_user", "{error}");
-    let message = error["message"].as_str().unwrap();
-    assert!(!message.chars().any(char::is_control), "{message:?}");
-    assert!(message.contains(&id), "{message:?}");
-    assert!(message.chars().count() < 120, "{message:?}");
-}
-
-/// The format check comes before the look-up of the user, and its message holds none of the sent text.
-#[tokio::test]
-async fn a_hello_with_a_user_id_that_is_no_ulid_gets_invalid_message_and_the_socket_closes() {
-    let server = serve().await;
-    let lower = test_id("alice").to_lowercase();
+    let nobody = token("nobody");
+    let lower = token("alice").to_lowercase();
     let long = format!("x\n\u{1b}[31m{}", "y".repeat(500));
-    let refused = [
-        "alice",
-        lower.as_str(),
-        long.as_str(),
-        "01ARYZ6S41TSV4RRFFQ69G5FA",
-        "01ARYZ6S41TSV4RRFFQ69G5FAVX",
-        "01ARYZ6S41TSV4RRFFQ69G5FAI",
-        "01ARYZ6S41TSV4RRFFQ69G5FAL",
-        "01ARYZ6S41TSV4RRFFQ69G5FAO",
-        "01ARYZ6S41TSV4RRFFQ69G5FAU",
-        "8ZZZZZZZZZZZZZZZZZZZZZZZZZ",
-    ];
-    for id in refused {
+    let with_escape = format!("test:{long}");
+    let refused = [nobody.as_str(), lower.as_str(), long.as_str(), with_escape.as_str(), "alice", "test:", "test:a:b:c:d:e"];
+    for sent in refused {
         let mut client = Client::connect_raw(server.port).await;
-        let error = hello_error(&mut client, id).await;
-        assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_message")), "{error}");
-        assert_eq!(error["message"], "the user id must be a ULID", "{error}");
-        assert!(!error.to_string().contains(id), "the error holds the value: {error}");
+        let error = hello_error(&mut client, sent).await;
+        assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("invalid_token")), "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.chars().count() < 120, "{message:?}");
+        assert!(!error.to_string().contains(sent), "the error holds the sent text: {error}");
         assert_eq!(server.hub.connection_count(), 0);
-        assert_eq!(client.read_close().await.map(|(code, _)| code), Some(ferrobase_sync::server::CLOSE_UNKNOWN_USER));
+        assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_AUTH));
     }
     let mut client = Client::connect_raw(server.port).await;
-    let ready = hello_error(&mut client, &test_id("alice")).await;
+    let ready = hello_error(&mut client, &token("alice")).await;
     assert_eq!(ready["t"], "ready", "{ready}");
 }
 
@@ -896,21 +886,29 @@ async fn a_hello_with_a_user_id_that_is_no_ulid_gets_invalid_message_and_the_soc
 async fn a_second_hello_on_a_ready_connection_is_refused_and_keeps_the_first_user() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    let error = hello_error(&mut alice, &test_id("bob")).await;
+    let error = hello_error(&mut alice, &token("bob")).await;
     assert_eq!((error["code"].as_str(), error.get("id")), (Some("invalid_message"), None), "{error}");
-    // The connection still acts as alice: `users` gives her row, not bob's.
+    // The connection still acts as alice: of the `users` rows, only hers has the private field `role`.
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
-    let ids: Vec<&Value> = snapshot["rows"].as_array().unwrap().iter().map(|row| &row["id"]).collect();
-    assert_eq!(ids, vec![&json!(test_id("alice"))], "{snapshot}");
+    let with_role: Vec<&Value> =
+        snapshot["rows"].as_array().unwrap().iter().filter(|row| row.get("role").is_some()).map(|row| &row["id"]).collect();
+    assert_eq!(with_role, vec![&json!(test_id("alice"))], "{snapshot}");
 }
 
-/// The guard of `find_user` in the server: `hello` looks the user up with an empty role, which works
-/// only while the core `users` read rule does not name `user.role`. A member and an admin must both
-/// complete `hello` and read their own `users` row with the stored role; a read rule of `users` that
-/// names the role would make this test fail with `unknown_user`.
+/// The whole `users` row of `id` with `role`, as its own user reads it: the defaults of part 1c.
+fn own_users_row(id: &str, role: &str) -> Value {
+    json!({
+        "id": id, "name": "", "role": role, "email": null, "username": null,
+        "email_verified": false, "disabled": false, "superuser": false, "_version": 1
+    })
+}
+
+/// The core `users` rules let a user read the own row and its `role` by `user.id`. A member and an admin must both
+/// complete `hello` and read their own `users` row whole with the stored role, and each other row with `id` and `name`
+/// only (the test server has no manager roles).
 #[tokio::test]
-async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
+async fn a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only() {
     let server = serve().await;
     server.add_user_with_role(&test_id("carol"), "admin");
     for (user, role) in [(test_id("alice"), "member"), (test_id("carol"), "admin")] {
@@ -918,18 +916,25 @@ async fn a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role() {
         client.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
         let snapshot = client.next().await;
         assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
-        assert_eq!(snapshot["rows"], json!([{"id": user, "role": role, "_version": 1}]), "{snapshot}");
+        let rows = snapshot["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "alice, bob and carol: {snapshot}");
+        for row in rows {
+            let expected =
+                if row["id"] == json!(user) { own_users_row(&user, role) } else { json!({"id": row["id"], "name": "", "_version": 1}) };
+            assert_eq!(row, &expected, "{snapshot}");
+        }
     }
 }
 
 #[tokio::test]
-async fn a_sub_to_users_that_names_another_user_gives_no_row_and_no_error() {
+async fn a_sub_to_users_that_names_another_user_gives_the_id_and_name_only() {
     let server = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let filter = json!({"id": {"_eq": test_id("bob")}});
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": filter})).await;
     let snapshot = alice.next().await;
-    assert_eq!((snapshot["t"].as_str(), snapshot["rows"].clone()), (Some("snapshot"), json!([])), "{snapshot}");
+    assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
+    assert_eq!(snapshot["rows"], json!([{"id": test_id("bob"), "name": "", "_version": 1}]), "{snapshot}");
 }
 
 #[tokio::test]
@@ -947,17 +952,18 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
     ];
     for (n, ops) in attempts.into_iter().enumerate() {
         let result = alice.write(&format!("w{n}"), ops).await;
-        // Bob's row is one that alice cannot read: its delete is `not_found` (no existence oracle).
-        let code = if n == 5 { "not_found" } else { "rule_denied" };
-        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!(code)), "{n}: {result}");
+        // Each signed-in user reads the id and the name of each row of `users` (the core schema of 1c), so a delete of
+        // Bob's row is `rule_denied` too: the row exists for alice.
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
     }
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;
-    assert_eq!(snapshot["rows"], json!([{"id": test_id("alice"), "role": "member", "_version": 1}]), "the role is unchanged: {snapshot}");
+    let rows = json!([own_users_row(&test_id("alice"), "member"), {"id": test_id("bob"), "name": "", "_version": 1}]);
+    assert_eq!(snapshot["rows"], rows, "the rows are unchanged: {snapshot}");
 }
 
 #[tokio::test]
-async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() {
+async fn a_change_to_a_users_row_reaches_a_subscription_to_users_with_the_fields_of_the_reader() {
     use ferrobase_data::{Change, CollectionName, Commit, OldRow, Value as Data};
     use std::{collections::BTreeMap, sync::Arc};
 
@@ -965,23 +971,44 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     assert_eq!(alice.next().await["t"], "snapshot");
-    let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
-        BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
+    // A whole row of `users`, as the writer's capture gives it.
+    let row = |id: &str, name: &str, version: i64| -> BTreeMap<String, Data> {
+        BTreeMap::from([
+            ("id".to_string(), Data::Text(id.to_string())),
+            ("name".to_string(), Data::Text(name.to_string())),
+            ("role".to_string(), Data::Text("member".into())),
+            ("email".to_string(), Data::Null),
+            ("username".to_string(), Data::Null),
+            ("email_verified".to_string(), Data::Bool(false)),
+            ("disabled".to_string(), Data::Bool(false)),
+            ("superuser".to_string(), Data::Bool(false)),
+            ("_version".to_string(), Data::Int(version)),
+        ])
     };
     let change = |id: &str| Change {
         collection: CollectionName::parse("users").unwrap(),
-        old: OldRow::Row(row(id, 1)),
-        new: Some(row(id, 2)),
+        old: OldRow::Row(row(id, "", 1)),
+        new: Some(row(id, "New", 2)),
         by_record: true,
     };
-    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() };
+    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None };
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
     on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))], origin: origin(), generation: None }));
+    let other = alice.next().await;
+    assert_eq!(
+        (other["t"].as_str(), &other["row"]),
+        (Some("change"), &json!({"id": test_id("bob"), "name": "New", "_version": 2})),
+        "{other}"
+    );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
     on_commit(Arc::new(Commit { seq: 2, changes: vec![change(&test_id("alice"))], origin: origin(), generation: None }));
     let own = alice.next().await;
-    assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some(test_id("alice").as_str())), "{own}");
+    assert_eq!(
+        (own["t"].as_str(), own["row"]["id"].as_str(), own["row"]["role"].as_str()),
+        (Some("change"), Some(test_id("alice").as_str()), Some("member")),
+        "{own}"
+    );
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
 }
 
@@ -1293,7 +1320,7 @@ async fn a_hello_with_protocol_1_to_5_gets_unsupported_protocol() {
     // `ready.time`, and the `field` and `reason` of the error of a write. No server serves two of them.
     for protocol in [1, 2, 3, 4, 5] {
         let mut client = Client::connect_raw(server.port).await;
-        client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;
+        client.send(json!({"t": "hello", "protocol": protocol, "token": token("alice")})).await;
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
         assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");

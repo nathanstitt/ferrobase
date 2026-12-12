@@ -99,7 +99,7 @@ const SCHEMA: &str = r#"{
 const NOTES: &str = "notes/notes";
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 /// The fields whose value is a row id or a user id.
@@ -247,7 +247,7 @@ fn row_of(value: Value) -> Row {
 }
 
 fn bob() -> User {
-    User { id: test_id("bob").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("bob"), "member")
 }
 
 async fn serve_with(limits: Limits) -> TestServer {

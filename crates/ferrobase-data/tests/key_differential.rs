@@ -90,7 +90,7 @@ fn name(short: &str) -> CollectionName {
 }
 
 fn user(short: &str) -> User {
-    User { id: test_id(short).as_str().into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(short), "member")
 }
 
 fn item_id(index: usize) -> String {

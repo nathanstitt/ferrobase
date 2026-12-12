@@ -27,7 +27,7 @@ use tokio::sync::{
     oneshot, watch,
 };
 
-use crate::{Settings, build_command::Interrupt, dev_users::DevUser};
+use crate::{Settings, build_command::Interrupt};
 use change::ChangeSource;
 use events::Event;
 use session::{BackendThreads, DevSession, RunningDatabase, SessionOptions};
@@ -41,8 +41,6 @@ pub struct DevArgs {
     pub data: PathBuf,
     /// The port on `127.0.0.1` (0 is a free port).
     pub port: u16,
-    /// The users that `--dev-user` adds.
-    pub dev_users: Vec<DevUser>,
     /// False with `--no-fast-refresh`.
     pub fast_refresh: bool,
     /// The watcher reads the file system at an interval (`--watch-poll`).
@@ -114,6 +112,20 @@ where
     }
 }
 
+/// The peer address of a connection of the dev listener, as the connect info of the router: the `/api/` handler gives
+/// it to the auth routes as `ConnectInfo<SocketAddr>` (axum gives `SocketAddr` itself only for its own listeners).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerAddr(pub(crate) SocketAddr);
+
+impl<L> axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, UntilStop<L>>> for PeerAddr
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, UntilStop<L>>) -> PeerAddr {
+        PeerAddr(*stream.remote_addr())
+    }
+}
+
 /// After the second signal: a last close of the database (at most [`LAST_CLOSE_LIMIT`]), then the process exits at
 /// once with the code of the first signal. A stop in order that cannot end (a held write, a build that does not end)
 /// then does not hold the developer (review 26).
@@ -177,8 +189,8 @@ async fn print_events(mut events: broadcast::Receiver<Event>) {
 /// use, a locked data directory, a backend that does not start), a server that stops, a watcher that ends, or a backend
 /// that does not stop at the end of the loop.
 pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
-    let DevArgs { app, data, port, dev_users, fast_refresh, watch_poll, settings } = args;
-    tracing::warn!("ferrobase dev is for development only: it serves source text and accepts an unverified user id");
+    let DevArgs { app, data, port, fast_refresh, watch_poll, settings } = args;
+    tracing::warn!("ferrobase dev is for development only: it serves the source text of the app");
     let mut interrupt = Interrupt::listen().context("cannot catch SIGINT and SIGTERM")?;
     let database = Arc::new(OnceLock::new());
     let threads = BackendThreads::default();
@@ -192,7 +204,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone() };
+    let options = SessionOptions { app, data, fast_refresh, settings, port, threads: threads.clone() };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {
@@ -230,8 +242,10 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
         let _ = on_closed.await;
         tracing::info!("stopping: the listener is closed");
     };
+    // The auth routes read the peer address (`ConnectInfo`).
+    let service = router.into_make_service_with_connect_info::<PeerAddr>();
     tokio::select! {
-        served = axum::serve(listener, router) => {
+        served = axum::serve(listener, service) => {
             // The loop of the session is dropped here: its drop gives the backend the orderly stop on a thread of
             // `threads`. Wait for it with the lock of the data directory held before the exit (review 30). (axum 0.8's
             // serve loop has no exit today, so no test reaches this branch.)

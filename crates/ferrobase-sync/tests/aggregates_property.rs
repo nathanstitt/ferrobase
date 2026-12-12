@@ -746,7 +746,7 @@ impl Run<'_> {
             })
             .collect();
         let frames: Vec<Value> = fitted.iter().map(op_json).collect();
-        let writer = User { id: user_id(user).into(), role: "member".into() };
+        let writer = ferrobase_data::test_user(user_id(user), "member");
         if self.server().write_as(&writer, Value::Array(frames)).is_ok() {
             add(&self.counts.commits);
             for op in &fitted {
@@ -767,7 +767,7 @@ impl Run<'_> {
         let rows: Vec<Value> = (0..FLOOD_ROWS)
             .map(|index| json!({"op": "insert", "collection": ITEMS, "row": {"id": test_id(&format!("f{index:04}")), "owner": test_id("alice"), "cat": "a", "n": 1, "private": false}}))
             .collect();
-        let alice = User { id: test_id("alice").into(), role: "member".into() };
+        let alice = ferrobase_data::test_user(test_id("alice"), "member");
         if self.server().write_as(&alice, Value::Array(rows)).is_ok() {
             add(&self.counts.floods);
             add(&self.counts.commits);
@@ -1077,7 +1077,7 @@ async fn run(case: Case, counts: &Counts, defect: Defect) {
         .iter()
         .enumerate()
         .map(|(index, kind)| Conn {
-            user: User { id: user_id(index).into(), role: "member".into() },
+            user: ferrobase_data::test_user(user_id(index), "member"),
             client: None,
             aggs: kind
                 .aggs

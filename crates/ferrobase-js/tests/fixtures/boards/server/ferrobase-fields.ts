@@ -10,5 +10,5 @@ export const fields = {
     'notes/members': fieldRefs('notes/members', ['id', 'project', 'user', 'role']),
     'notes/notices': fieldRefs('notes/notices', ['id', 'card']),
     'notes/projects': fieldRefs('notes/projects', ['id', 'name', 'next_card_number']),
-    users: fieldRefs('users', ['id', 'role']),
+    users: fieldRefs('users', ['id', 'name', 'role', 'email', 'username', 'email_verified', 'disabled', 'superuser']),
 } as unknown as { readonly [A in Address]: Fields<A> }

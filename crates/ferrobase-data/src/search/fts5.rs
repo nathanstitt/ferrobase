@@ -1,7 +1,7 @@
 //! The one search engine: SQLite FTS5 with an external-content table and three triggers (spec sections 6 and 8).
 //!
 //! This is the only file with the words of FTS5. The seam test of the `ferrobase` crate reads the sources for them.
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::{Analyzer, IndexNames, IndexObjects, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery, SearchSql, Term};
 use crate::database::Change;
@@ -45,6 +45,75 @@ fn match_term(term: &Term, star: bool) -> String {
         text.push('*');
     }
     text
+}
+
+/// The rowid of the structure record in the `_data` table of an index: the record that gives the levels and segments.
+const STRUCTURE_ROWID: i64 = 10;
+/// The most segments that FTS5 accepts in a structure record, and the most levels.
+const MAX_SEGMENTS: u32 = 2000;
+/// The bytes after the cookie of a structure record of version 2.
+const STRUCTURE_V2: [u8; 4] = [0xFF, 0x00, 0x00, 0x01];
+
+/// A varint of SQLite at `at`, and `at` moves past it. A byte past the end reads as 0, as in FTS5, which reads its
+/// records with zeros after them.
+fn varint(bytes: &[u8], at: &mut usize) -> u64 {
+    let byte = |n: usize| bytes.get(*at + n).copied().unwrap_or(0);
+    let mut value = 0u64;
+    for n in 0..8 {
+        let next = byte(n);
+        value = (value << 7) | u64::from(next & 0x7F);
+        if next & 0x80 == 0 {
+            *at += n + 1;
+            return value;
+        }
+    }
+    value = (value << 8) | u64::from(byte(8));
+    *at += 9;
+    value
+}
+
+/// A varint as FTS5 reads a 32-bit one: its low 31 bits.
+fn varint31(bytes: &[u8], at: &mut usize) -> u32 {
+    u32::try_from(varint(bytes, at) & 0x7FFF_FFFF).unwrap_or(u32::MAX)
+}
+
+/// False when the structure record has a count that FTS5 cannot accept: more levels or segments than FTS5 keeps, or
+/// a level with more segments than the record has left. FTS5 reserves memory for the segments of a level before it
+/// compares their count with that of the record, so a garbage count makes its check fail with "out of memory" in
+/// place of `SQLITE_CORRUPT`. Each record that FTS5 writes passes.
+fn structure_counts_fit(record: &[u8]) -> bool {
+    let v2 = record.get(4..8) == Some(&STRUCTURE_V2[..]);
+    let mut at = if v2 { 8 } else { 4 };
+    let levels = varint31(record, &mut at);
+    let mut segments = varint31(record, &mut at);
+    if levels > MAX_SEGMENTS || segments > MAX_SEGMENTS {
+        return false;
+    }
+    // The write counter.
+    varint(record, &mut at);
+    // Each segment has its id and its first and last page; version 2 adds two origins, the tombstone pages, the
+    // tombstone entries and the entries.
+    let fields = if v2 { 8 } else { 3 };
+    for _ in 0..levels {
+        if at >= record.len() {
+            return false;
+        }
+        let merge = varint31(record, &mut at);
+        let total = varint31(record, &mut at);
+        if merge > total || total > segments {
+            return false;
+        }
+        segments -= total;
+        for _ in 0..total {
+            if at >= record.len() {
+                return false;
+            }
+            for _ in 0..fields {
+                varint(record, &mut at);
+            }
+        }
+    }
+    true
 }
 
 /// The MATCH text of a query (spec section 8.3).
@@ -132,6 +201,24 @@ impl SearchEngine for Fts5Engine {
             drop,
             shadow_tables,
             reset,
+        }
+    }
+
+    fn is_intact(&self, conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+        let names = self.names(table);
+        let data = ident(&format!("{}_data", names.index));
+        let record: Option<Vec<u8>> = conn
+            .prepare_cached(&format!("SELECT block FROM {data} WHERE id = ?1"))?
+            .query_row([STRUCTURE_ROWID], |row| Ok(row.get_ref(0)?.as_bytes_or_null()?.map(<[u8]>::to_vec)))
+            .optional()?
+            .flatten();
+        if record.is_some_and(|record| !structure_counts_fit(&record)) {
+            return Ok(false);
+        }
+        match conn.execute_batch(&names.check) {
+            Ok(()) => Ok(true),
+            Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::DatabaseCorrupt => Ok(false),
+            Err(error) => Err(error),
         }
     }
 

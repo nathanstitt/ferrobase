@@ -10,8 +10,7 @@
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
-use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
-use ferrobase::dev_users::{DevUser, conflicting_roles};
+use clap::{Parser, Subcommand};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
 use ferrobase_sync::limits::AllowedOrigin;
 
@@ -154,15 +153,26 @@ enum Command {
         data: PathBuf,
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Accept an unverified user id from each client.
+        /// The public URL: the origin that users type, with no path, such as https://app.example.com. Required
+        /// (here or as FERROBASE_HTTP_PUBLIC_URL). Mail links, the cookie rule and the token issuer use it, and a
+        /// socket from this origin is let in.
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// A proxy whose X-Forwarded-For the server reads, as a CIDR range (10.0.0.0/8). Any number of times.
+        #[arg(long = "trusted-proxy", value_name = "CIDR")]
+        trusted_proxy: Vec<String>,
+        /// The .env file of the start-time settings; the default is <data>/.env when it exists. Its mode must be
+        /// 0600, and it must be outside the app and the prebuilt directory.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// A start-time setting, such as --set auth.otp.enabled=true. Any number of times. A flag wins over the
+        /// environment, the .env file and package.json. No secret here.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Start also when the data directory, `db/` or a key file has an extended ACL (macOS), which can let other
+        /// users read what the modes keep private.
         #[arg(long)]
-        insecure_dev_auth: bool,
-        /// Add this user to `users` at start when it is missing. With `:ROLE`, create it with that role
-        /// or set the role of the existing user; without, a new user gets `member` and an existing one
-        /// keeps its role. The id is a ULID (26 characters, upper case); a role matches [a-z][a-z0-9_]*,
-        /// at most 32 characters. Any number of times; only with --insecure-dev-auth.
-        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
-        dev_user: Vec<DevUser>,
+        allow_acl: bool,
         /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
         /// that text becomes public to everyone who can reach the server. Off by default. Not with --prebuilt
         /// (the maps of a prebuilt directory are those that its build.json lists).
@@ -267,9 +277,10 @@ enum Command {
     /// output in memory (nothing goes into the app directory or into <data>/web), and sends the change to each open
     /// page: a component change is a hot update with React Fast Refresh (the state of the page stays), a style change
     /// swaps the stylesheet, and other changes reload the page. A change of server code or of a schema starts the
-    /// backend again in the process. It is for development only: it serves the source text of the app and accepts an
-    /// unverified user id. Stdout has one JSON line for each event (ready, built, failed, backend, applied); the log
-    /// goes to stderr. A build error of the app does not stop the server. SIGINT and SIGTERM stop it in order (the
+    /// backend again in the process. It is for development only: it serves the source text of the app. Each client
+    /// signs in, as with `serve`: make the users with `ferrobase auth create-user --data <data>` (also while dev runs,
+    /// through the control socket). Stdout has one JSON line for each event (ready, built, failed, backend, applied); the
+    /// log goes to stderr. A build error of the app does not stop the server. SIGINT and SIGTERM stop it in order (the
     /// sockets close and the database stops): exit 130 or 143. A second signal exits at once with the same code.
     /// Exit 1: a failure at start that is no build error of the app (a locked data directory, a port in use), or a
     /// stop that failed. Exit 2: a usage error.
@@ -283,12 +294,18 @@ enum Command {
         /// The port on 127.0.0.1 (0 is a free port).
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Accept an unverified user id from each client (required).
+        /// The public URL, as for `serve`. The default is the URL of the dev server, http://127.0.0.1:<port>.
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// The .env file of the start-time settings, as for `serve`.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
+        /// A start-time setting, as for `serve`. Any number of times.
+        #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
+        set: Vec<(String, String)>,
+        /// Start also when the data directory has an extended ACL (macOS), as for `serve`.
         #[arg(long)]
-        insecure_dev_auth: bool,
-        /// Add this user to `users` at start when it is missing, as for `serve`. Only with --insecure-dev-auth.
-        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
-        dev_user: Vec<DevUser>,
+        allow_acl: bool,
         /// No React Fast Refresh: a JavaScript change gives a full reload of the page. A style change still gives a
         /// stylesheet update.
         #[arg(long)]
@@ -323,6 +340,13 @@ enum Command {
     Data {
         #[command(subcommand)]
         command: DataCommand,
+    },
+    /// Change users, sessions, keys and org settings. Through the control socket when a server runs on --data, else
+    /// directly under the lock of the data directory. A secret comes from stdin. Exit 0: done. Exit 1: an error; with
+    /// --json stdout holds {"ok": false, "error": {code, message}}. Exit 2: a usage error.
+    Auth {
+        #[command(subcommand)]
+        command: ferrobase::auth_command::AuthCommand,
     },
     /// Over-the-air updates of native apps: the update store of a data directory. Each command takes only the lock
     /// of the store, so it works beside a running server. Exit 0: one result line, or with --json one JSON object.
@@ -595,17 +619,8 @@ impl Command {
                 | MigrateCommand::Down { json, .. } => *json,
             },
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
+            Command::Auth { command } => command.json(),
             _ => false,
-        }
-    }
-
-    /// The `--insecure-dev-auth` flag and the `--dev-user` values of `serve` and `dev`.
-    fn dev_auth(&self) -> Option<(bool, &[DevUser])> {
-        match self {
-            Command::Serve { insecure_dev_auth, dev_user, .. } | Command::Dev { insecure_dev_auth, dev_user, .. } => {
-                Some((*insecure_dev_auth, dev_user))
-            }
-            _ => None,
         }
     }
 
@@ -619,7 +634,8 @@ impl Command {
             | Command::Data { .. }
             | Command::Fingerprint { .. }
             | Command::Types { .. }
-            | Command::Ota { .. } => "warn",
+            | Command::Ota { .. }
+            | Command::Auth { .. } => "warn",
         }
     }
 
@@ -683,9 +699,6 @@ fn is_span(meta: &tracing::Metadata<'_>) -> bool {
     meta.is_span() && meta.target().starts_with("ferrobase")
 }
 
-/// Why `serve` and `dev` refuse to start with no `--insecure-dev-auth`.
-const NO_AUTHENTICATION: &str = "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development.";
-
 /// The shortest keepalive time that `serve` takes: a smaller one closes healthy connections.
 const MIN_KEEPALIVE: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -711,6 +724,14 @@ fn check_keepalive(ping_interval: std::time::Duration, idle_timeout: std::time::
 /// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
 fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
     AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
+}
+
+/// The value of `--set`: `KEY=VALUE`, with a key that is not empty. The value can be empty and can hold `=`.
+fn parse_set(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.trim().is_empty() => Ok((key.trim().to_string(), value.to_string())),
+        _ => Err("must be KEY=VALUE, such as auth.otp.enabled=true".to_string()),
+    }
 }
 
 /// The value of `--platform`: `ios` or `android`; the error lists the platforms.
@@ -770,22 +791,6 @@ fn main() -> ExitCode {
     #[cfg(feature = "test-support")]
     hold_at_the_first_step();
     let cli = Cli::parse();
-    if let Some((false, dev_user)) = cli.command.dev_auth()
-        && !dev_user.is_empty()
-    {
-        // An argument error: clap prints it with the usage and exits with code 2.
-        Cli::command()
-            .error(
-                ErrorKind::MissingRequiredArgument,
-                "--dev-user needs --insecure-dev-auth: dev users exist only for development, with unverified user ids",
-            )
-            .exit();
-    }
-    if let Some((_, dev_user)) = cli.command.dev_auth()
-        && let Some(message) = conflicting_roles(dev_user)
-    {
-        Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
-    }
     // Before the command runs: a platform to build needs the compiler, as `build-native` does.
     if let Command::Serve { native, prebuilt_native, .. } = &cli.command
         && let Some(text) = ferrobase::ota::compiler_refusal(native, prebuilt_native, ferrobase::hermesc::embedded().is_some())
@@ -912,8 +917,11 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             app,
             data,
             port,
-            insecure_dev_auth,
-            dev_user,
+            public_url,
+            trusted_proxy,
+            env_file,
+            set,
+            allow_acl,
             source_maps,
             prebuilt,
             tombstone_retention_days,
@@ -943,9 +951,6 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             prebuilt_native,
             ota_allow_plain_js,
         } => {
-            if !insecure_dev_auth {
-                bail!(NO_AUTHENTICATION);
-            }
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
             let defaults = ferrobase::SyncSettings::default();
@@ -961,6 +966,10 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
+            let mut flags: Vec<(String, String)> = Vec::new();
+            flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
+            flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
+            flags.extend(set);
             let native = ferrobase::NativeServe {
                 platforms: native,
                 channel: Some(native_channel),
@@ -973,6 +982,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 storage: storage_settings(wal_ceiling_mb),
                 server_code: server_code.settings()?,
                 native,
+                auth: ferrobase::AuthStart { flags, env_file },
+                allow_acl,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,
@@ -983,21 +994,15 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                     panic_at_stop: test_panic_at_stop,
                 },
             };
-            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
+            ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll } => {
-            if !insecure_dev_auth {
-                bail!(NO_AUTHENTICATION);
-            }
-            let args = ferrobase::dev::DevArgs {
-                app,
-                data,
-                port,
-                dev_users: dev_user,
-                fast_refresh: !no_fast_refresh,
-                watch_poll,
-                settings: ferrobase::Settings::default(),
-            };
+        Command::Dev { app, data, port, public_url, env_file, set, allow_acl, no_fast_refresh, watch_poll } => {
+            let mut flags: Vec<(String, String)> = Vec::new();
+            flags.extend(public_url.map(|url| ("http.publicUrl".to_string(), url)));
+            flags.extend(set);
+            let settings =
+                ferrobase::Settings { auth: ferrobase::AuthStart { flags, env_file }, allow_acl, ..ferrobase::Settings::default() };
+            let args = ferrobase::dev::DevArgs { app, data, port, fast_refresh: !no_fast_refresh, watch_poll, settings };
             // A stop in order (a signal) has the exit code of the signal; any other end is an error (spec 5: never 0).
             ferrobase::dev::dev(args).await.map(|stopped| Outcome {
                 code: stopped.exit_code(),
@@ -1018,6 +1023,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
         Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {
             ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
+        Command::Auth { command } => ferrobase::auth_command::run(command).await,
         Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
@@ -1031,7 +1037,7 @@ mod tests {
     use super::*;
 
     fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
-        let mut args = vec!["ferrobase", "serve", "--app", "app", "--data", "data", "--insecure-dev-auth"];
+        let mut args = vec!["ferrobase", "serve", "--app", "app", "--data", "data"];
         args.extend_from_slice(extra);
         Cli::try_parse_from(args)
     }

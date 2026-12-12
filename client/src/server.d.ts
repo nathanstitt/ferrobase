@@ -86,10 +86,19 @@ declare module 'ferrobase:server' {
 
     export type Operation = 'create' | 'update' | 'delete'
 
-    /** A caller: the user of a context (`ctx.user`), or a record of `users`. */
+    /** A user that server code acts as (`db.as`, `can`): the user of a context (`ctx.user`), or a record of `users`. */
     export interface User {
         readonly id: string
         readonly role: string
+    }
+
+    /**
+     * The user of a context (`ctx.user`): the id, the role and the session values that a rule reads (`session.kind`,
+     * `session.mfa`; 1c spec section 22a). It never holds a credential, a token or a secret. Server code that acts as a
+     * user (`db.as`) is a session of the kind `server` with no second factor, whatever `session` it is given.
+     */
+    export interface Caller extends User {
+        readonly session: { readonly kind: 'user' | 'api_token' | 'impersonation' | 'server'; readonly mfa: boolean }
     }
 
     /** A value of raw SQL. An array or an object binds as its JSON text, for `json_each`. */
@@ -139,40 +148,40 @@ declare module 'ferrobase:server' {
 
     /** A guard of a `create`: `values` is the record as sent. */
     export interface GuardCreateContext<A extends Address> {
-        readonly user: User
+        readonly user: Caller
         readonly values: Readonly<New<A>>
         readonly db: ReadDb
     }
     /** A guard of an `update`: `values` is the fields to set; `old` is null when the record does not exist yet. */
     export interface GuardUpdateContext<A extends Address> {
-        readonly user: User
+        readonly user: Caller
         readonly values: Readonly<Partial<New<A>>>
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
     /** A guard of a `delete`: `old` is null when the record does not exist yet. */
     export interface GuardDeleteContext<A extends Address> {
-        readonly user: User
+        readonly user: Caller
         readonly old: Readonly<Rec<A>> | null
         readonly db: ReadDb
     }
     /** A `before` hook of a `create`: it changes `record` in place. `user` is null for a full-authority write. */
     export interface BeforeCreateContext<A extends Address> {
         readonly record: Rec<A>
-        readonly user: User | null
+        readonly user: Caller | null
         readonly db: Tx
     }
     /** A `before` hook of an `update`: it changes `record` in place. */
     export interface BeforeUpdateContext<A extends Address> {
         readonly record: Rec<A>
         readonly old: Readonly<Rec<A>>
-        readonly user: User | null
+        readonly user: Caller | null
         readonly db: Tx
     }
     /** A `before` hook of a `delete`: it can only reject. */
     export interface BeforeDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
-        readonly user: User | null
+        readonly user: Caller | null
         readonly db: Tx
     }
     /** One record that a transaction changed: `record` is null for a delete, `old` is null for a create. */
@@ -184,26 +193,26 @@ declare module 'ferrobase:server' {
     }
     export interface BeforeCommitContext<A extends Address> {
         readonly changes: Change<A>[]
-        readonly user: User | null
+        readonly user: Caller | null
         readonly db: Tx
     }
     export interface AfterCreateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
-        readonly user: User | null
+        readonly user: Caller | null
         readonly seq: number
         readonly db: Db
     }
     export interface AfterUpdateContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
         readonly old: Readonly<Rec<A>>
-        readonly user: User | null
+        readonly user: Caller | null
         readonly seq: number
         readonly db: Db
     }
     /** An `after` hook of a `delete`: `record` is the deleted record. */
     export interface AfterDeleteContext<A extends Address> {
         readonly record: Readonly<Rec<A>>
-        readonly user: User | null
+        readonly user: Caller | null
         readonly seq: number
         readonly db: Db
     }

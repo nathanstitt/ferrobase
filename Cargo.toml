@@ -27,7 +27,8 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook", "limits"] }
+# `hooks` and `functions`: the authorizer and the scope function of the auth guard (part 1c, fact B20).
+rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook", "limits", "hooks", "functions"] }
 # `futures`: the async runtime (`AsyncRuntime`, `AsyncContext`, `Async` functions) of the runtime pool
 # (docs/plans/2026-12-06-js-runtime-3a-facts.md).
 # `rust-alloc`: QuickJS allocates through the Rust allocator, whose usable size of a block is the size that QuickJS
@@ -75,11 +76,45 @@ walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sha2 = "0.10"
+# `zeroize`: a hash state, also the two states of an HMAC key in ferrobase-auth, is erased on drop.
+sha2 = { version = "0.11", features = ["zeroize"] }
+# Password hashing of the auth crate: Argon2id (part 1c, spec section 13).
+argon2 = "=0.6.0"
+# The secrets of the auth crate (part 1c, spec section 10): the signing keys (ed25519), the sub-keys (HKDF), the
+# keyed hashes (HMAC), the encryption at rest (XChaCha20-Poly1305), constant-time compares, the erase of key
+# bytes, random bytes, and base64url.
+# `zeroize`: each type that holds key bytes erases them on drop (a test of ferrobase-auth checks it at compile time).
+ed25519-dalek = { version = "=3.0.0", features = ["zeroize"] }
+hkdf = "0.13"
+hmac = { version = "0.13", features = ["zeroize"] }
+# TOTP of the auth crate (part 1c, spec section 18): RFC 6238 requires HMAC-SHA-1. Also the source hash of Hermes
+# bytecode.
+sha1 = "0.11"
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+subtle = "2.6"
+zeroize = { version = "1.9", features = ["derive"] }
+getrandom = "0.4"
+data-encoding = "2.11"
+# The settings of the auth crate (part 1c, spec section 24): the CIDR ranges of `--trusted-proxy`, and the public URL
+# and the URL templates.
+ipnet = "2.12"
+url = "2.5"
+# NFKC of the sign-in names and the passwords of the auth crate (part 1c, spec sections 5.3 and 13).
+unicode-normalization = "0.1"
+# The inflate of the embedded list of common passwords of the auth crate (part 1c, spec section 13): zlib data, pure
+# Rust. The workspace has it already through other crates.
+miniz_oxide = "0.9"
+# The ASCII form (IDNA, UTS 46) of the domain of an email of the auth crate (part 1c, spec section 5.3). `url` uses the
+# same version.
+idna = "=1.1.0"
+# The HTTPS client of the auth crate for the providers (part 1c, spec section 20; fact B18). Redirects are turned off in
+# the code; the time limit is the auth crate's timer, not a reqwest timeout.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json", "form"] }
+# The ID token checks of the auth crate (part 1c, spec section 20.3; fact B18): RS256, PS256, ES256 and EdDSA with the
+# RustCrypto crates, and the JWK sets of the providers.
+jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 # NFC of update paths (already in the lock through `url`).
 icu_normalizer = "2.4"
-# The source hash of Hermes bytecode (already in the lock).
-sha1 = "0.10"
 # A YAML 1.2 parser for `pnpm-workspace.yaml` (the fingerprint and `ota patch`). No `encoding` feature: the file is read as UTF-8 text.
 yaml-rust2 = { version = "0.13", default-features = false }
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
@@ -133,6 +168,14 @@ cast_possible_truncation = "warn"
 cast_possible_wrap = "warn"
 cast_precision_loss = "warn"
 cast_sign_loss = "warn"
+
+# Argon2id with the parameters of spec 13 (19 MiB, 2 iterations) takes seconds in an unoptimized build; the tests of
+# the auth crate run many hashes. These two crates are optimized also in the dev and test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 debug = false

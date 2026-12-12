@@ -37,9 +37,13 @@ import {
     writeMutations,
 } from '../src/index.ts'
 import { type OpSqliteOpen, type SqlDatabase, type SqlDriver, type SqlRunner, type SqlValue, sqliteQueue, sqlQueue } from '../src/sqlite-queue.ts'
+import type { Auth } from '../src/auth/index.ts'
 
 /** Code that only the type check reads: it is not run (it would open a socket). */
 function typeOnly(_code: () => void): void {}
+
+/** The `Auth` of the app (`createAuth` of `@ferrobase/client/auth`): the queue's user comes from it. */
+declare const auth: Auth
 
 /** The two parameters of React's `useSyncExternalStore`, as React 19 declares them. */
 declare function useSyncExternalStore<Snapshot>(subscribe: (onStoreChange: () => void) => () => void, getSnapshot: () => Snapshot): Snapshot
@@ -67,15 +71,15 @@ declare function opSqliteOpen(params: { name: string; location?: string; encrypt
 describe('the types of the offline write queue', () => {
     it('connect with indexedDbQueue gives a connection whose queue is a WriteQueue or undefined', () => {
         typeOnly(() => {
-            const connection = connect({ url: 'wss://server.test/sync', userId: 'u1', queue: indexedDbQueue() })
+            const connection = connect({ url: 'wss://server.test/sync', auth, queue: indexedDbQueue() })
             expectTypeOf(connection.queue).toEqualTypeOf<WriteQueue | undefined>()
-            expectTypeOf(connect({ url: 'wss://server.test/sync', userId: 'u1', queue: memoryQueue() })).toEqualTypeOf<Connection>()
+            expectTypeOf(connect({ url: 'wss://server.test/sync', auth, queue: memoryQueue() })).toEqualTypeOf<Connection>()
         })
     })
 
     it('status() is a QueueStatus, refused() a promise of RefusedWrite[], signOut required', () => {
         typeOnly(() => {
-            const connection = connect({ url: 'wss://server.test/sync', userId: 'u1', queue: indexedDbQueue() })
+            const connection = connect({ url: 'wss://server.test/sync', auth, queue: indexedDbQueue() })
             const queue = connection.queue
             if (queue === undefined) return
             expectTypeOf(queue.status()).toEqualTypeOf<QueueStatus>()
@@ -108,7 +112,7 @@ describe('the types of the offline write queue', () => {
 
     it('answered takes the transaction of a collection write and of createTransaction', () => {
         typeOnly(() => {
-            const connection = connect({ url: 'wss://server.test/sync', userId: 'u1', queue: indexedDbQueue() })
+            const connection = connect({ url: 'wss://server.test/sync', auth, queue: indexedDbQueue() })
             const queue = connection.queue
             if (queue === undefined) return
             expectTypeOf(queue.answered).toEqualTypeOf<(transaction: object) => Promise<void>>()
@@ -122,7 +126,7 @@ describe('the types of the offline write queue', () => {
 
     it('writeMutations(connection) is a mutationFn of createTransaction', () => {
         typeOnly(() => {
-            const connection = connect({ url: 'wss://server.test/sync', userId: 'u1' })
+            const connection = connect({ url: 'wss://server.test/sync', auth })
             type MutationFn = Parameters<typeof createTransaction>[0]['mutationFn']
             expectTypeOf(writeMutations(connection)).toExtend<MutationFn>()
         })
@@ -136,7 +140,7 @@ describe('the types of the offline write queue', () => {
 
     it('status and subscribe fit useSyncExternalStore', () => {
         typeOnly(() => {
-            const queue = connect({ url: 'wss://server.test/sync', userId: 'u1', queue: indexedDbQueue() }).queue
+            const queue = connect({ url: 'wss://server.test/sync', auth, queue: indexedDbQueue() }).queue
             if (queue === undefined) return
             expectTypeOf(queue.subscribe).toExtend<(onChange: () => void) => () => void>()
             expectTypeOf(queue.status).toExtend<() => QueueStatus>()

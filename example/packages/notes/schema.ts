@@ -1,8 +1,9 @@
 import { and, bool, collection, defineSchema, eq, int, or, relation, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
-    // The name that the notes of a user show. The core `users` row is readable only by its own user and has no
-    // name, so the other users read the name from here. The page makes the row with the user's id as its id.
+    // The name that the notes of a user show. The `name` of the core `users` row is written only by the server, so
+    // the user writes this name here and the other users read it from here. The page makes the row with the user's
+    // id as its id.
     authors: collection({
         fields: {
             name: text({ required: true }),

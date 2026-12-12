@@ -58,7 +58,7 @@ fn notes() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn text(value: &str) -> Value {
@@ -136,7 +136,7 @@ fn write(pool: &Arc<Pool>, db: &Database, request_id: &str, ops: Vec<Op>) -> Res
         let old = vec![None; ops.len()];
         pool.guard(session.as_mut(), &user, request_id, &ops, &old)?;
     }
-    let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
+    let origin = Origin { request_id: request_id.to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new(), mark: None };
     db.write_keyed_with(&Authority::User(user), origin, None, ops, session)
 }
 
@@ -152,7 +152,7 @@ impl Server {
     }
 
     fn enqueue(&self, request_id: &str, name: &str) -> String {
-        let origin = Origin { request_id: request_id.to_string(), caller: None, depth: 0, chain: Vec::new() };
+        let origin = Origin { request_id: request_id.to_string(), caller: None, depth: 0, chain: Vec::new(), mark: None };
         let job = NewJob { name: name.to_string(), payload: "{}".to_string(), key: None, delay_ms: 0 };
         self.db.enqueue_job(&origin, job, None).unwrap()
     }

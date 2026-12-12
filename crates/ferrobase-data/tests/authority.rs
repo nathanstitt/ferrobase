@@ -54,7 +54,7 @@ fn tags() -> CollectionName {
 }
 
 fn member(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 fn open_with(dir: &Path, options: Options) -> Database {
@@ -398,6 +398,32 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("writes `_writes` only (a refusal of a guard under a job key), a table of the server"),
     ),
     ("database::Database::write_keyed_with", Bound::Authority),
+    // Part 1c (the merge of 2026-12-12): a write with the impersonation mark takes its authority as `write_keyed_with`
+    // does; the user of `write_keyed_marked` has the rules of that user.
+    ("database::Database::write_keyed_marked_with", Bound::Authority),
+    ("database::Database::write_keyed_marked", Bound::User),
+    (
+        "database::Database::system_write",
+        Bound::Unruled("the writes of the auth crate (spec 5.4 of 1c): users and the private tables, in the auth scope; no row rule"),
+    ),
+    (
+        "database::Database::system_write_checked",
+        Bound::Unruled("`system_write` with a check that runs first in the same transaction (the last superuser, spec 5.4 of 1c)"),
+    ),
+    (
+        "database::Database::guard_auth",
+        Bound::Unruled("sets the guard of the auth tables on the writer and each reader: it reads no row, it can only refuse more"),
+    ),
+    ("database::Database::auth_guard", Bound::NoRows),
+    ("database::Database::user_changes_again", Bound::NoRows),
+    (
+        "database::Database::auth_read",
+        Bound::Unruled("the reads of the auth crate in the auth scope: the private tables and `users`, for sign-in and sessions"),
+    ),
+    (
+        "database::Database::reader_read",
+        Bound::Unruled("a raw read on a reader outside the auth scope (the guard refuses each private table); for the auth crate"),
+    ),
     (
         "database::Database::sql",
         Bound::Unruled("raw SQL of server code: full authority only (spec 6.5), under the authorizer; `db.as(user).sql` does not exist"),

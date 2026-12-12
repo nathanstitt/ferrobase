@@ -481,7 +481,6 @@ mod tests {
     use crate::{
         expr::Expr,
         names::{CollectionName, PackageName},
-        scalar::User,
         schema::Schema,
     };
 
@@ -553,7 +552,7 @@ mod tests {
     fn a_filter_on_a_hidden_field_reads_the_masked_column_of_the_source() {
         let collection = things();
         let filter: Expr = serde_json::from_str(r#"{"h": {"_eq": 5}}"#).unwrap();
-        let user = User { id: crate::test_id("alice").into(), role: "member".into() };
+        let user = crate::scalar::test_user(crate::test_id("alice"), "member");
         let sql = collection.filter_sql("app_things", &filter, &user);
         let query = AggregateQuery { group_by: vec!["t".into()], measures: vec![measure(AggregateFn::Sum, Some("n"), "sumN")] };
         let checked = collection.checked_aggregate(&query).unwrap();

@@ -9,7 +9,7 @@ use ferrobase_sync::test_support::{Client, TestServer, start, start_with_aggrega
 use serde_json::{Value, json};
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 /// One collection, `things`, whose fields can all be null. Each user creates; `rule` is the read rule and the update rule.

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
 import { type AggregateGroup, type Connection, connect, type ExpandedNode, type Expr, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
-import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
-import { note, testId, waitFor } from './helpers.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
+import { connectAs, note, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -33,7 +33,7 @@ describe('connection', () => {
 
     // A connection of the user named `name`: its user id is `testId(name)`.
     function open(name: string, gate?: Gate): Connection {
-        const connection = connect({ url: server.wsUrl, userId: testId(name), webSocketFactory: gate?.factory })
+        const connection = connectAs(server, testId(name), { webSocketFactory: gate?.factory })
         connections.push(connection)
         return connection
     }
@@ -108,7 +108,7 @@ describe('connection', () => {
     })
 
     it('a write while the connection waits to retry is never sent and rejects with offline at the limit', async () => {
-        const alice = connect({ url: server.wsUrl, userId: testId('alice'), maxWriteWaitMs: 300 })
+        const alice = connectAs(server, testId('alice'), { maxWriteWaitMs: 300 })
         connections.push(alice)
         await waitFor(() => alice.status() === 'open', 'alice to be open')
         await server.stop()
@@ -172,7 +172,7 @@ describe('connection', () => {
         gate.dropped.add('writeResult')
         gate.dropped.add('commit')
         // The behaviour under test is a time: the limit is a short test value.
-        const alice = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
+        const alice = connectAs(server, testId('alice'), { webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
         connections.push(alice)
         await waitFor(() => alice.status() === 'open', 'alice to be open')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
@@ -215,7 +215,7 @@ describe('connection', () => {
 
     it('a handler that throws does not break the connection and its error is reported', async () => {
         const reported: FerrobaseError[] = []
-        const alice = connect({ url: server.wsUrl, userId: testId('alice'), onProtocolError: (error) => reported.push(error) })
+        const alice = connectAs(server, testId('alice'), { onProtocolError: (error) => reported.push(error) })
         connections.push(alice)
         alice.subscribe('notes/notes', { where: null }, {
             ...collector().handlers,
@@ -235,7 +235,7 @@ describe('connection', () => {
         const reported: FerrobaseError[] = []
         const alice = connect({
             url: server.wsUrl,
-            userId: testId('alice'),
+            auth: (reason) => server.tokenFor(testId('alice'), reason === 'refused'),
             webSocketFactory: gate.factory,
             onProtocolError: (error) => reported.push(error),
         })
@@ -270,7 +270,7 @@ describe('connection', () => {
     it('a write queued while the socket is connecting rejects with offline when no connection comes in the wait limit', async () => {
         const gate = new Gate()
         gate.offline = true
-        const alice = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
+        const alice = connectAs(server, testId('alice'), { webSocketFactory: gate.factory, maxWriteWaitMs: 300 })
         connections.push(alice)
         expect(alice.status()).toBe('connecting')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice') }])
@@ -291,7 +291,7 @@ describe('connection', () => {
             gate.dropped.add('commit')
             const alice = connect({
                 url: server.wsUrl,
-                userId: testId('alice'),
+                auth: (reason) => server.tokenFor(testId('alice'), reason === 'refused'),
                 webSocketFactory: gate.factory,
                 onProtocolError: () => {
                     throw new Error('reporter failed')
@@ -352,15 +352,19 @@ describe('connection', () => {
         }
     })
 
-    it('a user that the server does not know gets unknown_user, also for later writes', async () => {
+    it('a token that the server refuses gets signed_out after one more try, also for later writes', async () => {
         const reports: FerrobaseError[] = []
-        const mallory = connect({ url: server.wsUrl, userId: testId('mallory'), onProtocolError: (error) => reports.push(error) })
+        const mallory = connect({ url: server.wsUrl, auth: () => 'not a token', onProtocolError: (error) => reports.push(error) })
         connections.push(mallory)
-        const isUnknownUser = (error: unknown) => error instanceof FerrobaseError && error.code === 'unknown_user'
-        await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'mallory') }])).rejects.toSatisfy(isUnknownUser)
+        const isSignedOut = (error: unknown) => error instanceof FerrobaseError && error.code === 'signed_out' && /invalid_token/.test(error.message)
+        await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'mallory') }])).rejects.toSatisfy(isSignedOut)
         await waitFor(() => mallory.status() === 'closed', 'mallory to be closed')
-        await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(isUnknownUser)
-        expect(reports.map((error) => error.code)).toEqual(['unknown_user'])
+        await expect(mallory.write([{ op: 'insert', collection: 'notes/notes', row: note('n2', 'mallory') }])).rejects.toSatisfy(isSignedOut)
+        expect(reports.map((error) => error.code)).toEqual(['signed_out'])
+        // Positive control: a token of the server connects.
+        const alice = connectAs(server, testId('alice'))
+        connections.push(alice)
+        await alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n3', 'alice') }])
     })
 })
 
@@ -381,7 +385,7 @@ describe('the window end of an ordered subscription', () => {
     function openFake() {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory })
         connections.push(connection)
         const socket = (index: number) => {
             const found = fakes.sockets[index]
@@ -471,7 +475,7 @@ describe('reconnect by sequence number on a fake socket', () => {
     function openFake(random: () => number = () => 0.5, onProtocolError?: (error: FerrobaseError) => void) {
         vi.useFakeTimers()
         const fakes = fakeSockets()
-        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, random, onProtocolError })
+        const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, random, onProtocolError })
         connections.push(connection)
         const socket = (index: number) => {
             const found = fakes.sockets[index]
@@ -798,8 +802,8 @@ describe('aggregate on a real connection', () => {
     })
 
     it('an aggregate gets its snapshot and then the changes of another connection, and unsub frees it', async () => {
-        const alice = connect({ url: server.wsUrl, userId: testId('alice') })
-        const bob = connect({ url: server.wsUrl, userId: testId('bob') })
+        const alice = connectAs(server, testId('alice'))
+        const bob = connectAs(server, testId('bob'))
         connections.push(alice, bob)
         const snapshots: AggregateGroup[][] = []
         const changes: { upserts: AggregateGroup[]; deletes: unknown[][] }[] = []
@@ -826,7 +830,7 @@ describe('aggregate on a real connection', () => {
     })
 
     it('a refused aggregate ends with the server\'s code and is not sent again', async () => {
-        const alice = connect({ url: server.wsUrl, userId: testId('alice') })
+        const alice = connectAs(server, testId('alice'))
         connections.push(alice)
         const errors: FerrobaseError[] = []
         alice.aggregate(
@@ -861,7 +865,7 @@ describe('aggregate on a fake socket', () => {
         const fakes = fakeSockets()
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             now: () => Date.now(),
@@ -1272,7 +1276,7 @@ describe('hello', () => {
         const hellos: Record<string, unknown>[] = []
         for (const bundleId of ['abc', undefined]) {
             const fakes = fakeSockets()
-            const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory, bundleId })
+            const connection = connect({ url: 'ws://fake/ws', auth: () => fakeToken('alice'), webSocketFactory: fakes.factory, bundleId })
             const socket = fakes.sockets[0]
             if (!socket) throw new Error('no socket')
             socket.fireOpen()

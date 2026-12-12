@@ -2,6 +2,8 @@
 //! on a copy of the example app: a Server batch loads the inputs again, and the backend stays, is `unchanged`, is
 //! `pending`, starts again, or fails. Each test waits on the events of the session, the frames of a dev socket and the
 //! messages of a sync client, never on time.
+#[allow(dead_code, reason = "this binary uses a part of the helpers")]
+mod common;
 #[path = "common/dev.rs"]
 #[expect(dead_code, reason = "the harness is shared with tests/dev_session.rs, which uses the rest of it")]
 mod dev;
@@ -13,7 +15,6 @@ use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange};
 use ferrobase::dev::classify::classify;
 use ferrobase::dev::events::{BackendState, Event};
 use ferrobase::dev::session::{BackendThreads, DevSession};
-use ferrobase::dev_users::DevUser;
 use ferrobase_data::test_id;
 use ferrobase_sync::test_support::{Client, HANG_GUARD};
 use serde_json::{Value, json};
@@ -31,12 +32,16 @@ fn example() -> PathBuf {
     repo().join("example")
 }
 
-/// A session on a copy of the example app, with the dev users alice and bob.
+/// A session on a copy of the example app. The users alice and bob are made at their first token (`token`).
 async fn start() -> Harness {
-    Harness::start(&example(), &[], |options| {
-        options.dev_users = ["alice", "bob"].map(|user| DevUser::parse(&test_id(user)).unwrap()).to_vec();
-    })
-    .await
+    Harness::start(&example(), &[], |_| {}).await
+}
+
+/// An access token of the user with the test id of `name`, made through the control socket of the session
+/// (`ferrobase auth`, part 1c); the user is made first when it is missing.
+async fn token(h: &Harness, name: &str) -> String {
+    let (data, name) = (h.data.clone(), name.to_string());
+    tokio::task::spawn_blocking(move || common::token_for(&data, &name)).await.unwrap()
 }
 
 /// The next `backend` event (the events of the web task before it are skipped): its state, schema version and message.
@@ -71,12 +76,12 @@ fn note(id: &str, title: &str) -> Value {
 
 /// A sync client of alice and its `ready`.
 async fn alice(h: &Harness) -> (Client, Value) {
-    Client::connect_resuming(h.port, &test_id("alice"), None).await
+    Client::connect_with_token(h.port, &token(h, "alice").await).await
 }
 
 /// The notes that bob reads, by id: their titles.
 async fn titles(h: &Harness) -> Vec<(String, String)> {
-    let mut bob = Client::connect(h.port, &test_id("bob")).await;
+    let (mut bob, _) = Client::connect_with_token(h.port, &token(h, "bob").await).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     loop {
         let message = bob.next().await;
@@ -129,7 +134,7 @@ async fn a_server_file_change_restarts_and_a_client_resumes() {
     assert_eq!(built(&mut h).await.1, ferrobase::dev::rules::Action::None);
     assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
     assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
-    let (mut again, resumed) = Client::connect_resuming(h.port, &test_id("alice"), ready["session"].as_str()).await;
+    let (mut again, resumed) = Client::connect_with_token_resuming(h.port, &token(&h, "alice").await, ready["session"].as_str()).await;
     assert_eq!(resumed["resumed"], true, "{resumed}");
     let result = again.write("w1", note("n1", "one")).await;
     assert_eq!(result["ok"], true, "{result}");
@@ -271,7 +276,8 @@ async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers(
     h.send_one(change);
     let (state, _, message) = backend(&mut h).await;
     assert_eq!(state, BackendState::Restarted, "{message:?}");
-    let _client = Client::connect(h.port, &test_id("alice")).await;
+    let (_client, ready) = alice(&h).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
 }
 
 #[tokio::test]

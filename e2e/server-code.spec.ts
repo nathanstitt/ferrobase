@@ -1,12 +1,12 @@
 import { expect, type Page, test } from '@playwright/test'
-import { testId } from './test-id'
+import { signIn, type UserName } from './sign-in'
 
 // The server code of the example (example/server/index.ts; spec 16.3): the `before` hook trims the title and rejects an
 // empty one with `field: 'title'`, and the `beforeCommit` hook keeps the note count of the author. The tests share the
 // server of the other files of the suite, so each one uses its own titles and reads a count before it changes it.
 
-const open = async (page: Page, user: string) => {
-    await page.goto(`/?user=${testId(user)}`)
+const open = async (page: Page, user: UserName) => {
+    await signIn(page, user)
     await expect(page.getByTestId('notes-count')).toBeVisible()
 }
 

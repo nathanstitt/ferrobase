@@ -9,7 +9,7 @@ const OWNER: &str = r#"{"owner":{"_eq":{"_user":"id"}}}"#;
 
 /// The user whose id is `test_id(name)`.
 fn user(name: &str, role: &str) -> User {
-    User { id: test_id(name).into(), role: role.into() }
+    ferrobase_data::test_user(test_id(name), role)
 }
 
 /// The collection `notes/people`: `name` (no rule), `owner`, `salary`, `bonus` and `note`, each with the given read rule (or none).

@@ -12,7 +12,10 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use ferrobase_data::User;
 use ferrobase_js::{Pool, PoolCounts, PoolSettings};
-use ferrobase_sync::test_support::{Client, TestServer, fresh_key, start, start_with_bundle, start_with_pool, test_id};
+use ferrobase_sync::{
+    auth::SessionKind,
+    test_support::{Client, TestAuthenticator, TestServer, fresh_key, start, start_with_bundle, start_with_pool, test_id},
+};
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
@@ -52,7 +55,7 @@ hooks.before('notes/notes', 'create', ({ record }) => {
 ";
 
 fn user(name: &str) -> User {
-    User { id: test_id(name).into(), role: "member".into() }
+    ferrobase_data::test_user(test_id(name), "member")
 }
 
 /// The row of a note with the test id of `id`, owned by the user with the test id of `owner`.
@@ -451,7 +454,7 @@ async fn a_unique_conflict_of_one_field_names_its_field() {
 async fn an_older_client_gets_unsupported_protocol() {
     let server = start(SCHEMA).await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 5, "token": TestAuthenticator::token(&test_id("alice"))})).await;
     let error = client.next().await;
     assert_eq!(error["code"], "unsupported_protocol", "{error}");
     assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
@@ -670,4 +673,35 @@ async fn a_resend_on_a_new_socket_while_the_first_is_in_the_writer_commits_one_t
     assert_eq!(server.rows_of(&user("alice"), "notes/notes", &json!({})).unwrap().len(), 1);
     assert_eq!((marks(&pool, "mark:guard-hold2"), marks(&pool, "mark:before-hold2")), (2, 1));
     assert_eq!(server.database.seq().unwrap(), seq + 1);
+}
+
+/// Ruling 5 of the merge of 3a into 1c: the server code that a write of an API token runs is limited by the token's
+/// scopes, as a route is: a token with the scope `read` only gets `insufficient_scope`, and no guard or hook of the
+/// write runs. The positive control: a token with the scope `write` runs both.
+#[tokio::test]
+async fn the_server_code_of_a_write_of_an_api_token_is_limited_by_its_scopes() {
+    let bundle = r"
+import { hooks } from 'ferrobase:server'
+hooks.guard('notes/notes', 'create', ({ values }) => { __test.mark('guard-' + values.title) })
+hooks.before('notes/notes', 'create', ({ record }) => { __test.mark('before-' + record.title) })
+";
+    let (server, pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    let alice = test_id("alice");
+    let (mut reader, ready) = Client::connect_with_token(server.port, &TestAuthenticator::read_only_api_token(&alice, "t1")).await;
+    assert_eq!(ready["auth"]["scopes"], json!(["read"]), "{ready}");
+    reader.send(json!({"t": "write", "id": "w1", "key": fresh_key(), "ops": insert("n1", "scoped", "alice")})).await;
+    let refused = loop {
+        let message = reader.next().await;
+        if message["id"] == "w1" {
+            break message;
+        }
+    };
+    assert_eq!((&refused["t"], &refused["error"]["code"]), (&json!("writeResult"), &json!("insufficient_scope")), "{refused}");
+    let (mut writer, _) =
+        Client::connect_with_token(server.port, &TestAuthenticator::token_with(&alice, SessionKind::ApiToken, false, "t2")).await;
+    let written = writer.write("w2", insert("n2", "allowed", "alice")).await;
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!((marks(&pool, "mark:guard-allowed"), marks(&pool, "mark:before-allowed")), (1, 1), "the control ran its server code");
+    assert_eq!((marks(&pool, "mark:guard-scoped"), marks(&pool, "mark:before-scoped")), (0, 0), "no server code ran for the refused write");
+    assert_eq!(server.rows_of(&user("alice"), "notes/notes", &json!({})).unwrap().len(), 1);
 }

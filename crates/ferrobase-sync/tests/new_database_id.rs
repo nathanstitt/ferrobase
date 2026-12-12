@@ -4,7 +4,7 @@
 //! restored file lost runs one time.
 use std::path::PathBuf;
 
-use ferrobase_data::{User, replace_database_id};
+use ferrobase_data::replace_database_id;
 use ferrobase_sync::test_support::{Client, TEST_SCHEMA_VERSION, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 
@@ -38,7 +38,7 @@ fn insert() -> Json {
 }
 
 fn rows(server: &TestServer) -> usize {
-    let user = User { id: test_id("alice").into(), role: "member".into() };
+    let user = ferrobase_data::test_user(test_id("alice"), "member");
     server.rows_of(&user, "notes/notes", &Json::Null).unwrap().len()
 }
 

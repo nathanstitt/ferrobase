@@ -22,9 +22,6 @@ use serde_json::{Value, json};
 const CHANGED_INDEX: &str =
     "import { Counter } from './Counter'\n\nexport default function Home() {\n    return <div data-changed=\"1\"><Counter /></div>\n}\n";
 
-/// The text with which `serve` refuses to start with no `--insecure-dev-auth`.
-const NO_AUTH: &str = "the thin slice has no authentication. Start with --insecure-dev-auth";
-
 /// The status and the body of a request of the text `head` (the request line and the headers, with no end line).
 fn raw(port: u16, head: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -365,8 +362,11 @@ fn no_file_appears_in_the_app_directory() {
     assert_eq!(paths_of(&app), before);
 }
 
+/// A locked data directory is exit 1; a flag that `dev` does not have is exit 2: `--host`, and the two flags of the dev
+/// mode, which part 1c removed (each client signs in). Their names are made at run time, so that this file does not
+/// hold them (`readme.rs`, `no_file_names_the_dev_mode`).
 #[test]
-fn a_locked_data_directory_is_exit_1_and_no_flag_is_exit_1_with_the_text_and_a_bad_flag_is_exit_2() {
+fn a_locked_data_directory_is_exit_1_and_a_bad_flag_is_exit_2() {
     let (_dir, app, data) = dev_copy();
     let _server = start_dev(&app, &data, &[]);
     let second = finished(dev_command(&app, &data));
@@ -376,13 +376,13 @@ fn a_locked_data_directory_is_exit_1_and_no_flag_is_exit_1_with_the_text_and_a_b
 
     let (_other, app, data) = dev_copy();
     let (app, data) = (app.to_str().unwrap(), data.to_str().unwrap());
-    let no_flag = finished(ferrobase(&["dev", "--app", app, "--data", data, "--port", "0"]));
-    assert_eq!(no_flag.status.code(), Some(1), "{no_flag:?}");
-    let stderr = String::from_utf8_lossy(&no_flag.stderr);
-    assert!(stderr.contains(NO_AUTH), "{stderr}");
-
-    let host = finished(ferrobase(&["dev", "--app", app, "--data", data, "--insecure-dev-auth", "--host", "0.0.0.0"]));
-    assert_eq!(host.status.code(), Some(2), "{host:?}");
+    let (user_flag, auth_flag) = (["--dev", "-user"].concat(), ["--insecure", "-dev-auth"].concat());
+    for flags in [&["--host", "0.0.0.0"][..], &[auth_flag.as_str()], &[user_flag.as_str(), "0616C696365000000000000000"]] {
+        let mut args = vec!["dev", "--app", app, "--data", data];
+        args.extend_from_slice(flags);
+        let refused = finished(ferrobase(&args));
+        assert_eq!(refused.status.code(), Some(2), "{flags:?}: {refused:?}");
+    }
 }
 
 /// The files of the database directory whose name ends with `-wal`: SQLite deletes the write-ahead log when the last

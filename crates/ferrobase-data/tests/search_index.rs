@@ -35,7 +35,7 @@ fn users() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn text(value: &str) -> Value {

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type Connection, connect, type FerrobaseError, KEY_ADD_CHUNK, type KeyQuery, RATE_RETRY_MS, type Row, STORAGE_RETRY_ATTEMPTS } from '../src/index.ts'
 import { keyCaller } from './key-caller.ts'
 import { sendStateOf } from '../src/connection.ts'
-import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, fakeToken, LIMITS, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 const SESSION = 'c'.repeat(32)
@@ -47,7 +47,7 @@ describe('key subscriptions on a fake socket', () => {
         const reports: FerrobaseError[] = []
         const connection = connect({
             url: 'ws://fake/ws',
-            userId: testId('alice'),
+            auth: () => fakeToken('alice'),
             webSocketFactory: fakes.factory,
             random: () => 0.5,
             onProtocolError: (error) => reports.push(error),

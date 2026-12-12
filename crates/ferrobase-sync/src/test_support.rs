@@ -1,9 +1,14 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     future::IntoFuture,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
 
@@ -17,14 +22,164 @@ use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, oneshot},
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message};
 
 use crate::{
+    auth::{AuthRefusal, Authenticator, Binding, Identity, Scopes, SessionKind, session_user},
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
     server::{CLOSE_SERVICE_RESTART, Hub, upgrade_on},
+    time::Timer,
 };
+
+/// The authenticator of the test server (plan decision P1): the sync crate's tests need no auth crate. The token
+/// `test:<user id>` is that user in a session of kind `user` with no MFA; `test:<user id>:<kind>:<mfa>:<session>`
+/// (`kind` is `user`, `api_token` or `impersonation`; `mfa` is `1` or `0`) sets the session values. The connection is
+/// bound to the token's text (a session id, or an API token id for `api_token`), which a test can end. The role is the
+/// one that `users` holds; a user with no row is `invalid_token`. An API token has the scopes `read` and `write`.
+#[derive(Debug, Default)]
+pub struct TestAuthenticator {
+    database: Mutex<std::sync::Weak<Database>>,
+    state: Mutex<AuthState>,
+}
+
+/// The kind of a test token of an API token with the scope `read` only ([`TestAuthenticator::read_only_api_token`]).
+const READ_ONLY_API_TOKEN: &str = "api_token_read";
+
+/// What a test changed in a [`TestAuthenticator`].
+#[derive(Debug, Default)]
+struct AuthState {
+    ended: BTreeSet<String>,
+    disabled: BTreeSet<String>,
+    refusals: BTreeMap<String, AuthRefusal>,
+    issued: Vec<(String, i64)>,
+}
+
+impl TestAuthenticator {
+    /// The token of `user` in a session of kind `user` with no MFA.
+    #[must_use]
+    pub fn token(user: &str) -> String {
+        format!("test:{user}")
+    }
+
+    /// The token of `user` in the session `session` of `kind`, with `mfa`.
+    #[must_use]
+    pub fn token_with(user: &str, kind: SessionKind, mfa: bool, session: &str) -> String {
+        format!("test:{user}:{}:{}:{session}", kind.as_str(), if mfa { "1" } else { "0" })
+    }
+
+    /// The API token `token` of `user` with the scope `read` only.
+    #[must_use]
+    pub fn read_only_api_token(user: &str, token: &str) -> String {
+        format!("test:{user}:{READ_ONLY_API_TOKEN}:0:{token}")
+    }
+
+    /// Sets the database whose `users` rows give the roles. It holds the database weakly, so a restart can close it.
+    pub fn set_database(&self, database: &Arc<Database>) {
+        *self.database.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(database);
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, AuthState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// From now on, `token` is refused with `refusal`.
+    pub fn refuse(&self, token: &str, refusal: AuthRefusal) {
+        self.state().refusals.insert(token.to_string(), refusal);
+    }
+
+    /// Ends the session (or the API token) of `token`: `session_ended`.
+    pub fn end_session(&self, token: &str) {
+        self.state().ended.insert(token.to_string());
+    }
+
+    /// Disables `user`: each token of it is `user_disabled`.
+    pub fn disable(&self, user: &str) {
+        self.state().disabled.insert(user.to_string());
+    }
+
+    /// The access tokens that `access_token` gave, in order, with their expiry.
+    #[must_use]
+    pub fn issued(&self) -> Vec<(String, i64)> {
+        self.state().issued.clone()
+    }
+
+    /// The parts of a token: the user, the kind, the MFA state, and true for an API token with the scope `write`.
+    fn parse(token: &str) -> Option<(&str, SessionKind, bool, bool)> {
+        let mut parts = token.strip_prefix("test:")?.split(':');
+        let user = parts.next()?;
+        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false, true)) };
+        let (kind, write) = match kind {
+            "user" => (SessionKind::User, true),
+            "api_token" => (SessionKind::ApiToken, true),
+            READ_ONLY_API_TOKEN => (SessionKind::ApiToken, false),
+            "impersonation" => (SessionKind::Impersonation, true),
+            _ => return None,
+        };
+        let mfa = match parts.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let _session = parts.next()?;
+        parts.next().is_none().then_some((user, kind, mfa, write))
+    }
+
+    /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
+    fn role_of(&self, user: &str) -> Result<Option<String>, AuthRefusal> {
+        let database = self.database.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade();
+        let Some(database) = database else { return Err(AuthRefusal::Storage("the test authenticator has no database".into())) };
+        let users = CollectionName::parse("users").map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
+        let lookup = User::server(user.into(), String::new());
+        let own = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(user.to_string()))));
+        let snapshot =
+            database.query(&lookup, &users, Some(&own)).map_err(|failure| AuthRefusal::of_read("the user cannot be read", &failure))?;
+        Ok(snapshot.rows.into_iter().next().and_then(|mut row| match row.remove("role") {
+            Some(ferrobase_data::Value::Text(role)) => Some(role),
+            _ => None,
+        }))
+    }
+}
+
+impl Authenticator for TestAuthenticator {
+    fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+        if let Some(refusal) = self.state().refusals.get(token) {
+            return Err(refusal.clone());
+        }
+        let Some((user, kind, mfa, write)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        if self.state().ended.contains(token) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let Some(role) = self.role_of(user)? else { return Err(AuthRefusal::InvalidToken) };
+        if self.state().disabled.contains(user) {
+            return Err(AuthRefusal::UserDisabled);
+        }
+        let (scopes, binding) = match kind {
+            SessionKind::ApiToken => (Some(Scopes { read: true, write, admin: false }), Binding::ApiToken(token.to_string())),
+            SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
+        };
+        // The sync tests have no auth guard, so a test identity carries no commit mark (a marked write needs the guard).
+        Ok(Identity { user: session_user(user.into(), role, kind, mfa), kind, mfa, scopes, binding, expires_at: None, mark: None })
+    }
+
+    fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+        let mut state = self.state();
+        let id = match binding {
+            Binding::Session(id) | Binding::ApiToken(id) => id,
+        };
+        if state.ended.contains(id) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let n = state.issued.len();
+        let issued = (format!("{id}#access-{n}"), 1_700_000_600_000 + i64::try_from(n).unwrap_or(0));
+        state.issued.push(issued.clone());
+        Ok(issued)
+    }
+}
 
 /// The longest time that a test waits for an event of the server (a frame, a close, the end of the
 /// connections before a restart) before it fails. It is a guard against a hang only, not an assertion about
@@ -52,6 +207,8 @@ pub struct TestServer {
     pub hub: Arc<Hub>,
     /// The database, to change it outside the protocol (with `Database::with_writer`).
     pub database: Arc<Database>,
+    /// The authenticator of the hub's `hello` tokens.
+    pub authenticator: Arc<TestAuthenticator>,
     /// The task that accepts connections.
     serve: Listening,
     /// The hub that the listener gives each upgrade.
@@ -73,12 +230,151 @@ struct Reopen {
     code: Option<Arc<dyn ServerCode>>,
 }
 
-/// A clock for the writer and the job runner that moves only when the test moves it, in milliseconds since the Unix
-/// epoch: `advance` ends each `sleep_until` whose time it reaches (plan 2, E1).
-pub use ferrobase_data::TestClock;
+/// A clock for the writer (and the job runner) and a [`Timer`] that moves only when the test moves it, in milliseconds
+/// since the Unix epoch. A wait of `sleep_until` ends when `advance` or `set` moves the clock to its time or past it.
+#[derive(Debug, Clone, Default)]
+pub struct TestClock(Arc<ClockState>);
+
+/// The time and the waits of a [`TestClock`].
+#[derive(Debug, Default)]
+struct ClockState {
+    now: AtomicI64,
+    /// The waits, the earliest first.
+    sleepers: Mutex<BinaryHeap<Reverse<Sleeper>>>,
+    /// Woken when a wait is added, for `sleeping`.
+    added: Notify,
+}
+
+/// One wait: its time, and the sender that ends it. Ordered by the time only.
+#[derive(Debug)]
+struct Sleeper {
+    at: i64,
+    wake: oneshot::Sender<()>,
+}
+
+impl PartialEq for Sleeper {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+    }
+}
+
+impl Eq for Sleeper {}
+
+impl PartialOrd for Sleeper {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Sleeper {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.at.cmp(&other.at)
+    }
+}
+
+impl TestClock {
+    /// A clock at `ms`.
+    #[must_use]
+    pub fn at(ms: i64) -> TestClock {
+        let clock = TestClock::default();
+        clock.0.now.store(ms, Ordering::SeqCst);
+        clock
+    }
+
+    /// Moves the clock forward by `by`, and ends each wait whose time it reached.
+    pub fn advance(&self, by: Duration) {
+        self.0.now.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+        self.wake_due();
+    }
+
+    /// Sets the clock to `ms`, also back in time, and ends each wait whose time it reached.
+    pub fn set(&self, ms: i64) {
+        self.0.now.store(ms, Ordering::SeqCst);
+        self.wake_due();
+    }
+
+    /// Ends when at least `n` waits of `sleep_until` are waiting on this clock (a wait whose future was dropped does
+    /// not count). It waits for an event, not for a time: a hang is the caller's guard to catch.
+    pub async fn sleeping(&self, n: usize) {
+        loop {
+            let added = self.0.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            if self.waiting() >= n {
+                return;
+            }
+            added.await;
+        }
+    }
+
+    fn sleepers(&self) -> std::sync::MutexGuard<'_, BinaryHeap<Reverse<Sleeper>>> {
+        self.0.sleepers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How many waits of `sleep_until` wait on this clock now (a wait whose future was dropped does not count). A
+    /// reading, with no wait: [`TestClock::sleeping`] waits for a count.
+    #[must_use]
+    pub fn waits(&self) -> usize {
+        self.waiting()
+    }
+
+    /// The waits whose future is still alive.
+    fn waiting(&self) -> usize {
+        let mut sleepers = self.sleepers();
+        sleepers.retain(|Reverse(sleeper)| !sleeper.wake.is_closed());
+        sleepers.len()
+    }
+
+    fn wake_due(&self) {
+        let now = self.now_ms();
+        let mut sleepers = self.sleepers();
+        while sleepers.peek().is_some_and(|Reverse(sleeper)| sleeper.at <= now) {
+            if let Some(Reverse(sleeper)) = sleepers.pop() {
+                // A wait whose future was dropped has no receiver: nothing to end.
+                let _ = sleeper.wake.send(());
+            }
+        }
+    }
+}
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        self.0.now.load(Ordering::SeqCst)
+    }
+
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        if self.now_ms() >= at_ms {
+            return Box::pin(std::future::ready(()));
+        }
+        let (wake, woken) = oneshot::channel();
+        {
+            let mut sleepers = self.sleepers();
+            // The waits whose future was dropped go, so the heap does not grow with them.
+            sleepers.retain(|Reverse(sleeper)| !sleeper.wake.is_closed());
+            sleepers.push(Reverse(Sleeper { at: at_ms, wake }));
+        }
+        // The clock can have moved between the check and the push.
+        self.wake_due();
+        self.0.added.notify_waiters();
+        Box::pin(async move {
+            // The sender is dropped only with the clock: then no time can come, and the wait never ends.
+            if woken.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+impl Timer for TestClock {
+    /// A relative wait on the test clock ends at `now + length`: the test moves the clock to end it.
+    fn sleep(&self, length: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        let length = i64::try_from(length.as_millis()).unwrap_or(i64::MAX);
+        self.sleep_until(self.now_ms().saturating_add(length))
+    }
+}
 
 impl TestServer {
-    /// Adds users with the default role `member` to `users`, as `--dev-user <id>` does for the real server. Raw SQL on the writer: no commit goes out.
+    /// Adds users with the default role `member` to `users`. Raw SQL on the writer: no commit goes out.
     pub fn add_users(&self, ids: &[String]) {
         let ids = ids.to_vec();
         self.database
@@ -90,7 +386,7 @@ impl TestServer {
             .unwrap();
     }
 
-    /// Adds a user with a role to `users`, as `--dev-user <id>:<role>` does. Raw SQL on the writer: no commit goes out.
+    /// Adds a user with a role to `users`. Raw SQL on the writer: no commit goes out.
     pub fn add_user_with_role(&self, id: &str, role: &str) {
         let (id, role) = (id.to_string(), role.to_string());
         self.database.with_writer(move |conn| conn.execute("INSERT INTO users (id, role) VALUES (?1, ?2)", [id, role]).unwrap()).unwrap();
@@ -811,12 +1107,12 @@ impl HeldAggregates {
 /// The package of the test server's schema: its collections have the addresses `notes/<collection>`.
 pub const PACKAGE: &str = "notes";
 
-/// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
-/// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+/// The compiled core schema: the `users` collection with the fields of part 1c. It must equal
+/// `crates/ferrobase/core/schema.compiled.json`; a test of the `ferrobase` crate compares them. The private fields' rules
+/// keep the marker `$managerRoles` (no role equals it), so the test server has no manager roles.
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
-/// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
-/// server. The id of each is [`test_id`] of its name.
+/// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
 
 /// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
@@ -1034,9 +1330,19 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
+    let authenticator = authenticate(&hub, &database);
     let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
-    TestServer { port, hub, database, serve, current, reopen, _dir: dir }
+    TestServer { port, hub, database, authenticator, serve, current, reopen, _dir: dir }
+}
+
+/// A new [`TestAuthenticator`] on `database`, given to `hub`.
+fn authenticate(hub: &Hub, database: &Arc<Database>) -> Arc<TestAuthenticator> {
+    let authenticator = Arc::new(TestAuthenticator::default());
+    authenticator.set_database(database);
+    // Its identities have no expiry, so the hub never waits on this clock.
+    hub.attach_authenticator(authenticator.clone(), Arc::new(crate::time::SystemTimer));
+    authenticator
 }
 
 impl TestServer {
@@ -1054,8 +1360,10 @@ impl TestServer {
     pub async fn serve_again(&self, schema_version: &str) -> TestServer {
         let hub = Hub::new();
         hub.attach(self.database.clone(), schema_version.to_string());
+        let authenticator = authenticate(&hub, &self.database);
         let (port, serve, current) = listen(&hub).await;
-        TestServer { port, hub, database: self.database.clone(), serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        let database = self.database.clone();
+        TestServer { port, hub, database, authenticator, serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
     }
 
     /// Starts the backend again in the process, as `ferrobase dev` does: the hub closes each socket with
@@ -1084,6 +1392,9 @@ impl TestServer {
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
+        // The same authenticator, so that the refusals and ends that the test set stay; it reads the new database.
+        self.authenticator.set_database(&database);
+        hub.attach_authenticator(self.authenticator.clone(), Arc::new(crate::time::SystemTimer));
         *self.current.lock().unwrap() = hub.clone();
         self.hub = hub;
         self.database = database;
@@ -1177,8 +1488,9 @@ impl TestServer {
         pool.attach(database.clone());
         hub.attach_server_code(pool.clone());
         reopen.code = Some(pool.clone());
+        let authenticator = authenticate(&hub, &database);
         let (port, serve, current) = listen(&hub).await;
-        (TestServer { port, hub, database, serve, current, reopen: Some(reopen), _dir: dir }, pool)
+        (TestServer { port, hub, database, authenticator, serve, current, reopen: Some(reopen), _dir: dir }, pool)
     }
 
     async fn restart_after(self, schema_version: &str, restore: Option<PathBuf>, clean: bool) -> TestServer {
@@ -1205,8 +1517,9 @@ impl TestServer {
         if let Some(code) = &reopen.code {
             hub.attach_server_code(code.clone());
         }
+        let authenticator = authenticate(&hub, &database);
         let (port, serve, current) = listen(&hub).await;
-        TestServer { port, hub, database, serve, current, reopen: Some(reopen), _dir: dir }
+        TestServer { port, hub, database, authenticator, serve, current, reopen: Some(reopen), _dir: dir }
     }
 }
 
@@ -1307,7 +1620,49 @@ impl Client {
         }
     }
 
-    /// Opens the socket, sends `hello` and waits for `ready`.
+    /// Opens the socket with these headers (for example a `Cookie`) and sends nothing.
+    pub async fn connect_raw_with_headers(port: u16, headers: &[(&str, &str)]) -> Client {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+        for (name, value) in headers {
+            request
+                .headers_mut()
+                .insert(tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
+        }
+        let (socket, _) = connect_async_with_config(request, None, true).await.unwrap();
+        Client { socket, backlog: VecDeque::new() }
+    }
+
+    /// Opens the socket, sends `hello` with `token` (1c spec section 9.2), waits for `ready`, and returns the client
+    /// and its `ready`.
+    pub async fn connect_with_token(port: u16, token: &str) -> (Client, Value) {
+        Client::connect_with_token_resuming(port, token, None).await
+    }
+
+    /// As [`Client::connect_with_token`], with `resume` (the `session` of an earlier `ready`, or none).
+    pub async fn connect_with_token_resuming(port: u16, token: &str, resume: Option<&str>) -> (Client, Value) {
+        let mut client = Client::connect_raw(port).await;
+        let mut hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token});
+        if let Some(resume) = resume {
+            hello["resume"] = json!(resume);
+        }
+        client.send(hello).await;
+        let ready = client.next().await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        (client, ready)
+    }
+
+    /// Opens the socket, sends `hello` with `token`, and returns the client and the first answer, whatever it is (a
+    /// `ready` or a refusal).
+    pub async fn hello_with_token(port: u16, token: &str) -> (Client, Value) {
+        let mut client = Client::connect_raw(port).await;
+        client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token})).await;
+        let answer = client.next().await;
+        (client, answer)
+    }
+
+    /// Opens the socket, sends `hello` with the token of `user` ([`TestAuthenticator::token`]: a session of kind
+    /// `user` with no MFA), and waits for `ready`.
     pub async fn connect(port: u16, user: &str) -> Client {
         Client::connect_resuming(port, user, None).await.0
     }
@@ -1326,7 +1681,7 @@ impl Client {
 
     async fn connect_hello(port: u16, user: &str, resume: Option<&str>, protocol: u32) -> (Client, Value) {
         let mut client = Client::connect_raw(port).await;
-        let mut hello = json!({"t": "hello", "protocol": protocol, "userId": user});
+        let mut hello = json!({"t": "hello", "protocol": protocol, "token": TestAuthenticator::token(user)});
         if let Some(resume) = resume {
             hello["resume"] = json!(resume);
         }
@@ -1383,6 +1738,55 @@ impl Client {
         }
     }
 
+    /// The next message, or the close code (`None` for a close with no code or an end with no close frame) when the
+    /// socket closes first. Panics when nothing comes within `HANG_GUARD` (a hang).
+    ///
+    /// # Errors
+    ///
+    /// The close code when the socket closes before a message.
+    pub async fn next_or_close(&mut self) -> Result<Value, Option<u16>> {
+        if let Some(message) = self.backlog.pop_front() {
+            return Ok(message);
+        }
+        loop {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
+                Some(Ok(Message::Text(text))) => return Ok(serde_json::from_str(text.as_str()).unwrap()),
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return Err(frame.map(|frame| u16::from(frame.code)));
+                }
+                None | Some(Err(_)) => return Err(None),
+                Some(Ok(other)) => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// Sends the answer to the server's close frame at once, as a browser does: the WebSocket layer queued it when it
+    /// read the close frame. The server waits for it (the close handshake) before it drops the socket. A failure means
+    /// that the server has gone already.
+    async fn answer_close(&mut self) {
+        let _ = self.socket.flush().await;
+    }
+
+    /// Sends a `ping` and reads until the socket closes, and returns the close code (`None` for none). For a test whose
+    /// revoke has returned: the socket must be closed then, so a `pong` fails the assertion at once, with no wait on a
+    /// close that never comes. Frames before the close (a commit that came first) are skipped.
+    ///
+    /// # Panics
+    ///
+    /// When the `pong` comes: the socket is still open.
+    pub async fn close_before_pong(&mut self) -> Option<u16> {
+        // The server may have closed the socket already: a failed send is no error here.
+        let _ = self.try_send_text(json!({"t": "ping"}).to_string()).await;
+        loop {
+            match self.next_or_close().await {
+                Ok(frame) => assert_ne!(frame["t"], "pong", "the socket is still open: {frame}"),
+                Err(code) => return code,
+            }
+        }
+    }
+
     /// The next message, or `None` when none comes within `wait`. Panics when the socket closes.
     pub async fn next_within(&mut self, wait: Duration) -> Option<Value> {
         if let Some(message) = self.backlog.pop_front() {
@@ -1406,7 +1810,10 @@ impl Client {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         loop {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
-                Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return frame.map(|frame| u16::from(frame.code));
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
             }
@@ -1439,7 +1846,10 @@ impl Client {
         loop {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close frame within the hang guard") {
                 None | Some(Err(_)) => return None,
-                Some(Ok(Message::Close(frame))) => return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string()));
+                }
                 Some(Ok(_)) => {}
             }
         }
@@ -1468,7 +1878,11 @@ impl Client {
         let mut count = std::mem::take(&mut self.backlog).len();
         loop {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("the socket did not close within the hang guard") {
-                None | Some(Err(_) | Ok(Message::Close(_))) => return count,
+                None | Some(Err(_)) => return count,
+                Some(Ok(Message::Close(_))) => {
+                    self.answer_close().await;
+                    return count;
+                }
                 Some(Ok(Message::Text(_))) => count += 1,
                 Some(Ok(_)) => {}
             }

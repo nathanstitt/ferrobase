@@ -82,7 +82,7 @@ fn text(value: &str) -> Scalar {
 }
 
 fn user(id: &str, role: &str) -> User {
-    User { id: id.into(), role: role.into() }
+    ferrobase_data::test_user(id, role)
 }
 
 fn alice() -> User {

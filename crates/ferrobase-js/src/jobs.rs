@@ -493,7 +493,9 @@ async fn run_on_place(inner: &Inner, job: &ClaimedJob, place: Place, request_id:
         // the call to a new generation).
         target: TopTarget::Job { name: job.name.clone() },
         input,
-        origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new() },
+        // The run's writes carry the impersonation mark of the write that enqueued the job; a job that the system
+        // enqueued has none (ruling 3 of the merge of 3a into 1c).
+        origin: Origin { request_id, caller: None, depth: 0, chain: Vec::new(), mark: job.mark.clone() },
         limit: inner.pool.call_limit(),
         job: Some(job.id.clone()),
     };

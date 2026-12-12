@@ -244,7 +244,7 @@ mod tests {
     }
 
     fn bob() -> User {
-        User { id: test_id("bob").into(), role: "member".into() }
+        ferrobase_data::test_user(test_id("bob"), "member")
     }
 
     #[test]
@@ -292,7 +292,7 @@ mod tests {
         let ruled = notes(true, true);
         let hidden_change = change(Some(paid(&test_id("alice"), 1, 1)), Some(paid(&test_id("alice"), 2, 2)));
         assert!(event_for(&ruled, None, &bob(), &hidden_change).is_none());
-        let alice = User { id: test_id("alice").into(), role: "member".into() };
+        let alice = ferrobase_data::test_user(test_id("alice"), "member");
         let seen = event_for(&ruled, None, &alice, &hidden_change);
         assert!(
             matches!(&seen, Some((Event::Update, Some(row), _)) if row["salary"] == Value::Int(2) && row["_version"] == Value::Int(2)),
@@ -442,7 +442,7 @@ mod tests {
                 },
                 Change { collection: other, old: OldRow::Absent, new: Some(titled(&test_id("elsewhere"), "x", 1)), by_record: true },
             ],
-            origin: ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() },
+            origin: ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new(), mark: None },
             generation: None,
         };
         let ids = changed_ids(&commit, &CollectionName::parse("notes/notes").unwrap());

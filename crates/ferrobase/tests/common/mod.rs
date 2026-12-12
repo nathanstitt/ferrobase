@@ -1,7 +1,7 @@
 //! The helpers of the tests that run the real binary: the command with an empty `PATH`, a server on
 //! the example app or on a copy of it, and the copy.
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write as _},
     path::Path,
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::OnceLock,
@@ -111,36 +111,78 @@ fn empty_path_dir() -> &'static Path {
     dir.path()
 }
 
-/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool.
+/// A command with no program on the PATH: the build inside the binary must not need Node or any other tool. Its
+/// `HOME` and `XDG_RUNTIME_DIR` are the test home of this process (the ruling after Task 20): a server and a CLI of a
+/// test never use the real home, and they find each other's socket.
 pub fn ferrobase(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ferrobase"));
     command.args(args).env_clear().env("PATH", empty_path_dir());
+    ferrobase_auth::test_support::process_home().apply(&mut command);
     command
 }
 
-/// The users that the tests act as, alice and bob by their test ids; each server start adds them with
-/// `--dev-user`.
-pub fn dev_users() -> [String; 4] {
-    ["--dev-user".into(), test_id("alice"), "--dev-user".into(), test_id("bob")]
+/// The public URL of the test servers: the port is 0, so the URL has none. A local origin, which the sync server
+/// lets in anyway.
+pub const PUBLIC_URL: &str = "http://localhost";
+
+/// `serve` of `app` on `data`, port 0, with the public URL `public_url`.
+pub fn serve_command_public(app: &Path, data: &Path, public_url: &str) -> Command {
+    ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--public-url", public_url])
 }
 
-/// `serve` of `app` on `data`, port 0, with the insecure flag, the dev users, and `--test-held-limits`: no limit of a
-/// hook, a call or the queue comes by real time, so that a test does not depend on the load of the machine (a `before`
-/// hook of the example app has the record limit of 100 ms).
+/// `serve` of `app` on `data`, port 0, with [`PUBLIC_URL`] and `--test-held-limits`: no limit of a hook, a call or the
+/// queue comes by real time, so that a test does not depend on the load of the machine (a `before` hook of the example
+/// app has the record limit of 100 ms).
 pub fn serve_command(app: &Path, data: &Path) -> Command {
-    let mut command = ferrobase(&[
-        "serve",
-        "--app",
-        app.to_str().unwrap(),
-        "--data",
-        data.to_str().unwrap(),
-        "--port",
-        "0",
-        "--insecure-dev-auth",
-        "--test-held-limits",
-    ]);
-    command.args(dev_users());
+    let mut command = serve_command_public(app, data, PUBLIC_URL);
+    command.arg("--test-held-limits");
     command
+}
+
+/// `ferrobase auth <args> --data <data> --public-url <PUBLIC_URL> --json`, with `stdin` as its standard input, and its
+/// JSON answer. Through the control socket while a server runs on `data`, else directly.
+pub fn auth_json(data: &Path, args: &[&str], stdin: &str) -> serde_json::Value {
+    let mut command = ferrobase(&["auth"]);
+    command.args(args).args(["--data", data.to_str().unwrap(), "--public-url", PUBLIC_URL, "--json"]);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!("auth {args:?}: no JSON answer: {:?} {:?}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+    })
+}
+
+/// An access token of the user with the test id of `name`, from `ferrobase auth token`. A user that `users` does not
+/// hold is made first with `create-user` (email `<name>@example.test`, role `member`).
+pub fn token_for(data: &Path, name: &str) -> String {
+    let id = test_id(name);
+    let mut answer = auth_json(data, &["token", "--user", &id], "");
+    if answer["error"]["code"] == "not_found" {
+        let email = format!("{name}@example.test");
+        let created = auth_json(
+            data,
+            &["create-user", "--id", &id, "--email", &email, "--role", "member", "--password-stdin"],
+            "a long password of a test user\n",
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        answer = auth_json(data, &["token", "--user", &id], "");
+    }
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer["result"]["accessToken"].as_str().unwrap().to_string()
+}
+
+/// A socket of the user with the test id of `name` to the server on `port` of `data`: `hello` with a token of
+/// [`token_for`] and with `resume` (the `session` of an earlier `ready`, or none). Returns the client and its `ready`.
+pub async fn connect_as(
+    port: u16,
+    data: &Path,
+    name: &str,
+    resume: Option<&str>,
+) -> (ferrobase_sync::test_support::Client, serde_json::Value) {
+    let token = token_for(data, name);
+    let (client, ready) = ferrobase_sync::test_support::Client::connect_with_token_resuming(port, &token, resume).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    (client, ready)
 }
 
 /// Runs a command that must stop with no server: a `serve` that is refused, or another command. It waits for
@@ -184,9 +226,14 @@ pub fn start_app(app: &Path, data: &Path) -> Server {
     start_app_with(app, data, &[])
 }
 
-/// Like `start_app`, with more arguments after the dev users (more `--dev-user` flags, for example).
+/// Like `start_app`, with more arguments (`--set` flags, for example).
 pub fn start_app_with(app: &Path, data: &Path, more: &[&str]) -> Server {
-    let mut child = serve_command(app, data).args(more).stdout(Stdio::piped()).spawn().unwrap();
+    start_command(serve_command(app, data).args(more))
+}
+
+/// Starts a `serve` command and waits for its ready line.
+pub fn start_command(command: &mut Command) -> Server {
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));

@@ -17,9 +17,10 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use ferrobase_auth::{AuthError, AuthResult, settings::AuthSettings};
 use ferrobase_build::BuildManifest;
 use sha2::{Digest, Sha256};
 
@@ -101,6 +102,12 @@ struct Entry {
     cache_control: &'static str,
 }
 
+impl Entry {
+    fn is_html(&self) -> bool {
+        self.content_type.starts_with("text/html")
+    }
+}
+
 /// The web files that `serve` serves now. A reload on `SIGHUP` replaces them in the last step of the swap of the
 /// server code (spec 7.6); a request takes the files of one build for its whole answer.
 pub struct Site {
@@ -129,6 +136,10 @@ impl Site {
 /// The files of one build, by their manifest path, ready to serve.
 pub struct StaticSite {
     entries: HashMap<String, Entry>,
+    /// The `'sha256-…'` source of each inline script of `index.html`, in order.
+    script_hashes: Vec<String>,
+    /// The headers of each HTML answer (auth spec 11.2).
+    html_headers: Vec<(HeaderName, HeaderValue)>,
     /// The directory of a reload build that this site owns: its drop deletes it (`own_dir`).
     owned_dir: Mutex<Option<PathBuf>>,
 }
@@ -144,6 +155,154 @@ impl Drop for StaticSite {
             tracing::warn!(dir = %dir.display(), error = %error, "the directory of an old reload build was not deleted");
         }
     }
+}
+
+/// The headers of each HTML answer of the static site (auth spec 11.2): the policy, `X-Frame-Options: DENY` and
+/// `Referrer-Policy: no-referrer`. `script-src` is `'self'` and the hash of each inline script of the built
+/// `index.html` (fact B9); `http.csp` adds sources to a directive (the settings refuse what it may not add).
+///
+/// # Errors
+///
+/// `storage` when the policy is not a header value (the settings let only printable ASCII through).
+pub fn html_headers(settings: &AuthSettings, script_hashes: &[String]) -> AuthResult<Vec<(HeaderName, HeaderValue)>> {
+    let origin = settings.public_origin();
+    let ws = match origin.split_once("://") {
+        Some(("https", rest)) => format!("wss://{rest}"),
+        Some((_, rest)) => format!("ws://{rest}"),
+        None => origin.clone(),
+    };
+    let mut script = vec!["'self'".to_string()];
+    script.extend(script_hashes.iter().cloned());
+    let own = |sources: &[&str]| sources.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let base: Vec<(&str, Vec<String>)> = vec![
+        ("default-src", own(&["'self'"])),
+        ("script-src", script),
+        ("style-src", own(&["'self'", "'unsafe-inline'"])),
+        ("img-src", own(&["'self'", "data:", "blob:"])),
+        ("font-src", own(&["'self'", "data:"])),
+        ("connect-src", vec!["'self'".to_string(), ws]),
+        ("media-src", own(&["'self'"])),
+        ("worker-src", own(&["'self'"])),
+        ("object-src", own(&["'none'"])),
+        ("base-uri", own(&["'self'"])),
+        ("form-action", own(&["'self'"])),
+        ("frame-ancestors", own(&["'none'"])),
+    ];
+    let mut parts = Vec::new();
+    for (directive, mut sources) in base {
+        let added = settings.csp.get(directive);
+        // `media-src` and `worker-src` follow `default-src` until the app adds a source to them.
+        if matches!(directive, "media-src" | "worker-src") && added.is_none() {
+            continue;
+        }
+        for source in added.into_iter().flatten() {
+            if !sources.contains(source) {
+                sources.push(source.clone());
+            }
+        }
+        parts.push(format!("{directive} {}", sources.join(" ")));
+    }
+    let policy = HeaderValue::from_str(&parts.join("; "))
+        .map_err(|_| AuthError::storage("the content security policy is not a valid header value"))?;
+    Ok(vec![
+        (header::CONTENT_SECURITY_POLICY, policy),
+        (header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY")),
+        (header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+    ])
+}
+
+/// The texts of the inline scripts of an HTML page: each `<script>` element with no `src` attribute, in order. A text
+/// is the exact bytes between the tags, which a browser hashes for `'sha256-…'`.
+fn inline_scripts(html: &[u8]) -> Vec<&[u8]> {
+    let lower = html.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(offset) = find(&lower[at..], b"<script") {
+        let after = at + offset + b"<script".len();
+        // `<scripts>` or `<script-x>` is another element.
+        if !lower.get(after).is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/')) {
+            at = after;
+            continue;
+        }
+        let Some(tag_end) = tag_end(&lower, after) else { break };
+        let Some(close) = find(&lower[tag_end + 1..], b"</script") else { break };
+        let body = tag_end + 1..tag_end + 1 + close;
+        if !attribute_names(&lower[after..tag_end]).iter().any(|name| *name == b"src") {
+            found.push(&html[body.clone()]);
+        }
+        at = body.end;
+    }
+    found
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// The index of the `>` that ends a tag whose attributes start at `from`; a `>` in a quoted value does not end it.
+fn tag_end(lower: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (index, byte) in lower.iter().enumerate().skip(from) {
+        match quote {
+            Some(open) if *byte == open => quote = None,
+            Some(_) => {}
+            None if matches!(byte, b'"' | b'\'') => quote = Some(*byte),
+            None if *byte == b'>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The names of the attributes of a tag's attribute text (HTML's attribute syntax: a name, then an optional `=` and a
+/// quoted or unquoted value).
+fn attribute_names(text: &[u8]) -> Vec<&[u8]> {
+    let separator = |b: &u8| b.is_ascii_whitespace() || *b == b'/';
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        while i < text.len() && separator(&text[i]) {
+            i += 1;
+        }
+        let start = i;
+        while i < text.len() && !separator(&text[i]) && text[i] != b'=' {
+            i += 1;
+        }
+        if i > start {
+            names.push(&text[start..i]);
+        }
+        while i < text.len() && text[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if text.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < text.len() && text[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        match text.get(i) {
+            Some(quote @ (b'"' | b'\'')) => {
+                let quote = *quote;
+                i += 1;
+                while i < text.len() && text[i] != quote {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => {
+                while i < text.len() && !text[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The `'sha256-…'` source of a script text.
+fn script_hash(script: &[u8]) -> String {
+    format!("'sha256-{}'", data_encoding::BASE64.encode(&Sha256::digest(script)))
 }
 
 impl StaticSite {
@@ -180,13 +339,42 @@ impl StaticSite {
                 Entry { content, bytes: file.bytes, sha256: file.sha256.clone(), etag, content_type: content_type(path), cache_control },
             );
         }
-        Ok(Self { entries, owned_dir: Mutex::new(None) })
+        // The policy of the page needs the hash of each inline script of the index (fact B9).
+        let script_hashes = match entries.get("index.html") {
+            Some(index) => {
+                let bytes = match &index.content {
+                    Content::Memory(bytes) => bytes.to_vec(),
+                    Content::Disk(path) => {
+                        let file = "index.html".to_string();
+                        let bytes = std::fs::read(path).map_err(|source| LoadError::Read { file: file.clone(), source })?;
+                        if bytes.len() as u64 != index.bytes || hex_sha256(&bytes) != index.sha256 {
+                            return Err(LoadError::Changed { file });
+                        }
+                        bytes
+                    }
+                };
+                inline_scripts(&bytes).into_iter().map(script_hash).collect()
+            }
+            None => Vec::new(),
+        };
+        Ok(Self { entries, script_hashes, html_headers: Vec::new(), owned_dir: Mutex::new(None) })
+    }
+
+    /// The `'sha256-…'` source of each inline script of `index.html`, in order.
+    #[must_use]
+    pub fn script_hashes(&self) -> &[String] {
+        &self.script_hashes
+    }
+
+    /// Sets the headers of each HTML answer ([`html_headers`]).
+    pub fn set_html_headers(&mut self, headers: Vec<(HeaderName, HeaderValue)>) {
+        self.html_headers = headers;
     }
 
     /// A site with no file.
     #[cfg(test)]
     pub(crate) fn empty() -> StaticSite {
-        StaticSite { entries: HashMap::new(), owned_dir: Mutex::new(None) }
+        StaticSite { entries: HashMap::new(), script_hashes: Vec::new(), html_headers: Vec::new(), owned_dir: Mutex::new(None) }
     }
 
     /// Makes the site the owner of the directory `dir` of its build: the drop of the site (the last request that holds
@@ -211,8 +399,11 @@ impl StaticSite {
         let Some(key) = lookup_key(url_path) else {
             return not_found();
         };
+        if is_dot_path(&key) {
+            return not_found();
+        }
         if let Some(entry) = self.entries.get(&key) {
-            return send(entry, headers, head).await;
+            return send(entry, self.extra_headers(entry), headers, head).await;
         }
         if let Some(stub) = ferrobase_build::one_artifact_stub(url_path) {
             return stub_response(stub, head);
@@ -220,18 +411,26 @@ impl StaticSite {
         if is_page_request(&key, headers)
             && let Some(index) = self.entries.get("index.html")
         {
-            return send(index, headers, head).await;
+            return send(index, self.extra_headers(index), headers, head).await;
         }
         not_found()
     }
+
+    /// The headers of spec 11.2 for an HTML file; none for another file.
+    fn extra_headers(&self, entry: &Entry) -> &[(HeaderName, HeaderValue)] {
+        if entry.is_html() { &self.html_headers } else { &[] }
+    }
 }
 
-async fn send(entry: &Entry, headers: &HeaderMap, head: bool) -> Response {
-    let builder = Response::builder()
+async fn send(entry: &Entry, extra: &[(HeaderName, HeaderValue)], headers: &HeaderMap, head: bool) -> Response {
+    let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, entry.content_type)
         .header(header::CACHE_CONTROL, entry.cache_control)
         .header(header::ETAG, &entry.etag)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    for (name, value) in extra {
+        builder = builder.header(name, value);
+    }
     let built = if matches_etag(headers, &entry.etag) {
         builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())
     } else {
@@ -314,6 +513,12 @@ pub(crate) fn lookup_key(url_path: &str) -> Option<String> {
         key.push_str(&decoded);
     }
     Some(key)
+}
+
+/// True when a part of the key starts with `.`, except `.well-known` as the first part (spec 24.1): such a path is
+/// 404, with no page fallback, so a file such as `.env` or `.git/config` is never a route of the app.
+fn is_dot_path(key: &str) -> bool {
+    key.split('/').enumerate().any(|(index, part)| part.starts_with('.') && !(index == 0 && part == ".well-known"))
 }
 
 fn percent_decode(part: &str) -> Option<String> {
@@ -431,6 +636,13 @@ mod tests {
         for (name, expected) in table {
             assert_eq!(content_type(name), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn inline_scripts_are_the_scripts_with_no_src() {
+        let html = br#"<html><SCRIPT>a()</SCRIPT><script type="module" src="/x.js"></script><script data-x="src">b()</script><scripts>no</scripts><script src='y'>c</script><script>d>e</script><script data-y = 'a>b' >f</script></html>"#;
+        assert_eq!(inline_scripts(html), [&b"a()"[..], b"b()", b"d>e", b"f"]);
+        assert_eq!(script_hash(b""), "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='");
     }
 
     #[test]

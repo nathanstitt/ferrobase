@@ -12,7 +12,7 @@ import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, createFerrobaseCollection, type FerrobaseCollection, type Row, type WriteOp } from '../src/index.ts'
 import type { CollectionHandle } from '../src/schema.ts'
 import { FrameGate } from './frame-gate.ts'
-import { mounted, testId, untilChanged, untilLoaded } from './helpers.ts'
+import { connectAs, mounted, testId, untilChanged, untilLoaded } from './helpers.ts'
 import { dropOverlay, type ProbeMutation, refuseOverlay, showOverlay } from './overlay-kit.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -87,7 +87,7 @@ describe('facts: the hold without a queue, and the overlay, with the Ferrobase a
         const gate = new FrameGate({ pass: () => passing, holdWrites: options.holdWrites ?? false })
         const connection = connect({
             url: server.wsUrl,
-            userId: ALICE,
+            auth: (reason) => server.tokenFor(ALICE, reason === 'refused'),
             webSocketFactory: gate.factory,
             pingAfterMs: 1e9,
             ...(options.maxWriteWaitMs === undefined ? {} : { maxWriteWaitMs: options.maxWriteWaitMs }),
@@ -133,7 +133,7 @@ describe('facts: the hold without a queue, and the overlay, with the Ferrobase a
 
     /** A connection of `user` with no gate, that changes rows on the server. */
     function writer(user = BOB) {
-        const connection = connect({ url: server.wsUrl, userId: user, pingAfterMs: 1e9 })
+        const connection = connectAs(server, user, { pingAfterMs: 1e9 })
         connections.push(connection)
         return connection
     }

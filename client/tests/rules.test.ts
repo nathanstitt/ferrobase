@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vites
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type Row, type WriteOp } from '../src/index.ts'
 import { toWire } from '../src/wire.ts'
 import rules from './fixtures/rules/schema.ts'
-import { mounted, testId, waitFor } from './helpers.ts'
+import { connectAs, mounted, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 // The rule forms of part 1b from a real client against the real server: `user.role`, `exists`, `inList`,
@@ -15,7 +15,7 @@ describe('rules', () => {
 
     // A connection of the user named `name`: its user id is `testId(name)`.
     function connectionFor(name: string): Connection {
-        const real = connect({ url: server.wsUrl, userId: testId(name) })
+        const real = connectAs(server, testId(name))
         connections.push(real)
         return {
             ...real,

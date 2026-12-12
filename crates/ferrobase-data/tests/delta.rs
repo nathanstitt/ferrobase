@@ -78,7 +78,7 @@ fn items() -> CollectionName {
 }
 
 fn user(id: &str) -> User {
-    User { id: id.into(), role: "member".into() }
+    ferrobase_data::test_user(id, "member")
 }
 
 fn text(value: &str) -> Value {
@@ -704,7 +704,7 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
     let db = Database::open(&dir.path().join("data"), shelf_schema(), Options::default()).unwrap();
     let ddl = support::ddl(&shelf_schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let editor = User { id: test_id("eve").into(), role: "editor".into() };
+    let editor = ferrobase_data::test_user(test_id("eve"), "editor");
     // Three commits before `since` (seq 1 to 3): they must not be in the delta.
     for name in ["old1", "old2", "old3"] {
         db.write(&editor, vec![shelf_row(&test_id(name), "north", "book", 10, "vellum")]).unwrap();
@@ -741,7 +741,7 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
         (vec![test_id("a"), test_id("c"), test_id("e"), test_id("f")], vec![test_id("b"), test_id("d")])
     );
     // Another role cannot read the note: a filter that names it is refused, not answered.
-    let reader = User { id: test_id("ray").into(), role: "reader".into() };
+    let reader = ferrobase_data::test_user(test_id("ray"), "reader");
     assert!(matches!(db.query_window_delta(&reader, &collection, Some(&filter), &window, since), Err(QueryError::InvalidExpression(_))));
 }
 

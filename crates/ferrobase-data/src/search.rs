@@ -72,6 +72,13 @@ pub trait SearchEngine: Send + Sync {
     /// What depends on the table name only: the names of the index and of its triggers, and the statements that
     /// fill, check and drop the index. For the shape reader, for the down of a migration, and for `data reindex`.
     fn names(&self, table: &str) -> IndexNames;
+    /// False when the index of `table` differs from its rows, also when its bytes are garbage: SQLite's
+    /// `SQLITE_CORRUPT` (also its extended code `SQLITE_CORRUPT_VTAB`) is `false`. Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// The check fails for another reason, for example when `table` has no index.
+    fn is_intact(&self, conn: &Connection, table: &str) -> rusqlite::Result<bool>;
     /// "Index" and "remove", for an engine that does not keep its index with triggers: the changes of the
     /// collections that have an index, in the write transaction, after the last op. Part 1d has no call of it.
     ///
@@ -601,18 +608,14 @@ pub fn rebuild_index(conn: &Connection, table: &str, index: &SearchIndex) -> rus
     conn.execute_batch(&objects.fill)
 }
 
-/// False when the index of `table` differs from its rows: the check statement fails with SQLite's `SQLITE_CORRUPT`
-/// (also its extended code `SQLITE_CORRUPT_VTAB`). The check reads the whole index and writes nothing.
+/// False when the index of `table` differs from its rows ([`SearchEngine::is_intact`]). The check reads the whole
+/// index and writes nothing.
 ///
 /// # Errors
 ///
 /// The check fails for another reason, for example when `table` has no index.
 pub fn index_is_intact(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    match conn.execute_batch(&engine().names(table).check) {
-        Ok(()) => Ok(true),
-        Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::DatabaseCorrupt => Ok(false),
-        Err(error) => Err(error),
-    }
+    engine().is_intact(conn, table)
 }
 
 /// Sets the pragmas again after a `with_writer` closure. `Err` says what could not be set.

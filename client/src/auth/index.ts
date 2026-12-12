@@ -1,0 +1,808 @@
+// `@ferrobase/client/auth` (1c spec section 25): the state of the user's session, its refresh, the token source of a
+// connection, and one helper for each route of `/api/auth` (MFA, OTP, API tokens and `admin` from plan Task 29). No UI.
+//
+// Where the tokens go (1c spec section 7.2): the server decides by the request. A browser sends `Origin`, so the refresh
+// token is in the HttpOnly cookie and the answer has none; a native app or a script gets `refreshToken` in the body and
+// keeps it in `storage`. The access token is in memory only. This module sends the stored refresh token when it has one,
+// else the cookie, so the same code serves both.
+
+import type { Connection } from '../connection.ts'
+import { FerrobaseError } from '../protocol.ts'
+import { type AccountHelpers, accountHelpers } from './account.ts'
+import { type AdminHelpers, adminHelpers } from './admin.ts'
+import {
+    type AuthConfig,
+    callRoute,
+    errorCodeOf,
+    type EventPage,
+    type InviteView,
+    type PendingAnswer,
+    type Proof,
+    type ReauthProof,
+    type RouteRequest,
+    type SessionAnswer,
+    type SessionRow,
+    type SessionView,
+    type SetupArgs,
+    type SignedIn,
+    type UserView,
+} from './http.ts'
+import { impersonation } from './impersonate.ts'
+import { setAuthLink, type TokenReason } from './link.ts'
+import { type MfaHelpers, mfaHelpers } from './mfa.ts'
+import { type ProviderHelpers, providerHelpers } from './provider.ts'
+import { shared, underRefreshLock } from './refresh.ts'
+import { type AuthState, createAuthStore } from './state.ts'
+import { keysOf, localStorageOf, memoryStorage, signedOutKeyOf, type TokenStorage } from './storage.ts'
+
+export type {
+    AdminUserPage,
+    AdminUserRow,
+    ApiTokenRow,
+    AuthConfig,
+    CreatedApiToken,
+    EventFilter,
+    EventPage,
+    EventRow,
+    IdentityView,
+    InviteArgs,
+    Invited,
+    InviteView,
+    IssuedInvite,
+    IssuedReset,
+    MfaConfirmed,
+    MfaEnrolment,
+    OrgSettings,
+    OtpIssued,
+    PendingAnswer,
+    Proof,
+    ProviderArgs,
+    ProviderForce,
+    ProviderRow,
+    ReauthProof,
+    Scope,
+    SecondFactor,
+    SendMail,
+    SessionAnswer,
+    SessionKind,
+    SessionRow,
+    SessionView,
+    SetupArgs,
+    SignedIn,
+    UserView,
+} from './http.ts'
+export { tokenFromLocation } from './account.ts'
+export type { AdminHelpers } from './admin.ts'
+export type { MfaHelpers } from './mfa.ts'
+export type { FinishProviderOptions, ProviderHelpers, ProviderPurpose, StartProviderOptions } from './provider.ts'
+export type { TokenReason } from './link.ts'
+export { REFRESH_LOCK } from './refresh.ts'
+export type { AuthState } from './state.ts'
+export { localStorageOf, memoryStorage } from './storage.ts'
+export type { TokenStorage } from './storage.ts'
+
+/** `auth.accessToken()` gives a token that is valid for at least this many ms more (1c spec section 25). */
+export const ACCESS_TOKEN_MARGIN_MS = 60_000
+
+/**
+ * What the server did at a sign-out. `serverEnded` is false when the server did not end the session (no network, a
+ * request past `requestTimeoutMs`, or an error answer, in `error`): on web the refresh cookie can then stay live on the
+ * server until a later sign-out succeeds or the session ends.
+ */
+export type ServerSignOut = { serverEnded: true; error: null } | { serverEnded: false; error: FerrobaseError }
+
+/**
+ * What the local stores did at a sign-out (review of Task 18): the refresh token removed from `storage`, and
+ * `lastUserId` and the "signed out" mark written to `plainStorage`. `stored` is false when a step failed (`error` names
+ * the first failure). `markInMemoryOnly` is true when the mark could not be written: this process does not sign in
+ * again by itself, but a new process can, with a refresh token or a cookie that is still live.
+ */
+export interface LocalSignOut {
+    stored: boolean
+    error: FerrobaseError | null
+    markInMemoryOnly: boolean
+}
+
+/**
+ * The result of `signOut()` and `signOutAll()`, which resolve when the local sign-out is done: they never wait for the
+ * network (review of Task 17) or for a store (review of Task 18). The state is `signedOut` then. `server` resolves when
+ * the server answered (or the request failed); `storage` resolves when the stores are written (or a write failed).
+ * Neither rejects.
+ */
+export interface SignOutResult {
+    server: Promise<ServerSignOut>
+    storage: Promise<LocalSignOut>
+}
+
+/** The default of `requestTimeoutMs`. */
+export const REQUEST_TIMEOUT_MS = 30_000
+
+/** The default of `storageTimeoutMs`. */
+export const STORAGE_TIMEOUT_MS = 10_000
+
+/**
+ * `store` with a time limit on each operation: an operation that does not settle in `timeoutMs` fails with `storage`.
+ * A late failure of the operation is then dropped (it is no unhandled rejection).
+ *
+ * A write can land after a later write of the same key was asked for: after its time limit, or after a sign-out or a
+ * sign-in wrote the key again (review of Task 20, item 2). Then the value of the latest write is written again, so a
+ * late refresh token never stays after the removal of a sign-out.
+ */
+function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
+    // The latest write of each key, in the order of the calls.
+    const latest = new Map<string, { value: string | null }>()
+    const limited = <T>(work: Promise<T>, what: string): Promise<T> => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const late = new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new FerrobaseError('storage', `The store did not ${what} within ${timeoutMs} ms`)), timeoutMs)
+        })
+        work.catch(() => undefined)
+        return Promise.race([work, late]).finally(() => clearTimeout(timer))
+    }
+    const write = (key: string, value: string | null): Promise<void> => {
+        const mine = { value }
+        latest.set(key, mine)
+        const work = store.set(key, value)
+        work.then(
+            () => {
+                const newest = latest.get(key)
+                if (newest !== undefined && newest !== mine) store.set(key, newest.value).catch(() => undefined)
+            },
+            () => undefined
+        )
+        return work
+    }
+    return {
+        get: (key) => limited(store.get(key), 'answer a read'),
+        set: (key, value) => limited(write(key, value), 'answer a write'),
+    }
+}
+
+export interface CreateAuthOptions {
+    /** The server's URL: `https://app.example.com`. */
+    url: string
+    /**
+     * The store of the refresh token of a native app or a script (the OS key store on native). On web the cookie holds
+     * it, and this store stays empty. Left out: memory only, so a new process starts signed out.
+     */
+    storage?: TokenStorage
+    /** The store of `lastUserId`, which is not a secret. Left out: `localStorage` where it exists, else memory. */
+    plainStorage?: TokenStorage
+    /** The `fetch` of each request. Left out: the global one. */
+    fetch?: typeof fetch
+    /**
+     * The longest wait for the answer of a route, in ms; then the request is aborted and counts as a failure of the
+     * network. Left out: {@link REQUEST_TIMEOUT_MS}.
+     */
+    requestTimeoutMs?: number
+    /**
+     * The longest wait for one read or write of `storage` or `plainStorage`, in ms; then the operation fails with
+     * `storage`, and the next store operations run (review of Task 19). Left out: {@link STORAGE_TIMEOUT_MS}.
+     */
+    storageTimeoutMs?: number
+}
+
+export interface Auth extends AccountHelpers, MfaHelpers, ProviderHelpers {
+    /** The helpers of the admin routes (1c spec section 12.7). */
+    readonly admin: AdminHelpers
+    /** `unknown` until the first refresh answers, then `signedOut`, `pending` (a pending step) or `signedIn`. */
+    readonly state: AuthState
+    /** The user of the last session answer. */
+    readonly user: UserView | null
+    /** The session of the last session answer. */
+    readonly session: SessionView | null
+    /** The pending step of the last sign-in, while the state is `pending`. */
+    readonly pending: PendingAnswer | null
+    /**
+     * The id of the last signed-in user, kept between starts in `plainStorage` (ruling R-d): an offline cold start opens
+     * the queue of that user before the first refresh answers. A sign-out clears it; a close 4003 and `invalid_refresh`
+     * keep it.
+     */
+    readonly lastUserId: string | null
+    /** Calls `listener` one time for each change of the fields above. The result ends the listening. */
+    subscribe(listener: () => void): () => void
+    /**
+     * Calls `listener` at `signOut()` and `signOutAll()`, before the tokens go (ruling R-d), in order, each after the last
+     * one settled. A close 4003 calls none. A connection with a queue adds its `signOut()` here.
+     */
+    onSignOut(listener: () => void | Promise<void>): () => void
+    /** The one refresh (R3) of the start: the stored token, or the cookie. `invalid_refresh` gives `signedOut`. */
+    start(): Promise<void>
+    /**
+     * An access token that is valid for {@link ACCESS_TOKEN_MARGIN_MS} more, or null when no user is signed in. While a
+     * socket of an attached connection is open it asks with the `token` frame, else with a refresh (R3).
+     */
+    accessToken(): Promise<string | null>
+    /**
+     * `fetch` with the bearer of the session. A path that starts with `/` is on the server's URL. After `token_expired` it
+     * gets a new token and tries one time more. With no user signed in it rejects with `signed_out`.
+     */
+    fetch(input: string, init?: RequestInit): Promise<Response>
+    /** Lets `accessToken()` use the `token` frame of `connection`. `connect({ auth })` calls it. */
+    attach(connection: Connection): void
+    /** R1. */
+    config(): Promise<AuthConfig>
+    /** R2: a session (the state is then `signedIn`), or a pending step (`pending`). */
+    signIn(name: string, password: string): Promise<SignedIn>
+    /**
+     * The state is `signingOut` at once; R4 starts in the background; the `onSignOut` listeners run, then the tokens and
+     * `lastUserId` go, and the state is `signedOut`. It resolves then, with no wait for the network; `result.server`
+     * tells whether R4 ended the session on the server.
+     */
+    signOut(): Promise<SignOutResult>
+    /** As `signOut()`, with R5: each session of the user ends (with `apiTokens`, also each API token). */
+    signOutAll(options?: { apiTokens?: boolean }): Promise<SignOutResult>
+    /** R8: a new proof of the user (step-up). */
+    reauth(proof: ReauthProof): Promise<Proof>
+    /** R7: a new shown name. */
+    updateProfile(patch: { name: string }): Promise<UserView>
+    /** R9: the user's live sessions. */
+    listSessions(): Promise<SessionRow[]>
+    /** R10: ends one of the user's sessions. */
+    endSession(id: string): Promise<void>
+    /** R11: a page of the user's own events, newest first. */
+    events(page?: { before?: number; limit?: number }): Promise<EventPage>
+    /** The target of a live impersonation, or null (1c spec section 21). `user` stays the superuser. */
+    readonly impersonating: UserView | null
+    /**
+     * R33 (a superuser, signed in or proved again in the last minutes): the impersonation token goes in memory in front
+     * of the own session, and each connection of this auth object connects again as `user`. A connection with an
+     * offline queue stops: its queue is of the superuser. The routes of this object keep the own session.
+     */
+    impersonate(user: string): Promise<void>
+    /** R4 with the impersonation token; the connections go back to the own session, with no new sign-in. */
+    stopImpersonation(): Promise<void>
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function malformed(what: string): FerrobaseError {
+    return new FerrobaseError('invalid_message', `The server's answer has no valid ${what}`)
+}
+
+/** The session answer in `body`, checked for the fields that this module reads. */
+function sessionAnswerOf(body: unknown): SessionAnswer {
+    if (
+        !isObject(body) ||
+        typeof body.accessToken !== 'string' ||
+        typeof body.expiresAt !== 'number' ||
+        !(body.refreshToken === undefined || typeof body.refreshToken === 'string') ||
+        !isObject(body.user) ||
+        typeof body.user.id !== 'string' ||
+        !isObject(body.session) ||
+        typeof body.session.id !== 'string'
+    ) {
+        throw malformed('session answer')
+    }
+    // The fields that this module does not read are passed on as the server gave them.
+    return body as unknown as SessionAnswer
+}
+
+/**
+ * The session id (`sid`) in the payload of an access token, or null when the text is not a JWT with one. The client
+ * does not verify the token (the server does); it only reads whose session the token is.
+ */
+function sessionOfToken(token: string): string | null {
+    const payload = token.split('.')[1]
+    if (payload === undefined) return null
+    try {
+        const base64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+        const claims: unknown = JSON.parse(atob(base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')))
+        return isObject(claims) && typeof claims.sid === 'string' ? claims.sid : null
+    } catch {
+        return null
+    }
+}
+
+/** True for a host name of the local machine: plain `http:` is allowed only there (`auth.fetch`). */
+function isLoopback(hostname: string): boolean {
+    return hostname === 'localhost' || hostname === '[::1]' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
+}
+
+/** A failure of the network: `fetch` rejects with something that is not an answer of the server. */
+function isNetworkFailure(error: unknown): boolean {
+    return !(error instanceof FerrobaseError)
+}
+
+/** The answers of R3 that end the local session: the server holds no live session for the token. */
+const ENDED_CODES: ReadonlySet<string> = new Set(['invalid_refresh', 'user_disabled', 'session_ended'])
+
+export function createAuth(options: CreateAuthOptions): Auth {
+    const base = options.url.replace(/\/+$/, '')
+    const fetcher = options.fetch ?? ((input, init) => globalThis.fetch(input, init))
+    const storageTimeoutMs = options.storageTimeoutMs ?? STORAGE_TIMEOUT_MS
+    const storage = timedStorage(options.storage ?? memoryStorage(), storageTimeoutMs)
+    const plainStorage = timedStorage(options.plainStorage ?? localStorageOf() ?? memoryStorage(), storageTimeoutMs)
+    const store = createAuthStore()
+    const keys = keysOf(base)
+    const signOutListeners = new Set<() => void | Promise<void>>()
+    // The access token of the session, in memory only.
+    let access: { token: string; expiresAt: number } | null = null
+    // The connection whose `token` frame `accessToken()` may use.
+    let attached: Connection | null = null
+    let starting: Promise<void> | null = null
+    // A sign-in or a sign-out set `lastUserId` already: the read at the start must not write over it.
+    let lastUserSet = false
+    // Raised by each sign-in and sign-out: a refresh or a `token` frame answer that began before is dropped, so that it
+    // never signs a user in again after a sign-out, or mixes two users (review of Task 16).
+    let generation = 0
+    const signedOutKey = signedOutKeyOf(base)
+    const baseUrl = new URL(base)
+
+    const requestTimeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS
+    const route = (request: RouteRequest) => callRoute(fetcher, base, request, requestTimeoutMs)
+
+    // The read of `lastUserId` has ended (also with a failure).
+    let lastUserReadDone = false
+    // The id of the last user, read at once: an offline cold start has it before the first refresh answers.
+    const lastUserRead = (async () => {
+        try {
+            const id = await plainStorage.get(keys.user)
+            if (!lastUserSet && id !== null) {
+                store.update({ lastUserId: id })
+            }
+        } finally {
+            lastUserReadDone = true
+        }
+    })()
+    const queueUserNow = () => store.fields.user?.id ?? store.fields.lastUserId
+
+    // The "signed out" mark in memory: set by each sign-out, also when the store cannot keep it (review of Task 18).
+    let markedSignedOut = false
+
+    // The writes of the stores run one at a time, in the order of the calls: a write of a sign-out that comes after a
+    // write of a refresh lands after it, and a held write never lets a later one pass it (review of Task 18).
+    let storeChain: Promise<unknown> = Promise.resolve()
+    function inOrder<T>(write: () => Promise<T>): Promise<T> {
+        const run = storeChain.then(write, write)
+        storeChain = run.catch(() => undefined)
+        return run
+    }
+
+    // Keeps a session answer of the generation `began`: the refresh token (when the body has one) in `storage` and the
+    // user in `plainStorage`, then the access token in memory and the state. The generation is checked before the
+    // writes, after each write, and before the state: a sign-out or a sign-in that came while the store wrote takes the
+    // answer back (the refresh token is removed again), so that it never signs a user in after a sign-out (review of
+    // Task 18). False when the answer was dropped.
+    async function accept(answer: SessionAnswer, began: number): Promise<boolean> {
+        const kept = await inOrder(async () => {
+            if (began !== generation) return false
+            if (answer.refreshToken !== undefined) {
+                await storage.set(keys.refresh, answer.refreshToken)
+                if (began !== generation) {
+                    await storage.set(keys.refresh, null)
+                    return false
+                }
+            }
+            lastUserSet = true
+            await plainStorage.set(keys.user, answer.user.id)
+            return began === generation
+        })
+        if (!kept || began !== generation) return false
+        access = { token: answer.accessToken, expiresAt: answer.expiresAt }
+        store.update({ state: 'signedIn', user: answer.user, session: answer.session, pending: null, lastUserId: answer.user.id })
+        return true
+    }
+
+    // The session is gone on the server: `signedOut`, with `lastUserId` kept and no listener (ruling R-d). The state
+    // changes first; a store that cannot remove the token is reported.
+    async function ended(): Promise<void> {
+        access = null
+        acting.drop()
+        store.update({ state: 'signedOut', user: null, session: null, pending: null })
+        await inOrder(() => storage.set(keys.refresh, null)).catch((error: unknown) => globalThis.reportError?.(error))
+    }
+
+    // R3, one at a time. A request that loses its answer (the network) is sent one time more with the same token: the
+    // grace time of the server gives the same pair (plan Correction 13). Null when the session is gone.
+    // After a local sign-out no refresh runs until a new sign-in, also in a new process (review of Task 16): on web the
+    // cookie may still be live when R4 failed.
+    const refresh = shared(() =>
+        underRefreshLock(async () => {
+            const began = generation
+            if (markedSignedOut || (await plainStorage.get(signedOutKey)) !== null) {
+                if (began === generation && store.fields.state !== 'signedOut') await ended()
+                return null
+            }
+            const token = await storage.get(keys.refresh)
+            const body = token === null ? {} : { refreshToken: token }
+            let answer: unknown
+            try {
+                try {
+                    answer = await route({ method: 'POST', path: '/refresh', body })
+                } catch (error) {
+                    if (!isNetworkFailure(error)) throw error
+                    answer = await route({ method: 'POST', path: '/refresh', body })
+                }
+            } catch (error) {
+                if (error instanceof FerrobaseError && ENDED_CODES.has(error.code)) {
+                    if (began === generation) await ended()
+                    return null
+                }
+                throw error
+            }
+            const session = sessionAnswerOf(answer)
+            // A sign-in or a sign-out that came while the request ran, or while the store wrote, drops the answer: it is
+            // of the session before it.
+            return (await accept(session, began)) ? session.accessToken : null
+        })
+    )
+
+    // A new access token, never the one in memory: the `token` frame while a socket is open, else R3. One at a time. The
+    // answer of the frame is taken only when its token is of the current session (review of Task 16).
+    const renewShared = shared(async (): Promise<string | null> => {
+        const connection = attached
+        if (store.fields.state === 'signedIn' && connection !== null && connection.status() === 'open' && connection.requestToken !== undefined) {
+            const began = generation
+            try {
+                const answer = await connection.requestToken()
+                const session = store.fields.session
+                if (began === generation && session !== null && sessionOfToken(answer.token) === session.id) {
+                    access = answer
+                    return answer.token
+                }
+            } catch {
+                // The socket closed, or the session cannot use the frame: a refresh decides.
+            }
+        }
+        return refresh()
+    })
+
+    // A call gets a token of the session in which it began, or null: after a sign-in of another user or a sign-out while
+    // it waited (also for a renewal that another call began), the token would be of another session (review of Task 17).
+    async function renew(): Promise<string | null> {
+        const began = generation
+        const token = await renewShared()
+        return began === generation ? token : null
+    }
+
+    // No token is given while no user is signed in, also from the first step of a sign-out (review of Task 17).
+    const givesNoToken = (state: AuthState) => state === 'signedOut' || state === 'pending' || state === 'signingOut'
+
+    // A failure of a renewal after a sign-out or a sign-in that came while it ran is of the session before: the caller
+    // gets null, as for any call after a sign-out, and not the error of a store (review of Task 19).
+    async function accessToken(): Promise<string | null> {
+        if (givesNoToken(store.fields.state)) {
+            return null
+        }
+        const began = generation
+        try {
+            return liveToken() ?? (await renew())
+        } catch (error) {
+            if (began !== generation) return null
+            throw error
+        }
+    }
+
+    // The access token in memory while it is valid for ACCESS_TOKEN_MARGIN_MS more, else null.
+    function liveToken(): string | null {
+        return access !== null && access.expiresAt - Date.now() >= ACCESS_TOKEN_MARGIN_MS ? access.token : null
+    }
+
+    // A call of a bearer route; after `token_expired`, one more with a new token.
+    async function authed(request: RouteRequest): Promise<unknown> {
+        const token = await accessToken()
+        if (token === null) {
+            throw new FerrobaseError('signed_out', 'No user is signed in')
+        }
+        try {
+            return await route({ ...request, bearer: token })
+        } catch (error) {
+            if (!(error instanceof FerrobaseError) || error.code !== 'token_expired') throw error
+            const next = await renew()
+            if (next === null) throw error
+            return route({ ...request, bearer: next })
+        }
+    }
+
+    // The impersonation in front of the own session (1c spec section 25): its token is for the connections only.
+    const acting = impersonation({ authed, route, generation: () => generation, store })
+
+    // Each `onSignOut` listener, in order. A listener that is added while the others run runs too: every listener sees
+    // the end (review of Task 17).
+    async function runSignOutListeners(): Promise<void> {
+        const failures: unknown[] = []
+        const ran = new Set<() => void | Promise<void>>()
+        for (;;) {
+            const next = [...signOutListeners].find((listener) => !ran.has(listener))
+            if (next === undefined) break
+            ran.add(next)
+            try {
+                await next()
+            } catch (error) {
+                failures.push(error)
+            }
+        }
+        if (failures.length > 0) {
+            // The sign-out goes on: the tokens must go also when the queue could not delete its store.
+            globalThis.reportError?.(failures[0])
+        }
+    }
+
+    // A sign-out (review of Task 17). The first step sets `signingOut`: from then no token is given and a new `connect`
+    // is refused, and the raised generation drops each refresh and each `token` frame answer in flight. The server call
+    // (it reads its tokens itself) runs in the background; the local part never waits for the network or for a store
+    // (review of Task 18): the memory and the mark in memory first, then the listeners (the queue of the user goes,
+    // ruling R-d), then `signedOut`. The stores are written after it, in order after each earlier write: the mark that
+    // keeps the next start from a silent sign-in, the refresh token, and `lastUserId`. The result's `server` and
+    // `storage` give the answers when they come.
+    async function signedOut(serverCall: () => Promise<unknown>): Promise<SignOutResult> {
+        generation += 1
+        access = null
+        // The server ends the impersonation with the own session (R4, R5): here it ends at once.
+        acting.drop()
+        markedSignedOut = true
+        lastUserSet = true
+        store.update({ state: 'signingOut' })
+        const server = serverCall().then(
+            (): ServerSignOut => ({ serverEnded: true, error: null }),
+            (error: unknown): ServerSignOut => ({
+                serverEnded: false,
+                error:
+                    error instanceof FerrobaseError
+                        ? error
+                        : new FerrobaseError('offline', `The server could not be asked to end the session: ${error instanceof Error ? error.message : String(error)}`),
+            })
+        )
+        try {
+            await runSignOutListeners()
+        } finally {
+            generation += 1
+            store.update({ state: 'signedOut', user: null, session: null, pending: null, lastUserId: null })
+        }
+        return { server, storage: inOrder(writeSignedOut) }
+    }
+
+    // The writes of a sign-out to the stores. Each step runs also when one before it failed; the first failure is the
+    // result's error. A mark that the store did not keep stays in memory only.
+    async function writeSignedOut(): Promise<LocalSignOut> {
+        const failures: unknown[] = []
+        const step = async (write: () => Promise<void>) => {
+            try {
+                await write()
+                return true
+            } catch (error) {
+                failures.push(error)
+                return false
+            }
+        }
+        const marked = await step(() => plainStorage.set(signedOutKey, '1'))
+        await step(() => storage.set(keys.refresh, null))
+        await step(() => plainStorage.set(keys.user, null))
+        const first = failures[0]
+        if (first === undefined) return { stored: true, error: null, markInMemoryOnly: false }
+        const message = `A store failed at the sign-out: ${first instanceof Error ? first.message : String(first)}`
+        return { stored: false, error: first instanceof FerrobaseError ? first : new FerrobaseError('storage', message), markInMemoryOnly: !marked }
+    }
+
+    // An access token for R5 of a sign-out, from R3 with `token` (or the cookie). Not kept: the sign-out drops the session.
+    // The stored refresh token, for the server call of a sign-out. A store that fails makes the call fail with `storage`,
+    // which the result's `server` reports (review of Task 18).
+    function readRefresh(): Promise<string | null> {
+        const read = storage.get(keys.refresh).catch((error: unknown) => {
+            throw new FerrobaseError('storage', `The refresh token cannot be read: ${error instanceof Error ? error.message : String(error)}`)
+        })
+        // The server call awaits it; until then a failure is not an unhandled rejection.
+        read.catch(() => undefined)
+        return read
+    }
+
+    async function bearerForSignOut(token: string | null): Promise<string> {
+        return sessionAnswerOf(await route({ method: 'POST', path: '/refresh', body: token === null ? {} : { refreshToken: token } })).accessToken
+    }
+
+    // Keeps the answer of a route that signs a user in (R2, R20, R21; a request that began at the generation `began`):
+    // a pending step, or a session. A sign-out (or another sign-in) that came while the request ran wins: the answer is
+    // dropped (review of Task 18).
+    async function signedInWith(answer: unknown, began: number): Promise<SignedIn> {
+        const dropped = () => new FerrobaseError('signed_out', 'A sign-out or another sign-in came while the sign-in ran')
+        if (began !== generation) throw dropped()
+        if (isObject(answer) && isObject(answer.pending)) {
+            const pending = answer.pending as unknown as PendingAnswer
+            store.update({ state: 'pending', pending })
+            return { pending }
+        }
+        const session = sessionAnswerOf(answer)
+        // A refresh or a `token` frame answer of the session before this one is dropped.
+        generation += 1
+        const mine = generation
+        await inOrder(async () => {
+            if (mine === generation) await plainStorage.set(signedOutKey, null)
+        })
+        if (mine !== generation) throw dropped()
+        markedSignedOut = false
+        if (!(await accept(session, mine))) throw dropped()
+        return { session }
+    }
+
+    const context = { route, authed, signedInWith, generation: () => generation }
+    const helpers = accountHelpers(context)
+    const mfa = mfaHelpers({
+        ...context,
+        pending: () => (store.fields.state === 'pending' ? store.fields.pending : null),
+        // The step ended on the server: the user starts again at the first factor (1c spec section 19.1). A newer
+        // sign-in that came while the request ran keeps its own state.
+        pendingEnded(step) {
+            if (store.fields.pending === step) store.update({ state: 'signedOut', pending: null })
+        },
+    })
+
+    const made: Auth = {
+        get state() {
+            return store.fields.state
+        },
+        get user() {
+            return store.fields.user
+        },
+        get session() {
+            return store.fields.session
+        },
+        get pending() {
+            return store.fields.pending
+        },
+        get lastUserId() {
+            return store.fields.lastUserId
+        },
+        get impersonating() {
+            return store.fields.impersonating
+        },
+        impersonate: (user) => acting.impersonate(user),
+        stopImpersonation: () => acting.stopImpersonation(),
+        subscribe: (listener) => store.subscribe(listener),
+        onSignOut(listener) {
+            signOutListeners.add(listener)
+            return () => {
+                signOutListeners.delete(listener)
+            }
+        },
+        start() {
+            starting ??= (async () => {
+                await lastUserRead
+                // Nothing to refresh with: no stored token (native, a script), and no user of an earlier session in this
+                // store (web: no cookie of ours is likely). R3 would answer `invalid_refresh` (a 401, which a browser
+                // reports as a console error), so the state is `signedOut` with no request.
+                if (store.fields.lastUserId === null && (await storage.get(keys.refresh)) === null) {
+                    if (store.fields.state === 'unknown') store.update({ state: 'signedOut' })
+                    return
+                }
+                try {
+                    await refresh()
+                } catch (error) {
+                    // Offline: the state stays `unknown`, and a later call tries again.
+                    starting = null
+                    if (!isNetworkFailure(error)) throw error
+                }
+            })()
+            return starting
+        },
+        accessToken,
+        async fetch(input, init) {
+            const url = input.startsWith('/') ? `${base}${input}` : input
+            // The bearer goes only to the server's own origin, and over plain http only to the local machine.
+            let target: URL
+            try {
+                target = new URL(url)
+            } catch {
+                throw new FerrobaseError('invalid_request', 'auth.fetch needs a path or an absolute URL')
+            }
+            if (target.origin !== baseUrl.origin) {
+                throw new FerrobaseError('not_allowed', `auth.fetch sends the bearer only to ${baseUrl.origin}`)
+            }
+            if (baseUrl.protocol !== 'https:' && !isLoopback(baseUrl.hostname)) {
+                throw new FerrobaseError('not_allowed', 'auth.fetch sends the bearer over plain http only to the local machine')
+            }
+            const send = (token: string) => {
+                const headers = new Headers(init?.headers)
+                headers.set('authorization', `Bearer ${token}`)
+                return fetcher(url, { ...init, headers })
+            }
+            const token = await accessToken()
+            if (token === null) {
+                throw new FerrobaseError('signed_out', 'No user is signed in')
+            }
+            const response = await send(token)
+            if (response.status !== 401 || (await errorCodeOf(response)) !== 'token_expired') {
+                return response
+            }
+            const next = await renew()
+            return next === null ? response : send(next)
+        },
+        attach(connection) {
+            attached = connection
+            connection.onClose?.(() => {
+                if (attached === connection) attached = null
+            })
+        },
+        async config() {
+            return (await route({ method: 'GET', path: '/config' })) as AuthConfig
+        },
+        async signIn(name, password) {
+            const began = generation
+            return signedInWith(await route({ method: 'POST', path: '/sign-in', body: { name, password } }), began)
+        },
+        ...helpers,
+        ...mfa,
+        ...providerHelpers({ ...context, base }),
+        admin: adminHelpers(authed),
+        async signOut() {
+            const bearer = access?.token
+            // The stored token is read with the server call, in the background: the local sign-out waits for no store
+            // (review of Task 18). The read starts now, before the sign-out's own writes.
+            const token = readRefresh()
+            return signedOut(async () => {
+                const refreshToken = await token
+                return route({ method: 'POST', path: '/sign-out', body: refreshToken === null ? {} : { refreshToken }, ...(bearer === undefined ? {} : { bearer }) })
+            })
+        },
+        async signOutAll(options = {}) {
+            // The tokens come first, from memory and the store: the local sign-out waits for no request and no store.
+            // With no live access token, the background call gets one with R3 before R5.
+            const live = liveToken()
+            const token = readRefresh()
+            return signedOut(async () => {
+                const bearer = live ?? (await bearerForSignOut(await token))
+                return route({ method: 'POST', path: '/sign-out-all', body: { apiTokens: options.apiTokens === true }, bearer })
+            })
+        },
+        async reauth(proof) {
+            return (await authed({ method: 'POST', path: '/reauth', body: proof })) as Proof
+        },
+        async updateProfile(patch) {
+            const answer = await authed({ method: 'PATCH', path: '/me', body: { name: patch.name } })
+            if (!isObject(answer) || !isObject(answer.user)) throw malformed('user')
+            const user = answer.user as unknown as UserView
+            store.update({ user })
+            return user
+        },
+        async listSessions() {
+            const answer = await authed({ method: 'GET', path: '/sessions' })
+            if (!isObject(answer) || !Array.isArray(answer.sessions)) throw malformed('session list')
+            return answer.sessions as SessionRow[]
+        },
+        async endSession(id) {
+            await authed({ method: 'DELETE', path: `/sessions/${encodeURIComponent(id)}` })
+        },
+        async events(page = {}) {
+            const query = new URLSearchParams()
+            if (page.before !== undefined) query.set('before', String(page.before))
+            if (page.limit !== undefined) query.set('limit', String(page.limit))
+            const text = query.toString()
+            return (await authed({ method: 'GET', path: text === '' ? '/events' : `/events?${text}` })) as EventPage
+        },
+    }
+
+    setAuthLink(made, {
+        tokenFor(reason: TokenReason) {
+            if (givesNoToken(store.fields.state)) {
+                return null
+            }
+            // A live impersonation goes in front of the own session. A refused impersonation token ends it here: the
+            // own session takes the next `hello`.
+            if (reason === 'refused') {
+                acting.drop()
+            } else {
+                const impersonating = acting.token()
+                if (impersonating !== null) return impersonating
+            }
+            // After a refused `hello` the token in memory is no good: a refresh makes a new one.
+            if (reason === 'refused') {
+                return refresh()
+            }
+            // A live token in memory comes at once, so that the socket opens at once.
+            return liveToken() ?? accessToken()
+        },
+        sessionEnded: ended,
+        onIdentityChange: (listener) => acting.onIdentityChange(listener),
+        impersonationEnded: () => acting.drop(),
+        queueUser() {
+            if (lastUserReadDone) {
+                return queueUserNow()
+            }
+            // A failed read leaves the user that a sign-in gave, if any; `start()` reports the failure.
+            return lastUserRead.then(queueUserNow, queueUserNow)
+        },
+    })
+    return made
+}

@@ -167,7 +167,7 @@ mod tests {
             .fmt_fields(LogFields)
             .with_max_level(tracing::Level::DEBUG)
             .finish();
-        tracing::subscriber::with_default(subscriber, work);
+        crate::test_log::scoped(subscriber, work);
         String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
     }
 
@@ -201,7 +201,7 @@ mod tests {
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt().json().with_writer(buffer.clone()).finish();
         let message = "ok request_id=FORGED\nnext";
-        tracing::subscriber::with_default(subscriber, || tracing::info!(target: "ferrobase::server_code", context = "ctx", message));
+        crate::test_log::scoped(subscriber, || tracing::info!(target: "ferrobase::server_code", context = "ctx", message));
         let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
         let line: serde_json::Value = serde_json::from_str(&text).unwrap();

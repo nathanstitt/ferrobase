@@ -454,7 +454,8 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 /// The steps: the schemas, the server code, the web app.
 async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
-    let app = App::load(&args.app).await.map_err(|e| failure_of(&e, "app_invalid"))?;
+    // A build checks the schemas and writes no schema version; the manager roles are a setting of `serve`.
+    let app = App::load(&args.app, &[]).await.map_err(|e| failure_of(&e, "app_invalid"))?;
     // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).

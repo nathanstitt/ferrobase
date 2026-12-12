@@ -6,11 +6,11 @@ Ferrobase is a server framework for apps that run on web and native from one cod
 
 This repository holds a thin slice of the design. It has one example app that runs from end to end on macOS, Linux x64 and Linux arm64.
 
-The slice has NO authentication. The client sends a user id. The server accepts that id when the user is in the table `users`; it does not verify that the client is that user. The server starts only with the flag `--insecure-dev-auth`. Use it on a development machine only. Do not use it in production.
+Each client signs in. The `hello` of a socket carries an access token (or an API token); the server checks it and takes the user and the role from it. A `hello` with no token is refused. `ferrobase auth create-user` makes a user, also while a server runs (through the control socket of the data directory), and `ferrobase auth token --user <id or email>` gives an access token for a script.
 
-`--dev-user <id>` adds the user `<id>` to `users` at start when it is not there. The id is a ULID (see "Ids"); the server does not start with another text. Give it once for each user. Without it, a fresh data directory has no users, and the server refuses each client with `unknown_user`.
+A user with TOTP who sends 10 wrong second-factor codes in 15 minutes is locked until that window ends: each sign-in of that user is refused with `rate_limited`, also with the right password, so the answer never shows whether a password is right. To get out: reset the password by mail (`/password/reset/request`, then `/password/reset/confirm`; this ends each session, so a person who has the old password stops guessing) and sign in when the window ends; or ask a manager for an MFA reset, or run `ferrobase auth reset-mfa --user <id or email>`, which removes the enrolment and the lock at once.
 
-Each user has a role. A rule reads it as `user.role`. `--dev-user <id>:<role>` creates the user with that role, or sets the role of an existing user (for example `--dev-user 06361726F6C000000000000000:admin`). `--dev-user <id>` gives a new user the role `member` and does not change the role of an existing user. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. The server reads the role when a client connects; a client that is connected keeps that role until it connects again.
+Each user has a role. A rule reads it as `user.role`. `create-user --role <role>` sets it, and `ferrobase auth set-role` changes it. A role matches `[a-z][a-z0-9_]*` and has at most 32 characters. The server reads the role when a client connects; a change of the role closes the user's sockets with 4004, and the client connects again with the new role.
 
 The internal tables have no upgrade path between versions of the slice. The server refuses to start on a data directory whose internal tables have an older shape, and the error names the table and the missing column (for example `_tombstones` has no column "version"). Make a new data directory.
 
@@ -19,18 +19,21 @@ The internal tables have no upgrade path between versions of the slice. The serv
 <!-- test: quick-start-serve -->
 ```bash
 (cd example && pnpm install)
-cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --insecure-dev-auth --dev-user 0616C696365000000000000000 --dev-user 0626F620000000000000000000 --dev-user 06361726F6C000000000000000:admin
+printf '%s\n' 'alice example password 1' | cargo run --release -p ferrobase -- auth create-user --data /tmp/ferrobase-data --app example --public-url http://localhost:4200 --id 0616C696365000000000000000 --email alice@example.test --role member --name Alice --password-stdin
+printf '%s\n' 'bob example password 22' | cargo run --release -p ferrobase -- auth create-user --data /tmp/ferrobase-data --app example --public-url http://localhost:4200 --id 0626F620000000000000000000 --email bob@example.test --role member --name Bob --password-stdin
+printf '%s\n' 'carol example password 333' | cargo run --release -p ferrobase -- auth create-user --data /tmp/ferrobase-data --app example --public-url http://localhost:4200 --id 06361726F6C000000000000000 --email carol@example.test --role admin --name Carol --password-stdin
+cargo run --release -p ferrobase -- serve --app example --data /tmp/ferrobase-data --port 4200 --public-url http://localhost:4200
 ```
 
-Run these commands in the root of the repository.
+Run these commands in the root of the repository. The `create-user` lines make the three users of `example/lib/users.ts` with their passwords, before the first `serve` (`e2e/start-server.sh` does the same). Make each user one time: a second run with the same values is success, and with other values an error.
 
-The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`. The page maps `?user=alice` to Alice's id; with no `user` in the URL, the page is Alice's.
+`serve` needs the public URL: the origin that users type, with no path (`--public-url`, or the variable `FERROBASE_HTTP_PUBLIC_URL`). A start without it stops. A browser or a React Native app at that origin may open a socket. Other start-time settings come from a flag (`--set <key>=<value>`), the process environment, the file `<data>/.env` (or `--env-file <path>`; mode 0600 or 0400, owned by the user of the server, one name only, outside the app directory), and the key `"ferrobase"` of the app's `package.json`, in that order. A secret that a container platform mounts as a file (a Kubernetes or Docker secret, a systemd credential) goes in through an environment variable, not through `.env`: such a mount is often a link or has another owner or mode.
 
-Open three browser windows:
+The three ids are the fixed ids of the example's users Alice, Bob and Carol (`example/lib/users.ts`); an app makes a real id with `newId()`.
 
-- http://127.0.0.1:4200/?user=alice
-- http://127.0.0.1:4200/?user=bob
-- http://127.0.0.1:4200/?user=carol
+The example page signs in with an email and a password (`example/app/sign-in.tsx`, through `@ferrobase/client/auth`). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store: on iOS readable only on this device after its first unlock (`AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`), on Android in the secure hardware (`SECURE_HARDWARE`) where the device has it, else at the best level of the device with one warning (`secureStorage({ onWarning })`). `auth.signOut()` resolves when the state is `signedOut`, also when the network or a store fails; its result has `server` (the server's answer) and `storage` (the writes of the stores; a failure is reported there, not thrown).
+
+Open http://127.0.0.1:4200/ in three browsers (or private windows: one browser keeps one session), and sign in as `alice@example.test`, `bob@example.test` and `carol@example.test`. The page keeps the session over a reload; "Sign out" ends it in each tab of that browser. The browser keeps the refresh token in an HttpOnly cookie that Chromium and Firefox accept on `http://localhost` and `http://127.0.0.1`; Safari needs TLS for it.
 
 A note that Alice adds appears on Bob's page. A private note stays hidden from Bob. A hook in `example/server/index.ts` trims each title. Carol is an admin: she can delete the notes of each user.
 
@@ -38,13 +41,42 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
+The data directory is for the user of the server only: the database holds password hashes, and the directory holds the master key file. `serve` and `ferrobase auth` make it with mode 0700, and each file and directory in it gets mode 0600 or 0700. When the directory exists and its mode lets the group or others in, the server sets the mode to 0700 and writes a `warn` line; it also removes the group and other bits of each file and directory in it that its user owns, but for `.env` and the key files: one of them that another user can read stops the start. When another user owns the directory, the server does not start (also when it runs as root): give the directory to the user of the server, with mode 0700. On macOS, an extended ACL on the directory, `db/` or a key file stops `serve` (remove it with `chmod -N`, or start with `--allow-acl`); `ferrobase auth` warns.
+
+While it runs, the server listens on the control socket `<data>/control.sock` (mode 0600), through which `ferrobase auth` reaches it. A socket path has a limit (104 bytes on macOS, 108 on Linux). When the path in the data directory is longer, the server binds the socket in a short private directory (mode 0700, owned by the user of the server): `~/Library/Caches/ferrobase/s` on macOS, `$XDG_RUNTIME_DIR/ferrobase` on Linux, else `/tmp/ferrobase-<uid>/`. The name is made from a hash of the data directory's canonical path, and the server writes the socket path to `<data>/control.sock.path`. `ferrobase auth` uses that file only when it names the socket of the same data directory. When no short directory can be used, the server runs with no control socket and writes the cause to `<data>/control.sock.refused`, which `ferrobase auth` shows. A clean stop removes the socket and the files.
+
+## Auth
+
+Part 1c built the auth of the server. The spec is `docs/specs/2026-12-10-auth-1c-design.md`; its section 12 lists each route.
+
+- **Sign-in methods:** a password (Argon2id), a code by mail (email OTP), and a provider: a generic OIDC issuer (Google, Microsoft with one tenant, Apple) or GitHub. A provider signs in only a user that has a link to it; a provider never makes a user, and an email claim never finds one.
+- **A second factor:** TOTP with 10 recovery codes. With the org setting `requireMfa` (`ferrobase auth settings set --data <data> requireMfa true`), a user with no enrolment must enrol at the next sign-in. A route that changes the account (a password, an email, MFA, API tokens, a link) needs a fresh proof (step-up).
+- **Sessions:** an access token of 10 minutes (EdDSA) and a refresh token that changes at each use. A reuse of an old refresh token ends the session. A disable, a delete, a password reset and a sign-out end sessions at once, and the server closes their sockets with 4003.
+- **Other paths:** invites (by a manager or `create-user --invite`), first-run setup with a one-time token that `serve` writes to stderr when no superuser exists, personal API tokens with scopes, and impersonation of a user by a superuser, with a record of each write.
+- **Settings:** a flag (`--set <key>=<value>`), the process environment (`auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`), `<data>/.env`, and `"ferrobase": {"auth": {…}}` in the app's `package.json`, in that order (spec section 24). A secret (the master key, a client secret of a provider) never comes from `package.json` or from a command-line argument.
+- **Keys:** the master key is in `<data>/secret.key`, or in `FERROBASE_SECRET_KEY`. `ferrobase auth rotate-key` adds a signing key; `ferrobase auth rotate-master-key` seals each wrapped value again while the server runs. For a lost master key, `ferrobase auth reset-secrets` on a stopped server makes new keys; it deletes each TOTP enrolment, recovery code and provider secret, and ends each session.
+
+The client module is `@ferrobase/client/auth`: `createAuth({ url, storage })` gives an `auth`, and `connect({ url, auth })` takes the token of each `hello` from it (`example/lib/auth.ts`). On the web, the server keeps the refresh token in the cookie `__Host-fb_refresh` (HttpOnly, Secure, SameSite=Strict). On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps it in the OS key store through `react-native-keychain`.
+
+**Safari and local web development.** WebKit refuses the `__Host-fb_refresh` cookie from `http://localhost` and from `http://127.0.0.1`, although the page is a secure context (fact B14 of `docs/plans/2026-12-10-auth-1c-facts.md`, with WebKit of Playwright on Linux). Chromium and Firefox keep it. So on Safari a session does not live through a reload on a plain HTTP server: local web development on Safari needs dev TLS. Real Safari was not checked; WebKit's result makes the same refusal likely. The browser tests run on Chromium only.
+
+The commands below run while the server of the quick start runs; they go through the control socket. `token` prints an access token for a script, `set-role` changes a role (the user's sockets close with 4004 and connect again), `end-sessions` ends each session of a user (the sockets close with 4003), and `events` prints the audit events, newest first.
+
+<!-- test: auth-commands -->
+```bash
+cargo run --release -p ferrobase -- auth token --data /tmp/ferrobase-data --user alice@example.test
+cargo run --release -p ferrobase -- auth set-role --data /tmp/ferrobase-data --user bob@example.test --role admin
+cargo run --release -p ferrobase -- auth end-sessions --data /tmp/ferrobase-data --user bob@example.test
+cargo run --release -p ferrobase -- auth events --data /tmp/ferrobase-data --limit 5
+```
+
 ## Develop: `ferrobase dev`
 
 ```bash
-./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --dev-user 0616C696365000000000000000
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev
 ```
 
-Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+The dev server has the auth of `serve`: make each user with `ferrobase auth create-user --data /tmp/ferrobase-dev …` (before the start, or while it runs, through the control socket of the dev server), or use the setup token that the dev server writes to stderr when no superuser exists. Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
 
 ### Flags
 
@@ -53,8 +85,9 @@ Then open http://127.0.0.1:8080/. The dev server watches the files of the app an
 | `--app <dir>` | The app directory. Required. |
 | `--data <dir>` | The data directory: the database (`<data>/db`) and the React Compiler cache (`<data>/cache`). Required. Nothing goes into `<data>/web`. |
 | `--port <n>` | The port on 127.0.0.1. 8080 by default; 0 is a free port. |
-| `--insecure-dev-auth` | Required, as for `serve`: the server accepts an unverified user id. |
-| `--dev-user <ID[:ROLE]>` | As for `serve`. Give it once for each user. |
+| `--public-url <url>` | As for `serve`. `http://127.0.0.1:<port>` by default. |
+| `--env-file <path>`, `--set <key>=<value>` | Start-time settings, as for `serve`. |
+| `--allow-acl` | As for `serve`. |
 | `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
 | `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
 
@@ -146,7 +179,7 @@ The dev server never writes a migration and never changes a table outside a migr
 
 ### Security
 
-The dev server gives the source text of the app to each client that can reach it, and it accepts an unverified user id. So:
+The dev server gives the source text of the app to each client that can reach it. So:
 
 1. It listens on 127.0.0.1 only. There is no flag for another address.
 2. Each request must have a `Host` of `localhost`, `127.0.0.1` or `[::1]` with the port of the server. Else 403.
@@ -434,7 +467,7 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 ## Serve a prebuilt build
 
 ```bash
-./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
+./target/release/ferrobase serve --app example --data ./data --port 8080 --public-url http://localhost:8080 --prebuilt dist-web
 ```
 
 `--prebuilt <dir>` serves the web app and loads the server bundle from a directory that `ferrobase build` made. The server builds nothing into it at start, so a start is fast and cannot fail on a web build. `--app` is still read, for the schemas and the migrations.
@@ -589,7 +622,7 @@ Result: a whole run is 28 steps and 246 checks (with the flows `sqlite` and `que
 A Ferrobase server gives each native app binary the JavaScript bundle that fits it, as a One.Updates update. The app runs the update that its server names: a newer one, an older one (a release rollback, another server), or the bundle in the binary. The design is `docs/specs/2026-12-07-build-5c-ota-design.md`.
 
 ```bash
-./target/release/ferrobase serve --app example --data data --insecure-dev-auth --native ios --native android
+./target/release/ferrobase serve --app example --data data --public-url http://localhost:8080 --native ios --native android
 ```
 
 ### The flags of `serve`
@@ -894,7 +927,7 @@ const notes = collection({
 })
 ```
 
-`inList` is true when a field equals one of the values:
+`inList` is true when a field equals one of the values. In a rule, the first argument can also be `user.id` or `user.role`: `inList(user.role, ['owner', 'admin'])`.
 
 <!-- test: readme-rules -->
 ```ts
@@ -1060,7 +1093,7 @@ The server refuses these forms. The message names the key:
 - `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`.
 - `null` in a list of `_in` or `_nin` (`a list cannot hold null: use "_is_null"`), and `null` as a value of `_on` (`a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value`).
 - A field with no operator: `{"a": {}}`.
-- `_in` and `_nin` under `_user`.
+- `_in` and `_nin` under `_user` in a filter. A rule accepts them: `{"_user": {"role": {"_in": ["owner", "admin"]}}}`.
 - A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
 - These names of Hasura, as "not supported": `_like`, `_nlike`, `_ilike`, `_nilike`, `_similar`, `_nsimilar`, `_regex`, `_nregex`, `_iregex`, `_niregex`, `_contains`, `_contained_in`, `_has_key`, `_has_keys_any`, `_has_keys_all`, `_ceq`, `_cne`, `_cgt`, `_clt`, `_cgte`, `_clte`.
 
@@ -1256,6 +1289,8 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 - `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too. If the delete fails, `signOut()` rejects with `queue_storage` (also reported to `onProtocolError`) and the store stays: call `signOut()` again to try the delete again.
 - `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
+- With `connect({ auth })` (`@ferrobase/client/auth`), `auth.signOut()` calls `connection.signOut()` of each connection of that `auth`, and closes a connection with no queue. A sign-in of another user stops each connection of the user before (`other_user`); connect again for the new user.
+- `auth.signOut()` always signs out on this device, and does not throw. Its result has `server`, a promise of `{ serverEnded, error }` that tells whether the server ended the session (R4), and `storage`, a promise of the result of the writes of the stores. When `serverEnded` is false (no network), the session can stay live on the server, and on web the refresh cookie with it, until a later sign-out succeeds or the session ends. The client keeps a local sign-out mark: the next `auth.start()` does not use the cookie until a new sign-in.
 
 ### The answers of the server
 
@@ -1687,7 +1722,7 @@ Limits that an app can see:
 
 - `invalid_expand` refuses the load (its `preload()` rejects). The causes: an unknown field or child collection; a field that is not a relation; a child field that does not point to the parent collection; a back-relation into another package, or from core into a package; a segment that names more than one relation (a name with `_via_` that can be read in two ways); a link field with a read rule; a back-relation over a field that is the first field of no index; more than 3 segments, more than 16 paths, a path over 256 bytes, or an empty path or segment. The message names the path and the segment (but not a path over 256 bytes).
 - `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID, an empty `values` in a `sub`, more than 10 000 values or 1 MiB of value text, a field that may not be a key). The client does not send a value that is not a ULID: it gives the load the same error itself. The message names the field or the limit, never a value.
-- An error of a key subscription shows in the `health` of the related collection, and the other values stay live. Only two codes are transient: for `storage` and `rate_limited` the client sends the values again (`storage` at most `STORAGE_RETRY_ATTEMPTS`, 5, times for one frame, each wait twice the one before; then the values are refused until the next `ready`), and the load waits (also through a closed socket: the values go again at the next `ready`). Every other code rejects the loads that wait on it: for example `invalid_keys`, `too_many_rows`, `forbidden`, `too_many_subscriptions`, `handler_failed`, `frame_too_large` (the client's own refusal of a frame of values that the server would not take), `offline` for a load that starts after `connection.close()`, and `unsupported_protocol` or `unknown_user` when the connection stops for good. When the app calls `close()` or `signOut()`, a load that waits (a key set, a plain subscription or an aggregate) ends with no rows and no error, so a mounted live query logs nothing. A refused value is sent again at the next `ready`; when it is answered, a new load of it resolves. A live query whose load rejected stays in the error state; `reload()` of the live query starts it again.
+- An error of a key subscription shows in the `health` of the related collection, and the other values stay live. Only two codes are transient: for `storage` and `rate_limited` the client sends the values again (`storage` at most `STORAGE_RETRY_ATTEMPTS`, 5, times for one frame, each wait twice the one before; then the values are refused until the next `ready`), and the load waits (also through a closed socket: the values go again at the next `ready`). Every other code rejects the loads that wait on it: for example `invalid_keys`, `too_many_rows`, `forbidden`, `too_many_subscriptions`, `handler_failed`, `frame_too_large` (the client's own refusal of a frame of values that the server would not take), `offline` for a load that starts after `connection.close()`, and `unsupported_protocol` or `signed_out` when the connection stops for good. When the app calls `close()` or `signOut()`, a load that waits (a key set, a plain subscription or an aggregate) ends with no rows and no error, so a mounted live query logs nothing. A refused value is sent again at the next `ready`; when it is answered, a new load of it resolves. A live query whose load rejected stays in the error state; `reload()` of the live query starts it again.
 - `unregistered_collection` (from the client, before anything is sent): a path goes through a collection that was not made with `createFerrobaseCollection` on this connection.
 - `too_many_rows`: the limits above. The error names its cause in `FerrobaseError.limit`: `answer` (the rows of one answer; the client splits the values, so only a value too large alone is refused), `subscription` (a key subscription on a dependent collection holds at most 10 000 rows in all its values) or `connection` (the 100 000 rows of the connection). For `subscription` and `connection` a split does not help: the values of that frame are refused at once, and go again once at the next `ready`. At the first answer, the load rejects. Later (when writes grow a set past its limits), the subscription ends and the rows stay; see "Sync errors".
 - A second `createFerrobaseCollection` of the same collection on one connection replaces the first, with a console warning. This keeps a module hot reload working.
@@ -2068,6 +2103,7 @@ A search collection (see "Search") follows the same rules. A live search that pa
 ```bash
 cargo test --workspace
 cargo build --release -p ferrobase
+cargo build --release -p ferrobase --features test-support --bin ferrobase-test
 ./target/release/ferrobase migrate check --app example
 (cd client && pnpm exec vitest run && pnpm exec tsc --noEmit)
 (cd example && pnpm exec tsc --noEmit)
@@ -2075,6 +2111,8 @@ cargo build --release -p ferrobase
 ```
 
 Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary.
+
+The client's auth tests also need `target/release/ferrobase-test`. It is a test binary: `serve` with the route `POST /api/auth/_test/clock`, which lets any client move the server's clock. Never run it in production. It writes a warning line to stderr at each start, and CI keeps it in its own artifact, apart from the artifact of `ferrobase`.
 
 The client's tests need Node 26 or later (`engines` in `client/package.json`): the tests of the SQL queue use Node's built-in SQLite, which prints a warning before Node 25, and on macOS the undici of Node 25 throws an uncaught `setTypeOfService EINVAL` when a test server restarts. On an older Node the test set-up stops at once with "the client needs Node 26 or later; this is Node X". With an older system Node, run the suite with a newer one through npx: `(cd client && npx -y node@26 node_modules/vitest/vitest.mjs run)`. Each client run (also on a Mac, and also a run of one test file) needs the release binary `target/release/ferrobase`: the test set-up runs it to make the migrations of the test packages. Build it first with `cargo build --release -p ferrobase`. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
 

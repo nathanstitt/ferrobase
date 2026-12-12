@@ -28,7 +28,7 @@ use std::{
     time::Instant,
 };
 
-use ferrobase_data::{PackageName, Schema};
+use ferrobase_data::{CollectionName, PackageName, Schema};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
@@ -37,6 +37,7 @@ use crate::{
     ddl::wanted_shape,
     file::{FileError, parse},
     read::{ShapeError, read_shape},
+    shape::ObjectKind,
 };
 
 const LEDGER: &str = "CREATE TABLE IF NOT EXISTS _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL, PRIMARY KEY (package, name)) STRICT";
@@ -884,8 +885,17 @@ fn package_of(schema: &Schema, table: &str) -> Option<PackageName> {
 /// # Errors
 ///
 /// [`ShapeCheckError::Mismatch`] with every difference, or a shape that cannot be read or made.
-pub fn check_shape(conn: &Connection, schema: &Schema) -> Result<(), ShapeCheckError> {
-    let current = read_shape(conn).map_err(ShapeCheckError::Read)?;
+///
+/// `skip_objects` names the core's private triggers (part 1c, ruling R-g: the auth crate makes them at each start, and
+/// no schema declares them). A trigger is skipped when its name is in the list and its table is the table of a core
+/// collection; the same name on a package's table is still a difference, so a package cannot use the list.
+pub fn check_shape(conn: &Connection, schema: &Schema, skip_objects: &[&str]) -> Result<(), ShapeCheckError> {
+    let mut current = read_shape(conn).map_err(ShapeCheckError::Read)?;
+    let core_tables: BTreeSet<String> =
+        schema.collections.keys().filter(|name| name.package().is_none_or(PackageName::is_core)).map(CollectionName::table).collect();
+    current.objects.retain(|object| {
+        !(object.kind == ObjectKind::Trigger && skip_objects.contains(&object.name.as_str()) && core_tables.contains(&object.table))
+    });
     let wanted = wanted_shape(schema).map_err(ShapeCheckError::Wanted)?;
     let differences = compare(&current, &wanted);
     if differences.is_empty() {

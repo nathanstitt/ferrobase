@@ -57,7 +57,7 @@ fn authors() -> CollectionName {
 }
 
 fn alice() -> User {
-    User { id: test_id("alice").into(), role: "member".into() }
+    ferrobase_data::test_user(test_id("alice"), "member")
 }
 
 fn user_json(user: &User) -> String {
@@ -193,7 +193,7 @@ impl Server {
         let (pool, db) = (self.pool.clone(), self.db.clone());
         on_thread(move || {
             let session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
-            let origin = Origin { request_id: "job-keys-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new() };
+            let origin = Origin { request_id: "job-keys-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new(), mark: None };
             db.write_keyed_with(&Authority::User(alice()), origin, None, ops, session)
         })
     }

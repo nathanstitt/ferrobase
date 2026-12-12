@@ -66,19 +66,7 @@ impl Capture {
     }
 
     fn start_at(level: Level) -> Self {
-        static INSTALLED: OnceLock<()> = OnceLock::new();
-        INSTALLED.get_or_init(|| {
-            // `sometimes` for each callsite: the filter asks the capture of the logging thread at each event, so no
-            // thread caches an answer that another thread's capture does not want.
-            let filter = DynFilterFn::new(|meta: &Metadata<'_>, _| wanted(meta)).with_callsite_filter(|_| Interest::sometimes());
-            let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(ThreadWriter).with_filter(filter);
-            if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer)).is_err() {
-                panic!("the test log capture needs the global tracing subscriber, and another one is installed");
-            }
-        });
-        // A thread that registered a callsite while the global subscriber was being installed can have cached
-        // "never" for it; a rebuild asks this thread's default, which is the global subscriber now.
-        tracing::callsite::rebuild_interest_cache();
+        install();
         let buffer = Buffer::default();
         let outer = CURRENT.with(|current| current.replace(Some(Live { buffer: Arc::clone(&buffer), level })));
         Self { buffer, outer, thread: std::thread::current().id() }
@@ -101,6 +89,39 @@ impl Drop for Capture {
         let outer = self.outer.take();
         CURRENT.with(|current| *current.borrow_mut() = outer);
     }
+}
+
+/// Installs the global subscriber of the captures, once for the process; it panics when another global subscriber is
+/// installed.
+fn install() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        // `sometimes` for each callsite: the filter asks the capture of the logging thread at each event, so no
+        // thread caches an answer that another thread's capture does not want.
+        let filter = DynFilterFn::new(|meta: &Metadata<'_>, _| wanted(meta)).with_callsite_filter(|_| Interest::sometimes());
+        let layer = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(ThreadWriter).with_filter(filter);
+        if tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer)).is_err() {
+            panic!("the test log capture needs the global tracing subscriber, and another one is installed");
+        }
+    });
+    // A thread that registered a callsite while the global subscriber was being installed can have cached
+    // "never" for it; a rebuild asks this thread's default, which is the global subscriber now.
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// Runs `work` with `subscriber` as the default of this thread: for a test that needs a subscriber of its own (the
+/// text format of the binary). A test must not call `tracing::subscriber::with_default` itself.
+///
+/// It installs the global subscriber of the captures first. A scoped subscriber that `tracing` registers while no
+/// global subscriber is installed makes the interest of each callsite "always" (each live dispatcher wants it). Then
+/// a thread whose default is the no-op dispatcher makes real spans, each with the id `Id(57005)`, and does not ask
+/// whether they are enabled. When a capture later installs the global subscriber, a span that such a thread holds
+/// (the bundle span of a Rolldown build) becomes the parent of a span of the global subscriber, whose registry panics:
+/// "tried to clone Id(57005), but no span exists". With the global subscriber first, it stays a live dispatcher whose
+/// interest is "sometimes", so no callsite is "always": the no-op dispatcher is asked, and makes no span.
+pub fn scoped<R>(subscriber: impl tracing::Subscriber + Send + Sync + 'static, work: impl FnOnce() -> R) -> R {
+    install();
+    tracing::subscriber::with_default(subscriber, work)
 }
 
 /// Runs `call` under a capture of this thread and gives its result and the text that it logged.

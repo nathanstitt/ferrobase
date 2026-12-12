@@ -3,8 +3,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{example_copy, exit_output, ferrobase, start_app};
-use ferrobase_sync::test_support::{Client, test_id};
+use common::{connect_as, example_copy, exit_output, ferrobase, start_app};
 use serde_json::{Value, json};
 
 fn text(path: &Path) -> &str {
@@ -20,8 +19,8 @@ fn stored_id(data: &Path) -> String {
 }
 
 /// Connects as `alice`, resuming `resume`, and returns the `session` and `resumed` of `ready`.
-async fn session_of(port: u16, resume: Option<&str>) -> (String, bool) {
-    let (_client, ready) = Client::connect_resuming(port, &test_id("alice"), resume).await;
+async fn session_of(port: u16, data: &Path, resume: Option<&str>) -> (String, bool) {
+    let (_client, ready) = connect_as(port, data, "alice", resume).await;
     (ready["session"].as_str().unwrap().to_string(), ready["resumed"].as_bool().unwrap())
 }
 
@@ -31,7 +30,7 @@ async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
     let data = tempfile::tempdir().unwrap();
     let (before, resumed) = {
         let server = start_app(app.path(), data.path());
-        let first = session_of(server.port(), None).await;
+        let first = session_of(server.port(), data.path(), None).await;
         assert!(!first.1);
         // While the server runs, the command is refused and changes nothing.
         let refused = exit_output(&mut ferrobase(&["data", "new-id", "--data", text(data.path())]));
@@ -45,7 +44,7 @@ async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
     // Control: a restart with the same id lets the client resume.
     {
         let server = start_app(app.path(), data.path());
-        assert_eq!(session_of(server.port(), Some(&before)).await, (before.clone(), true));
+        assert_eq!(session_of(server.port(), data.path(), Some(&before)).await, (before.clone(), true));
     }
     let output = ferrobase(&["data", "new-id", "--data", text(data.path())]).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
@@ -53,7 +52,7 @@ async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
     assert_ne!(old, new);
     assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("old id {old}\nnew id {new}\n"));
     let server = start_app(app.path(), data.path());
-    let (after, resumed) = session_of(server.port(), Some(&before)).await;
+    let (after, resumed) = session_of(server.port(), data.path(), Some(&before)).await;
     assert!(!resumed, "a session of the old id must not resume");
     assert_ne!(after, before);
 }

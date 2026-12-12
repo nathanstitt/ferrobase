@@ -75,7 +75,7 @@ fn docs() -> CollectionName {
 }
 
 fn user(name: &str, role: &str) -> User {
-    User { id: test_id(name).into(), role: role.into() }
+    ferrobase_data::test_user(test_id(name), role)
 }
 
 fn alice() -> User {

@@ -466,7 +466,7 @@ mod tests {
     }
 
     fn alice() -> User {
-        User { id: test_id("alice").into(), role: "member".into() }
+        crate::scalar::test_user(test_id("alice"), "member")
     }
 
     fn id_desc() -> Vec<OrderTerm> {
