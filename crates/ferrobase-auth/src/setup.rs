@@ -138,12 +138,15 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `not_found` after the first superuser; `rate_limited` while R21 is locked (class S); `invalid_token` (400);
-    /// `invalid_request`, `invalid_email`, `invalid_username`, `weak_password`, `busy`, `conflict`, `storage`.
+    /// `not_found` after the first superuser; `insecure_transport`; `rate_limited` while R21 is locked (class S);
+    /// `invalid_token` (400); `invalid_request`, `invalid_email`, `invalid_username`, `weak_password`, `busy`,
+    /// `conflict`, `storage`.
     pub async fn setup(&self, token: &str, args: SetupArgs, request: &Request<'_>) -> AuthResult<SignedIn> {
         if !self.blocking(Auth::setup_required).await? {
             return Err(not_found());
         }
+        // Before the superuser is written: a browser that cannot keep the cookie gets no session, so it makes no user.
+        self.secure_transport(request)?;
         self.throttle.check(LimitClass::S, &ThrottleKey::Server)?;
         if !self.setup.matches(token) {
             self.throttle.fail(LimitClass::S, &ThrottleKey::Server);

@@ -333,8 +333,10 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_token` (400), `invalid_request`, `weak_password`, `busy`, `user_disabled`, `storage`.
+    /// `insecure_transport`, `invalid_token` (400), `invalid_request`, `weak_password`, `busy`, `user_disabled`, `storage`.
     pub async fn invite_accept(&self, token: &str, name: &str, password: &str, request: &Request<'_>) -> AuthResult<SignedIn> {
+        // Before the token is used: a browser that cannot keep the cookie gets no session.
+        self.secure_transport(request)?;
         check_name(name)?;
         let row = mail_tokens::peek(self, MailTokenKind::Invite, token)?;
         let view = self.user_view(&row.user).map_err(|_| mail_tokens::invalid_token())?;

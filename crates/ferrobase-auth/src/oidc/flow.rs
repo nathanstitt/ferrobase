@@ -734,8 +734,8 @@ impl Auth {
     ///
     /// # Errors
     ///
-    /// `invalid_request`, `invalid_token`, `identity_not_linked`, `identity_in_use`, `user_disabled`, `forbidden`,
-    /// `invalid_code` (a second factor), `rate_limited`, `storage`.
+    /// `insecure_transport`, `invalid_request`, `invalid_token`, `identity_not_linked`, `identity_in_use`,
+    /// `user_disabled`, `forbidden`, `invalid_code` (a second factor), `rate_limited`, `storage`.
     pub async fn oauth_exchange(
         &self,
         caller: Option<&Caller>,
@@ -745,6 +745,11 @@ impl Auth {
         second: Option<SecondFactor<'_>>,
         request: &Request<'_>,
     ) -> AuthResult<Exchanged> {
+        // With no caller the flow ends in a session (`sign_in`, `invite`): a browser that cannot keep the cookie is
+        // refused before the code is used up.
+        if caller.is_none() {
+            self.secure_transport(request)?;
+        }
         let verifier_fits = (43..=128).contains(&client_verifier.len())
             && client_verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'));
         if !verifier_fits {

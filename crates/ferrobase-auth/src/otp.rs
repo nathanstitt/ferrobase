@@ -296,13 +296,7 @@ impl Auth {
         if !self.settings.otp_enabled {
             return Err(otp_off());
         }
-        if request.browser && !self.cookie_allowed() {
-            return Err(AuthError::new(
-                "insecure_transport",
-                403,
-                "a browser signs in only over https or on a local host; this server's public URL is plain http",
-            ));
-        }
+        self.secure_transport(request)?;
         let address_key = ThrottleKey::Address(limit_key(request.ip));
         self.throttle.check(LimitClass::A, &address_key)?;
         // The name counter of the row is checked before the match, as R2 checks it before the hash.

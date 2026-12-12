@@ -1,6 +1,12 @@
 //! The refresh cookie and its checks (spec 7.2, 11.1, 28 "CSRF and the cookie"): the cookie routes need an allowed
 //! origin, the cookie has each attribute, and a browser gets no cookie on plain HTTP.
-use ferrobase_auth::test_support::{HttpClient, Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth, TestUser};
+use data_encoding::BASE32_NOPAD;
+use ferrobase_auth::{
+    test_provider::{Browser, TestProvider, pkce},
+    test_support::{HttpClient, Reply, SettingsPatch, TEST_PUBLIC_URL, TestAuth, TestUser},
+    totp,
+};
+use ferrobase_data::{Clock as _, test_id};
 use serde_json::json;
 
 const SIGN_IN: &str = "/api/auth/sign-in";
@@ -102,4 +108,97 @@ async fn no_cookie_on_plain_http() {
         local.http().with_origin("http://localhost:8080").post(SIGN_IN, &json!({"name": user.email, "password": user.password})).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     assert!(reply.header("set-cookie").is_some_and(|line| line.starts_with("__Host-fb_refresh=fb_rt_")));
+    each_session_route_refuses_a_plain_http_browser(plain).await;
+}
+
+/// The refusal of a browser on a plain-HTTP public URL that is not local: 403 `insecure_transport`, and no cookie.
+fn refused_insecure(route: &str, reply: &Reply) {
+    let found = reply.json()["error"]["code"].as_str().unwrap_or_default().to_string();
+    assert_eq!((reply.status, found.as_str()), (403, "insecure_transport"), "{route} gave a browser a session over plain HTTP");
+    assert!(reply.header("set-cookie").is_none(), "{route}: {reply:?}");
+}
+
+/// The six digits of the TOTP code of `secret` one step after the server's time now (a step that no check used yet).
+fn fresh_totp(auth: &TestAuth, secret: &[u8]) -> String {
+    auth.clock().advance(std::time::Duration::from_secs(30));
+    let step = u64::try_from(auth.clock().now_ms().div_euclid(30_000)).expect("a step after 1970");
+    format!("{:06}", totp::code_at(secret, step))
+}
+
+/// The pending token of an answer of a first factor.
+fn pending_of(reply: &Reply) -> String {
+    assert_eq!(reply.status, 200, "{reply:?}");
+    reply.json()["pending"]["token"].as_str().unwrap_or_else(|| panic!("no pending step: {reply:?}")).to_string()
+}
+
+/// Final review of 1c, item 1: each other route that makes a session refuses a browser on a plain-HTTP public URL that
+/// is not local, as R2 does: R20, R21, R37, and the steps R24 and R26 that end a pending step. The refusal uses up
+/// nothing: the same token or code then works from a native app (the positive control of each row).
+async fn each_session_route_refuses_a_plain_http_browser(plain: &str) {
+    let patch = || {
+        SettingsPatch::default()
+            .set("http.publicUrl", plain)
+            .set("auth.roles", "owner,admin,member,guest")
+            .set("auth.managerRoles", "owner,admin")
+            .set("auth.firstRole", "owner")
+    };
+    // R21: the setup of the first superuser.
+    let fresh = TestAuth::start(patch()).await;
+    let token = fresh.setup_token().expect("a setup token while no superuser exists");
+    let body = json!({
+        "token": token,
+        "id": test_id("first"),
+        "email": "first@example.test",
+        "name": "First",
+        "password": "a long password of the first owner",
+    });
+    refused_insecure("R21", &fresh.http().with_origin(plain).post("/api/auth/setup", &body).await);
+    assert_eq!(fresh.http().post("/api/auth/setup", &body).await.status, 200, "R21 from a native app");
+    // R20: the accept of an invite.
+    let auth = TestAuth::start(patch().set("auth.urls.oauthReturn", &format!("{plain}/oauth#code={{token}}"))).await;
+    let root = auth.make_superuser().await;
+    let root_token = auth.sign_in(&root).await.access_token;
+    let invite = |id: &'static str| {
+        let body = json!({"id": test_id(id), "email": format!("{id}@example.test"), "role": "member"});
+        let client = auth.http().with_bearer(&root_token);
+        async move {
+            let made = client.post("/api/auth/admin/users", &body).await;
+            assert_eq!(made.status, 200, "{made:?}");
+            made.json()["invite"]["token"].as_str().expect("the invite token").to_string()
+        }
+    };
+    let accept = json!({"token": invite("zed").await, "name": "Zed", "password": "a long password of the invited user"});
+    refused_insecure("R20", &auth.http().with_origin(plain).post("/api/auth/invite/accept", &accept).await);
+    assert_eq!(auth.http().post("/api/auth/invite/accept", &accept).await.status, 200, "R20 from a native app");
+    // R37: the end of a provider flow (purpose `invite`).
+    let provider = TestProvider::start().await;
+    auth.use_test_provider(&provider);
+    auth.oidc_provider(&provider, "test").await;
+    provider.set_person("ivy", json!({}));
+    let (verifier, challenge) = pkce();
+    let start = json!({"provider": "test", "purpose": "invite", "clientChallenge": challenge, "inviteToken": invite("ivy").await});
+    let started = auth.http().post("/api/auth/oauth/start", &start).await;
+    assert_eq!(started.status, 200, "R34: {started:?}");
+    let back = Browser::new().follow(&auth, started.json()["url"].as_str().expect("the URL of R35")).await;
+    let exchange = json!({"code": back.get("code").expect("R36 gives a code"), "clientVerifier": verifier, "name": "Ivy"});
+    refused_insecure("R37", &auth.http().with_origin(plain).post("/api/auth/oauth/exchange", &exchange).await);
+    assert_eq!(auth.http().post("/api/auth/oauth/exchange", &exchange).await.status, 200, "R37 from a native app");
+    // R24: the second factor of a user with TOTP, after a native first factor.
+    let user = auth.make_user("member").await;
+    let secret = auth.enrol_totp(&user.id).await;
+    let pending = pending_of(&auth.http().post(SIGN_IN, &json!({"name": user.email, "password": user.password})).await);
+    let verify = json!({"pending": pending, "code": fresh_totp(&auth, secret.as_slice())});
+    refused_insecure("R24", &auth.http().with_origin(plain).post("/api/auth/mfa/verify", &verify).await);
+    assert_eq!(auth.http().post("/api/auth/mfa/verify", &verify).await.status, 200, "R24 from a native app");
+    // R26: the end of a forced enrolment.
+    let set = auth.control(&json!({"v": 1, "op": "settings.set", "args": {"key": "requireMfa", "value": true}})).await;
+    assert_eq!(set["ok"], true, "{set}");
+    let user = auth.make_user("member").await;
+    let pending = pending_of(&auth.http().post(SIGN_IN, &json!({"name": user.email, "password": user.password})).await);
+    let started = auth.http().post("/api/auth/mfa/enrol/start", &json!({"pending": pending})).await;
+    assert_eq!(started.status, 200, "R25: {started:?}");
+    let secret = BASE32_NOPAD.decode(started.json()["secret"].as_str().expect("a secret").as_bytes()).expect("base32");
+    let confirm = json!({"pending": pending, "code": fresh_totp(&auth, &secret)});
+    refused_insecure("R26", &auth.http().with_origin(plain).post("/api/auth/mfa/enrol/confirm", &confirm).await);
+    assert_eq!(auth.http().post("/api/auth/mfa/enrol/confirm", &confirm).await.status, 200, "R26 from a native app");
 }

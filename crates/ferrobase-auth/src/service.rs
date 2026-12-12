@@ -992,6 +992,24 @@ impl Auth {
         url.scheme() == "https" || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
     }
 
+    /// Refuses a browser when the refresh cookie cannot exist ([`Auth::cookie_allowed`]; spec 4, D2): such a browser gets
+    /// no session. [`Auth::prepare_session`] calls it for each session of a sign-in, so no route can miss it. A route
+    /// that runs a hash or uses up a one-time token calls it first too, so that the refusal costs and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `insecure_transport`.
+    pub(crate) fn secure_transport(&self, request: &Request<'_>) -> AuthResult<()> {
+        if request.browser && !self.cookie_allowed() {
+            return Err(AuthError::new(
+                "insecure_transport",
+                403,
+                "a browser signs in only over https or on a local host; this server's public URL is plain http",
+            ));
+        }
+        Ok(())
+    }
+
     /// R1: the config of a sign-in page.
     ///
     /// # Errors

@@ -771,12 +771,16 @@ impl Auth {
     }
 
     /// The id, the tokens and the row of a new session of `grant` (decision P12), for [`Prepared::insert`] in a
-    /// transaction of the caller.
+    /// transaction of the caller. Each session of a sign-in comes here first, so a browser that cannot keep the refresh
+    /// cookie gets none on any route ([`Auth::secure_transport`]); an impersonation session has no refresh token.
     ///
     /// # Errors
     ///
-    /// `storage` when the operating system gives no random bytes, or the service stopped.
+    /// `insecure_transport`; `storage` when the operating system gives no random bytes, or the service stopped.
     pub(crate) fn prepare_session(&self, grant: Grant, new: NewSession<'_>) -> AuthResult<Prepared> {
+        if grant != Grant::Impersonation {
+            self.secure_transport(new.request)?;
+        }
         let now = self.timer.now_ms();
         let id = BASE64URL_NOPAD.encode(&random::bytes::<16>()?);
         let family = Zeroizing::new(random::bytes::<FAMILY_KEY_BYTES>()?);
@@ -1107,13 +1111,7 @@ impl Auth {
     /// `insecure_transport`, `invalid_request` (a password of more than 256 bytes), `rate_limited`, `busy`,
     /// `invalid_credentials`, `user_disabled`, `storage`.
     pub async fn sign_in_password(&self, name: &str, password: &str, request: &Request<'_>) -> AuthResult<SignedIn> {
-        if request.browser && !self.cookie_allowed() {
-            return Err(AuthError::new(
-                "insecure_transport",
-                403,
-                "a browser signs in only over https or on a local host; this server's public URL is plain http",
-            ));
-        }
+        self.secure_transport(request)?;
         if password.len() > crate::password::MAX_PASSWORD_BYTES {
             return Err(AuthError::new("invalid_request", 400, "a password has at most 256 bytes"));
         }
