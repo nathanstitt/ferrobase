@@ -43,18 +43,23 @@ struct SessionRow {
     account: Option<(String, bool)>,
     /// The actor of an impersonation session (spec 21).
     actor: Option<String>,
+    /// True when the actor's row now is a superuser who is not disabled (final review of 1c, item 6).
+    actor_may_act: bool,
 }
 
-/// The session `id` and its user, with one read.
+/// The session `id`, its user and its actor, with one read.
 fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
     conn.query_row(
         "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, s.last_used_at, u.role, \
-         u.disabled, s.actor FROM _sessions s LEFT JOIN users u ON u.id = s.user WHERE s.id = ?1",
+         u.disabled, s.actor, a.superuser = 1 AND a.disabled = 0 FROM _sessions s LEFT JOIN users u ON u.id = s.user \
+         LEFT JOIN users a ON a.id = s.actor WHERE s.id = ?1",
         [id],
         |row| {
             let role: Option<String> = row.get(6)?;
             let disabled: Option<bool> = row.get(7)?;
+            let actor_may_act: Option<bool> = row.get(9)?;
             Ok(SessionRow {
+                actor_may_act: actor_may_act == Some(true),
                 user: row.get(0)?,
                 kind: row.get(1)?,
                 mfa: row.get(2)?,
@@ -188,8 +193,10 @@ impl Authenticator for AuthAuthenticator {
         // the 180 days of a user session. The idle limit moves with each use: the trim ends an idle session.
         let expires_at = Some(row.expires_at);
         // Each commit of an impersonation session writes its mark (spec 21). A row of that kind with no actor is not a
-        // session that R33 made: it is refused, so that no write of it goes unmarked.
+        // session that R33 made: it is refused, so that no write of it goes unmarked. An actor who is disabled or no
+        // superuser now ends it, also before the user-change worker ends the row.
         let mark = match (kind, row.actor) {
+            (SessionKind::Impersonation, Some(_)) if !row.actor_may_act => return Err(AuthRefusal::SessionEnded),
             (SessionKind::Impersonation, Some(actor)) => {
                 Some(CommitMark { session: claims.sid.clone(), actor: UserId::from(actor), user: UserId::from(claims.sub.clone()) })
             }
@@ -205,6 +212,21 @@ impl Authenticator for AuthAuthenticator {
             expires_at,
             mark,
         })
+    }
+
+    /// Spec 21: before each frame of an impersonation connection that reads or writes, the session must not have ended,
+    /// and its actor must be, by its row now, a superuser who is not disabled.
+    fn check_actor(&self, mark: &CommitMark) -> Result<(), AuthRefusal> {
+        let auth = &self.0;
+        if auth.is_ended(&mark.session) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let session = mark.session.clone();
+        let may = auth
+            .db
+            .auth_read(move |conn| crate::impersonation::actor_may_act(conn, &session))
+            .map_err(|error| AuthRefusal::of_read("the actor of the session cannot be read", &error))?;
+        if may { Ok(()) } else { Err(AuthRefusal::SessionEnded) }
     }
 
     /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user`. It is signed on the

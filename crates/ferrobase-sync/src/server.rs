@@ -2315,6 +2315,9 @@ impl Connection {
         if let Some(refusal) = self.scope_refusal(&message, keys_n) {
             return vec![refusal];
         }
+        if let Some(refusal) = self.actor_refusal(&message, keys_n).await {
+            return refusal;
+        }
         match message {
             ClientMessage::Hello { protocol, token, bundle_id, schema_version, resume } => {
                 let span = Span::current();
@@ -2577,6 +2580,38 @@ impl Connection {
             AuthRefusal::Storage(_) | AuthRefusal::Busy => None,
         };
         vec![error(code, message, id)]
+    }
+
+    /// The refusal of a frame of an impersonation connection whose actor may no longer act (1c spec section 21): before
+    /// each `sub`, `agg`, `keys` and `write` of such a connection the authenticator checks the session and the actor's
+    /// row now. A refusal is the `error` frame with the frame's id and the close of spec 9.3 (4003 for
+    /// `session_ended`); the frame does not run. `None` for each other connection and frame.
+    async fn actor_refusal(&mut self, message: &ClientMessage, keys_n: Option<u64>) -> Option<Vec<ServerMessage>> {
+        let id = match message {
+            ClientMessage::Sub { id, .. }
+            | ClientMessage::Agg { id, .. }
+            | ClientMessage::Write { id, .. }
+            | ClientMessage::Keys { sub: id, .. } => id.clone(),
+            ClientMessage::Hello { .. } | ClientMessage::Token { .. } | ClientMessage::Ping {} | ClientMessage::Unsub { .. } => {
+                return None;
+            }
+        };
+        let mark = self.session.as_ref()?.mark.clone()?;
+        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
+            return Some(vec![error("storage", "the server cannot check tokens", Some(id))]);
+        };
+        let refusal = match blocking(move || authenticator.check_actor(&mark)).await {
+            Ok(Ok(())) => return None,
+            Ok(Err(refusal)) => refusal,
+            Err(failure) => AuthRefusal::Storage(failure.to_string()),
+        };
+        let mut answer = self.refuse_auth(&refusal, Some(id));
+        for frame in &mut answer {
+            if let ServerMessage::Error { n, .. } = frame {
+                *n = keys_n;
+            }
+        }
+        Some(answer)
     }
 
     /// The refusal of a frame that the scopes of the connection's API token do not allow (1c spec section 9.2): a `sub`,

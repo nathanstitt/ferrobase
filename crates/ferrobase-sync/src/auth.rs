@@ -155,6 +155,16 @@ pub trait Authenticator: Send + Sync {
     ///
     /// The refusal: the session or the token ended.
     fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal>;
+
+    /// The check of an impersonation connection (1c spec section 21) before each of its frames that reads or writes:
+    /// `mark` is the mark of its identity. The default allows each frame.
+    ///
+    /// # Errors
+    ///
+    /// The refusal: the session ended, or its actor may no longer act (`session_ended`).
+    fn check_actor(&self, _mark: &CommitMark) -> Result<(), AuthRefusal> {
+        Ok(())
+    }
 }
 
 /// How a revoke reaches the sockets (spec 9.4; decision P2).

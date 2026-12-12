@@ -43,6 +43,21 @@ fn forbidden() -> AuthError {
     AuthError::new("forbidden", 403, "only a superuser can impersonate")
 }
 
+/// True when the actor of the impersonation session `session` is, by its row now, a superuser who is not disabled
+/// (spec 21; final review of 1c, item 6). Each request and each socket frame of the session's token reads it, so a
+/// disable of the actor or the loss of `superuser` stops the token at once, before the user-change worker ends the
+/// session.
+pub(crate) fn actor_may_act(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<bool> {
+    let may: Option<bool> = conn
+        .query_row(
+            "SELECT u.superuser = 1 AND u.disabled = 0 FROM _sessions s JOIN users u ON u.id = s.actor WHERE s.id = ?1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(may == Some(true))
+}
+
 /// What the write of R33 found.
 enum Outcome {
     Started(Box<crate::sessions::Prepared>, UserView, Ended),

@@ -653,12 +653,13 @@ impl Auth {
 
     /// The caller of a bearer token: an access token of this server whose session is not in the ended-session set.
     /// No database row is read (spec 9.4), but for one load of the signing keys when the token names a `kid` that the
-    /// server does not hold (spec 10; on a blocking thread). The kind of the caller is the `knd` claim. The use counts
-    /// for `last_used_at`, which the timer of 5 minutes writes (spec 8, D8).
+    /// server does not hold (spec 10; on a blocking thread), and the actor's row of an impersonation session (spec 21:
+    /// a disabled actor or one who is no superuser ends it at once). The kind of the caller is the `knd` claim. The use
+    /// counts for `last_used_at`, which the timer of 5 minutes writes (spec 8, D8).
     ///
     /// # Errors
     ///
-    /// `invalid_token` with no token or one that does not verify, `token_expired`, `session_ended`.
+    /// `invalid_token` with no token or one that does not verify, `token_expired`, `session_ended`, `storage`.
     pub async fn bearer(&self, token: Option<&str>) -> AuthResult<Caller> {
         let token = token.ok_or_else(|| AuthError::new("invalid_token", 401, "the route needs Authorization: Bearer <access token>"))?;
         // A text with the API token prefix is an API token (spec 22): its row is read, on a blocking thread.
@@ -678,9 +679,18 @@ impl Auth {
         if self.is_ended(&claims.sid) {
             return Err(refusal(&AuthRefusal::SessionEnded));
         }
-        self.note_use(&claims.sid, now);
-        // The kind of a session never changes, so the token carries it and no row is read (spec 7.1, 9.4).
+        // The kind of a session never changes, so the token carries it and no row of the session is read (spec 7.1, 9.4).
         let kind = if claims.knd == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+        if kind == SessionKind::Impersonation {
+            let session = claims.sid.clone();
+            let may = self
+                .blocking(move |auth| auth.db.auth_read(move |conn| crate::impersonation::actor_may_act(conn, &session)).map_err(storage))
+                .await?;
+            if !may {
+                return Err(refusal(&AuthRefusal::SessionEnded));
+            }
+        }
+        self.note_use(&claims.sid, now);
         Ok(Caller { user: UserId::from(claims.sub), session: claims.sid, kind, scopes: None })
     }
 
