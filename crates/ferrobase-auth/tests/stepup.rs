@@ -290,6 +290,67 @@ async fn a_recovery_code_opens_the_second_factor_lock() {
     assert!(open.json()["pending"]["token"].as_str().is_some(), "the lock is cleared: {open:?}");
 }
 
+/// R22 for `email`, and the `otpId` and the code of its mail.
+async fn otp_code(auth: &TestAuth, email: &str) -> (String, String) {
+    let reply = auth.http().post("/api/auth/otp/request", &json!({"email": email})).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let id = reply.json()["otpId"].as_str().expect("an otpId").to_string();
+    auth.auth().mails_settled().await;
+    let mails = auth.mails().await;
+    let mail = mails.iter().rev().find(|mail| mail.to == email && mail.kind == MailKind::Otp).expect("the OTP mail");
+    let code = mail.text.split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).expect("the code").to_string();
+    (id, code)
+}
+
+/// Spec 19.3 and 28 `step_up_with_otp`: a user with no password (a provider identity) signs in by OTP and proves again
+/// in R8 with an OTP code; a wrong code is `invalid_code` and makes no proof. A user with a password proves with the
+/// password: R8 with an OTP code is `invalid_code` for that user, and the code stays.
+#[tokio::test]
+async fn step_up_with_otp() {
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.otp.enabled", "true")).await;
+    let user = auth.make_user_with(ferrobase_auth::test_support::NewTestUser { password: None, ..Default::default() }).await;
+    let (id, now) = (user.id.clone(), auth.clock().now_ms());
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            tx.execute(
+                "INSERT INTO _oauth_identities (issuer, subject, provider, user, created_at) \
+                 VALUES ('https://issuer.example.test', 'subject-1', 'test', ?1, ?2)",
+                rusqlite::params![id, now],
+            )?;
+            Ok::<(), ferrobase_data::WriteError>(())
+        })
+        .expect("the identity");
+    let (otp_id, code) = otp_code(&auth, &user.email).await;
+    let signed = auth.http().post("/api/auth/otp/verify", &json!({"otpId": otp_id, "code": code})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
+    let mut session = Session { refresh: signed.json()["refreshToken"].as_str().expect("a refresh token").to_string() };
+    auth.clock().advance(11 * MINUTE);
+    let client = session.client(&auth).await;
+    let change = json!({"email": "moved.otp@example.test"});
+    assert_eq!(answer(&client.post("/api/auth/email/change/request", &change).await), (403, "reauth_required".to_string()));
+    let (otp_id, code) = otp_code(&auth, &user.email).await;
+    let wrong = client
+        .post(
+            "/api/auth/reauth",
+            &json!({"otpId": otp_id, "code": format!("{:06}", (code.parse::<u32>().expect("digits") + 1) % 1_000_000)}),
+        )
+        .await;
+    assert_eq!(answer(&wrong), (401, "invalid_code".to_string()), "{wrong:?}");
+    assert_eq!(answer(&client.post("/api/auth/email/change/request", &change).await), (403, "reauth_required".to_string()), "no proof");
+    let proved = client.post("/api/auth/reauth", &json!({"otpId": otp_id, "code": code})).await;
+    assert_eq!(proved.status, 200, "{proved:?}");
+    assert_eq!(client.post("/api/auth/email/change/request", &change).await.status, 202, "the proof of the OTP code");
+
+    let with_password = auth.make_user("member").await;
+    let mut other = Session::of(&auth, &with_password).await;
+    let other_client = other.client(&auth).await;
+    let (otp_id, code) = otp_code(&auth, &with_password.email).await;
+    let refused = other_client.post("/api/auth/reauth", &json!({"otpId": otp_id, "code": code})).await;
+    assert_eq!(answer(&refused), (401, "invalid_code".to_string()), "a user with a password proves with it");
+    let signed = auth.http().post("/api/auth/otp/verify", &json!({"otpId": otp_id, "code": code})).await;
+    assert_eq!(signed.status, 200, "the code stays for a sign-in: {signed:?}");
+}
+
 /// Spec 19.3 and 28: a refresh does not renew the proof. After 11 minutes and a refresh, a `step` route is
 /// `reauth_required`; the positive control: R8 then makes a proof and the route passes.
 #[tokio::test]

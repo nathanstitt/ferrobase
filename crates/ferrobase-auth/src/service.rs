@@ -306,6 +306,9 @@ pub struct Auth {
     /// The held step of the tests in R26: after the match and the hashes of the recovery codes, before the last write.
     #[cfg(feature = "test-support")]
     enrol_finish_hold: Mutex<Option<HeldStep>>,
+    /// The held step of the tests in R22: in its task after the answer, before the lookup.
+    #[cfg(feature = "test-support")]
+    otp_lookup_hold: Mutex<Option<HeldStep>>,
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
@@ -401,6 +404,8 @@ impl Auth {
             pending_write_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             enrol_finish_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            otp_lookup_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
@@ -640,6 +645,27 @@ impl Auth {
         #[cfg(feature = "test-support")]
         {
             let step = self.enrol_finish_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
+    }
+
+    /// Holds the next lookup of R22, in its task after the answer. The first value says that the task reached the
+    /// lookup; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_otp_lookup(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.otp_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the lookup of R22: it waits there when a test holds it.
+    pub(crate) fn otp_lookup_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let step = self.otp_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(step) = step {
                 step.wait();
             }

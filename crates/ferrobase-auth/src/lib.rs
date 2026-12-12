@@ -25,6 +25,7 @@ pub mod manage;
 pub mod mfa;
 pub mod names;
 pub mod ops;
+pub mod otp;
 pub mod password;
 pub mod random;
 pub mod recovery;

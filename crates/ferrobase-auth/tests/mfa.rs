@@ -198,17 +198,27 @@ async fn pending_is_not_a_session() {
     access_of(&verify(&auth, &json!({"pending": pending, "code": fresh_code(&auth, secret.as_slice())})).await);
 }
 
-/// Spec 19.1 and 28 `mfa_no_bypass`: a user with TOTP gets a pending step from the password and the invite paths, never
-/// a session; R3 with no session is refused; the reset flow gives no session and keeps the enrolment. (Tasks 27 and 33
-/// add OTP and the provider.)
+/// Spec 19.1 and 28 `mfa_no_bypass`: a user with TOTP gets a pending step from the password, OTP and invite paths,
+/// never a session; R3 with no session is refused; the reset flow gives no session and keeps the enrolment. (Task 33
+/// adds the provider.)
 #[tokio::test]
 async fn mfa_no_bypass() {
-    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.otp.enabled", "true")).await;
     let root = auth.make_superuser().await;
     let root_token = auth.sign_in(&root).await.access_token;
     let (user, _secret) = enrolled(&auth).await;
     let (_, purpose) = pending_of(&sign_in(&auth, &user).await);
     assert_eq!(purpose, "mfa_verify", "the password path");
+    let requested = auth.http().post("/api/auth/otp/request", &json!({"email": user.email})).await;
+    assert_eq!(requested.status, 200, "{requested:?}");
+    let otp_id = requested.json()["otpId"].as_str().expect("an otpId").to_string();
+    auth.auth().mails_settled().await;
+    let mails = auth.mails().await;
+    let text = &mails.iter().rev().find(|mail| mail.to == user.email && mail.kind == MailKind::Otp).expect("the OTP mail").text;
+    let code = text.split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).expect("the code").to_string();
+    let by_otp = auth.http().post("/api/auth/otp/verify", &json!({"otpId": otp_id, "code": code})).await;
+    let (_, purpose) = pending_of(&by_otp);
+    assert_eq!(purpose, "mfa_verify", "the OTP path");
     let refresh = auth.http().post("/api/auth/refresh", &json!({})).await;
     assert_eq!(refused(&refresh), (401, "invalid_refresh".to_string()));
 

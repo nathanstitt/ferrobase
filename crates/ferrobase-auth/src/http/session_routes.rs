@@ -125,11 +125,16 @@ async fn rename(
 /// The most bytes of a second-factor code in a body: a recovery code with spaces, or six digits.
 const CODE_BYTES: usize = 64;
 
-/// The body of R8: the password, and at most one of `totp` and `recoveryCode` (Task 27 adds the OTP factor).
+/// The body of R8: the password, or `otpId` and `code` (spec 19.3); and at most one of `totp` and `recoveryCode`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReauthBody {
-    password: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    otp_id: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
     #[serde(default)]
     totp: Option<String>,
     #[serde(default)]
@@ -144,8 +149,19 @@ async fn reauth(
     JsonBody(body): JsonBody<ReauthBody>,
 ) -> AuthResult<Response> {
     let caller = caller(&state, &bearer, "R8").await?;
-    let password = Zeroizing::new(body.password);
-    limit_text("password", &password, MAX_PASSWORD_BYTES)?;
+    let (password, otp_code) = (body.password.map(Zeroizing::new), body.code.map(Zeroizing::new));
+    let first = match (&password, &body.otp_id, &otp_code) {
+        (Some(password), None, None) => {
+            limit_text("password", password, MAX_PASSWORD_BYTES)?;
+            FirstFactor::Password(password)
+        }
+        (None, Some(otp_id), Some(code)) => {
+            limit_text("otpId", otp_id, CODE_BYTES)?;
+            limit_text("code", code, CODE_BYTES)?;
+            FirstFactor::Otp { otp_id, code }
+        }
+        _ => return Err(AuthError::new("invalid_request", 400, "the body has the password, or otpId and code")),
+    };
     let (totp, recovery) = (body.totp.map(Zeroizing::new), body.recovery_code.map(Zeroizing::new));
     let second = match (&totp, &recovery) {
         (None, None) => None,
@@ -159,7 +175,7 @@ async fn reauth(
         }
         (Some(_), Some(_)) => return Err(AuthError::new("invalid_request", 400, "the body has at most one of totp and recoveryCode")),
     };
-    let proof = ReauthProof { first: FirstFactor::Password(&password), second };
+    let proof = ReauthProof { first, second };
     let proved = state.auth.reauth(&caller, proof, &request_of(&client)).await?;
     Ok(Json(proved).into_response())
 }

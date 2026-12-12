@@ -473,6 +473,8 @@ async fn odd_inputs_get_a_code() {
         ("R19", "POST".to_string(), "/invite/inspect", RouteAuth::None, LimitClass::T),
         ("R20", "POST".to_string(), "/invite/accept", RouteAuth::None, LimitClass::T),
         ("R21", "POST".to_string(), "/setup", RouteAuth::None, LimitClass::S),
+        ("R22", "POST".to_string(), "/otp/request", RouteAuth::None, LimitClass::M),
+        ("R23", "POST".to_string(), "/otp/verify", RouteAuth::None, LimitClass::A),
         ("R39", "GET".to_string(), "/admin/users", RouteAuth::Manager, LimitClass::G),
         ("R40", "POST".to_string(), "/admin/users", RouteAuth::Manager, LimitClass::M),
         ("R41", "POST".to_string(), "/admin/users/{id}/invite", RouteAuth::Manager, LimitClass::M),
@@ -808,6 +810,7 @@ async fn odd_inputs_get_a_code() {
     invite_odd_inputs(&auth).await;
     mail_odd_inputs(&auth).await;
     mfa_odd_inputs(&auth).await;
+    otp_odd_inputs().await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -816,6 +819,48 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(body["id"], id.as_str());
     assert_eq!(body["bearer"], true);
     assert_eq!(body["storedAddress"], "127.0.0.0/24");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 27 (R22, R23), on a server of its own with OTP on, and
+/// the positive control: R22 and R23 with the code of the mail give a session.
+async fn otp_odd_inputs() {
+    let auth = TestAuth::start(SettingsPatch::default().set("auth.otp.enabled", "true")).await;
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let long = "h".repeat(10_000);
+    let id = "A".repeat(22);
+    let rows: Vec<(&str, &str, Value, (u16, &str))> = vec![
+        ("R22: a JSON array", "/api/auth/otp/request", json!(["a"]), (400, "invalid_request")),
+        ("R22: an email that is a number", "/api/auth/otp/request", json!({"email": 5}), (400, "invalid_request")),
+        ("R22: an email of 10 000 characters", "/api/auth/otp/request", json!({"email": long}), (400, "invalid_request")),
+        ("R22: an unknown field", "/api/auth/otp/request", json!({"email": "a@example.test", "hunter2": 1}), (400, "invalid_request")),
+        ("R22: no email", "/api/auth/otp/request", json!({}), (400, "invalid_request")),
+        ("R23: a JSON array", "/api/auth/otp/verify", json!(["a"]), (400, "invalid_request")),
+        ("R23: no code", "/api/auth/otp/verify", json!({"otpId": id}), (400, "invalid_request")),
+        ("R23: an otpId that is a number", "/api/auth/otp/verify", json!({"otpId": 5, "code": "123456"}), (400, "invalid_request")),
+        ("R23: an otpId of 10 000 characters", "/api/auth/otp/verify", json!({"otpId": long, "code": "123456"}), (400, "invalid_request")),
+        ("R23: a code of 10 000 characters", "/api/auth/otp/verify", json!({"otpId": id, "code": long}), (400, "invalid_request")),
+        ("R23: an unknown field", "/api/auth/otp/verify", json!({"otpId": id, "code": "1", "hunter2": 1}), (400, "invalid_request")),
+        ("R23: an unknown otpId", "/api/auth/otp/verify", json!({"otpId": id, "code": "123456"}), (401, "invalid_code")),
+        ("R23: a code that is no digits", "/api/auth/otp/verify", json!({"otpId": id, "code": "hunter"}), (401, "invalid_code")),
+    ];
+    for (what, path, body, (status, expected)) in rows {
+        let reply = auth.http().send("POST", path, Some("application/json"), json_body(body)).await;
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    let user = auth.make_user("member").await;
+    let requested = auth.http().post("/api/auth/otp/request", &json!({"email": user.email})).await;
+    assert_eq!(requested.status, 200, "{requested:?}");
+    let otp_id = requested.json()["otpId"].as_str().expect("an otpId").to_string();
+    auth.auth().mails_settled().await;
+    let mails = auth.mails().await;
+    let text = &mails.iter().rev().find(|mail| mail.to == user.email).expect("the OTP mail").text;
+    let code = text.split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).expect("the code").to_string();
+    let signed = auth.http().post("/api/auth/otp/verify", &json!({"otpId": otp_id, "code": code})).await;
+    assert_eq!(signed.status, 200, "{signed:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the routes of Task 21 (R19 to R21, R40 to R42), with a superuser's token

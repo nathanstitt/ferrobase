@@ -7,6 +7,7 @@ pub mod error;
 pub mod guard;
 pub mod invite_routes;
 pub mod mfa_routes;
+pub mod otp_routes;
 pub mod session_routes;
 
 use std::sync::Arc;
@@ -309,6 +310,26 @@ pub static ROUTES: &[RouteInfo] = &[
         step_up: StepUp::No,
     },
     RouteInfo {
+        id: "R22",
+        method: Method::POST,
+        path: "/otp/request",
+        auth: RouteAuth::None,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
+        id: "R23",
+        method: Method::POST,
+        path: "/otp/verify",
+        auth: RouteAuth::None,
+        limit: LimitClass::A,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+        step_up: StepUp::No,
+    },
+    RouteInfo {
         id: "R40",
         method: Method::POST,
         path: "/admin/users",
@@ -514,6 +535,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
         .merge(invite_routes::routes())
         .merge(account_routes::routes())
         .merge(mfa_routes::routes())
+        .merge(otp_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

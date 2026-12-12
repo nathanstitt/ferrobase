@@ -1,7 +1,7 @@
 //! Step-up (spec 19.3): R8 proves the user again, and a `step` route requires a proof of the last
 //! `auth.stepUpMinutes`. For a user with a complete TOTP enrolment, R8 needs the second factor too (a TOTP code or a
-//! recovery code); such a proof also sets the session's `mfa_at`, so R27 and R28 take it. Tasks 27 and 33 add the
-//! other first factors of R8.
+//! recovery code); such a proof also sets the session's `mfa_at`, so R27 and R28 take it. A user with no password
+//! proves with an OTP code while OTP is on (Task 27); Task 33 adds the provider flow.
 use std::fmt;
 
 use ferrobase_data::UserId;
@@ -16,6 +16,7 @@ use crate::{
     http::address::limit_key,
     mail::MailKind,
     mfa::{Proved, SecondFactor, SecondFactorCheck, check_second_factor},
+    otp::OtpCheck,
     password::{QueueKeys, Verified},
     recovery,
     secrets::{MacLabel, WrapLabel},
@@ -30,12 +31,20 @@ use crate::{
 pub enum FirstFactor<'a> {
     /// The password of the user.
     Password(&'a str),
+    /// A code of R22, for a user with no password while OTP is on (spec 19.3).
+    Otp {
+        /// The `otpId` of R22.
+        otp_id: &'a str,
+        /// The 6 digits of the mail.
+        code: &'a str,
+    },
 }
 
 impl fmt::Debug for FirstFactor<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Password(_) => "Password(..)",
+            Self::Otp { .. } => "Otp(..)",
         })
     }
 }
@@ -107,8 +116,9 @@ impl Auth {
         if caller.kind != SessionKind::User {
             return Err(not_allowed());
         }
-        let FirstFactor::Password(password) = proof.first;
-        if password.len() > crate::password::MAX_PASSWORD_BYTES {
+        if let FirstFactor::Password(password) = proof.first
+            && password.len() > crate::password::MAX_PASSWORD_BYTES
+        {
             return Err(AuthError::new("invalid_request", 400, "a password has at most 256 bytes"));
         }
         let user = caller.user.to_string();
@@ -136,12 +146,33 @@ impl Auth {
         let (address_key, name_key) = (ThrottleKey::Address(address), ThrottleKey::Name(name_hash));
         self.throttle.check(LimitClass::A, &address_key)?;
         self.throttle.check(LimitClass::A, &name_key)?;
-        let ticket = self.hasher.admit(&QueueKeys { name: Some(name_hash), address: Some(address) })?;
-        if !matches!(self.hasher.verify_with(ticket, password, phc.as_deref()).await?, Verified::Right { .. }) {
-            self.throttle.fail(LimitClass::A, &address_key);
-            self.throttle.fail(LimitClass::A, &name_key);
-            self.failed_first_factor(&user, "password", json!({"purpose": "reauth"}), source_of(request)).await;
-            return Err(invalid_credentials());
+        match proof.first {
+            FirstFactor::Password(password) => {
+                let ticket = self.hasher.admit(&QueueKeys { name: Some(name_hash), address: Some(address) })?;
+                if !matches!(self.hasher.verify_with(ticket, password, phc.as_deref()).await?, Verified::Right { .. }) {
+                    self.throttle.fail(LimitClass::A, &address_key);
+                    self.throttle.fail(LimitClass::A, &name_key);
+                    self.failed_first_factor(&user, "password", json!({"purpose": "reauth"}), source_of(request)).await;
+                    return Err(invalid_credentials());
+                }
+            }
+            FirstFactor::Otp { otp_id, code } => {
+                // An OTP code is the first factor only of a user with no password, while OTP is on (spec 19.3). The
+                // code of such a refusal is not checked, so it stays for a sign-in.
+                if !self.settings.otp_enabled || phc.is_some() {
+                    return Err(AuthError::new("invalid_code", 401, "this user proves with the password, not with a code"));
+                }
+                let (id, guess, owner) = (otp_id.to_string(), zeroize::Zeroizing::new(code.to_string()), user.clone());
+                let checked = self.blocking(move |auth| auth.otp_check(&id, &guess, Some(&owner))).await?;
+                if !matches!(checked, OtpCheck::Right(_)) {
+                    self.throttle.fail(LimitClass::A, &address_key);
+                    if matches!(checked, OtpCheck::Wrong(_)) {
+                        self.throttle.fail(LimitClass::A, &name_key);
+                        self.failed_first_factor(&user, "otp", json!({"purpose": "reauth"}), source_of(request)).await;
+                    }
+                    return Err(invalid_code());
+                }
+            }
         }
         let id = UserId::from(user.clone());
         let proved = match proof.second {

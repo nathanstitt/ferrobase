@@ -680,6 +680,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - R23 needs `otpId` and the code. A wrong code raises `tries`; 5 wrong codes delete the row. A correct code deletes the row and signs the user in. An unknown `otpId` gives the same `invalid_code`, and class A counts it by client address.
 - A user with a TOTP enrolment still needs TOTP: R23 then answers a pending step. OTP is never a second factor (D21).
 - A sign-in by OTP sets `email_verified`: the code proved the address.
+- R8 with `{otpId, code}` (section 19.3) takes a code only of the caller's own row, and only for a user with no password while OTP is on; else it is `invalid_code`, and the code is not checked, so it stays for a sign-in (Task 27).
+- The read of the row, the match and the count of a wrong code are one write transaction, so requests at once test at most 5 codes of one row (as R26, the ruling after Task 26).
 - OTP makes no user. A function for a package to "find or create a user for a proved address" waits for sub-project 3.
 
 ## 18. TOTP and recovery codes (D22)
