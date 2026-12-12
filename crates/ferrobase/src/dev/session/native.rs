@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, PoisonError, RwLock},
     task::Poll,
@@ -24,7 +24,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use ferrobase_build::{
-    BundleError, CompileWatch, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeTask, Platform, ReactCompiler,
+    BYTECODE_VERSION, BundleError, CompileWatch, DevNative, Diagnostic, NativeDevBundle, NativeDevOptions, NativeTask, Platform,
+    ReactCompiler,
     dev::{ChangeKind, ClientUpdate, FileChange, PageChange, payload_url},
     head_line, process_environment, style_module_runs_first,
 };
@@ -131,6 +132,30 @@ pub(super) enum NativeWork {
     Task(Box<NativeTask>),
     /// No engine runs (the setup of a new one failed): its errors.
     Failed(Vec<Diagnostic>),
+}
+
+/// The debug fingerprint of the app for each of `platforms`. A platform whose fingerprint cannot be computed (the app
+/// has no installed One, for example) has no entry and a warning in the log: its clients get no fingerprint warning. The
+/// computation reads the packages of the app from disk, so it runs on a thread of its own.
+pub(super) async fn debug_fingerprints(app: &Path, platforms: &[ClientPlatform]) -> BTreeMap<ClientPlatform, String> {
+    let mut found = BTreeMap::new();
+    for platform in platforms.iter().copied() {
+        let Some(native) = platform.native() else { continue };
+        let app = app.to_path_buf();
+        let computed = tokio::task::spawn_blocking(move || ferrobase_build::debug_fingerprint(&app, native, BYTECODE_VERSION)).await;
+        match computed {
+            Ok(Ok(fingerprint)) => {
+                found.insert(platform, fingerprint.value);
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(error = %printable(&error.to_string()), "no debug fingerprint for {}: its clients get no fingerprint warning", platform.as_str());
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "the debug fingerprint of {} did not finish", platform.as_str());
+            }
+        }
+    }
+    found
 }
 
 /// The platforms of `native` in the order of the tasks, each one time.
@@ -1020,9 +1045,35 @@ impl DevSession {
         }
     }
 
-    /// A native client of `platform` connected (`connected`) or left.
+    /// A native client of `platform` connected (`connected`) or left. A binary whose fingerprint is not the debug
+    /// fingerprint of the app is a warning (spec 20, F3): in the event, in the log and on the phone. The client stays
+    /// registered: a JavaScript change must not need a new binary.
     pub(super) fn native_client(&self, client: String, platform: ClientPlatform, state: NativeState, fingerprint: Option<String>) {
-        self.emit(Event::Native { client, platform, state, fingerprint, warning: None });
+        let warning = match state {
+            NativeState::Connected => fingerprint.as_deref().and_then(|theirs| self.fingerprint_warning(platform, theirs)),
+            NativeState::Gone => None,
+        };
+        if let Some(message) = &warning {
+            tracing::warn!(client = %printable(&client), platform = platform.as_str(), "{message}");
+            self.shared.clients.send(&client, ServerFrame::Warn { message: message.clone() });
+        }
+        self.emit(Event::Native { client, platform, state, fingerprint, warning });
+    }
+
+    /// The warning for a binary of `platform` with the fingerprint `theirs`, or `None` when it is the debug fingerprint of
+    /// the app, or when the session has none for the platform (the computation failed).
+    fn fingerprint_warning(&self, platform: ClientPlatform, theirs: &str) -> Option<String> {
+        let ours = self.fingerprints.get(&platform)?;
+        (ours != theirs).then(|| {
+            format!("the debug binary was built for another native set ({}, now {ours}): build the debug binary again", printable(theirs))
+        })
+    }
+
+    /// Computes the debug fingerprints again after a Config batch (a `package.json` and the other config files are inputs
+    /// of the fingerprint). It runs off the runtime's threads: the dev sockets stay served while it runs.
+    pub(super) async fn refresh_fingerprints(&mut self) {
+        let platforms: Vec<ClientPlatform> = self.shared.native.gates.keys().copied().collect();
+        self.fingerprints = debug_fingerprints(&self.app, &platforms).await;
     }
 
     /// A patch ran on a native client: the worker gives it to the engine after the task that runs (Review 16, item 1).

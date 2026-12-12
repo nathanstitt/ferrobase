@@ -9,7 +9,8 @@
 #   e2e-native/run-dev.sh ios start error         only these flows
 # Flows (each has its own dev server, its own copy of the fixture app and its own data directory, and starts the app):
 #   start    the binary loads its bundle from the dev server: the nonce of this run is in the start line, import() works,
-#            the server has a `native` event (connected) and a `bundle` event for the platform
+#            the server has a `native` event (connected) with the debug fingerprint of the app and no warning, and a
+#            `bundle` event for the platform
 #   refresh  a change of a text of the lab is a Fast Refresh: the `applied` event says `refresh`, the new text shows, the
 #            counter keeps its value, and the app has no new start line
 #   hooks    a second `useState` in the counter is a Fast Refresh that starts the state of the counter again (count 0)
@@ -79,7 +80,7 @@ ALL_FLOWS=(start refresh hooks helper error route class server)
 # is a failed run.
 expected_checks() {
     case "$1" in
-        start) echo 7 ;;
+        start) echo 8 ;;
         refresh) echo 10 ;;
         hooks) echo 10 ;;
         helper) echo 11 ;;
@@ -405,8 +406,16 @@ flow_start() {
     else
         record FAIL "start: no native event of $PLATFORM without a warning"
     fi
+    # The debug binary reports its runtime version, which the build step set to the debug fingerprint of the app
+    # (part 5e, Task 36): the event carries it, and it is the value that `ferrobase fingerprint --configuration debug` gave.
+    FP=$(jq -r "select(.event == \"native\" and .state == \"connected\" and .platform == \"$PLATFORM\") | .fingerprint // \"none\"" "$D/server.jsonl" | head -1)
+    if [ "$FP" = "$RV" ]; then
+        record ok "start: the native event has the fingerprint of the debug binary ($RV)"
+    else
+        record FAIL "start: the native event has the fingerprint '$FP', not the debug fingerprint $RV"
+    fi
     if [ "$DUMP_OK" = 1 ] && window begin end all; then
-        checks all "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "noline:$ERRORS" "line:^\\[fixture\\] dynamic-import " "line:^\\[fixture\\] mark 1$STACK\$"
+        checks all "line:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "noline:$ERRORS" "line:^\\[fixture\\] dynamic-import " "line:^\\[fixture\\] mark 1$STACK\$"
     fi
     flow_end
 }
@@ -421,7 +430,7 @@ flow_refresh() {
     maestro dev-refresh.yaml after 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
-        checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
         # No reload: no new start line, and the app does not mount the lab again (a mount line of any number is new).
         checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
     fi
@@ -440,7 +449,7 @@ flow_hooks() {
     maestro dev-hooks.yaml after 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
-        checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
         # Only the counter starts its state again: the lab does not mount again.
         checks after "noline:^\\[fixture\\] start " "noline:^\\[fixture\\] dev-lab mounted " "line:^\\[fixture\\] mark 1$STACK\$" "noline:$ERRORS"
     fi
@@ -457,7 +466,7 @@ flow_helper() {
     maestro dev-helper.yaml after 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin changed before && window changed end after; then
-        checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "line:^\\[fixture\\] dev-lab mounted 1$STACK\$"
         # The symbolicated stack of the error of the changed module names the line of its `throw` in the source file, which
         # the patch's map gives.
         local throw_line
@@ -510,8 +519,8 @@ flow_route() {
     maestro dev-route.yaml after 1
     flow_dump
     if [ "$DUMP_OK" = 1 ] && window begin added before && window added end after; then
-        checks before "line:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "noline:$ERRORS"
-        checks after "count:1:^\\[fixture\\] start .* nonce=$NONCE$STACK\$" "line:^\\[fixture\\] mark 1$STACK\$"
+        checks before "line:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "noline:$ERRORS"
+        checks after "count:1:^\\[fixture\\] start .* nonce=$NONCE label=[^ ]*$STACK\$" "line:^\\[fixture\\] mark 1$STACK\$"
     fi
     flow_end
 }

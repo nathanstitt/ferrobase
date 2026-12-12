@@ -124,7 +124,10 @@ fn react_native_module(specifier: &str) -> String {
 }
 const GET_DEV_SERVER: &str =
     "export default function getDevServer() { return { url: 'http://127.0.0.1:8081/', bundleLoadedFromServer: true }; }\n";
-const ONE: &str = "export const createApp = () => {};\n";
+// The stand-in of One: `One.Updates.runtimeVersion` is the fingerprint of the binary (a test sets
+// `globalThis.runtimeVersion` before phase 2 runs; with none, the binary gives no version). The namespace of `one` has
+// no `Updates` member in a real bundle, so the stand-in has none either: only the `One` object has it.
+const ONE: &str = "export const createApp = () => {};\nexport const One = { Updates: { runtimeVersion: globalThis.runtimeVersion } };\n";
 
 /// A QuickJS context with the stand-ins and phase 1 of the shell.
 struct Phone {
@@ -287,6 +290,33 @@ fn hello_has_the_platform_the_secret_and_the_build() {
         phone.sent(0)[0],
         serde_json::json!({ "t": "hello", "client": "c-1", "session": "s-1", "build": 4, "platform": "ios", "secret": "k-secret" })
     );
+}
+
+#[test]
+fn the_fingerprint_of_the_binary_is_in_hello() {
+    let phone = Phone::head();
+    phone.run("globalThis.runtimeVersion = '0123456789abcdef0123'");
+    phone.connect();
+    phone.open(0);
+    assert_eq!(
+        phone.sent(0)[0],
+        serde_json::json!({
+            "t": "hello", "client": "c-1", "session": "s-1", "build": 4, "platform": "ios", "secret": "k-secret",
+            "fingerprint": "0123456789abcdef0123"
+        })
+    );
+}
+
+/// F3: the `warn` frame of the server is one `console.warn` on the phone.
+#[test]
+fn a_warn_frame_is_one_console_warn() {
+    let phone = Phone::started();
+    phone.open(0);
+    phone.frame(0, &serde_json::json!({ "t": "warn", "message": "build the debug binary again" }));
+    assert_eq!(phone.json("printed"), serde_json::json!([["warn", "build the debug binary again"]]));
+    assert_eq!(phone.json("reloads.length"), 0);
+    // The shell never answers a `warn` with `applied`.
+    assert_eq!(types(&phone.sent(0)), ["hello", "log"]);
 }
 
 #[test]

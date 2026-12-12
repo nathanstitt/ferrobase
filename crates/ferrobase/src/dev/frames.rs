@@ -175,6 +175,12 @@ pub enum ServerFrame {
         /// The kind of the error that is gone.
         kind: ErrorKind,
     },
+    /// A warning for the phone only (the debug binary has another fingerprint than the app): the native shell gives it
+    /// to `console.warn`. A web page never gets it.
+    Warn {
+        /// The text.
+        message: String,
+    },
 }
 
 /// The errors of one kind, for the overlay.
@@ -380,6 +386,7 @@ mod tests {
                       \"source\":[{\"line\":1,\"text\":\"one\"},{\"line\":2,\"text\":\"two\"}]}]";
         let rows = [
             (ServerFrame::Ready { build: 1, error: None }, "{\"t\":\"ready\",\"build\":1}".to_string()),
+            (ServerFrame::Warn { message: "a".into() }, "{\"t\":\"warn\",\"message\":\"a\"}".to_string()),
             (
                 ServerFrame::Ready { build: 0, error: Some(error.clone()) },
                 format!("{{\"t\":\"ready\",\"build\":0,\"error\":{{\"kind\":\"build\",\"errors\":{errors}}}}}"),

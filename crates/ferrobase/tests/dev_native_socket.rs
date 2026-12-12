@@ -563,3 +563,107 @@ async fn a_web_patch_and_a_native_patch_both_stay_served() {
     }
     h.stop().await;
 }
+
+/// The debug fingerprint of the app copy of `h` for `platform`, as the session computes it.
+fn debug_fingerprint(h: &Harness, platform: Platform) -> String {
+    ferrobase_build::debug_fingerprint(&h.app, platform, ferrobase_build::BYTECODE_VERSION).unwrap().value
+}
+
+/// A native `hello` of a bundle head `head` that carries `fingerprint` (none: the field is absent); the socket and its
+/// first frame.
+async fn phone_with_fingerprint(h: &Harness, head: &Value, fingerprint: Option<&str>) -> (DevSocket, Value) {
+    let client = head["client"].as_str().unwrap();
+    let mut socket = h.connect(client).await;
+    let mut hello = json!({
+        "t": "hello", "client": client, "session": head["session"], "build": head["build"],
+        "platform": head["platform"], "secret": head["secret"],
+    });
+    if let Some(fingerprint) = fingerprint {
+        hello["fingerprint"] = json!(fingerprint);
+    }
+    socket.send(hello).await;
+    let first = socket.next().await;
+    (socket, first)
+}
+
+/// The `fingerprint` and the `warning` of the next `native` event that says `connected`.
+async fn connected_event(h: &mut Harness) -> (Option<String>, Option<String>) {
+    next_event(h, |event| match event {
+        Event::Native { state: NativeState::Connected, fingerprint, warning, .. } => Some((fingerprint, warning)),
+        _ => None,
+    })
+    .await
+}
+
+/// F3: another fingerprint is a warning in the event, in the log and on the phone; the phone stays registered.
+#[tokio::test]
+async fn a_native_hello_with_another_fingerprint_gets_a_warning_and_stays() {
+    let mut h = ios().await;
+    let ours = debug_fingerprint(&h, Platform::Ios);
+    let (head, _) = h.bundle("ios").await;
+    let (mut phone, ready) = phone_with_fingerprint(&h, &head, Some("0123456789abcdef0123")).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    let message =
+        format!("the debug binary was built for another native set (0123456789abcdef0123, now {ours}): build the debug binary again");
+    let (fingerprint, warning) = connected_event(&mut h).await;
+    assert_eq!((fingerprint.as_deref(), warning.as_deref()), (Some("0123456789abcdef0123"), Some(message.as_str())));
+    assert_eq!(phone.next().await, json!({"t": "warn", "message": message}));
+    assert_eq!(h.clients.ids(), [head["client"].as_str().unwrap().to_string()], "the client is not registered");
+    // The client is not refused: a change still gives it its frame, and no second warning comes before it.
+    h.send_one(change_home(&h, "MARKER_WARNED"));
+    let (reload, before) = phone.next_of("reload").await;
+    assert_eq!((reload["build"].as_u64(), before.len()), (Some(2), 0), "{reload} {before:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_same_fingerprint_gives_no_warning() {
+    let mut h = ios().await;
+    let ours = debug_fingerprint(&h, Platform::Ios);
+    let (head, _) = h.bundle("ios").await;
+    let (mut phone, ready) = phone_with_fingerprint(&h, &head, Some(&ours)).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(connected_event(&mut h).await, (Some(ours), None));
+    h.send_one(change_home(&h, "MARKER_SAME"));
+    assert_eq!(phone.next().await["t"], "reload", "a frame came between ready and the reload");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn no_fingerprint_gives_no_warning() {
+    let mut h = ios().await;
+    let (head, _) = h.bundle("ios").await;
+    let (mut phone, ready) = phone_with_fingerprint(&h, &head, None).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(connected_event(&mut h).await, (None, None));
+    h.send_one(change_home(&h, "MARKER_NONE"));
+    assert_eq!(phone.next().await["t"], "reload", "a frame came between ready and the reload");
+    h.stop().await;
+}
+
+/// A Config change (here a key of `package.json` that is an input of the fingerprint) makes the session compute the
+/// debug fingerprint again: the value of the old app is a warning, the value of the new app is not.
+#[tokio::test]
+async fn a_package_json_change_computes_the_fingerprint_again() {
+    let mut h = ios().await;
+    let before = debug_fingerprint(&h, Platform::Ios);
+    let mut package: Value = serde_json::from_str(&h.read("package.json")).unwrap();
+    package["op-sqlite"] = json!({"sqliteVec": true});
+    h.send_one(h.write("package.json", &package.to_string()));
+    h.engine_events(2).await;
+    let after = debug_fingerprint(&h, Platform::Ios);
+    assert_ne!(before, after, "the change of package.json is no input of the fingerprint");
+    let (head, _) = h.bundle("ios").await;
+    let (old, _) = phone_with_fingerprint(&h, &head, Some(&before)).await;
+    let (_, warning) = connected_event(&mut h).await;
+    assert_eq!(
+        warning.as_deref(),
+        Some(format!("the debug binary was built for another native set ({before}, now {after}): build the debug binary again").as_str())
+    );
+    // The same client id connects again only after its first socket closed.
+    old.close().await;
+    next_event(&mut h, |event| matches!(event, Event::Native { state: NativeState::Gone, .. }).then_some(())).await;
+    let (_new, _) = phone_with_fingerprint(&h, &head, Some(&after)).await;
+    assert_eq!(connected_event(&mut h).await, (Some(after), None));
+    h.stop().await;
+}

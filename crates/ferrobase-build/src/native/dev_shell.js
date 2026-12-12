@@ -7,7 +7,8 @@
 import { DevSettings, LogBox, TurboModuleRegistry } from 'react-native';
 import getDevServer from 'react-native/Libraries/Core/Devtools/getDevServer';
 import * as LogBoxData from 'react-native/Libraries/LogBox/Data/LogBoxData';
-import * as One from 'one';
+// The `One` object (`Updates` is a member of it): the namespace of `one` has no `Updates` member in a bundle (Task 36).
+import { One } from 'one';
 
 /** The one delay before a new socket after a lost one (the 5d shell has the same one). */
 const RECONNECT_MS = 1000;
@@ -479,6 +480,11 @@ function start(parts) {
                 return;
             case 'clear':
                 clear(frame.kind);
+                return;
+            case 'warn':
+                // The server's own warning (the debug binary has another fingerprint). `console.warn` shows it in the
+                // console and in LogBox, and the wrapper above sends it back as a `log` frame like any other call.
+                parts.console.warn(frame.message);
                 return;
         }
     }

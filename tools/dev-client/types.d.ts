@@ -117,6 +117,7 @@ type FerrobaseNativeServerFrame =
     | { t: 'reload'; build: number; reason: string }
     | { t: 'error'; kind: string; errors: FerrobaseDevError[] }
     | { t: 'clear'; kind: string }
+    | { t: 'warn'; message: string }
 
 /** React Native's WebSocket, as the native shell uses it. */
 interface FerrobaseNativeSocket {

@@ -762,6 +762,9 @@ pub struct DevSession {
     lazy_failed: BTreeMap<String, ErrorBody>,
     /// The native engines of the `--native` platforms (5e), in their worker.
     natives: NativeSide,
+    /// The debug fingerprint of the app for each native platform (spec 20, F3): the `hello` of a native client is
+    /// compared with it. Computed at the start and again after each Config batch.
+    fingerprints: BTreeMap<ClientPlatform, String>,
     /// The port of the listener, for the addresses of the `ready` event.
     port: u16,
     /// The URL of the LAN listener, for the `ready` event.
@@ -1011,6 +1014,7 @@ impl DevSession {
         #[cfg(feature = "test-support")]
         let native_hooks = NativeHooks::default();
         let gates = native::gates(&platforms);
+        let fingerprints = native::debug_fingerprints(&app, &platforms.iter().map(|(client, _)| *client).collect::<Vec<_>>()).await;
         #[cfg(feature = "test-support")]
         native_hooks.set_gates(gates.clone());
         let maps = Arc::new(Mutex::new(NativeMaps::default()));
@@ -1090,6 +1094,7 @@ impl DevSession {
             stale: BTreeSet::new(),
             lazy_failed: BTreeMap::new(),
             natives: NativeSide::default(),
+            fingerprints,
             port,
             lan_url: lan_lists.as_ref().and_then(|lists| lists.hosts.first().map(|host| format!("http://{host}:{}", lists.port))),
             tls_port: tls.as_ref().map(|tls| tls.port),
@@ -1718,6 +1723,11 @@ impl DevSession {
         // The tasks of the native engines (5e) run in their worker, after the web frames and the backend procedure
         // (Review 15, item 3): the next turn of the loop (a lazy request, a socket event, the next batch's web task)
         // does not wait for them.
+        // A config file (a `package.json`, a lockfile) can change the native set, so the next `hello` is compared with the
+        // new debug fingerprint. It is computed before the native job, so the events of the job come after it.
+        if classes.config {
+            self.refresh_fingerprints().await;
+        }
         self.native_job(classified, classes, changed, schema_changed, started);
         self.hooks_after_batch();
     }
