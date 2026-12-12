@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, UserId};
 use ferrobase_sync::{
-    auth::CLOSE_AUTH,
+    auth::{CLOSE_AUTH, CLOSE_SESSION_ENDED, Sockets},
     limits::{AllowedOrigin, HubConfig, Limits, MAX_SEARCH_SUBSCRIPTIONS, OriginError, PRE_HELLO_TIMEOUT},
     protocol::MAX_ID_BYTES,
     server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNSUPPORTED_PROTOCOL},
@@ -442,6 +442,31 @@ async fn a_close_past_the_closing_budget_drops_the_socket_at_once() {
     drop(closes);
     drop(first);
     hub.until("the first socket ends its drain", |hub| hub.live_tasks() == 0).await;
+    assert_eq!(hub.closing_sockets(), 0);
+}
+
+/// A frame of the client that comes after the server's close frame does not lose that close frame (the close handshake
+/// of RFC 6455, section 7.1.1). A socket that is dropped with an unread byte ends with a reset (RST), and a reset can
+/// erase the close frame before the client reads it. So the server reads after its close frame until the client's
+/// close frame or the end of the socket, and drops the socket only then. Held step: the task waits just after its close
+/// frame while the client sends a `ping`, so the `ping` always comes after the close frame.
+#[tokio::test]
+async fn a_ping_after_the_close_frame_does_not_lose_the_close_frame() {
+    let server = serve(Limits::default()).await;
+    let hub = &server.hub;
+    let alice = test_id("alice");
+    let mut client = Client::connect(server.port, &alice).await;
+    let closes = hub.hold_closes().await;
+    Sockets::end_user(hub.as_ref(), &UserId::from(alice.clone()));
+    hub.until("the task sent its close frame", |hub| hub.held_closes() == 1).await;
+    client.send(json!({"t": "ping"})).await;
+    drop(closes);
+    // The task reads the ping after its close frame, or (with no handshake) drops the socket with the ping unread.
+    hub.until("the task read the ping or ended", |hub| hub.frames_read_after_close() >= 1 || hub.live_tasks() == 0).await;
+    assert_eq!(hub.live_tasks(), 1, "the server dropped the socket before the client's close frame");
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(CLOSE_SESSION_ENDED), "the close frame is lost");
+    // The client's answer to the close frame ends the handshake, and the server drops the socket.
+    hub.until("the task ends after the client's close frame", |hub| hub.live_tasks() == 0).await;
     assert_eq!(hub.closing_sockets(), 0);
 }
 

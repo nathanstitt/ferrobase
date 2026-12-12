@@ -1501,11 +1501,21 @@ impl Client {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
                 Some(Ok(Message::Text(text))) => return Ok(serde_json::from_str(text.as_str()).unwrap()),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(frame))) => return Err(frame.map(|frame| u16::from(frame.code))),
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return Err(frame.map(|frame| u16::from(frame.code)));
+                }
                 None | Some(Err(_)) => return Err(None),
                 Some(Ok(other)) => panic!("unexpected frame {other:?}"),
             }
         }
+    }
+
+    /// Sends the answer to the server's close frame at once, as a browser does: the WebSocket layer queued it when it
+    /// read the close frame. The server waits for it (the close handshake) before it drops the socket. A failure means
+    /// that the server has gone already.
+    async fn answer_close(&mut self) {
+        let _ = self.socket.flush().await;
     }
 
     /// Sends a `ping` and reads until the socket closes, and returns the close code (`None` for none). For a test whose
@@ -1549,7 +1559,10 @@ impl Client {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         loop {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
-                Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return frame.map(|frame| u16::from(frame.code));
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
             }
@@ -1582,7 +1595,10 @@ impl Client {
         loop {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close frame within the hang guard") {
                 None | Some(Err(_)) => return None,
-                Some(Ok(Message::Close(frame))) => return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
+                Some(Ok(Message::Close(frame))) => {
+                    self.answer_close().await;
+                    return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string()));
+                }
                 Some(Ok(_)) => {}
             }
         }
@@ -1594,7 +1610,11 @@ impl Client {
         let mut count = std::mem::take(&mut self.backlog).len();
         loop {
             match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("the socket did not close within the hang guard") {
-                None | Some(Err(_) | Ok(Message::Close(_))) => return count,
+                None | Some(Err(_)) => return count,
+                Some(Ok(Message::Close(_))) => {
+                    self.answer_close().await;
+                    return count;
+                }
                 Some(Ok(Message::Text(_))) => count += 1,
                 Some(Ok(_)) => {}
             }

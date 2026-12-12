@@ -234,6 +234,10 @@ struct Probe {
     joins: Arc<tokio::sync::RwLock<()>>,
     /// The `hello`s that wait at that gate now.
     at_join: AtomicUsize,
+    /// The tasks that wait at the gate of `Hub::hold_closes` now.
+    at_close: AtomicUsize,
+    /// The frames that the tasks read after their close frame, while they wait for the client's close frame.
+    after_close_reads: AtomicUsize,
     tasks: AtomicUsize,
     changed: tokio::sync::Notify,
 }
@@ -270,7 +274,12 @@ impl LiveTask {
 /// Waits while a test holds the gate after the close frames (`Hub::hold_closes`).
 #[cfg(feature = "test-support")]
 async fn wait_after_close_frame(hub: &Hub) {
-    let _open = hub.slots.probe.closes.read().await;
+    let probe = &hub.slots.probe;
+    probe.at_close.fetch_add(1, Ordering::SeqCst);
+    hub.slots.changed();
+    drop(probe.closes.read().await);
+    probe.at_close.fetch_sub(1, Ordering::SeqCst);
+    hub.slots.changed();
 }
 
 #[cfg(feature = "test-support")]
@@ -762,6 +771,22 @@ impl Hub {
     #[must_use]
     pub fn hellos_at_join(&self) -> usize {
         self.slots.probe.at_join.load(Ordering::SeqCst)
+    }
+
+    /// The connection tasks that wait at the gate of [`Hub::hold_closes`] now: each has sent its close frame. A test
+    /// reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn held_closes(&self) -> usize {
+        self.slots.probe.at_close.load(Ordering::SeqCst)
+    }
+
+    /// The frames that the connection tasks read after their close frame, while they waited for the client's close
+    /// frame. A test reading; [`Hub::until`] sees each change.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn frames_read_after_close(&self) -> usize {
+        self.slots.probe.after_close_reads.load(Ordering::SeqCst)
     }
 
     /// The connection tasks that run now. A test reading.
@@ -3528,7 +3553,11 @@ const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 /// a small buffer at a time, and never held. So the socket closes with no unread byte, and the client's
 /// send ends normally and it reads the close frame, where an unread byte would reset the socket.
 async fn drain(socket: &mut Socket) {
-    let deadline = tokio::time::Instant::now() + DRAIN_TIME;
+    drain_until(socket, tokio::time::Instant::now() + DRAIN_TIME).await;
+}
+
+/// [`drain`] until `deadline`.
+async fn drain_until(socket: &mut Socket, deadline: tokio::time::Instant) {
     let mut buffer = [0_u8; 4096];
     while let Ok(Ok(read)) = tokio::time::timeout_at(deadline, socket.get_mut().read(&mut buffer)).await {
         if read == 0 {
@@ -3558,20 +3587,60 @@ impl Drop for ClosePlace {
 /// of the closing budget (`connection.close_place`, kept until the socket is dropped); with none free the
 /// server tries the frame once, with no wait, and the task ends and drops the socket. A client that has
 /// gone, or does not read, gets no close frame.
+///
+/// After a close frame that went out, the server does the close handshake (RFC 6455, section 7.1.1): it reads until
+/// the client's close frame or the end of the socket (`read_until_client_close`), and only then drops the socket. A
+/// socket dropped with an unread byte (a `ping` of the client that crossed the close frame) ends with a reset, and a
+/// reset can erase the close frame before the client reads it.
 async fn close(socket: &mut Socket, connection: &mut Connection, code: u16, reason: &'static str) {
+    if send_close(socket, connection, code, reason).await {
+        read_until_client_close(socket, &connection.hub).await;
+    }
+}
+
+/// The first part of [`close`]: the release and the close frame, with no handshake. True when the close frame went
+/// out with a place of the closing budget.
+async fn send_close(socket: &mut Socket, connection: &mut Connection, code: u16, reason: &'static str) -> bool {
     connection.release();
     let frame = Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }));
     let Ok(permit) = connection.hub.close_places.clone().try_acquire_owned() else {
         tracing::debug!(max = connection.hub.limits.max_closing_sockets, "the closing budget is full: the socket is dropped with no wait");
         // One poll: the frame goes out only when the socket takes it at once.
         let _ = socket.send(frame).now_or_never();
-        return;
+        return false;
     };
     connection.close_place = Some(ClosePlace { permit: Some(permit), slots: connection.hub.slots.clone() });
-    // A failed send means the client has gone: nothing is left to do.
-    let _ = tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await;
+    // A failed send means the client has gone, and a send past the time means it does not read: no handshake then.
+    let sent = matches!(tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await, Ok(Ok(())));
     #[cfg(feature = "test-support")]
     wait_after_close_frame(&connection.hub).await;
+    sent
+}
+
+/// The close handshake after the server's close frame: reads and drops the client's frames until its close frame, the
+/// end of the socket, a failure, or `DRAIN_TIME` (the bound of a socket in the closing budget). The WebSocket layer
+/// answers no `ping` after a close frame. A frame over the limit stops the frame reads; its rest is drained as bytes.
+async fn read_until_client_close(socket: &mut Socket, hub: &Hub) {
+    let deadline = tokio::time::Instant::now() + DRAIN_TIME;
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Ok(Some(Ok(frame))) => {
+                #[cfg(feature = "test-support")]
+                {
+                    hub.slots.probe.after_close_reads.fetch_add(1, Ordering::SeqCst);
+                    hub.slots.changed();
+                }
+                if matches!(frame, Message::Close(_)) {
+                    return;
+                }
+            }
+            Ok(Some(Err(failure))) if frame_too_large(&failure) => {
+                drain_until(socket, deadline).await;
+                return;
+            }
+            Err(_) | Ok(None | Some(Err(_))) => return,
+        }
+    }
 }
 
 /// Sends the messages, one frame each. False when the client has gone or did not take a frame for `patience`.
@@ -3724,7 +3793,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
                     Some(Err(failure)) => {
                         if frame_too_large(&failure) {
                             tracing::debug!(max = limits.max_frame_bytes, "closing a connection that sent a frame over the limit");
-                            close(&mut socket, &mut connection, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
+                            // No frame handshake: the WebSocket layer read only the header of the frame over the limit.
+                            send_close(&mut socket, &mut connection, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
                             // Only a socket with a place of the closing budget drains; another is dropped at once.
                             if connection.close_place.is_some() {
                                 drain(&mut socket).await;
