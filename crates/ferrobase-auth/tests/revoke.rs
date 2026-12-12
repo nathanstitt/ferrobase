@@ -161,6 +161,18 @@ async fn revoke_manager_sign_out() {
     assert_eq!((event.user.as_deref(), event.actor.as_deref()), (Some(scene.a.id.as_str()), Some(root.id.as_str())), "{event:?}");
 }
 
+/// Spec 29a, a password change (R12): the other session's socket closes with 4003; the changing session stays open.
+#[tokio::test]
+async fn revoke_password_change() {
+    let mut scene = Scene::start(SettingsPatch::default()).await;
+    let body = json!({"password": "a new long password of user a"});
+    let out = scene.auth.http().with_bearer(&scene.a1.signed.access_token).post("/api/auth/password/change", &body).await;
+    assert_eq!(out.status, 204, "{out:?}");
+    assert_revoked(&mut scene, a2, 4003, true).await;
+    assert_open(&mut scene, a1).await;
+    assert_open(&mut scene, b).await;
+}
+
 /// Spec 29a, the user ends a session (R10): that session's socket closes with 4003; the acting session stays.
 #[tokio::test]
 async fn revoke_session_ended_by_user() {

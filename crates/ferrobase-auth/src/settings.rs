@@ -13,6 +13,7 @@ use url::Url;
 
 use crate::{
     error::{AuthError, AuthResult},
+    links::Template,
     secrets::{EnvSource, EnvValues},
 };
 
@@ -185,23 +186,23 @@ pub enum SignInWith {
     Username,
 }
 
-/// The URL templates of `auth.urls.*`; `None` when the app set none.
+/// The URL templates of `auth.urls.*`, each checked by [`Template::parse`]; `None` when the app set none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuthUrls {
     /// `auth.urls.reset`.
-    pub reset: Option<String>,
+    pub reset: Option<Template>,
     /// `auth.urls.verify`.
-    pub verify: Option<String>,
+    pub verify: Option<Template>,
     /// `auth.urls.emailChange`.
-    pub email_change: Option<String>,
+    pub email_change: Option<Template>,
     /// `auth.urls.invite`.
-    pub invite: Option<String>,
+    pub invite: Option<Template>,
     /// `auth.urls.setup`.
-    pub setup: Option<String>,
+    pub setup: Option<Template>,
     /// `auth.urls.oauthReturn`.
-    pub oauth_return: Option<String>,
+    pub oauth_return: Option<Template>,
     /// `auth.urls.oauthReturnNative`.
-    pub oauth_return_native: Option<String>,
+    pub oauth_return_native: Option<Template>,
 }
 
 /// Where a value came from.
@@ -243,6 +244,7 @@ enum Parsed {
     Int(u32),
     Bool(bool),
     Text(String),
+    Template(Template),
     List(Vec<String>),
     Cidrs(Vec<IpNet>),
     Csp(BTreeMap<String, Vec<String>>),
@@ -412,6 +414,10 @@ impl AuthSettings {
             Some(Parsed::Text(value)) => Some(value.clone()),
             _ => None,
         };
+        let template = |key: &str| match parsed.get(key) {
+            Some(Parsed::Template(value)) => Some(value.clone()),
+            _ => None,
+        };
         let list = |key: &str| match parsed.get(key) {
             Some(Parsed::List(value)) => value.clone(),
             _ => Vec::new(),
@@ -429,13 +435,13 @@ impl AuthSettings {
             api_token_prefix: text("auth.apiTokenPrefix").unwrap_or_default(),
             issuer_name: text("auth.issuerName").unwrap_or_else(|| public.host_str().unwrap_or_default().to_string()),
             urls: AuthUrls {
-                reset: text("auth.urls.reset"),
-                verify: text("auth.urls.verify"),
-                email_change: text("auth.urls.emailChange"),
-                invite: text("auth.urls.invite"),
-                setup: text("auth.urls.setup"),
-                oauth_return: text("auth.urls.oauthReturn"),
-                oauth_return_native: text("auth.urls.oauthReturnNative"),
+                reset: template("auth.urls.reset"),
+                verify: template("auth.urls.verify"),
+                email_change: template("auth.urls.emailChange"),
+                invite: template("auth.urls.invite"),
+                setup: template("auth.urls.setup"),
+                oauth_return: template("auth.urls.oauthReturn"),
+                oauth_return_native: template("auth.urls.oauthReturnNative"),
             },
             access_token_seconds: int("auth.accessTokenSeconds"),
             refresh_grace_seconds: int("auth.refreshGraceSeconds"),
@@ -654,28 +660,6 @@ fn list_items(key: &str, raw: &Raw, source: &Source) -> AuthResult<Vec<String>> 
     }
 }
 
-/// Checks a URL template: one `{token}`, after the first `#`; no control character, no backslash and no user name or
-/// password. Returns the parsed URL; the setting stores its text, so that the stored text is the URL that is used.
-fn template_url(key: &str, text: &str, source: &Source) -> AuthResult<Url> {
-    let token = "{token}";
-    plain_url_text(key, text, source)?;
-    let hash = text.find('#');
-    let at = text.find(token);
-    let ok = matches!((hash, at), (Some(hash), Some(at)) if at > hash) && text.matches(token).count() == 1;
-    if !ok {
-        return Err(problem(key, source, "must hold {token} one time, after the #, such as https://app.example.com/reset#token={token}"));
-    }
-    let url = Url::parse(text).map_err(|error| problem(key, source, format!("is not a URL ({error})")))?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(problem(key, source, "must have no user name or password"));
-    }
-    // The parser keeps `{` and `}` in a fragment; a URL that lost the token is refused.
-    if url.as_str().matches(token).count() != 1 {
-        return Err(problem(key, source, "must keep {token} in the fragment"));
-    }
-    Ok(url)
-}
-
 fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>) -> AuthResult<Parsed> {
     let key = setting.key;
     let empty = matches!(raw, Raw::Texts(texts) if texts.iter().all(String::is_empty));
@@ -747,29 +731,10 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
             Parsed::Text(name)
         }
         SettingKind::Template | SettingKind::NativeTemplate if empty => Parsed::None,
-        SettingKind::Template => {
+        SettingKind::Template | SettingKind::NativeTemplate => {
             let text = one_text(key, raw, source)?;
-            let url = template_url(key, &text, source)?;
-            if url.origin() != context.public.origin() {
-                return Err(problem(
-                    key,
-                    source,
-                    format!("must have the origin of the public URL, {}", context.public.origin().ascii_serialization()),
-                ));
-            }
-            Parsed::Text(url.as_str().to_string())
-        }
-        SettingKind::NativeTemplate => {
-            let text = one_text(key, raw, source)?;
-            let url = template_url(key, &text, source)?;
-            if !url.scheme().contains('.') {
-                return Err(problem(
-                    key,
-                    source,
-                    "must use a private-use scheme with a period, such as com.example.app:/oauth#code={token}",
-                ));
-            }
-            Parsed::Text(url.as_str().to_string())
+            let native = setting.kind == SettingKind::NativeTemplate;
+            Parsed::Template(Template::parse(&text, context.public, native).map_err(|error| problem(key, source, error.message))?)
         }
         SettingKind::Int { min, max } => {
             let text = one_text(key, raw, source)?;

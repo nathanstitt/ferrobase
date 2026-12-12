@@ -56,10 +56,17 @@ pub struct UserRow {
     pub superuser: bool,
 }
 
-/// The act of each admin route that names a role or a target, by its id in [`ROUTES`](crate::http::ROUTES). Tasks 22
-/// and 26 add R45 and R46.
-pub const ACTS_BY_ROUTE: &[(&str, &str)] =
-    &[("R40", "Invite"), ("R41", "Reinvite"), ("R42", "Reinvite"), ("R43", "Change"), ("R44", "Delete"), ("R47", "EndSessions")];
+/// The act of each admin route that names a role or a target, by its id in [`ROUTES`](crate::http::ROUTES). Task 26
+/// adds R46.
+pub const ACTS_BY_ROUTE: &[(&str, &str)] = &[
+    ("R40", "Invite"),
+    ("R41", "Reinvite"),
+    ("R42", "Reinvite"),
+    ("R43", "Change"),
+    ("R44", "Delete"),
+    ("R45", "ResetPassword"),
+    ("R47", "EndSessions"),
+];
 
 fn forbidden() -> AuthError {
     AuthError::new("forbidden", 403, "the caller cannot do this to this user")

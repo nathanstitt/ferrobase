@@ -462,6 +462,14 @@ async fn odd_inputs_get_a_code() {
         ("R9", "GET".to_string(), "/sessions", RouteAuth::Bearer, LimitClass::G),
         ("R10", "DELETE".to_string(), "/sessions/{id}", RouteAuth::Bearer, LimitClass::G),
         ("R11", "GET".to_string(), "/events", RouteAuth::Bearer, LimitClass::G),
+        ("R12", "POST".to_string(), "/password/change", RouteAuth::Step, LimitClass::G),
+        ("R13", "POST".to_string(), "/password/reset/request", RouteAuth::None, LimitClass::M),
+        ("R14", "POST".to_string(), "/password/reset/confirm", RouteAuth::None, LimitClass::T),
+        ("R15", "POST".to_string(), "/email/verify/request", RouteAuth::Bearer, LimitClass::M),
+        ("R16", "POST".to_string(), "/email/verify/confirm", RouteAuth::None, LimitClass::T),
+        ("R17", "POST".to_string(), "/email/change/request", RouteAuth::Step, LimitClass::M),
+        ("R18", "POST".to_string(), "/email/change/confirm", RouteAuth::None, LimitClass::T),
+        ("R45", "POST".to_string(), "/admin/users/{id}/password-reset", RouteAuth::Manager, LimitClass::M),
         ("R19", "POST".to_string(), "/invite/inspect", RouteAuth::None, LimitClass::T),
         ("R20", "POST".to_string(), "/invite/accept", RouteAuth::None, LimitClass::T),
         ("R21", "POST".to_string(), "/setup", RouteAuth::None, LimitClass::S),
@@ -790,6 +798,7 @@ async fn odd_inputs_get_a_code() {
     assert_eq!(bearer.send("DELETE", &path, Some("application/json"), Vec::new()).await.status, 204);
     admin_odd_inputs(&auth, &bad_bearer).await;
     invite_odd_inputs(&auth).await;
+    mail_odd_inputs(&auth).await;
     // The positive control: the right input passes, with a ULID id and a bearer.
     let id = ferrobase_data::test_id("alice");
     let reply = auth.http().with_bearer("some-token").post(&format!("{ECHO}/{id}"), &echo_body()).await;
@@ -969,6 +978,132 @@ async fn invite_odd_inputs(auth: &TestAuth) {
     );
     let revoked = admin.send("DELETE", &format!("/api/auth/admin/users/{other}/invite"), Some("application/json"), Vec::new()).await;
     assert_eq!(revoked.status, 204, "R42: {revoked:?}");
+}
+
+/// The part of `odd_inputs_get_a_code` for the routes of Task 22 (R12 to R18, R45), with a user's token (and a
+/// superuser's for R45), and the positive controls.
+async fn mail_odd_inputs(auth: &TestAuth) {
+    let json_body = |value: Value| serde_json::to_vec(&value).expect("json");
+    let user = auth.make_user("member").await;
+    let user_token = auth.sign_in(&user).await.access_token;
+    let root = auth.make_superuser().await;
+    let root_token = auth.sign_in(&root).await.access_token;
+    let long = "t".repeat(10_000);
+    let reset = format!("/api/auth/admin/users/{}/password-reset", user.id);
+    let nobody = format!("/api/auth/admin/users/{}/password-reset", ferrobase_data::test_id("nobody"));
+    let (user_bearer, root_bearer) = (Some(user_token.as_str()), Some(root_token.as_str()));
+    /// What, the path, the body, the bearer, the status and the code.
+    type MailRow = (&'static str, String, Vec<u8>, Option<String>, (u16, &'static str));
+    let r = |what: &'static str, path: &str, value: Value, bearer: Option<&str>, expected: (u16, &'static str)| -> MailRow {
+        (what, path.to_string(), json_body(value), bearer.map(str::to_string), expected)
+    };
+    let rows = vec![
+        r(
+            "R12: a password of 257 bytes",
+            "/api/auth/password/change",
+            json!({"password": "p".repeat(257)}),
+            user_bearer,
+            (400, "invalid_request"),
+        ),
+        r("R12: a password that is a number", "/api/auth/password/change", json!({"password": 5}), user_bearer, (400, "invalid_request")),
+        r("R12: no bearer", "/api/auth/password/change", json!({"password": "hunter2-secret"}), None, (401, "invalid_token")),
+        r("R13: a JSON array", "/api/auth/password/reset/request", json!(["a"]), None, (400, "invalid_request")),
+        r("R13: an email of 10 000 characters", "/api/auth/password/reset/request", json!({"email": long}), None, (400, "invalid_request")),
+        r(
+            "R13: an unknown field",
+            "/api/auth/password/reset/request",
+            json!({"email": "a@b.c", "hunter2": 1}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R14: a token of 10 000 characters",
+            "/api/auth/password/reset/confirm",
+            json!({"token": long, "password": "hunter2-secret"}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R14: a password of 257 bytes",
+            "/api/auth/password/reset/confirm",
+            json!({"token": "fb_reset_x", "password": "p".repeat(257)}),
+            None,
+            (400, "invalid_request"),
+        ),
+        r(
+            "R14: a wrong token",
+            "/api/auth/password/reset/confirm",
+            json!({"token": "fb_reset_hunter2", "password": "a long password of a user"}),
+            None,
+            (400, "invalid_token"),
+        ),
+        r("R15: a JSON array", "/api/auth/email/verify/request", json!([1]), user_bearer, (400, "invalid_request")),
+        r("R15: no bearer", "/api/auth/email/verify/request", json!({}), None, (401, "invalid_token")),
+        r("R16: a token that is a number", "/api/auth/email/verify/confirm", json!({"token": 5}), None, (400, "invalid_request")),
+        r("R16: a wrong token", "/api/auth/email/verify/confirm", json!({"token": "fb_verify_hunter2"}), None, (400, "invalid_token")),
+        r(
+            "R17: an email that breaks its rule",
+            "/api/auth/email/change/request",
+            json!({"email": "hunter2"}),
+            user_bearer,
+            (422, "invalid_email"),
+        ),
+        r(
+            "R17: an email of 10 000 characters",
+            "/api/auth/email/change/request",
+            json!({"email": long}),
+            user_bearer,
+            (400, "invalid_request"),
+        ),
+        r("R17: no bearer", "/api/auth/email/change/request", json!({"email": "a@b.c"}), None, (401, "invalid_token")),
+        r("R18: a token of 10 000 characters", "/api/auth/email/change/confirm", json!({"token": long}), None, (400, "invalid_request")),
+        r("R18: a wrong token", "/api/auth/email/change/confirm", json!({"token": "fb_email_hunter2"}), None, (400, "invalid_token")),
+        r("R45: an id that is no ULID", "/api/auth/admin/users/x/password-reset", json!({}), root_bearer, (400, "invalid_request")),
+        r("R45: an unknown user", &nobody, json!({}), root_bearer, (404, "not_found")),
+        r("R45: a sendTo that breaks its rule", &reset, json!({"sendTo": "hunter2"}), root_bearer, (422, "invalid_email")),
+        r("R45: sendMail that is text", &reset, json!({"sendMail": "yes"}), root_bearer, (400, "invalid_request")),
+        r("R45: a member", &reset, json!({}), user_bearer, (403, "forbidden")),
+        r("R45: no bearer", &reset, json!({}), None, (401, "invalid_token")),
+    ];
+    let routes: std::collections::BTreeSet<&str> = rows.iter().map(|row| row.0.split(':').next().unwrap_or_default()).collect();
+    assert_eq!(routes.len(), 8, "each of the eight routes: {routes:?}");
+    for (what, path, body, bearer, (status, expected)) in rows {
+        let mut client = auth.http();
+        if let Some(bearer) = bearer {
+            client = client.with_bearer(&bearer);
+        }
+        let reply = client.send("POST", &path, Some("application/json"), body).await;
+        assert!(reply.status < 500, "{what}: {reply:?}");
+        assert_eq!(reply.status, status, "{what}: {reply:?}");
+        let (code, message, _) = error_of(&reply);
+        assert!(CODES.contains(&code.as_str()), "{what}: {code}");
+        assert_eq!(code, expected, "{what}");
+        assert!(!message.to_lowercase().contains("hunter2"), "{what}: the message holds a value: {message}");
+    }
+    // The positive controls: each route with right input.
+    let bearer = auth.http().with_bearer(&user_token);
+    assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202, "R15");
+    assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": "moved@example.test"})).await.status, 202, "R17");
+    assert_eq!(auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await.status, 202, "R13");
+    let mails = auth.mails().await;
+    let token = |prefix: &str| {
+        let text = &mails.iter().rev().find(|mail| mail.text.contains(prefix)).expect("a mail").text;
+        let start = text.find(prefix).expect("a token");
+        text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect::<String>()
+    };
+    let confirm = |path: &'static str, body: Value| {
+        let http = auth.http();
+        async move { http.post(path, &body).await.status }
+    };
+    assert_eq!(confirm("/api/auth/email/verify/confirm", json!({"token": token("fb_verify_")})).await, 204, "R16");
+    assert_eq!(confirm("/api/auth/email/change/confirm", json!({"token": token("fb_email_")})).await, 204, "R18");
+    let reply = bearer.post("/api/auth/password/change", &json!({"password": "a new long password of the user"})).await;
+    assert_eq!(reply.status, 204, "R12: {reply:?}");
+    let reset_token = token("fb_reset_");
+    let reset_body = json!({"token": reset_token, "password": "a third long password"});
+    assert_eq!(confirm("/api/auth/password/reset/confirm", reset_body).await, 204, "R14");
+    let reply = auth.http().with_bearer(&root_token).post(&reset, &json!({"sendMail": false})).await;
+    assert_eq!(reply.status, 200, "R45: {reply:?}");
 }
 
 /// The part of `odd_inputs_get_a_code` for the admin routes of Task 20 (R39, R43, R44, R47, R48), with a superuser's

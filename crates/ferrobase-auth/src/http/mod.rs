@@ -1,5 +1,6 @@
 //! The HTTP layer of auth (spec 11): the router of `/api/auth`, the table of its routes, the error answer, the client
 //! address and the checks of each request. The binary mounts [`api`] before the static site.
+pub mod account_routes;
 pub mod address;
 pub mod admin_routes;
 pub mod error;
@@ -171,6 +172,69 @@ pub static ROUTES: &[RouteInfo] = &[
         api_token: ApiTokenUse::No,
     },
     RouteInfo {
+        id: "R12",
+        method: Method::POST,
+        path: "/password/change",
+        auth: RouteAuth::Step,
+        limit: LimitClass::G,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R13",
+        method: Method::POST,
+        path: "/password/reset/request",
+        auth: RouteAuth::None,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R14",
+        method: Method::POST,
+        path: "/password/reset/confirm",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R15",
+        method: Method::POST,
+        path: "/email/verify/request",
+        auth: RouteAuth::Bearer,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R16",
+        method: Method::POST,
+        path: "/email/verify/confirm",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R17",
+        method: Method::POST,
+        path: "/email/change/request",
+        auth: RouteAuth::Step,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
+        id: "R18",
+        method: Method::POST,
+        path: "/email/change/confirm",
+        auth: RouteAuth::None,
+        limit: LimitClass::T,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
+    RouteInfo {
         id: "R39",
         method: Method::GET,
         path: "/admin/users",
@@ -253,6 +317,16 @@ pub static ROUTES: &[RouteInfo] = &[
         impersonation: false,
         api_token: ApiTokenUse::No,
     },
+    // R45 also needs step-up, so an API token never calls it (spec 12.7).
+    RouteInfo {
+        id: "R45",
+        method: Method::POST,
+        path: "/admin/users/{id}/password-reset",
+        auth: RouteAuth::Manager,
+        limit: LimitClass::M,
+        impersonation: false,
+        api_token: ApiTokenUse::No,
+    },
     RouteInfo {
         id: "R47",
         method: Method::POST,
@@ -308,6 +382,7 @@ pub(crate) fn router_with(state: HttpState, extra: Router<HttpState>) -> Router 
     session_routes::routes()
         .merge(admin_routes::routes())
         .merge(invite_routes::routes())
+        .merge(account_routes::routes())
         .merge(extra)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

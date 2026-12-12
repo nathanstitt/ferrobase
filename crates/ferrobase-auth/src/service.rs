@@ -23,7 +23,7 @@ use serde::Serialize;
 use crate::{
     AuthError, AuthResult,
     keys::SigningKeys,
-    mail::Mailer,
+    mail::{Mail, Mailer},
     password::Hasher,
     secrets::MasterKey,
     settings::{AuthSettings, SignInWith},
@@ -275,7 +275,12 @@ pub struct Auth {
     pub(crate) timers: Mutex<Vec<Every>>,
     /// The setup token of this start (spec 16.2).
     pub(crate) setup: crate::setup::SetupSlot,
+    /// The tasks after a commit: the mails, and the lookup of R13 (spec 14.1, 15.1).
+    outbox: Outbox,
     data: PathBuf,
+    /// The held step of the tests in R13: before the lookup of the address.
+    #[cfg(feature = "test-support")]
+    reset_lookup_hold: Mutex<Option<HeldStep>>,
     /// The gate of the tests inside `control::dispatch`.
     #[cfg(feature = "test-support")]
     control_gate: Mutex<Option<crate::control::ControlGate>>,
@@ -294,6 +299,36 @@ pub struct Auth {
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
+}
+
+/// The counts of the tasks of [`Auth::after_commit`].
+#[derive(Default)]
+struct Outbox {
+    started: AtomicU64,
+    ended: AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
+impl Outbox {
+    fn end(&self) {
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+}
+
+/// The end of a task of [`Auth::after_commit`]: counted when the value is dropped, also by a panic.
+struct TaskEnd {
+    auth: Arc<Auth>,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for TaskEnd {
+    fn drop(&mut self) {
+        self.auth.outbox.end();
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
+        }
+    }
 }
 
 /// A step that a test holds: the code says that it reached the step, then waits for the release.
@@ -361,7 +396,10 @@ impl Auth {
             reports: tokio::sync::broadcast::channel(REPORTS).0,
             timers: Mutex::default(),
             setup,
+            outbox: Outbox::default(),
             data,
+            #[cfg(feature = "test-support")]
+            reset_lookup_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             control_gate: Mutex::default(),
             #[cfg(feature = "test-support")]
@@ -565,6 +603,78 @@ impl Auth {
             releases.push(release_tx);
         }
         (reached_rx, releases)
+    }
+
+    /// Runs `work` after the caller's commit, in a task of its own on a blocking thread of the runtime (on this thread
+    /// when no runtime runs). The receiver fires when `work` ends, also when it panics. [`Auth::mails_settled`] waits
+    /// for each such task.
+    pub(crate) fn after_commit(&self, work: impl FnOnce(&Auth) + Send + 'static) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, receiver) = tokio::sync::oneshot::channel();
+        self.outbox.started.fetch_add(1, Ordering::SeqCst);
+        let Ok(auth) = self.arc() else {
+            self.outbox.end();
+            let _ = done.send(());
+            return receiver;
+        };
+        let task = move || {
+            // Counted at the end even when `work` panics, so that a wait never hangs.
+            let _end = TaskEnd { auth: auth.clone(), done: Some(done) };
+            work(&auth);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(task)),
+            Err(_) => task(),
+        }
+        receiver
+    }
+
+    /// Sends `mail` after the caller's commit, in a task of its own (spec 15.1).
+    pub(crate) fn send_mail(&self, mail: Mail) {
+        self.after_commit(move |auth| auth.deliver(mail));
+    }
+
+    /// Sends `mail` now. A failure is one warning with the kind of the mail, and no address, link or text.
+    pub(crate) fn deliver(&self, mail: Mail) {
+        let kind = mail.kind;
+        if let Err(error) = self.mailer.send(mail) {
+            tracing::warn!(?kind, %error, "a mail was not sent");
+        }
+    }
+
+    /// Ends when each task of [`Auth::after_commit`] that started so far has ended: the mails of the flows, and the
+    /// lookup of R13. A test seam: it waits for an event, not for a time.
+    pub async fn mails_settled(&self) {
+        loop {
+            let changed = self.outbox.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the counts are read, so an end between the read and the wait is not lost.
+            changed.as_mut().enable();
+            if self.outbox.ended.load(Ordering::SeqCst) >= self.outbox.started.load(Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Holds the next lookup of R13, in its task after the answer. The first value says that the task reached the
+    /// lookup; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_reset_lookup(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.reset_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the lookup of R13: it waits there when a test holds it.
+    pub(crate) fn reset_lookup_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            let step = self.reset_lookup_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
     }
 
     /// The step of a test before the write of R21: it waits there when a test holds it.

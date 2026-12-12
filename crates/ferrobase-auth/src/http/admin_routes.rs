@@ -1,6 +1,7 @@
 //! The admin routes of spec 12.7 that manage users: R39 (`GET /admin/users`), R40 (`POST /admin/users`), R41 and R42
 //! (`POST` and `DELETE /admin/users/{id}/invite`), R43 (`PATCH /admin/users/{id}`), R44
-//! (`DELETE /admin/users/{id}`), R47 (`POST /admin/users/{id}/sign-out`) and R48 (`GET /admin/events`). Each route
+//! (`DELETE /admin/users/{id}`), R45 (`POST /admin/users/{id}/password-reset`), R47 (`POST
+//! /admin/users/{id}/sign-out`) and R48 (`GET /admin/events`). Each route
 //! first requires a manager or a superuser (spec 6); the op then checks the actor on the target
 //! ([`allow`](crate::manage::allow)).
 use std::collections::HashMap;
@@ -39,6 +40,7 @@ pub(crate) fn routes() -> Router<HttpState> {
         .route("/admin/users", get(list_users).post(create_user))
         .route("/admin/users/{id}", patch(change_user).delete(delete_user))
         .route("/admin/users/{id}/invite", post(invite_again).delete(revoke_invite))
+        .route("/admin/users/{id}/password-reset", post(reset_link))
         .route("/admin/users/{id}/sign-out", post(sign_out_user))
         .route("/admin/events", get(events))
 }
@@ -164,6 +166,31 @@ async fn invite_again(
     let source = source_of(&request_of(&client));
     let issued = state.auth.blocking(move |auth| auth.invite_again_from(&actor, &id, send, &source)).await?;
     Ok(Json(json!({"invite": InviteAnswer::from(issued)})).into_response())
+}
+
+/// R45: a reset token of a user, with step-up (spec 15.4). Class M counts each request, by the client address and the
+/// target address (`sendTo`, else the user's email).
+async fn reset_link(
+    State(state): State<HttpState>,
+    UlidId(id): UlidId,
+    bearer: Bearer,
+    client: ClientInfo,
+    JsonBody(send): JsonBody<SendMail>,
+) -> AuthResult<Response> {
+    let (caller, actor) = admin(&state, &bearer, "R45", false).await?;
+    state.auth.blocking(move |auth| auth.require_step_up(&caller)).await?;
+    let to = match send.send_to.clone() {
+        Some(to) => Some(to),
+        None => {
+            let user = id.clone();
+            // An unknown user counts by the client address only; the op then answers `not_found`.
+            state.auth.blocking(move |auth| Ok(auth.user_view(&user).ok().and_then(|view| view.email))).await?
+        }
+    };
+    state.auth.mail_limit(client.ip, to.as_deref())?;
+    let source = source_of(&request_of(&client));
+    let issued = state.auth.blocking(move |auth| auth.password_reset_link_from(&actor, &id, send, &source)).await?;
+    Ok(Json(json!({"reset": InviteAnswer::from(issued)})).into_response())
 }
 
 /// R42: the end of the invite token of a user; the user row stays.

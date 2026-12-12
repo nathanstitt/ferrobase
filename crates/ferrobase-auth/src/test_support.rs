@@ -477,9 +477,9 @@ impl TestAuth {
         &self.hub
     }
 
-    /// The mails that the capture mailer kept (the last 100).
-    #[must_use]
-    pub fn mails(&self) -> Vec<Mail> {
+    /// The mails that the capture mailer kept (the last 100), after each mail task that started so far has ended.
+    pub async fn mails(&self) -> Vec<Mail> {
+        self.auth.mails_settled().await;
         self.mailer.last()
     }
 

@@ -92,7 +92,7 @@ impl SetupSlot {
         let mut token = Zeroizing::new(String::from(SETUP_PREFIX));
         token.push_str(&BASE64URL_NOPAD.encode(Zeroizing::new(random::bytes::<16>()?).as_slice()));
         let shown = match &settings.urls.setup {
-            Some(template) => Zeroizing::new(template.replace("{token}", &token)),
+            Some(template) => Zeroizing::new(template.fill(&token)),
             None => token.clone(),
         };
         let line = Zeroizing::new(format!("{SETUP_LINE_PREFIX}{}", shown.as_str()));

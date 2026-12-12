@@ -56,6 +56,20 @@ impl MailTokenKind {
     }
 }
 
+/// The link of `token` of `kind`: the URL template of the kind (`auth.urls.*`) with the token after `#`; `None` when the
+/// app set no template, and the mail then holds the bare token (spec 15.2).
+#[must_use]
+pub fn link(kind: MailTokenKind, settings: &AuthSettings, token: &str) -> Option<String> {
+    let urls = &settings.urls;
+    let template = match kind {
+        MailTokenKind::Reset => urls.reset.as_ref(),
+        MailTokenKind::Verify => urls.verify.as_ref(),
+        MailTokenKind::EmailChange => urls.email_change.as_ref(),
+        MailTokenKind::Invite => urls.invite.as_ref(),
+    };
+    template.map(|template| template.fill(token))
+}
+
 /// The longest token text that is read: the prefix and 43 characters of base64url, with room to spare.
 const MAX_TOKEN_BYTES: usize = 128;
 
@@ -63,7 +77,7 @@ const MAX_TOKEN_BYTES: usize = 128;
 pub struct IssuedToken {
     /// The token text.
     pub token: Zeroizing<String>,
-    /// The link of the URL template of the kind; `None` until Task 22 (spec 15.2).
+    /// The link of the URL template of the kind; `None` when the app set no template (spec 15.2).
     pub link: Option<String>,
     /// When the token ends, in milliseconds.
     pub expires_at: i64,
@@ -139,7 +153,8 @@ pub fn issue(tx: &Transaction<'_>, new: NewToken<'_>, now: i64, settings: &AuthS
         params![hash.as_slice(), kind.as_str(), user, sent_to, new_email, actor_text(created_by), now, expires_at],
     )
     .map_err(storage)?;
-    Ok(IssuedToken { token, link: None, expires_at })
+    let link = link(kind, settings, &token);
+    Ok(IssuedToken { token, link, expires_at })
 }
 
 /// Deletes the token of `kind` of `user` in `tx`. Returns true when one was there.

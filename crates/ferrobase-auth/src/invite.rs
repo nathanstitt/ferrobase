@@ -12,7 +12,7 @@ use crate::{
     AuthError, AuthResult,
     account::check_name,
     events::Source,
-    mail::{Mail, MailKind},
+    mail::{Mail, MailKind, text_for},
     mail_tokens::{self, IssuedToken, MailTokenKind, NewToken},
     manage::{Act, Refusal, allow, check_in},
     names,
@@ -65,7 +65,7 @@ pub struct SendMail {
 pub struct InviteAnswer {
     /// The token.
     pub token: String,
-    /// The link; `null` until the URL templates (Task 22).
+    /// The link of the URL template of the kind; `null` when the app set none (spec 15.2).
     pub link: Option<String>,
     /// When the token ends, in milliseconds.
     pub expires_at: i64,
@@ -190,24 +190,31 @@ impl Auth {
             })
             .map_err(|error| refusal.or(error, map_guard))?;
         let user = self.user_view(&args.id)?;
-        if args.send_mail {
-            self.send_invite(&args.email, &issued.token);
+        // The stored address (the normal form), which `sent_to` holds too.
+        if let (true, Some(to)) = (args.send_mail, user.email.as_deref()) {
+            self.send_invite(to, &issued);
         }
         Ok(Invited { user, invite: issued.into() })
     }
 
-    /// The invite mail with `token` to `to`. A mail that fails is a log line (spec 15.1): the answer holds the token.
-    fn send_invite(&self, to: &str, token: &str) {
-        let mail = Mail {
-            to: to.to_string(),
-            kind: MailKind::Invite,
-            subject: "You are invited".to_string(),
-            text: format!("You are invited. Open the app and give this invite token to accept: {token}"),
-            link: None,
-        };
-        if let Err(error) = self.mailer.send(mail) {
-            tracing::warn!(%error, "the invite mail was not sent");
-        }
+    /// The mail of `kind` with the token of `issued` to `to`: the link of the template in the text and in
+    /// [`Mail::link`], else the bare token (spec 15.2).
+    pub(crate) fn token_mail(&self, kind: MailKind, to: &str, issued: &IssuedToken) -> Mail {
+        let shown = issued.link.as_deref().unwrap_or(issued.token.as_str());
+        let (subject, text) = text_for(kind, &self.settings.issuer_name, shown);
+        Mail { to: to.to_string(), kind, subject, text, link: issued.link.clone() }
+    }
+
+    /// The mail of `kind` that carries no token (a notice) to `to`.
+    pub(crate) fn notice_mail(&self, kind: MailKind, to: &str) -> Mail {
+        let (subject, text) = text_for(kind, &self.settings.issuer_name, "");
+        Mail { to: to.to_string(), kind, subject, text, link: None }
+    }
+
+    /// The invite mail of `issued` to `to`, after the commit. A mail that fails is a log line (spec 15.1): the answer
+    /// holds the token.
+    fn send_invite(&self, to: &str, issued: &IssuedToken) {
+        self.send_mail(self.token_mail(MailKind::Invite, to, issued));
     }
 
     /// R41: a new invite token of the invited user `user`; the older one ends (spec 16.1). With `send.send_mail` the
@@ -256,7 +263,7 @@ impl Auth {
             })
             .map_err(|error| refusal.or(error, storage))?;
         if let Some(to) = to {
-            self.send_invite(&to, &issued.token);
+            self.send_invite(&to, &issued);
         }
         Ok(issued)
     }

@@ -34,6 +34,8 @@ pub enum MailKind {
     EmailChange,
     /// The notice to the old address of an email change.
     EmailChangeNotice,
+    /// The mail to the new address of an email change when another account has that address (spec 14.1).
+    EmailInUse,
     /// An invite.
     Invite,
     /// The notice of a password change.
@@ -80,6 +82,66 @@ impl fmt::Display for MailError {
 }
 
 impl std::error::Error for MailError {}
+
+/// The subject and the plain text of a mail of `kind` (spec 15.1: plain English text in the binary; templates come
+/// with part 1e). `issuer` is `auth.issuerName`. `link_or_token` is the link of the kind's URL template, else the bare
+/// token, for a kind that carries one (a reset, a verification, an email change, an invite, a sign-in code); a notice
+/// does not read it.
+#[must_use]
+pub fn text_for(kind: MailKind, issuer: &str, link_or_token: &str) -> (String, String) {
+    let (subject, text) = match kind {
+        MailKind::Reset => (
+            "Reset your password",
+            format!(
+                "Somebody asked to reset the password of your account at {issuer}. To set a new password, use this before it \
+                 expires:\n\n{link_or_token}\n\nIf you did not ask for this, do nothing: your password stays."
+            ),
+        ),
+        MailKind::Verify => {
+            ("Verify your email address", format!("To verify the email address of your account at {issuer}, use this:\n\n{link_or_token}"))
+        }
+        MailKind::EmailChange => (
+            "Confirm your new email address",
+            format!(
+                "Somebody asked to change the email address of an account at {issuer} to this address. To confirm the change, \
+                 use this before it expires:\n\n{link_or_token}\n\nIf you did not ask for this, do nothing."
+            ),
+        ),
+        MailKind::EmailChangeNotice => (
+            "Your email address is changing",
+            format!(
+                "Somebody asked to change the email address of your account at {issuer} to another address. The change happens \
+                 only when the new address confirms it. If you did not ask for this, change your password and sign out \
+                 everywhere."
+            ),
+        ),
+        MailKind::EmailInUse => (
+            "An account has this address",
+            format!(
+                "Somebody asked to change the email address of an account at {issuer} to this address, but an account with \
+                 this address exists. Nothing was changed. If you did not ask for this, do nothing."
+            ),
+        ),
+        MailKind::Invite => ("You are invited", format!("You are invited to {issuer}. To accept, use this:\n\n{link_or_token}")),
+        MailKind::PasswordChanged => (
+            "Your password changed",
+            format!(
+                "The password of your account at {issuer} changed. Each other session of your account ended. If you did not \
+                 do this, reset your password at once."
+            ),
+        ),
+        MailKind::RecoveryUsed => ("A recovery code was used", format!("A recovery code of your account at {issuer} was used to sign in.")),
+        MailKind::MfaReset => (
+            "Your second factor was removed",
+            format!("A manager removed the second factor of your account at {issuer}. Each session of your account ended."),
+        ),
+        MailKind::ImpersonationNotice => {
+            ("An administrator signed in as you", format!("An administrator of {issuer} signed in as you to give support."))
+        }
+        MailKind::Otp => ("Your sign-in code", format!("Your code to sign in to {issuer} is:\n\n{link_or_token}")),
+    };
+    (subject.to_string(), text)
+}
 
 /// Sends mail. A flow that sends calls it after its answer is decided; a failure is a log line, not an error of the
 /// flow (spec 15.1).

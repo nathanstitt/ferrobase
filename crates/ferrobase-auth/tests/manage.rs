@@ -59,13 +59,14 @@ async fn call(auth: &TestAuth, token: &str, route: &str, id: &str, role: &str) -
         "R43" => patch(auth, token, id, &json!({"name": "A new name"})).await,
         "R44" => delete(auth, token, id).await,
         "R47" => sign_out(auth, token, id).await,
+        "R45" => auth.http().with_bearer(token).post(&format!("/api/auth/admin/users/{id}/password-reset"), &json!({})).await,
         other => panic!("the test has no request for {other}"),
     }
 }
 
 /// The status of a route that passes.
 fn passed(route: &str) -> u16 {
-    if ["R40", "R41", "R43"].contains(&route) { 200 } else { 204 }
+    if ["R40", "R41", "R43", "R45"].contains(&route) { 200 } else { 204 }
 }
 
 /// The rule of spec 6, written again here: a manager role acts on a role strictly below its own.
@@ -90,7 +91,7 @@ fn role_of(auth: &TestAuth, id: &str) -> String {
 #[tokio::test]
 async fn manager_strictly_below() {
     let routes: Vec<&str> = ACTS_BY_ROUTE.iter().map(|(route, _)| *route).collect();
-    for route in ["R40", "R41", "R42", "R43", "R44", "R47"] {
+    for route in ["R40", "R41", "R42", "R43", "R44", "R45", "R47"] {
         assert!(routes.contains(&route), "{route} in {routes:?}");
     }
     let auth = TestAuth::start(tinycld()).await;
@@ -433,9 +434,10 @@ async fn deleted_user_leftovers() {
     let token = auth.sign_in(&root).await.access_token;
     let other = auth.make_user("member").await;
     let other_signed = auth.sign_in(&other).await;
-    for by_route in [true, false] {
+    for (n, by_route) in [true, false].into_iter().enumerate() {
         let user = auth.make_user("member").await;
         let mut held = hold(&auth, auth.sign_in(&user).await).await;
+        let mail_tokens = mail_tokens_of(&auth, &user, &held.signed.access_token, n).await;
         if by_route {
             let reply = delete(&auth, &token, &user.id).await;
             assert_eq!(reply.status, 204, "{reply:?}");
@@ -453,11 +455,46 @@ async fn deleted_user_leftovers() {
         assert_eq!((refresh.status, code(&refresh).as_str()), (401, "invalid_refresh"), "{what}: {refresh:?}");
         let me = auth.http().with_bearer(&held.signed.access_token).get("/api/auth/me").await;
         assert_eq!((me.status, code(&me).as_str()), (401, "session_ended"), "{what}: {me:?}");
+        // The mail tokens of the user (plan Task 22): the normal answer of an unknown token.
+        for (path, body) in &mail_tokens {
+            let reply = auth.http().post(path, body).await;
+            assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{what} {path}: {reply:?}");
+        }
+    }
+    // The positive control of the mail tokens: a live user's tokens work.
+    let live = auth.make_user("member").await;
+    let signed = auth.sign_in(&live).await;
+    for (path, body) in mail_tokens_of(&auth, &live, &signed.access_token, 9).await {
+        assert_eq!(auth.http().post(&path, &body).await.status, 204, "{path}");
     }
     let me = auth.http().with_bearer(&other_signed.access_token).get("/api/auth/me").await;
     assert_eq!(me.status, 200, "{me:?}");
     let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": other_signed.refresh_token})).await;
     assert_eq!(refresh.status, 200, "{refresh:?}");
+}
+
+/// A reset, a verification and an email change token of `user` (R13, R15, R17, with `access` of a new sign-in), each
+/// as the path and the body of its use (R14, R16, R18).
+async fn mail_tokens_of(auth: &TestAuth, user: &TestUser, access: &str, n: usize) -> Vec<(String, Value)> {
+    let bearer = auth.http().with_bearer(access);
+    let new_email = format!("moved{n}@example.test");
+    assert_eq!(auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await.status, 202);
+    assert_eq!(bearer.post("/api/auth/email/verify/request", &json!({})).await.status, 202);
+    assert_eq!(bearer.post("/api/auth/email/change/request", &json!({"email": new_email})).await.status, 202);
+    let mails = auth.mails().await;
+    let token = |to: &str, prefix: &str| {
+        let text = &mails.iter().rev().find(|mail| mail.to == to && mail.text.contains(prefix)).expect("the mail").text;
+        let start = text.find(prefix).expect("the token");
+        text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect::<String>()
+    };
+    vec![
+        (
+            "/api/auth/password/reset/confirm".to_string(),
+            json!({"token": token(&user.email, "fb_reset_"), "password": "a new long password of the user"}),
+        ),
+        ("/api/auth/email/verify/confirm".to_string(), json!({"token": token(&user.email, "fb_verify_")})),
+        ("/api/auth/email/change/confirm".to_string(), json!({"token": token(&new_email, "fb_email_")})),
+    ]
 }
 
 /// An op of a manager on a user, as the admin routes run it.

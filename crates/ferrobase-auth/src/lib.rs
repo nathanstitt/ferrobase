@@ -17,6 +17,7 @@ pub mod http;
 pub mod invite;
 pub mod json;
 pub mod keys;
+pub mod links;
 pub mod mail;
 pub mod mail_tokens;
 pub mod manage;

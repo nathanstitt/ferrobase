@@ -3,7 +3,10 @@
 //! use TinyCld's settings. No test waits on real time: the server's clock is a `TestClock`.
 use std::time::Duration;
 
-use ferrobase_auth::test_support::{Reply, SettingsPatch, TestAuth};
+use ferrobase_auth::{
+    mail::{Mail, MailKind},
+    test_support::{Reply, SettingsPatch, TestAuth, TestUser},
+};
 use ferrobase_data::{Clock as _, test_id};
 use serde_json::{Value, json};
 
@@ -174,7 +177,7 @@ async fn invite_accept() {
         invite(&auth, &token, &json!({"id": test_id("mailed"), "email": "mailed@example.test", "role": "member", "sendMail": true})).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     let mailed_token = reply.json()["invite"]["token"].as_str().expect("a token").to_string();
-    let mail = auth.mails().into_iter().rev().find(|mail| mail.to == "mailed@example.test").expect("the invite mail");
+    let mail = auth.mails().await.into_iter().rev().find(|mail| mail.to == "mailed@example.test").expect("the invite mail");
     assert!(mail.text.contains(&mailed_token), "the mail holds the token");
     let reply = accept(&auth, &mailed_token).await;
     assert_eq!(reply.status, 200, "{reply:?}");
@@ -203,7 +206,7 @@ async fn invite_one_live_token() {
     let new = inspect(&auth, &second).await;
     assert_eq!(new.status, 200, "{new:?}");
     assert_eq!(new.json()["email"], "twice@example.test", "sendTo does not change the address");
-    assert!(auth.mails().iter().any(|mail| mail.to == "other@example.test" && mail.text.contains(&second)));
+    assert!(auth.mails().await.iter().any(|mail| mail.to == "other@example.test" && mail.text.contains(&second)));
     assert_eq!(accept(&auth, &second).await.status, 200);
     let active = again(&auth, &token, &id, &json!({})).await;
     assert_eq!((active.status, code(&active).as_str()), (409, "conflict"), "{active:?}");
@@ -301,7 +304,56 @@ async fn invite_conflicts() {
     assert_eq!(invite(&auth, &token, &fresh).await.status, 200);
 }
 
-/// Spec 15.3 for the kind `invite`: a token is used once.
+/// The mail token kinds of Task 22, with the prefix and the life of each (spec 7, 15.3).
+const KINDS: [(MailKind, &str, Duration); 3] = [
+    (MailKind::Reset, "fb_reset_", Duration::from_secs(30 * 60)),
+    (MailKind::Verify, "fb_verify_", DAY),
+    (MailKind::EmailChange, "fb_email_", Duration::from_secs(30 * 60)),
+];
+
+/// A new token of `kind` for `user`, from its mail: R13, R15 or R17 (to `change<n>@example.test`), each after a new
+/// sign-in, so that a bearer and step-up hold.
+async fn issue(auth: &TestAuth, kind: MailKind, user: &TestUser, n: usize) -> String {
+    let (to, prefix) = match kind {
+        MailKind::Reset => {
+            let reply = auth.http().post("/api/auth/password/reset/request", &json!({"email": user.email})).await;
+            assert_eq!(reply.status, 202, "{reply:?}");
+            (user.email.clone(), "fb_reset_")
+        }
+        MailKind::Verify => {
+            let token = auth.sign_in(user).await.access_token;
+            let reply = auth.http().with_bearer(&token).post("/api/auth/email/verify/request", &json!({})).await;
+            assert_eq!(reply.status, 202, "{reply:?}");
+            (user.email.clone(), "fb_verify_")
+        }
+        _ => {
+            let to = format!("change{n}@example.test");
+            let token = auth.sign_in(user).await.access_token;
+            let reply = auth.http().with_bearer(&token).post("/api/auth/email/change/request", &json!({"email": to})).await;
+            assert_eq!(reply.status, 202, "{reply:?}");
+            (to, "fb_email_")
+        }
+    };
+    let mails: Vec<Mail> = auth.mails().await.into_iter().filter(|mail| mail.to == to && mail.kind == kind).collect();
+    let text = &mails.last().unwrap_or_else(|| panic!("no {kind:?} mail to {to}")).text;
+    let start = text.find(prefix).expect("a token in the mail");
+    text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect()
+}
+
+/// The use of a token of `kind`: R14, R16 or R18.
+async fn redeem(auth: &TestAuth, kind: MailKind, token: &str) -> Reply {
+    match kind {
+        MailKind::Reset => {
+            auth.http()
+                .post("/api/auth/password/reset/confirm", &json!({"token": token, "password": "a new long password of the user"}))
+                .await
+        }
+        MailKind::Verify => auth.http().post("/api/auth/email/verify/confirm", &json!({"token": token})).await,
+        _ => auth.http().post("/api/auth/email/change/confirm", &json!({"token": token})).await,
+    }
+}
+
+/// Spec 15.3: a token is used once, for each kind.
 #[tokio::test]
 async fn mail_token_one_use() {
     let auth = TestAuth::start(tinycld()).await;
@@ -311,9 +363,18 @@ async fn mail_token_one_use() {
     for reply in [accept(&auth, &invite_token).await, inspect(&auth, &invite_token).await] {
         assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
     }
+    for (n, (kind, prefix, _)) in KINDS.into_iter().enumerate() {
+        let user = auth.make_user("member").await;
+        let token = issue(&auth, kind, &user, n).await;
+        assert!(token.starts_with(prefix), "{kind:?}");
+        assert_eq!(redeem(&auth, kind, &token).await.status, 204, "{kind:?}: the first use");
+        let again = redeem(&auth, kind, &token).await;
+        assert_eq!((again.status, code(&again).as_str()), (400, "invalid_token"), "{kind:?}: {again:?}");
+    }
 }
 
-/// Spec 15.3 for the kind `invite`: a token lives 7 days of the clock; one millisecond before the end it works.
+/// Spec 15.3: a token lives its time of the clock (7 days for an invite, 30 minutes for a reset and an email change, 24
+/// hours for a verification); one millisecond before the end it works.
 #[tokio::test]
 async fn mail_token_expiry() {
     let auth = TestAuth::start(tinycld()).await;
@@ -324,6 +385,17 @@ async fn mail_token_expiry() {
     auth.clock().advance(Duration::from_millis(1));
     for reply in [inspect(&auth, &invite_token).await, accept(&auth, &invite_token).await] {
         assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{reply:?}");
+    }
+    for (n, (kind, _, life)) in KINDS.into_iter().enumerate() {
+        let early = auth.make_user("member").await;
+        let token = issue(&auth, kind, &early, 2 * n).await;
+        auth.clock().advance(life - Duration::from_millis(1));
+        assert_eq!(redeem(&auth, kind, &token).await.status, 204, "{kind:?}: one millisecond before the end");
+        let late = auth.make_user("member").await;
+        let token = issue(&auth, kind, &late, 2 * n + 1).await;
+        auth.clock().advance(life);
+        let reply = redeem(&auth, kind, &token).await;
+        assert_eq!((reply.status, code(&reply).as_str()), (400, "invalid_token"), "{kind:?}: {reply:?}");
     }
 }
 
@@ -344,6 +416,15 @@ async fn mail_token_replaced() {
     let refused = inspect(&auth, &old).await;
     assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_token"), "{refused:?}");
     assert_eq!(inspect(&auth, &new).await.status, 200);
+    for (n, (kind, _, _)) in KINDS.into_iter().enumerate() {
+        let user = auth.make_user("member").await;
+        let old = issue(&auth, kind, &user, 2 * n).await;
+        let new = issue(&auth, kind, &user, 2 * n + 1).await;
+        assert_ne!(old, new);
+        let refused = redeem(&auth, kind, &old).await;
+        assert_eq!((refused.status, code(&refused).as_str()), (400, "invalid_token"), "{kind:?}: {refused:?}");
+        assert_eq!(redeem(&auth, kind, &new).await.status, 204, "{kind:?}: the new token");
+    }
 }
 
 /// Review Focus 5, the invite parts: after R44, the invite token is refused with the normal code; R40 with the same

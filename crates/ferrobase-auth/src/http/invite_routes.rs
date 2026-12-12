@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// The most bytes of a token in a body.
-const TOKEN_BYTES: usize = 256;
+pub(super) const TOKEN_BYTES: usize = 256;
 
 /// The most bytes of a shown name in a body (its rule is checked after the cut).
 const NAME_BYTES: usize = 1024;
@@ -44,7 +44,7 @@ struct TokenBody {
 }
 
 /// Runs `work` behind class T: a refused address gets 429 first, and an `invalid_token` counts as a failure.
-async fn class_t<T>(state: &HttpState, client: &ClientInfo, work: impl Future<Output = AuthResult<T>>) -> AuthResult<T> {
+pub(super) async fn class_t<T>(state: &HttpState, client: &ClientInfo, work: impl Future<Output = AuthResult<T>>) -> AuthResult<T> {
     let address = ThrottleKey::Address(limit_key(client.ip));
     state.throttle.check(LimitClass::T, &address)?;
     let result = work.await;

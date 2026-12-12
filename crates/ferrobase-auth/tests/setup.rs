@@ -192,6 +192,19 @@ async fn setup_once_held_at_the_write() {
     assert_eq!(count, 1, "the refused request made no user");
 }
 
+/// Spec 16.2 and 15.2 (plan Task 22): with `auth.urls.setup`, the line for stderr has the link of the template, with
+/// the token after `#`; the token of the link makes the first superuser.
+#[tokio::test]
+async fn setup_link() {
+    let auth = TestAuth::start(tinycld().set("auth.urls.setup", "https://app.example.test/setup#token={token}")).await;
+    let line = auth.auth().setup_token_line().expect("a read").expect("the setup line");
+    let link = line.strip_prefix(ferrobase_auth::setup::SETUP_LINE_PREFIX).expect("the prefix");
+    let token = link.strip_prefix("https://app.example.test/setup#token=").unwrap_or_else(|| panic!("the link: {link}"));
+    assert!(token.starts_with("fb_setup_") && token.len() > 20, "{token}");
+    let reply = setup(&auth, &body(token, "owner")).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+}
+
 /// Spec 28 `no_setup_with_a_superuser`: a start with a superuser makes no setup token, and R21 is `not_found`; a
 /// superuser made while the server runs (the CLI path, spec 16.3) also ends the route. The positive control is the first
 /// start, with no superuser.
