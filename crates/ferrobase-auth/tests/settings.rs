@@ -245,7 +245,11 @@ fn settings_defaults() {
 #[test]
 fn settings_bounds() {
     // Each pair: a value that is refused, then the nearest good value (the positive control).
-    let cases: [(&str, &str, &str); 11] = [
+    let cases: [(&str, &str, &str); 14] = [
+        // Review 28, item 3: the prefix matches `[a-z][a-z0-9_]{1,15}` (spec 22): 2 to 16 characters.
+        ("auth.apiTokenPrefix", "a", "ab"),
+        ("auth.apiTokenPrefix", "abcdefghijklmnopq", "abcdefghijklmnop"),
+        ("auth.apiTokenPrefix", "1b", "b1"),
         ("auth.passwordMinLength", "7", "8"),
         ("auth.accessTokenSeconds", "59", "60"),
         ("auth.accessTokenSeconds", "3601", "3600"),

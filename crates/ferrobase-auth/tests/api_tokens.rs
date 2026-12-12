@@ -388,7 +388,8 @@ async fn api_token_revoke() {
         )
         .await;
     assert_eq!(disable.status, 200, "{disable:?}");
-    assert_ended(&auth, &mut client, &made.token, "user_disabled").await;
+    // Review 28, item 2: a disable revokes the token, so it is `invalid_token`, also while the user is disabled.
+    assert_ended(&auth, &mut client, &made.token, "invalid_token").await;
 }
 
 /// Spec 22, 29a and plan Task 28 `revoke_api_token_at_expiry`: the socket of a token closes with 4003 when the server's
@@ -556,6 +557,63 @@ async fn the_in_write_actor_checks_expiry_and_revoke() {
     release.send(()).expect("R47 waits");
     let reply = request.await.expect("the request ends");
     assert_eq!(answer(&reply), (401, "invalid_token".to_string()), "a token revoked before the write: {reply:?}");
+}
+
+/// Sets `disabled` of `user` by raw SQL on the writer: each value of `states` in order, in one transaction.
+async fn set_disabled(auth: &TestAuth, user: &str, states: &[bool]) {
+    let (uid, states) = (user.to_string(), states.to_vec());
+    auth.database()
+        .system_write(Vec::new(), move |tx| {
+            for on in states {
+                tx.execute("UPDATE users SET disabled = ?2 WHERE id = ?1", rusqlite::params![uid, on])?;
+            }
+            Ok::<(), WriteError>(())
+        })
+        .expect("the change");
+    auth.user_changes_settled().await;
+}
+
+/// Review 28, item 2 (probe A1): a disable revokes the API tokens of the user (spec 22, 15.3), so they never work again
+/// after a re-enable: by R43, by raw SQL, and by a disable and an enable in one transaction. The positive control: a
+/// token made after the re-enable works.
+#[tokio::test]
+async fn a_disable_revokes_api_tokens() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let root = auth.make_superuser().await;
+    let root = auth.sign_in(&root).await;
+    let user = auth.make_user("member").await;
+    for path in ["R43", "raw", "one transaction"] {
+        let (_, made) = token_of(&auth, &user, &["read"]).await;
+        assert_eq!(me(&auth, &made.token).await.status, 200, "{path}: before");
+        match path {
+            "R43" => {
+                for on in [true, false] {
+                    let reply = auth
+                        .http()
+                        .with_bearer(&root.access_token)
+                        .send(
+                            "PATCH",
+                            &format!("/api/auth/admin/users/{}", user.id),
+                            Some("application/json"),
+                            serde_json::to_vec(&json!({"disabled": on})).expect("json"),
+                        )
+                        .await;
+                    assert_eq!(reply.status, 200, "{path}: {reply:?}");
+                    auth.user_changes_settled().await;
+                }
+            }
+            "raw" => {
+                set_disabled(&auth, &user.id, &[true]).await;
+                set_disabled(&auth, &user.id, &[false]).await;
+            }
+            _ => set_disabled(&auth, &user.id, &[true, false]).await,
+        }
+        assert_eq!(answer(&me(&auth, &made.token).await), (401, "invalid_token".to_string()), "{path}: after the re-enable");
+        let signed = auth.sign_in(&user).await;
+        assert!(list(&auth, &signed.access_token).await.iter().all(|token| token["id"] != made.id.as_str()), "{path}: not listed");
+    }
+    let (_, made) = token_of(&auth, &user, &["read"]).await;
+    assert_eq!(me(&auth, &made.token).await.status, 200, "the positive control");
 }
 
 /// Spec 9.2, 22 and 28 `api_token_session_values`: the `ready` of a token's `hello` has `auth: {kind: "api_token", mfa:

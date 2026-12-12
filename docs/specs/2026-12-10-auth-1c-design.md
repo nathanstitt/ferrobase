@@ -627,6 +627,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
   11. an email change (R18);
   12. the MFA reset (R46 and `reset-mfa`, from plan Task 26).
 
+  A disable (item 4) also revokes each API token of the user (review 28, item 2; section 22), so a re-enable does not bring them back.
+
   So an email change that a thief started does not outlive the owner's reset or an admin's act. A sign-out of one session by R4, a rename and a grant of `superuser` are not on the list.
 
 ### 15.4 Effects
@@ -810,7 +812,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 - A token with no scope for an operation gets `insufficient_scope`. Scopes are not rule values (D28): a rule cannot forget them.
 - **Use.** In `Authorization: Bearer` and in `hello.token`. Each use reads the row by `id`, compares the hash in constant time, and checks the expiry, `revoked_at` and the user (`disabled`). So a revoke is immediate, with no set in memory.
 - **Limits.** Making a token needs step-up (R30). A token cannot make a token, cannot call a `step` route, cannot change credentials, cannot impersonate and cannot read sessions.
-- **Life.** A password change and a password reset do not end API tokens (Q11). R31 revokes one; R32 revokes all; R5 with `apiTokens: true` also revokes all. A disable or a delete of the user ends them at once.
+- **Life.** A password change and a password reset do not end API tokens (Q11). R31 revokes one; R32 revokes all; R5 with `apiTokens: true` also revokes all. A disable or a delete of the user ends them at once: a disable revokes each token of the user (its trigger, so on each path, raw SQL too), so a re-enable does not bring them back (review 28, item 2). The trigger has no clock: it writes `revoked_at = 0`, and the change worker writes the time of its run. A token revoked by a disable is `invalid_token`.
 - **The details of R29 to R32 (plan Task 28).** R30: `expiresInDays` is 1 to 3650, `null` is "never", and a missing field is `auth.apiTokens.defaultDays`; another value is `invalid_request`. `scopes` has one or more of the three names, each one time, else `invalid_scope`; `admin` from a user who is not a superuser is `invalid_scope`. The name has 1 to 100 characters. The count of 50 counts the live tokens (not revoked and not expired). R29 lists the live tokens only. R31 answers `not_found` for a token that is unknown, of another user, or revoked already. R32 takes no body.
 - **Where the scopes are checked (plan Task 28).** The guard of `/api/auth` checks an API token on a route that reads a bearer before it reads the body: `not_allowed` where the route's `api_token` column is `No`; else the token's row (`invalid_token`, `user_disabled`), the scope of the column (`insufficient_scope`), and for `admin` a user who is a superuser now (`forbidden`). The route checks the token again, and an op of an admin route reads the token row again inside its write transaction: a token that is revoked or expired by then is `invalid_token` (the ruling after Task 28). `last_used_at` is written when the last write is an hour old (or in the future after a clock step back).
 
@@ -1252,7 +1254,7 @@ Two more facts, not numbers of those sources:
 | Password reset (R14) | Each session of the user | 4003 | All end | Stay | MFA stays; no sign-in; a notice mail |
 | Refresh-token reuse | That session | 4003 | | | The event `session.reuse` |
 | The idle or absolute limit | That session | 4003 at the next trim (at most 1 hour late); a refresh is refused at once | | | |
-| User disabled (R43, the control socket, the CLI) | Each session of the user, also impersonation on and by the user | 4003, also the sockets of API tokens | All end | Refused while disabled (the row check); not deleted | A refresh is refused |
+| User disabled (R43, the control socket, the CLI) | Each session of the user, also impersonation on and by the user | 4003, also the sockets of API tokens | All end | Revoked, by the trigger on each path (review 28, item 2): a re-enable does not bring them back | A refresh is refused |
 | User deleted (R44, the control socket, the CLI) | All end; the rows stay as ended | 4003 | Deleted | Deleted | The foreign keys of the app decide its rows |
 | Role change (R43, the control socket, the CLI) | Stay | 4004: the client connects again; the new `hello` reads the new role; each subscription takes a snapshot | | Their sockets also get 4004 | |
 | `superuser` removed | Stay; each impersonation session that the user started ends | 4003 for the impersonation sockets | | `admin` tokens are refused | |

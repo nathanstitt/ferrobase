@@ -480,6 +480,48 @@ async fn otp_verify_writes_the_same_event() {
     }
 }
 
+/// R22 for `email` from the client address `client` (through the trusted proxy of the test server).
+async fn request_from(auth: &TestAuth, client: &str, email: &str) -> Reply {
+    auth.http().with_header("X-Forwarded-For", client).post("/api/auth/otp/request", &json!({"email": email})).await
+}
+
+/// Review 28, item 1 (probe A6): while the mailer hangs, 150 R22 of one client for unknown addresses do not fill the
+/// mail queue, and the class M client limit stops that client's mails to a user; another client's R22 for a user
+/// still mails the code, and no job is dropped.
+#[tokio::test]
+async fn an_otp_flood_keeps_the_mail_of_a_user() {
+    let auth = TestAuth::start(otp_on().set("http.trustedProxy", "127.0.0.1/32")).await;
+    let users = [auth.make_user("member").await, auth.make_user("member").await, auth.make_user("member").await];
+    let late = auth.make_user("member").await;
+    let hold = auth.hold_mails();
+    for user in &users[..2] {
+        issued(&request_from(&auth, "198.51.100.1", &user.email).await);
+    }
+    let reached = hold.reached;
+    let reached = tokio::task::spawn_blocking(move || {
+        for _ in 0..2 {
+            reached.recv().expect("a held send");
+        }
+        reached
+    })
+    .await
+    .expect("the wait ends");
+    for n in 0..150 {
+        issued(&request_from(&auth, "198.51.100.2", &format!("nobody{n}@example.test")).await);
+    }
+    issued(&request_from(&auth, "198.51.100.2", &late.email).await);
+    issued(&request_from(&auth, "198.51.100.3", &users[2].email).await);
+    auth.auth().otp_requests_settled().await;
+    drop(hold.release);
+    drop(reached);
+    auth.auth().mails_settled().await;
+    auth.mail_events_settled().await;
+    let dropped = auth.events().into_iter().filter(|event| event.event == "mail.dropped").count();
+    assert_eq!(dropped, 0, "no job was dropped");
+    assert_eq!(otp_mails(&auth, &users[2].email).await.len(), 1, "the user's code went");
+    assert!(otp_mails(&auth, &late.email).await.is_empty(), "the client past its class M limit sends no mail");
+}
+
 /// The ruling after Task 28: R22 stores the row of an unknown address with no mail job, so a flood of unknown
 /// addresses takes no place in the mail queue. With each mail worker held, each R22 of the flood stores its row, no
 /// job is dropped, and a mail after the flood goes when the workers are free.

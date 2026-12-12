@@ -21,6 +21,7 @@ use rusqlite::{OptionalExtension as _, params};
 
 use crate::{
     AuthError, AuthResult,
+    schema::DISABLE_REVOKED,
     service::Auth,
     sessions::{Ended, Which, storage},
 };
@@ -186,7 +187,17 @@ impl Auth {
                     step.wait();
                 }
                 let reason = if change.kind == "deleted" { "deleted" } else { "disabled" };
+                // The trigger revoked the API tokens of the user (review 28, item 2). Their sockets close also when
+                // the user is enabled again by now, as the sockets of the old sessions do.
+                for id in self.disable_revoked_tokens(&user)? {
+                    self.sockets.end_api_token(&id);
+                }
                 self.end_with_row(change, move |auth, tx, now, upto| {
+                    // The trigger has no clock: the time of this run becomes the time of the revoke.
+                    tx.execute(
+                        "UPDATE _api_tokens SET revoked_at = ?1 WHERE user = ?2 AND revoked_at = ?3",
+                        params![now, user.as_str(), DISABLE_REVOKED],
+                    )?;
                     let enabled: Option<bool> = tx
                         .query_row("SELECT \"disabled\" = 0 FROM \"users\" WHERE \"id\" = ?1", [user.as_str()], |row| row.get(0))
                         .optional()?;
@@ -213,6 +224,18 @@ impl Auth {
                 self.end_with_row(change, |_, _, _, _| Ok(Vec::new()))
             }
         }
+    }
+
+    /// The ids of the API tokens of `user` that the disable trigger revoked and whose time is not written yet.
+    fn disable_revoked_tokens(&self, user: &UserId) -> AuthResult<Vec<String>> {
+        let id = user.as_str().to_string();
+        self.db
+            .auth_read(move |conn| {
+                conn.prepare("SELECT id FROM _api_tokens WHERE user = ?1 AND revoked_at = ?2")?
+                    .query_map(params![id, DISABLE_REVOKED], |row| row.get(0))?
+                    .collect()
+            })
+            .map_err(storage)
     }
 
     /// True when the users row of `user` exists and is not disabled.

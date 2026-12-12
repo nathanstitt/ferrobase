@@ -13,6 +13,11 @@ use rusqlite::OptionalExtension;
 
 use crate::{AuthError, AuthResult};
 
+/// The `revoked_at` that the trigger `users_auth_change_disabled` writes to each live API token of the user (review 28,
+/// item 2): a trigger has no clock, so the change worker writes the time of its run in place of it. Each check of a
+/// token reads `revoked_at IS NULL`, so the token is refused from the commit of the disable.
+pub const DISABLE_REVOKED: i64 = 0;
+
 /// The private tables of spec 5.2, `_auth_changes` and `_session_seq` included.
 pub const PRIVATE_TABLES: &[&str] = &[
     "_credentials",
@@ -153,13 +158,16 @@ BEGIN INSERT INTO "_auth_changes" ("user", "kind") VALUES (OLD."id", 'role'); EN
     ),
     (
         // A disable on each path also ends each open mail token and the live OTP code of the user (review 22, item 1;
-        // the ruling after Task 27).
+        // the ruling after Task 27), and revokes each API token of the user (review 28, item 2), so a re-enable does not
+        // bring them back. A trigger has no clock: `revoked_at` is `DISABLE_REVOKED` until the change worker writes the
+        // time of its run.
         "users_auth_change_disabled",
         r#"CREATE TRIGGER "users_auth_change_disabled" AFTER UPDATE OF "disabled" ON "users" WHEN OLD."disabled" = 0 AND NEW."disabled" = 1
 BEGIN
  INSERT INTO "_auth_changes" ("user", "kind", "upto") VALUES (OLD."id", 'disabled', (SELECT "last" FROM "_session_seq" WHERE "one" = 1));
  DELETE FROM "_auth_tokens" WHERE "user" = OLD."id";
  DELETE FROM "_otp" WHERE "user" = OLD."id";
+ UPDATE "_api_tokens" SET "revoked_at" = 0 WHERE "user" = OLD."id" AND "revoked_at" IS NULL;
 END"#,
     ),
     (

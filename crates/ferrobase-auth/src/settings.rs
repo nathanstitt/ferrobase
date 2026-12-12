@@ -710,11 +710,12 @@ fn parse(setting: &SettingKey, raw: &Raw, source: &Source, context: &Context<'_>
         }
         SettingKind::Prefix => {
             let prefix = one_text(key, raw, source)?;
-            let fit = prefix.len() <= 16
+            // Spec 22: `[a-z][a-z0-9_]{1,15}`, so 2 to 16 characters (review 28, item 3).
+            let fit = (2..=16).contains(&prefix.len())
                 && prefix.chars().next().is_some_and(|c| c.is_ascii_lowercase())
                 && prefix.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
             if !fit {
-                return Err(problem(key, source, "must match [a-z][a-z0-9_]* with at most 16 characters"));
+                return Err(problem(key, source, "must match [a-z][a-z0-9_]{1,15}"));
             }
             Parsed::Text(prefix)
         }
