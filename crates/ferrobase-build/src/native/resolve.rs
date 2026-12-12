@@ -1,5 +1,7 @@
 //! Module resolution of the native build: Metro's rules for React Native (the platform extensions, the
 //! `react-native` condition and field), as One's native build sets them.
+use std::path::Path;
+
 use rolldown::ResolveOptions;
 
 use super::Platform;
@@ -24,14 +26,20 @@ pub(crate) const CONDITIONS: &[&str] = &["react-native", "require"];
 /// Metro's main fields on native.
 pub(crate) const MAIN_FIELDS: &[&str] = &["react-native", "browser", "main", "module"];
 
-/// The resolve options of a native build of `platform`. The `react-native` and `browser` fields of a
-/// package's `package.json` also map its files, `react-native` first.
-pub(crate) fn native_resolve_options(platform: Platform) -> ResolveOptions {
+/// The resolve options of a native build of `platform` for the app at `app`. The `react-native` and
+/// `browser` fields of a package's `package.json` also map its files, `react-native` first.
+///
+/// A bare import is looked up in the `node_modules` directories from the importer's real path up, and then
+/// in the app's own `node_modules` (Metro's `nodeModulesPaths` of a workspace). The second place changes
+/// only an import that the first does not find: that of a package that `node_modules` links from a
+/// directory out of the app (pnpm's `link:`), such as `react-native` of `@ferrobase/client/updates`.
+pub(crate) fn native_resolve_options(platform: Platform, app: &Path) -> ResolveOptions {
     ResolveOptions {
         extensions: Some(extensions(platform)),
         condition_names: Some(CONDITIONS.iter().map(ToString::to_string).collect()),
         main_fields: Some(MAIN_FIELDS.iter().map(ToString::to_string).collect()),
         alias_fields: Some(vec![vec!["react-native".to_string()], vec!["browser".to_string()]]),
+        modules: Some(vec!["node_modules".to_string(), app.join("node_modules").to_string_lossy().into_owned()]),
         ..Default::default()
     }
 }

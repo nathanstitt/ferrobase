@@ -327,6 +327,7 @@ pub(crate) fn open_backend(
     pool: Arc<Pool>,
     timer: Arc<dyn HookTimer>,
 ) -> Result<OpenedBackend, StartFailure> {
+    // The native side is `serve`'s, before the backend starts (`ota::release_at_start`); the test seams are `serve`'s.
     let Settings { retention, sync, storage, server_code, .. } = settings;
     let limits = Limits {
         max_connections: sync.max_connections,

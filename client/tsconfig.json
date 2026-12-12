@@ -12,7 +12,8 @@
         "allowImportingTsExtensions": true,
         "verbatimModuleSyntax": true
     },
-    "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts"],
-    // The fixture of the server types is an app with its own tsconfig, and it has files that must not compile.
-    "exclude": ["tests/fixtures/server"]
+    "include": ["src", "tests", "vitest.config.ts", "vitest.react-native.config.ts", "vitest.updates.config.ts"],
+    // The fixture of the server types is an app with its own tsconfig, and it has files that must not compile. The
+    // native file of the updates module needs One's and React Native's types (example/tsconfig.updates.json).
+    "exclude": ["tests/fixtures/server", "src/updates.native.ts"]
 }

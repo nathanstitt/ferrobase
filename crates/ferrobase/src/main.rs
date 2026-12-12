@@ -138,6 +138,10 @@ enum Command {
         /// The platform: ios or android.
         #[arg(long, value_parser = parse_platform)]
         platform: ferrobase_build::Platform,
+        /// The build configuration of the binary. A debug iOS binary links every One feature group, so it has
+        /// another value than a release binary and reads no ios/one-link-set.json.
+        #[arg(long, value_enum, default_value_t = ferrobase::fingerprint_command::Configuration::Release)]
+        configuration: ferrobase::fingerprint_command::Configuration,
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
@@ -240,6 +244,22 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_panic_at_stop: bool,
+        /// Build the native bundle of the app for this platform (ios or android) at start, with the Hermes compiler of
+        /// this binary, and release it to the update store. Any number of times. An iOS bundle is imported only when
+        /// the store has the link-set record of its fingerprint (`ferrobase ota register`).
+        #[arg(long = "native", value_name = "PLATFORM", value_parser = parse_platform)]
+        native: Vec<ferrobase_build::Platform>,
+        /// The channel of the releases of --native and --prebuilt-native: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, value_name = "NAME", default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        native_channel: ferrobase::ota::Channel,
+        /// Release this native bundle (an output of `build-native --fingerprint`) at start, and build none for its
+        /// platform. Any number of times, one directory for each platform. The directory must verify, or the server does
+        /// not start.
+        #[arg(long = "prebuilt-native", value_name = "DIR")]
+        prebuilt_native: Vec<PathBuf>,
+        /// A test setting: an update of the store that is plain JavaScript is served (a phone runs bytecode).
+        #[arg(long, hide = true)]
+        ota_allow_plain_js: bool,
     },
     /// Serve the app for development, and build it again when a file changes.
     ///
@@ -303,6 +323,139 @@ enum Command {
     Data {
         #[command(subcommand)]
         command: DataCommand,
+    },
+    /// Over-the-air updates of native apps: the update store of a data directory. Each command takes only the lock
+    /// of the store, so it works beside a running server. Exit 0: one result line, or with --json one JSON object.
+    /// Exit 1: `error:` on stderr; with --json stdout holds `{"error": {code, message}}`. Exit 2: a usage error.
+    Ota {
+        #[command(subcommand)]
+        command: OtaCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum OtaCommand {
+    /// Import a build-native output directory (--bundle) or take an update of the store (--id), and release it to
+    /// the channel. --id moves an update from one channel to another.
+    #[command(group = clap::ArgGroup::new("from").required(true).multiple(false))]
+    Publish {
+        #[arg(long)]
+        data: PathBuf,
+        /// A build-native output directory, built with --fingerprint.
+        #[arg(long, group = "from")]
+        bundle: Option<PathBuf>,
+        /// An update id that the store holds.
+        #[arg(long, group = "from")]
+        id: Option<String>,
+        /// The channel: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        channel: ferrobase::ota::Channel,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+        /// A test setting: take a plain JavaScript bundle (a phone runs bytecode).
+        #[arg(long, hide = true)]
+        allow_plain_js: bool,
+    },
+    /// A release rollback: the release before the current one (or --to) becomes the current one. --fingerprint is
+    /// necessary only when the platform has more than one active fingerprint.
+    Rollback {
+        #[arg(long)]
+        data: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
+        /// The channel: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        channel: ferrobase::ota::Channel,
+        /// The fingerprint of the line: [0-9a-f]{20}.
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: Option<String>,
+        /// The update id of a release of the list.
+        #[arg(long)]
+        to: Option<String>,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set a line inactive: a binary of that fingerprint gets no update.
+    Retire {
+        #[arg(long)]
+        data: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
+        /// The fingerprint of the line: [0-9a-f]{20}.
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: String,
+        /// The channel: [a-z][a-z0-9-]{0,31}.
+        #[arg(long, default_value = ferrobase::ota::DEFAULT_CHANNEL, value_parser = parse_channel)]
+        channel: ferrobase::ota::Channel,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the index: each channel, platform and fingerprint with its releases; `*` marks the current one.
+    Status {
+        #[arg(long)]
+        data: PathBuf,
+        /// Print the index as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep the link-set record of an iOS binary (the file that `ota embed` wrote for it) under its fingerprint. An
+    /// iOS update is imported only when its fingerprint has a record and the record holds each group it uses.
+    Register {
+        #[arg(long)]
+        data: PathBuf,
+        /// The fingerprint of the binary: [0-9a-f]{20}.
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: String,
+        /// The record file: "all", or {"groups": [...], "frameworks": [...]}.
+        #[arg(long)]
+        record: PathBuf,
+        /// Replace the record that the store has for this fingerprint (also one that does not read), with a warning
+        /// and a line in <data>/ota/audit.log.
+        #[arg(long)]
+        replace: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the launcher patch of One into <app>/patches/ and print the patchedDependencies lines for
+    /// pnpm-workspace.yaml. With --check: exit 0 and `ok` when the installed One has the patch (or the app has no One),
+    /// exit 1 with ota_patch_missing when it does not. Both warn (worklets_reload_crash) when the app's
+    /// react-native-worklets is below 0.14.
+    Patch {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// Only check the installed One; write nothing.
+        #[arg(long)]
+        check: bool,
+        /// Print one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the embedded manifest of a bundle for the binary build: {"id","createdAt","runtimeVersion"} and a line
+    /// feed. The installed One of the app must have the launcher patch. For an iOS bundle it also writes the binary's
+    /// link-set record to --record-out: what the Release pod compiled (from ios/Pods), or "all" with --debug.
+    Embed {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// A build-native output directory, built with --fingerprint.
+        #[arg(long)]
+        bundle: PathBuf,
+        /// The binary is a debug build: its pod compiles every group, so its record is "all" (iOS only).
+        #[arg(long)]
+        debug: bool,
+        /// The file of the binary's link-set record (iOS only; `ota register --record` reads it).
+        #[arg(long, value_name = "FILE")]
+        record_out: Option<PathBuf>,
+        /// Print an error as one JSON object (the manifest is the same).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -465,7 +618,8 @@ impl Command {
             | Command::Schema { .. }
             | Command::Data { .. }
             | Command::Fingerprint { .. }
-            | Command::Types { .. } => "warn",
+            | Command::Types { .. }
+            | Command::Ota { .. } => "warn",
         }
     }
 
@@ -564,6 +718,20 @@ fn parse_platform(text: &str) -> Result<ferrobase_build::Platform, String> {
     text.parse()
 }
 
+/// The value of `--channel`: `[a-z][a-z0-9-]{0,31}`.
+fn parse_channel(text: &str) -> Result<ferrobase::ota::Channel, String> {
+    text.parse()
+}
+
+/// The value of `--fingerprint`: 20 lower-case hex characters.
+fn parse_fingerprint(text: &str) -> Result<String, String> {
+    if text.len() == 20 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        Ok(text.to_string())
+    } else {
+        Err(format!("{text:?} is no fingerprint: a fingerprint has the form [0-9a-f]{{20}}"))
+    }
+}
+
 /// A number of seconds: a finite number, not negative, that a `Duration` can hold.
 fn parse_seconds(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
@@ -617,6 +785,13 @@ fn main() -> ExitCode {
         && let Some(message) = conflicting_roles(dev_user)
     {
         Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
+    }
+    // Before the command runs: a platform to build needs the compiler, as `build-native` does.
+    if let Command::Serve { native, prebuilt_native, .. } = &cli.command
+        && let Some(text) = ferrobase::ota::compiler_refusal(native, prebuilt_native, ferrobase::hermesc::embedded().is_some())
+    {
+        eprintln!("error: {text}");
+        return ExitCode::from(2);
     }
     init_tracing(cli.command.default_log_filter(), cli.command.log_format());
     if let Err(error) = caught {
@@ -701,8 +876,37 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             Ok(ferrobase::build_native_command::run(&args).await)
         }
-        Command::Fingerprint { app, platform, json } => {
-            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, json }))
+        Command::Fingerprint { app, platform, configuration, json } => {
+            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, configuration, json }))
+        }
+        Command::Ota { command } => {
+            use ferrobase::ota_command::{self as ota, PublishFrom};
+            Ok(match command {
+                OtaCommand::Publish { data, bundle, id, channel, json, allow_plain_js } => {
+                    // The clap group lets exactly one of the two through; the last arm is the usage error all the same.
+                    let plain_js = if allow_plain_js { ferrobase::ota::PlainJs::Allow } else { ferrobase::ota::PlainJs::Refuse };
+                    match (bundle, id) {
+                        (Some(bundle), None) => ota::publish(&data, &PublishFrom::Bundle(bundle), &channel, plain_js, json),
+                        (None, Some(id)) => ota::publish(&data, &PublishFrom::Id(id), &channel, plain_js, json),
+                        _ => Outcome { code: 2, stdout: String::new(), stderr: "error: give exactly one of --bundle and --id\n".into() },
+                    }
+                }
+                OtaCommand::Rollback { data, platform, channel, fingerprint, to, json } => {
+                    ota::rollback(&data, &channel, platform, fingerprint.as_deref(), to.as_deref(), json)
+                }
+                OtaCommand::Retire { data, platform, fingerprint, channel, json } => {
+                    ota::retire(&data, &channel, platform, &fingerprint, json)
+                }
+                OtaCommand::Status { data, json } => ota::status(&data, json),
+                OtaCommand::Register { data, fingerprint, record, replace, json } => {
+                    ota::register(&data, &fingerprint, &record, replace, json)
+                }
+                OtaCommand::Patch { app, check, json } => ota::patch(&app, check, json),
+                OtaCommand::Embed { app, bundle, debug, record_out, json } => {
+                    let binary = if debug { ferrobase::ota::embed::Binary::Debug } else { ferrobase::ota::embed::Binary::Release };
+                    ota::embed(&app, &bundle, binary, record_out.as_deref(), json)
+                }
+            })
         }
         Command::Serve {
             app,
@@ -734,6 +938,10 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             test_hold_job_ends,
             #[cfg(feature = "test-support")]
             test_panic_at_stop,
+            native,
+            native_channel,
+            prebuilt_native,
+            ota_allow_plain_js,
         } => {
             if !insecure_dev_auth {
                 bail!(NO_AUTHENTICATION);
@@ -753,11 +961,18 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
+            let native = ferrobase::NativeServe {
+                platforms: native,
+                channel: Some(native_channel),
+                prebuilt: prebuilt_native,
+                allow_plain_js: ota_allow_plain_js,
+            };
             let settings = ferrobase::Settings {
                 retention,
                 sync,
                 storage: storage_settings(wal_ceiling_mb),
                 server_code: server_code.settings()?,
+                native,
                 #[cfg(feature = "test-support")]
                 test: ferrobase::TestSeams {
                     hold_start: test_hold_start,

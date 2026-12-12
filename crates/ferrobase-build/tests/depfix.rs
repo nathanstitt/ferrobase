@@ -300,6 +300,7 @@ fn options() -> NativeOptions {
         react_compiler: ferrobase_build::ReactCompiler::FromApp,
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
     }
 }
 

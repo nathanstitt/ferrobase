@@ -35,7 +35,12 @@ serde_json.workspace = true
 json-strip-comments = "=3.1.3"
 tempfile.workspace = true
 walkdir.workspace = true
+# `patchedDependencies` of `pnpm-workspace.yaml` in each YAML form that pnpm reads: the fingerprint and `ota patch`
+# read it with one reader (`pnpm_patches`).
+yaml-rust2.workspace = true
 sha2.workspace = true
+icu_normalizer.workspace = true
+sha1.workspace = true
 # Bundles and minifies the plain CSS of the web build; `bundler` resolves `@import`.
 lightningcss = { workspace = true, features = ["bundler"] }
 parcel_sourcemap.workspace = true

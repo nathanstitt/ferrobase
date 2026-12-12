@@ -1,0 +1,21 @@
+# Starts the stopped app with the start link of the run, as a user who opens a connect link: ${QUERY} is
+# `?server=<url>` (and `&channel=<name>`), of the update server of e2e-native/run.sh. The app connects to that server
+# (fixture/lib/ota.ts), and the flow waits until the updates module says `current`: the screens are open. The caller
+# clears the app's data first (a binary with no data has no server: the state is `no-server`).
+appId: ${APP_ID}
+---
+- stopApp
+- openLink: "ferrobasefixture:///${QUERY}"
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly. Wait until one of the two is on
+# the screen (a `when` is tested one time), then tap "Open" when it is the question.
+- extendedWaitUntil:
+    visible: "Open|ota:.*"
+    timeout: 15000
+- runFlow:
+    when:
+        visible: "Open"
+    commands:
+        - tapOn: "Open"
+- extendedWaitUntil:
+    visible: "ota:current"
+    timeout: 15000

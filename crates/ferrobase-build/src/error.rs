@@ -475,6 +475,49 @@ pub enum BuildError {
         /// The app's `react` package, in the same form.
         app_react: String,
     },
+    /// An iOS update uses a One feature group or an SDK framework that the binary's link-set record does not hold
+    /// (`native::link_set::check_linked`).
+    #[error(
+        "the iOS update uses {uses}, which the binary does not link (its link-set record holds {linked}). The update would call native code that is not in the binary. Build a new binary (`one prebuild --platform ios`, then the binary build)"
+    )]
+    IosGroupNotLinked {
+        /// The groups and frameworks that the record does not hold: `the groups media` and `the frameworks AVKit`.
+        uses: String,
+        /// The record: its groups and frameworks.
+        linked: String,
+    },
+    /// The app's `ios/one-link-set.json`, a link-set record, or One's catalog of groups (`ios-link-set.json`) or SDK
+    /// manifest cannot be read or has another form.
+    #[error("{file} {reason}")]
+    IosLinkSetInvalid {
+        /// The file, as the app shows it.
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// The iOS fingerprint of a release binary needs the app's `ios/one-link-set.json` (the groups that One's pod links
+    /// in a release build), and the app has none.
+    #[error(
+        "the app has no ios/one-link-set.json, so the iOS fingerprint of its release binary is not known. Run `one prebuild --platform ios`: it writes the file from the APIs that the production bundle uses, and the pod links those groups"
+    )]
+    IosLinkSetMissing,
+    /// `build-native --fingerprint <value>` for iOS: the value is not the fingerprint of the app's native tree with the
+    /// link set of this bundle. The bundle is no update of a binary of that value.
+    #[error(
+        "the fingerprint {given} is not the iOS fingerprint of this app with the link set of this bundle ({link_set}), which is {computed}. A binary of {given} does not link what this bundle uses, or its native code is not this app's: build a new binary"
+    )]
+    FingerprintMismatch {
+        /// The value that the build got.
+        given: String,
+        /// The value of the app's native tree with the bundle's link set.
+        computed: String,
+        /// The bundle's link set, as the fingerprint line writes it.
+        link_set: String,
+    },
+    /// A native build with a fingerprint is an update, and its fingerprint or a path breaks the grammar of the update id
+    /// (spec section 6). The build stops before it replaces the output.
+    #[error("the bundle cannot be an update: {0}")]
+    Update(crate::native::UpdateError),
 }
 
 impl BuildError {
@@ -535,6 +578,11 @@ impl BuildError {
             BuildError::ReactCompilerConfig { .. } => "react_compiler_config",
             BuildError::ReactCompilerReact { .. } => "react_compiler_react_version",
             BuildError::ReactCompilerOtherReact { .. } => "react_compiler_other_react",
+            BuildError::IosGroupNotLinked { .. } => "ios_group_not_linked",
+            BuildError::IosLinkSetInvalid { .. } => "ios_link_set_invalid",
+            BuildError::IosLinkSetMissing => "ios_link_set_missing",
+            BuildError::FingerprintMismatch { .. } => "fingerprint_mismatch",
+            BuildError::Update(_) => "ota_bundle_invalid",
         }
     }
 
@@ -582,7 +630,8 @@ impl BuildError {
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
-            | BuildError::ReactCompilerOtherReact { file, .. } => vec![whole(Some(file))],
+            | BuildError::ReactCompilerOtherReact { file, .. }
+            | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
             | BuildError::ServerExternalImport { chain, .. }
@@ -608,6 +657,10 @@ impl BuildError {
             | BuildError::NativeAppName { .. }
             | BuildError::ReactCompilerConfig { .. }
             | BuildError::ReactCompilerReact { .. }
+            | BuildError::IosGroupNotLinked { .. }
+            | BuildError::IosLinkSetMissing
+            | BuildError::FingerprintMismatch { .. }
+            | BuildError::Update(_)
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputOlderFormat { .. }
@@ -739,6 +792,11 @@ mod tests {
             BuildError::ReactCompilerConfig { reason: text() },
             BuildError::ReactCompilerReact { version: text(), problem: text() },
             BuildError::ReactCompilerOtherReact { file: text(), other: text(), app_react: text() },
+            BuildError::IosGroupNotLinked { uses: text(), linked: text() },
+            BuildError::IosLinkSetInvalid { file: text(), reason: text() },
+            BuildError::IosLinkSetMissing,
+            BuildError::FingerprintMismatch { given: text(), computed: text(), link_set: text() },
+            BuildError::Update(crate::native::UpdateError::NoFingerprint),
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -792,7 +850,12 @@ mod tests {
                 | BuildError::NativeAppName { .. }
                 | BuildError::ReactCompilerConfig { .. }
                 | BuildError::ReactCompilerReact { .. }
-                | BuildError::ReactCompilerOtherReact { .. } => {}
+                | BuildError::ReactCompilerOtherReact { .. }
+                | BuildError::IosGroupNotLinked { .. }
+                | BuildError::IosLinkSetInvalid { .. }
+                | BuildError::IosLinkSetMissing
+                | BuildError::FingerprintMismatch { .. }
+                | BuildError::Update(_) => {}
             }
         }
         all

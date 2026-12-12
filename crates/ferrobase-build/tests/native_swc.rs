@@ -479,7 +479,7 @@ fn no_file_of_node_modules_reaches_the_compiler() {
 // chain with the worklets transform of the e2e fixture's version.
 
 /// The version of `react-native-worklets` of the e2e fixture (`e2e-native/fixture`).
-const FIXTURE_WORKLETS: &str = "0.13.1";
+const FIXTURE_WORKLETS: &str = "0.14.1";
 
 /// The output of the whole hook for `source` (`app/<name>`): the compiler (after the `'worklet'` directives of the
 /// native build) compiled the file and skipped no function, each `'worklet'` directive of its output is the first

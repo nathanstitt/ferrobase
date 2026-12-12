@@ -1094,7 +1094,7 @@
         {
             "kind": "compiled",
             "function": [
-                13,
+                23,
                 1
             ],
             "name": "MarkButton",
@@ -1103,11 +1103,29 @@
         {
             "kind": "compiled",
             "function": [
-                32,
+                51,
+                1
+            ],
+            "name": "Message",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                59,
+                1
+            ],
+            "name": "Body",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                65,
                 16
             ],
             "name": "Layout",
-            "memoSlots": 1
+            "memoSlots": 14
         }
     ],
     "e2e-native/fixture/app/assets.tsx": [
@@ -1404,6 +1422,18 @@
     "e2e-native/fixture/lib/cycle-a.ts": [],
     "e2e-native/fixture/lib/cycle-b.ts": [],
     "e2e-native/fixture/lib/lazy.ts": [],
+    "e2e-native/fixture/lib/ota-test-hooks.ts": [],
+    "e2e-native/fixture/lib/ota.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                52,
+                8
+            ],
+            "name": "useUpdateGate",
+            "memoSlots": 2
+        }
+    ],
     "e2e-native/fixture/lib/platform.native.ts": [],
     "e2e-native/fixture/lib/platform.web.ts": [],
     "e2e-native/fixture/lib/render-log.ts": [],

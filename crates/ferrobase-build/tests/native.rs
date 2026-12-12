@@ -38,6 +38,7 @@ fn options(platform: Platform) -> NativeOptions {
         react_compiler: ferrobase_build::ReactCompiler::FromApp,
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
     }
 }
 
@@ -102,6 +103,33 @@ async fn native_bundle_builds_for_each_platform() {
         assert!(code.contains("MARKER_PLATFORM_NATIVE"), "{name}: no native platform file");
         assert!(!code.contains("MARKER_PLATFORM_WEB"), "{name}: the web platform file is in the bundle");
         assert!(!code.contains("MARKER_PLATFORM_DEFAULT"), "{name}: the plain platform file is in the bundle");
+    }
+}
+
+/// Task 19: a package that the app's `node_modules` links from a directory out of the app (pnpm's `link:`, as the
+/// fixture links `@ferrobase/client`) resolves a bare import that its own directories do not have from the app's
+/// `node_modules`, as Metro's `nodeModulesPaths` of a workspace does: its real path is the start of the search, and
+/// no directory above it has `react-native`.
+#[tokio::test]
+async fn a_linked_package_out_of_the_app_resolves_bare_imports_from_the_app() {
+    let (work, app) = app();
+    let linked = work.path().join("outside/linked-pkg");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join("package.json"), r#"{"name":"linked-pkg","main":"index.js"}"#).unwrap();
+    std::fs::write(
+        linked.join("index.js"),
+        "import { Platform } from 'react-native'\nexport const linked = () => 'MARKER_LINKED:' + typeof Platform\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&linked, app.join("node_modules/linked-pkg")).unwrap();
+    std::fs::write(
+        app.join("app/linked.tsx"),
+        "import { linked } from 'linked-pkg'\nexport default function Linked() { return linked() }\n",
+    )
+    .unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap_or_else(|e| panic!("{}: {e:?}", platform.as_str()));
+        assert!(code.contains("MARKER_LINKED:"), "{}: the linked package is not in the bundle", platform.as_str());
     }
 }
 
@@ -477,9 +505,10 @@ async fn the_example_queue_is_on_sqlite_on_native() {
     }
 }
 
-/// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install.
-fn fixture() -> PathBuf {
-    let app = repo_root().join("e2e-native/fixture");
+/// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install, under the lock of that
+/// tree while it lives.
+fn fixture() -> ferrobase_build::fixture_lock::NativeFixture {
+    let app = ferrobase_build::fixture_lock::native_fixture();
     assert!(
         app.join("node_modules/react-native-gesture-handler/package.json").is_file(),
         "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
@@ -632,6 +661,10 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
         // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
         assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
+        // Task 19: the fixture uses `@ferrobase/client/updates`. The core of the client module is in the bundle, and
+        // only that subpath came in: no text of the sync client's `@tanstack/db`.
+        assert!(code.contains("E_UPDATES_NOT_APPLIED"), "{name}: the client updates core is not in the bundle");
+        assert!(!code.contains("@tanstack/db"), "{name}: the bundle has the text @tanstack/db");
     }
     let file = app.join("node_modules/react-native-gesture-handler/src/getShadowNodeFromRef.ts");
     let source = std::fs::read_to_string(&file).unwrap();

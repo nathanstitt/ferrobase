@@ -19,9 +19,11 @@ anyhow.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap.workspace = true
-serde_json.workspace = true
-# The JSON events of `ferrobase dev`.
+# The stream of blocks of an asset answer below `/ota/v1` (`ota::http`).
+futures-util.workspace = true
+# The update store's `index.json` (`ota::store`) and the JSON events of `ferrobase dev`.
 serde.workspace = true
+serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 # The random session id of `ferrobase dev` (the version that `ferrobase-data` pins; no new crate).
 getrandom = { version = "=0.3.4", features = ["std"] }

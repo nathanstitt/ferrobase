@@ -9,3 +9,5 @@ allowBuilds:
   core-js: false
   esbuild: false
   workerd: false
+patchedDependencies:
+  one@2.24.0: patches/one@2.24.0.patch

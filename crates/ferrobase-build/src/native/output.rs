@@ -10,6 +10,10 @@
 //! the SHA-256 of the plain JavaScript of the bundle, and the path and SHA-256 of each asset file; the first 20 hex characters.
 //! Bytecode is no input, so the id does not depend on the compiler binary of the host. Equal inputs give
 //! equal ids; the id depends on no absolute path, no time and no machine.
+//!
+//! **Known bytecode.** The build computes the bundle id before it writes the launch file. With Hermes, when
+//! `NativeOptions::known_bytecode` has a file of that id, the build copies it and runs no compiler (see
+//! [`KnownBytecode`]).
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -20,14 +24,14 @@ use tracing::Instrument;
 
 use super::hermes::{self, BYTECODE_VERSION, HERMES_TAG, HermesCompiler};
 use super::{
-    NativeOptions, Platform,
+    NativeFingerprint, NativeOptions, Platform,
     assets::{NativeAsset, android_name_problem},
     bundle_native,
 };
 use crate::diagnostic::Diagnostic;
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{
-    Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_tree, hex, put, write_json,
+    Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_file, digest_tree, hex, put, write_json,
 };
 use crate::react_compiler::{Build, ReactCompilerReport};
 
@@ -73,20 +77,79 @@ impl Bytecode {
     }
 }
 
-/// Writes the launch file to `path`: the plain JavaScript, or its bytecode. The compiler reads the plain
-/// JavaScript from `bundle.js` in a second directory beside the output (`destination.stage()`, deleted
-/// after the step, and removed by the next build's leftover cleanup if the process dies), and only the
-/// bytecode goes to `path`.
-async fn write_launch(destination: &Destination, options: &NativeOptions, code: &str, path: &Path) -> Result<(), BuildError> {
+/// The bytecode of a bundle that was compiled before, by its bundle id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownBytecode {
+    /// The bundle id of the build that compiled the file.
+    pub bundle_id: String,
+    /// The bytecode file.
+    pub file: PathBuf,
+    /// The size and the SHA-256 that the file must have (its entry in the `native.json` of that build).
+    pub entry: FileEntry,
+}
+
+/// Writes the launch file to `path`: the plain JavaScript, or its bytecode, and tells whether the bytecode is a copy
+/// of a [`KnownBytecode`] file of `bundle_id`. The compiler reads the plain JavaScript from `bundle.js` in a second
+/// directory beside the output (`destination.stage()`, deleted after the step, and removed by the next build's
+/// leftover cleanup if the process dies), and only the bytecode goes to `path`.
+///
+/// A known file is used only when its copy has the size and the SHA-256 of its entry, bytecode version
+/// [`BYTECODE_VERSION`], and in its header the source hash of this build's plain JavaScript (Hermes writes the SHA-1
+/// of its input at bytes 12 to 31): so a file of another bundle, given under this bundle id, is not used. Each known
+/// file of the id is tried in order. Else the build logs why for each and compiles.
+async fn write_launch(
+    destination: &Destination,
+    options: &NativeOptions,
+    bundle_id: &str,
+    code: &str,
+    path: &Path,
+) -> Result<bool, BuildError> {
     match &options.bytecode {
-        Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)),
+        Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)).map(|()| false),
         Bytecode::Hermes(compiler) => {
+            let source_hash: [u8; 20] = sha1::Sha1::digest(code.as_bytes()).into();
+            for known in options.known_bytecode.iter().filter(|known| known.bundle_id == bundle_id) {
+                match copy_known(known, &source_hash, path) {
+                    Ok(()) => {
+                        tracing::info!(bundle_id, "bytecode reused");
+                        return Ok(true);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(bundle_id, file = %known.file.display(), %reason, "known bytecode is not usable");
+                        // The compiler writes the file again; a part copy must not stay if it does not start.
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
             let work = destination.stage()?;
             let js = work.path().join("bundle.js");
             std::fs::write(&js, code).map_err(io("write", &js))?;
-            compile_timed(compiler, &js, path, options).await
+            compile_timed(compiler, &js, path, options).await.map(|()| false)
         }
     }
+}
+
+/// Copies the known bytecode to `path` and checks the copy (its entry, its bytecode version, and `source_hash`, the
+/// SHA-1 of this build's plain JavaScript, in its header), or gives the reason why it is not usable.
+fn copy_known(known: &KnownBytecode, source_hash: &[u8; 20], path: &Path) -> Result<(), String> {
+    std::fs::copy(&known.file, path).map_err(|error| format!("cannot copy it: {error}"))?;
+    let copy = digest_file(path).map_err(|error| format!("cannot read the copy: {error}"))?;
+    if copy != known.entry {
+        return Err(format!(
+            "it has {} bytes and the SHA-256 {}, not {} bytes and {}",
+            copy.bytes, copy.sha256, known.entry.bytes, known.entry.sha256
+        ));
+    }
+    match hermes::bytecode_version(path) {
+        Ok(BYTECODE_VERSION) => {}
+        Ok(version) => return Err(format!("it has bytecode version {version}, not {BYTECODE_VERSION}")),
+        Err(error) => return Err(error.to_string()),
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read the copy: {error}"))?;
+    if bytes.get(12..32) != Some(&source_hash[..]) {
+        return Err("its source hash is not the SHA-1 of this build's plain JavaScript: it is the bytecode of another bundle".into());
+    }
+    Ok(())
 }
 
 /// The Hermes step, in a span that records its time.
@@ -113,6 +176,10 @@ pub struct NativeManifest {
     pub fingerprint: Option<String>,
     /// The version of this format: [`NATIVE_FORMAT_VERSION`].
     pub format_version: u32,
+    /// iOS: the link set of the bundle (One's feature groups and SDK frameworks that its JavaScript uses;
+    /// `native::link_set`). Absent for Android.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_link_set: Option<super::link_set::IosLinkSet>,
     /// The file that the app runs, relative to the output: `bundle.js` or `bundle.hbc`.
     pub launch: String,
     /// The platform: `ios` or `android`.
@@ -130,6 +197,8 @@ pub struct NativeOutput {
     pub manifest: NativeManifest,
     /// What React Compiler did in the build (the same form as `WebOutput::react_compiler`).
     pub react_compiler: ReactCompilerReport,
+    /// True when the launch file is a copy of a `known_bytecode` file.
+    pub bytecode_reused: bool,
 }
 
 /// The manifest of `dir` when it has a `native.json` of the format that this crate reads.
@@ -200,6 +269,7 @@ async fn build_native_in_span(
     // The destination is refused before any work; `bundle_native` refuses the cache first.
     let destination = Destination::native_output(out, &app)?;
     let bundle = bundle_native(&app, options, &[out], collected).await?;
+    let fingerprint = bundle_fingerprint(&app, options, bundle.ios_link_set.as_ref())?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
     // A failed step deletes the stage, so the output stays as it was. The one await from here on is the
@@ -207,7 +277,6 @@ async fn build_native_in_span(
     // JavaScript, and the compiler is killed. The swap itself is in one synchronous section.
     let stage = destination.stage()?;
     let dir = stage.path();
-    write_launch(&destination, options, &bundle.code, &dir.join(launch)).await?;
     for (path, source) in &copies {
         let target = dir.join(path);
         if let Some(parent) = target.parent() {
@@ -215,16 +284,27 @@ async fn build_native_in_span(
         }
         std::fs::copy(source, &target).map_err(io("write", &target))?;
     }
-    let files = digest_tree(dir)?;
+    // The bundle id comes before the launch file, which is no input of it: a known bundle id gives its bytecode.
+    let mut files = digest_tree(dir)?;
+    let id = bundle_id(options, fingerprint.as_deref(), &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch);
+    let launch_path = dir.join(launch);
+    let bytecode_reused = write_launch(&destination, options, &id, &bundle.code, &launch_path).await?;
+    files.insert(launch.to_string(), digest_file(&launch_path).map_err(io("read", &launch_path))?);
     let manifest = NativeManifest {
-        bundle_id: bundle_id(options, &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch),
+        bundle_id: id,
         bytecode_version: options.bytecode.version(),
         files,
-        fingerprint: options.fingerprint.clone(),
+        fingerprint,
         format_version: NATIVE_FORMAT_VERSION,
+        ios_link_set: bundle.ios_link_set.clone(),
         launch: launch.to_string(),
         platform: options.platform.as_str().to_string(),
     };
+    // A build with a fingerprint is an update: one that breaks the grammar of the update id fails here, before the
+    // swap, so the last good output stays.
+    if manifest.fingerprint.is_some() {
+        super::update::update_manifest(&manifest).map_err(BuildError::Update)?;
+    }
     write_json(&dir.join(NATIVE_MANIFEST_NAME), &manifest)?;
     let mut files: Vec<String> = manifest.files.keys().cloned().collect();
     files.push(NATIVE_MANIFEST_NAME.into());
@@ -235,7 +315,47 @@ async fn build_native_in_span(
         return Err(BuildError::Cancelled);
     }
     destination.replace(stage)?;
-    Ok(NativeOutput { files, warnings: std::mem::take(&mut collected.warnings), manifest, react_compiler: bundle.react_compiler })
+    Ok(NativeOutput {
+        files,
+        warnings: std::mem::take(&mut collected.warnings),
+        manifest,
+        react_compiler: bundle.react_compiler,
+        bytecode_reused,
+    })
+}
+
+/// The fingerprint of the build, after the bundle (`link_set` is the bundle's iOS link set; none for Android).
+///
+/// An iOS build with a given fingerprint is an update of the binaries of that value: the value must be the fingerprint
+/// of the app's native tree with the link set of this bundle (spec F18). So a bundle that uses a group that the binary
+/// does not link is refused here, before any file is written. [`NativeFingerprint::OfApp`] is that computed value (for
+/// Android, the fingerprint of the app), so it needs no `ios/one-link-set.json`.
+///
+/// # Errors
+///
+/// A [`BuildError::FingerprintMismatch`], or the error of [`crate::fingerprint::update_fingerprint`] or
+/// [`crate::fingerprint::fingerprint`].
+fn bundle_fingerprint(
+    app: &Path,
+    options: &NativeOptions,
+    link_set: Option<&super::link_set::IosLinkSet>,
+) -> Result<Option<String>, BuildError> {
+    let computed = || match link_set {
+        Some(link_set) => crate::fingerprint::update_fingerprint(app, options.platform, BYTECODE_VERSION, link_set),
+        None => crate::fingerprint::fingerprint(app, options.platform, BYTECODE_VERSION),
+    };
+    match &options.fingerprint {
+        None => Ok(None),
+        Some(NativeFingerprint::OfApp) => computed().map(|found| Some(found.value)),
+        Some(NativeFingerprint::Given(given)) => {
+            let Some(link_set) = link_set else { return Ok(Some(given.clone())) };
+            let computed = computed()?;
+            if computed.value == *given {
+                return Ok(Some(given.clone()));
+            }
+            Err(BuildError::FingerprintMismatch { given: given.clone(), computed: computed.value, link_set: link_set.fingerprint_line() })
+        }
+    }
 }
 
 /// The file of each asset scale in the output, with its source.
@@ -289,9 +409,17 @@ fn asset_copies(assets: &[NativeAsset], platform: Platform) -> Result<BTreeMap<S
     Ok(owners.into_iter().map(|(path, (asset, index))| (path, asset.files[index].clone())).collect())
 }
 
-/// The bundle id: see the module documentation. `files` are the files of the output; the launch file is
-/// not an input, `code` (the plain JavaScript) is. `react_compiler` is the React Compiler text of the build.
-fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &BTreeMap<String, FileEntry>, launch: &str) -> String {
+/// The bundle id: see the module documentation. `fingerprint` is the fingerprint text of the build. `files` are the
+/// files of the output; the launch file is not an input, `code` (the plain JavaScript) is. `react_compiler` is the
+/// React Compiler text of the build.
+fn bundle_id(
+    options: &NativeOptions,
+    fingerprint: Option<&str>,
+    react_compiler: &str,
+    code: &str,
+    files: &BTreeMap<String, FileEntry>,
+    launch: &str,
+) -> String {
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase native bundle id");
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -300,7 +428,7 @@ fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &
     put(&mut hasher, if options.minify { "minify" } else { "no minify" });
     put(&mut hasher, options.bytecode.tag());
     put(&mut hasher, react_compiler);
-    match &options.fingerprint {
+    match fingerprint {
         Some(text) => {
             put(&mut hasher, "fingerprint");
             put(&mut hasher, text);
@@ -330,9 +458,24 @@ fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &
 ///
 /// See [`ManifestError`].
 pub fn read_native_manifest(dir: &Path) -> Result<NativeManifest, ManifestError> {
+    read_native_manifest_allowing(dir, &[])
+}
+
+/// [`read_native_manifest`], with the regular files `extra` (names directly in `dir`, such as the `manifest.json` of
+/// an update in the store) permitted beside the listed files. A file of such a name below a subdirectory is not
+/// permitted.
+///
+/// # Errors
+///
+/// See [`ManifestError`].
+pub fn read_native_manifest_allowing(dir: &Path, extra: &[&str]) -> Result<NativeManifest, ManifestError> {
+    let invalid = |reason: String| ManifestError::Invalid { manifest: NATIVE_MANIFEST_NAME, reason };
+    // An extra file is a plain name directly in the directory.
+    if let Some(name) = extra.iter().find(|name| matches!(**name, "" | "." | "..") || name.contains(['/', '\\'])) {
+        return Err(invalid(format!("the extra file {name:?} is not a plain file name")));
+    }
     let reader = ManifestReader { dir, name: NATIVE_MANIFEST_NAME };
     let manifest: NativeManifest = reader.parse(NATIVE_FORMAT_VERSION)?;
-    let invalid = |reason: String| ManifestError::Invalid { manifest: NATIVE_MANIFEST_NAME, reason };
     if manifest.platform.parse::<Platform>().is_err() {
         return Err(invalid(format!("the platform {:?} is not ios or android", manifest.platform)));
     }
@@ -341,7 +484,7 @@ pub fn read_native_manifest(dir: &Path) -> Result<NativeManifest, ManifestError>
     }
     reader.check_files(&manifest.files)?;
     reader.listed(&manifest.files, &manifest.launch, "the launch file")?;
-    reader.verify(&manifest.files)?;
+    reader.verify(&manifest.files, extra)?;
     Ok(manifest)
 }
 
@@ -350,17 +493,18 @@ mod tests {
     use super::*;
     use crate::{env::BuildEnv, output::Cancel};
 
-    fn options(fingerprint: Option<&str>) -> NativeOptions {
+    fn options() -> NativeOptions {
         NativeOptions {
             platform: Platform::Ios,
             minify: false,
             bytecode: Bytecode::PlainJs,
-            fingerprint: fingerprint.map(String::from),
+            fingerprint: None,
             env: BuildEnv::new(),
             cancel: Cancel::new(),
             react_compiler: crate::output::ReactCompiler::FromApp,
             cache: None,
             watch: crate::CompileWatch::default(),
+            known_bytecode: Vec::new(),
         }
     }
 
@@ -385,7 +529,7 @@ mod tests {
         // them; the id takes the files as an input of their own all the same.
         let code = "the same plain JavaScript";
         let files = |sha| BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/a.png".to_string(), entry(sha))]);
-        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(None), "no react compiler", code, files, "bundle.js");
+        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(), None, "no react compiler", code, files, "bundle.js");
         assert_ne!(id(&files('a')), id(&files('b')));
         let renamed = BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/b.png".to_string(), entry('a'))]);
         assert_ne!(id(&files('a')), id(&renamed));
@@ -397,7 +541,7 @@ mod tests {
     #[test]
     fn the_react_compiler_text_is_an_input_of_the_id() {
         let files = BTreeMap::new();
-        let id = |text: &str| bundle_id(&options(None), text, "code", &files, "bundle.js");
+        let id = |text: &str| bundle_id(&options(), None, text, "code", &files, "bundle.js");
         let on = crate::react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() };
         let off = crate::react_compiler::off_report("off (option)");
         assert_ne!(id(&on.id_text(Build::Native)), id(&off.id_text(Build::Native)));
@@ -413,7 +557,7 @@ mod tests {
     #[test]
     fn no_fingerprint_and_an_empty_fingerprint_are_two_ids() {
         let files = BTreeMap::new();
-        let id = |fingerprint| bundle_id(&options(fingerprint), "no react compiler", "code", &files, "bundle.js");
+        let id = |fingerprint| bundle_id(&options(), fingerprint, "no react compiler", "code", &files, "bundle.js");
         assert_ne!(id(None), id(Some("")));
         assert_ne!(id(Some("")), id(Some("no fingerprint")));
     }

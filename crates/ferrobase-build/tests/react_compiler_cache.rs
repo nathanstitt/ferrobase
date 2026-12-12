@@ -97,6 +97,7 @@ fn native_options(platform: Platform, cache: Option<&Path>) -> NativeOptions {
         react_compiler: ReactCompiler::FromApp,
         cache: cache.map(Path::to_path_buf),
         watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
     }
 }
 
