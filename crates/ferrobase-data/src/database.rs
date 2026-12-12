@@ -3059,8 +3059,14 @@ fn lock_or_inner<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn db_path(dir: &Path) -> PathBuf {
+/// The file of the database that [`Database::open`] opens in `dir`.
+#[must_use]
+pub fn database_file(dir: &Path) -> PathBuf {
     dir.join("data.sqlite")
+}
+
+fn db_path(dir: &Path) -> PathBuf {
+    database_file(dir)
 }
 
 /// The WAL file of the database, next to it.

@@ -844,13 +844,15 @@ impl MasterKey {
     }
 
     /// Loads the master key (spec section 10) for the server, which holds the lock of the data directory:
-    /// `FERROBASE_SECRET_KEY` of `env`, else `<data>/secret.key`, which it makes with mode 0600 when it does not exist.
+    /// `FERROBASE_SECRET_KEY` of `env`, else `<data>/secret.key`, which it makes with mode 0600 when it does not exist
+    /// and the database of the directory holds no keyed row.
     ///
     /// # Errors
     ///
     /// `storage`, with a message that names the variable or the file, when the variable is not base64url of 32 bytes,
     /// or the file is a link, is not a file, does not have mode 0600, belongs to another user, cannot be read, or does
-    /// not hold 32 bytes. No file is made or changed then.
+    /// not hold 32 bytes; or when the file is missing and the database holds keyed rows (the message says to restore the
+    /// file, and names `reset-secrets` as the last resort). No file is made or changed then.
     pub fn load(data: &Path, env: &EnvValues) -> AuthResult<(MasterKey, KeySource)> {
         Self::load_with(data, env, false)
     }
@@ -906,6 +908,11 @@ impl MasterKey {
                 } else {
                     None
                 };
+                // A database with keyed rows is bound to the key that is gone (a backup restored without its key
+                // file): a new key would not open them, so none is made.
+                if database_has_keyed_rows(data)? {
+                    return Err(missing_key_file(&path));
+                }
                 let key = Zeroizing::new(random::bytes::<32>()?);
                 match make_key_file(data, &path, &key)? {
                     Some(()) => {
@@ -1097,6 +1104,44 @@ impl fmt::Display for BindError {
             BindError::Database(error) => write!(f, "{error}"),
         }
     }
+}
+
+/// The directory of the database in the data directory, as the binary opens it.
+const DATABASE_DIR: &str = "db";
+
+/// True when the database of the data directory `data` exists and has a row in a table of [`KEYED_TABLES`]. At a start
+/// the database is not open yet, so it is read with a connection of its own, which writes nothing (`query_only`).
+///
+/// # Errors
+///
+/// `storage` when the database exists and cannot be read.
+fn database_has_keyed_rows(data: &Path) -> AuthResult<bool> {
+    let file = ferrobase_data::database_file(&data.join(DATABASE_DIR));
+    let failed = |error: &dyn fmt::Display| {
+        AuthError::storage(format!("the database {} cannot be read to check for wrapped secrets: {error}", file.display()))
+    };
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed(&error)),
+    }
+    // Read-write with no create: a read-only connection cannot read a WAL database whose shared-memory file is missing.
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = ferrobase_data::connection::open_with_flags(&file, flags).map_err(|error| failed(&error))?;
+    conn.execute_batch("PRAGMA query_only = ON").map_err(|error| failed(&error))?;
+    has_keyed_rows(&conn).map_err(|error| failed(&error))
+}
+
+/// The refusal of a start whose key file is gone while the database holds keyed rows: restore the file first;
+/// `reset-secrets` only as the last resort.
+fn missing_key_file(path: &Path) -> AuthError {
+    AuthError::storage(format!(
+        "the master key file {} is missing, and the database of this data directory holds secrets that only that key \
+         opens; no new key was made. Restore {SECRET_KEY_FILE} from the backup of this data directory that holds this \
+         database, or give its key in {SECRET_KEY_ENV}. Only as a last resort: `ferrobase auth reset-secrets` deletes the \
+         TOTP and provider secrets, the signing keys and each session, and starts again with a new key",
+        path.display()
+    ))
 }
 
 /// True when a table of [`KEYED_TABLES`] exists and has a row.

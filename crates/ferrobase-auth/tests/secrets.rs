@@ -220,6 +220,31 @@ fn master_key_file_is_made_once() {
     assert_eq!(std::fs::read_dir(dir.path()).expect("read").count(), 1);
 }
 
+/// Final review of 1c, item 2: the key file of a data directory whose database holds keyed rows is gone (a backup that
+/// was restored without it). No new key is made beside those rows: the load fails, names the missing file and where to
+/// restore it from, and names `reset-secrets` after that, as the last resort. The offline load does the same. The
+/// positive control: beside a database with no keyed row the load makes the key file.
+#[test]
+fn no_new_key_beside_keyed_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = open_database(dir.path());
+    let path = dir.path().join("secret.key");
+    let (first, source) = MasterKey::load(dir.path(), &no_env()).expect("a new key file beside a database with no keyed row");
+    assert_eq!(source, KeySource::NewFile(path.clone()));
+    SigningKeys::load(&database, &first, clock_at(START).1).expect("a signing key: a keyed row");
+    std::fs::remove_file(&path).expect("the key file goes");
+    for (what, loaded) in
+        [("load", MasterKey::load(dir.path(), &no_env())), ("load_offline", MasterKey::load_offline(dir.path(), &no_env()))]
+    {
+        assert!(!path.exists(), "{what} made a new key file beside a database with keyed rows");
+        let message = loaded.err().unwrap_or_else(|| panic!("{what} gave a key beside keyed rows")).message;
+        let restore = message.find("Restore").unwrap_or_else(|| panic!("{what} does not say to restore the file: {message}"));
+        let reset = message.find("reset-secrets").unwrap_or_else(|| panic!("{what} does not name reset-secrets: {message}"));
+        assert!(message.contains(&path.display().to_string()) && message.contains("missing"), "{what}: {message}");
+        assert!(message.contains("backup") && restore < reset && message.contains("last resort"), "{what}: {message}");
+    }
+}
+
 /// The security review of Task 3: starts that race to make the key file all get the one key, and none stops.
 #[test]
 fn starts_that_race_to_make_the_key_file_get_one_key() {
