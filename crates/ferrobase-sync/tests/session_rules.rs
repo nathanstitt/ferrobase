@@ -170,6 +170,7 @@ async fn impersonation_rule_values() {
     let server = serve().await;
     let (mut client, ready) = connect(&server, SessionKind::Impersonation, true, "i1").await;
     assert_eq!(ready["auth"]["kind"], "impersonation", "{ready}");
+    assert_eq!(ready["auth"]["mfa"], false, "ready shows the value of the rules (the ruling after Task 30): {ready}");
     assert_eq!(kinds(&mut client, "m", "marks").await, ["impersonation"]);
     assert!(kinds(&mut client, "p", "proved").await.is_empty(), "impersonation has session.mfa false");
     assert!(rows(&mut client, "d", "docs").await.is_empty(), "impersonation has session.mfa false");

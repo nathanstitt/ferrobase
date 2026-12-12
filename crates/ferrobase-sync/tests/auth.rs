@@ -63,7 +63,12 @@ async fn hello_with_token() {
     assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::Impersonation, true, "i1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
-    assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": true, "scopes": null}), "{ready}");
+    // The token says that the session proved a second factor; `ready` shows what the rules see: false for
+    // impersonation (spec 22a, the ruling after Task 30).
+    assert_eq!(ready["auth"], json!({"kind": "impersonation", "mfa": false, "scopes": null}), "{ready}");
+    let token = TestAuthenticator::token_with(&alice, SessionKind::User, true, "u1");
+    let (_client, ready) = Client::connect_with_token(server.port, &token).await;
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": true, "scopes": null}), "the positive control: {ready}");
     let token = TestAuthenticator::token_with(&alice, SessionKind::ApiToken, false, "a1");
     let (_client, ready) = Client::connect_with_token(server.port, &token).await;
     assert_eq!(ready["auth"], json!({"kind": "api_token", "mfa": false, "scopes": ["read", "write"]}), "{ready}");

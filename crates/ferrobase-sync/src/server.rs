@@ -1446,10 +1446,14 @@ pub(crate) struct Ended {
 type IdentityParts = (User, SessionKind, bool, Option<Scopes>, Binding, Option<i64>);
 
 /// The session values of the rules come from the kind and the MFA state of the identity (1c spec section 22a), whatever
-/// the authenticator put in `user.session`: the rules and `ready.auth` read one source.
+/// the authenticator put in `user.session`: the rules, `ready.auth` and the fingerprint read one source. So `mfa` is
+/// false for an impersonation session also when its row says that a second factor was proved (the ruling after Task
+/// 30).
 fn identity_parts(identity: Identity) -> IdentityParts {
     let Identity { user, kind, mfa, scopes, binding, expires_at } = identity;
-    (crate::auth::session_user(user.id, user.role, kind, mfa), kind, mfa, scopes, binding, expires_at)
+    let user = crate::auth::session_user(user.id, user.role, kind, mfa);
+    let mfa = user.session.mfa;
+    (user, kind, mfa, scopes, binding, expires_at)
 }
 
 /// A wait that ends at the expiry of the connection's identity (an impersonation session).
