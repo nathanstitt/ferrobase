@@ -1333,6 +1333,7 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     )?;
     #[cfg(feature = "test-support")]
     natives.set("test", test_natives(ctx, state)?)?;
+    crate::web_natives::set_web_natives(ctx, &natives)?;
     ctx.globals().set("__ferrobaseNative", natives)
 }
 

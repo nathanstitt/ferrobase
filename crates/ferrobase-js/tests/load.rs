@@ -521,6 +521,8 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
 /// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build
 /// with the feature `test-support`, so the list has the test-only object `__test`.
 const GLOBALS: &[&str] = &[
+    "AbortController",
+    "AbortSignal",
     "AggregateError",
     "Array",
     "ArrayBuffer",
@@ -536,6 +538,8 @@ const GLOBALS: &[&str] = &[
     "DisposableStack",
     "Error",
     "EvalError",
+    "Event",
+    "EventTarget",
     "FinalizationRegistry",
     "Float16Array",
     "Float32Array",
@@ -569,6 +573,8 @@ const GLOBALS: &[&str] = &[
     "TextEncoder",
     "TypeError",
     "URIError",
+    "URL",
+    "URLSearchParams",
     "Uint16Array",
     "Uint32Array",
     "Uint8Array",
@@ -598,6 +604,7 @@ const GLOBALS: &[&str] = &[
     "queueMicrotask",
     "setInterval",
     "setTimeout",
+    "structuredClone",
     "undefined",
     "unescape",
 ];

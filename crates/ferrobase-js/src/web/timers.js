@@ -1,8 +1,8 @@
 // The timers of the server (plan 3b, Task 3; spec 6.7): `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`.
 //
-// This text is part of the module `ferrobase:server`: the engine declares `server_module.js` and this file as one module
-// (`engine.rs`, `SERVER_MODULE`), after it, so that it uses the captured intrinsics and the helpers of that file (`ask`,
-// `unavailable`, `sideRequest`, `openTransactions`, `callKind`). Task 4 moves it into the web script.
+// This text is part of the module `ferrobase:server`: the engine declares `server_module.js` and the web script (`web.rs`)
+// as one module, so that this file uses the captured intrinsics and the helpers of the module (`ask`, `unavailable`,
+// `sideRequest`, `openTransactions`, `callKind`).
 //
 // One timer is one side request `{ op: 'timer', h, at }`: Rust answers `{ "fired": true }` when the clock of the
 // database reaches `at` (milliseconds), or `{ "cancelled": true }` after `{ op: 'cancel', h }`. The time comes from

@@ -41,6 +41,8 @@ mod stack;
 mod table;
 mod trace;
 mod watchdog;
+mod web;
+mod web_natives;
 
 pub use bytes::{DataViewGetters, js_bytes_to_vec};
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};

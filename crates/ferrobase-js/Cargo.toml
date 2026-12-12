@@ -25,6 +25,8 @@ bytes.workspace = true
 futures-util.workspace = true
 # The source map of the server bundle, for the stack traces of server code (spec 12.3). The build already brings it.
 oxc_sourcemap.workspace = true
+# `URL` and `URLSearchParams` of server code: the parse, the setters and the form text (`web_natives.rs`).
+url.workspace = true
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }
@@ -33,7 +35,6 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
 # `tests/facts_3b.rs`: the facts of the engine, the HTTP client, the URL parser and the crypto crates of part 3b.
 reqwest.workspace = true
-url.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 hmac.workspace = true

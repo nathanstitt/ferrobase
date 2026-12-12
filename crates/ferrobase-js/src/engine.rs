@@ -38,11 +38,6 @@ pub(crate) const ENTRY: &str = "server/index.js";
 /// The name of the module that Rust declares.
 const MODULE: &str = "ferrobase:server";
 
-/// The JS half of `ferrobase:server`.
-// The timers are part of the module text: they use its captured intrinsics and its helpers (plan 3b, Task 3). Task 4
-// replaces this with the web script.
-const SERVER_MODULE: &str = concat!(include_str!("server_module.js"), "\n", include_str!("web/timers.js"));
-
 /// The call id that `RuntimeThread::running` gives while a write runtime that is made again loads the bundle. The pool
 /// gives its calls ids from 1.
 pub(crate) const LOAD_CALL: u64 = 0;
@@ -274,7 +269,7 @@ impl Unit {
         self.context
             .with(|ctx| -> Result<Loading, LoadError> {
                 set_natives(&ctx, &self.state)?;
-                let (_, module) = Module::declare(ctx.clone(), MODULE, SERVER_MODULE)
+                let (_, module) = Module::declare(ctx.clone(), MODULE, crate::web::server_module())
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
                 let module = Persistent::save(&ctx, module);
